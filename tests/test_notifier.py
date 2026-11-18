@@ -117,12 +117,14 @@ def test_notifications_api(store, monkeypatch):
 def test_second_notifier_instance_cannot_start():
     import run_notifier
 
-    first = run_notifier.acquire_single_instance()
+    test_port = 47659
+    first = run_notifier.acquire_single_instance(port=test_port)
     try:
         assert first is not None
-        assert run_notifier.acquire_single_instance() is None
+        assert run_notifier.acquire_single_instance(port=test_port) is None
     finally:
-        first.close()
+        if first:
+            first.close()
 
 
 def test_watch_alerts_keep_levels_drop_noise():
@@ -195,6 +197,42 @@ def test_action_sheet_lists_orders_and_positions():
     assert "half size" in body[3] and body[3].startswith("[BBB] BUY now ~20.00")
     assert "[UBER] 66.52 · stop 64.53 (3.0% away) · +0.50R · T1 68.53 · earnings in 3d" in body
     assert "STOP BREACHED" in body[-2] and "no T1" in body[-2]
+
+
+def test_position_line_be_locked_and_short():
+    from src.tracking.notifier_rules import position_line
+
+    # 1. Break-even locked long (stop > entry) must NOT report "no live price or no stop"
+    be_long = {"side": "LONG", "entry_price": 350.42, "stop": 350.57, "target": 351.83, "initial_stop": 348.50}
+    line = position_line("AAPL", be_long, 350.83)
+    assert "no live price" not in line
+    assert "no stop" not in line
+    assert "[AAPL] 350.83 · stop 350.57" in line
+    assert "+0.21R" in line
+
+    # 2. Short position (stop > entry) must NOT report "no live price or no stop"
+    short_pos = {"side": "SHORT", "entry_price": 100.0, "stop": 105.0, "target": 90.0, "initial_stop": 105.0}
+    line_short = position_line("TSLA", short_pos, 98.0)
+    assert "no live price" not in line_short
+    assert "no stop" not in line_short
+    assert "[TSLA] 98.00 · stop 105.00" in line_short
+    assert "+0.40R" in line_short
+
+    # 3. Fallback to rec['last_price'] when price argument is None
+    rec_with_lp = {"side": "LONG", "entry_price": 100.0, "stop": 95.0, "target": 110.0, "last_price": 102.5}
+    line_fallback = position_line("MSFT", rec_with_lp, None)
+    assert "[MSFT] 102.50 · stop 95.00" in line_fallback
+    assert "+0.50R" in line_fallback
+
+    # 4. Genuinely missing price reports "no live price"
+    rec_no_lp = {"side": "LONG", "entry_price": 100.0, "stop": 95.0, "target": 110.0}
+    line_no_px = position_line("NVDA", rec_no_lp, None)
+    assert line_no_px == "[NVDA] no live price: cannot be risk-checked"
+
+    # 5. Missing stop reports "no stop"
+    rec_no_stop = {"side": "LONG", "entry_price": 100.0, "target": 110.0}
+    line_no_stop = position_line("NVDA", rec_no_stop, 105.0)
+    assert line_no_stop == "[NVDA] no stop: cannot be risk-checked"
 
 
 def test_funnel_and_readiness_separate_fills_from_misses():
@@ -382,3 +420,43 @@ def test_rsi2_order_flags_earnings_inside_hold():
     assert ev["title"].startswith("EARNINGS IN HOLD") and "ends 2026-11-06" in ev["body"]
     ev = rsi2_events([{**row, "next_earnings": "2026-11-09"}], datetime(2026, 10, 24, 18, 0, tzinfo=et))[0]
     assert ev["title"].startswith("BUY") and "Earnings" not in ev["body"]
+
+
+def test_check_positions_fallback_and_market_hours(monkeypatch):
+    import run_notifier
+    from src.tracking import notification_center as nc
+
+    emitted = []
+    monkeypatch.setattr(run_notifier, "_emit", lambda ev: emitted.append(ev))
+
+    # Mock open positions with last_price
+    test_positions = {
+        "AAPL": {"ticker": "AAPL", "side": "LONG", "entry_price": 350.42, "stop": 350.57, "target": 351.83, "last_price": 350.83}
+    }
+    monkeypatch.setattr("src.tracking.position_state.list_open", lambda: test_positions)
+
+    # 1. Batch returns None, but rec['last_price'] is available -> no NO_PRICE emitted, miss reset to 0
+    monkeypatch.setattr("src.clients.price_client.get_current_prices_batch", lambda syms, context="execution": {})
+    monkeypatch.setattr("src.clients.quote_router.quote_router.is_market_hours", lambda: True)
+    monkeypatch.setattr("src.clients.quote_router.quote_router.get_price", lambda sym, context="execution": None)
+
+    nc.set_meta("noprice:AAPL", "2")  # was at 2 misses previously
+    run_notifier.check_positions()
+
+    # noprice should be reset to 0 because last_price was resolved
+    assert nc.get_meta("noprice:AAPL") == "0"
+    # No NO_PRICE alert emitted
+    assert not any(e["kind"] == "NO_PRICE" for e in emitted)
+
+    # 2. Outside market hours: even if price is completely missing, NO_PRICE must NOT fire
+    test_positions_no_lp = {
+        "AAPL": {"ticker": "AAPL", "side": "LONG", "entry_price": 350.42, "stop": 350.57, "target": 351.83}
+    }
+    monkeypatch.setattr("src.tracking.position_state.list_open", lambda: test_positions_no_lp)
+    monkeypatch.setattr("src.clients.quote_router.quote_router.is_market_hours", lambda: False)
+
+    nc.set_meta("noprice:AAPL", "5")
+    run_notifier.check_positions()
+    assert nc.get_meta("noprice:AAPL") == "0"
+    assert not any(e["kind"] == "NO_PRICE" for e in emitted)
+

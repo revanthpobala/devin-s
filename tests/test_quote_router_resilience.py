@@ -6,8 +6,10 @@ from src.clients.quote_router import QuoteData, QuoteRouter
 
 def _router():
     r = QuoteRouter()
+    r.schwab_breaker.force_cooldown(60, "test")
     r._fetch_alpaca_snapshot_single = lambda s: None
     r._schwab_quotes = lambda syms: {}
+    r._schwab_quote = lambda s: None
     r._fetch_tastytrade_quote = lambda s: None
     return r
 
@@ -27,6 +29,7 @@ def test_hanging_yfinance_is_bounded_and_negative_cached():
 
 def test_stale_quote_served_when_providers_fail():
     r = _router()
+    r.is_market_hours = lambda: True
     r._fetch_yahoo_direct = lambda s, is_index=False: None
     r._fetch_yfinance_fast = lambda s: None
     r._cache_surveillance["AAPL"] = (time.time() - 60, QuoteData(symbol="AAPL", last_price=200.0, source="YAHOO_DIRECT"))

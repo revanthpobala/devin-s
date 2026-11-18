@@ -250,9 +250,18 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
     if base_name in reg and atr:
         from src.tracking.trade_rules import STOP_ATR_MIN
 
-        floor_st = round(reg[base_name]["price"] - STOP_ATR_MIN * atr, 2)
+        base_px = reg[base_name]["price"]
+        floor_st = round(base_px - STOP_ATR_MIN * atr, 2)
+        has_pine_zone = "PINE_ZONE_LOW" in reg or dw.get("Long Entry Zone Bot") is not None
+        pine_valid = (
+            pine_st is not None
+            and pine_st <= floor_st
+            and pine_st >= round(base_px - 2.5 * atr, 2)
+            and pine_st >= round(base_px * 0.75, 2)
+            and (has_pine_zone or (pine_st >= round(base_px - 1.5 * atr, 2)))
+        )
         reg["ATR_FLOOR_STOP"] = ({"price": pine_st, "source": f"PINE_STOP (already {STOP_ATR_MIN:g} ATR below {base_name})"}
-                                 if pine_st and pine_st <= floor_st else
+                                 if pine_valid else
                                  {"price": floor_st, "source": f"computed: {base_name} - {STOP_ATR_MIN:g} x ATR14"})
     st = reg.get("ATR_FLOOR_STOP", {}).get("price") or pine_st
     tg = reg.get("PINE_TARGET", {}).get("price")
@@ -744,11 +753,22 @@ SOFT_SCALAR_KEYS = ("why_now", "edge", "wrong_if", "vs_alternatives")
 SOFT_LIST_KEYS = ("technicals", "market_context", "risks")
 
 
+def _as_list(v: Any) -> List[Any]:
+    """Coerce string or list into a clean list, preventing character-by-character iteration."""
+    if isinstance(v, list):
+        return v
+    if isinstance(v, str) and v.strip():
+        return [v.strip()]
+    return []
+
+
 def _prose_fields(obj: Dict[str, Any]) -> List[Tuple[str, str]]:
     out = [("veto_fact", obj.get("veto_fact")), ("earnings_rationale", obj.get("earnings_rationale"))]
     out += [(k, obj.get(k)) for k in SOFT_SCALAR_KEYS]
     for key in (*LIST_KEYS, *SOFT_LIST_KEYS):
-        out += [(f"{key}[{i}]", t) for i, t in enumerate(obj.get(key) or [])]
+        val = _as_list(obj.get(key))
+        obj[key] = val
+        out += [(f"{key}[{i}]", t) for i, t in enumerate(val)]
     st = obj.get("style")
     if isinstance(st, dict):
         out.append(("style.reason", st.get("reason")))
@@ -804,8 +824,8 @@ def _scrub_bad(obj: Dict[str, Any], bad: set) -> None:
         if k in bad:
             obj[k] = ""
     for key in (*LIST_KEYS, *SOFT_LIST_KEYS):
-        if isinstance(obj.get(key), list):
-            obj[key] = [t for i, t in enumerate(obj[key]) if f"{key}[{i}]" not in bad]
+        val = _as_list(obj.get(key))
+        obj[key] = [t for i, t in enumerate(val) if f"{key}[{i}]" not in bad]
     if isinstance(obj.get("style"), dict) and "style.reason" in bad:
         obj["style"]["reason"] = ""
     for i, s in enumerate(obj.get("scenarios_bbb") or []):
@@ -956,7 +976,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         if fill_high > p["stop"] and kind != "NEXT_OPEN":
             rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
             res["rr_at_entry"] = round(rr, 2)
-            if rr < floor - 1e-9:
+            if round(rr, 2) < floor and rr < floor - 1e-9:
                 fails.append(f"R:R {rr:.2f} at the entry high below the floor {floor:g}")
         if close:
             if kind in ("ZONE", "LIMIT") and fill_low > close + PRICE_TOL:
@@ -1060,8 +1080,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 "zone_low": (zlo or {}).get("price"), "window_end": s.get("window_end"),
                 "confirm": s.get("confirm") or [], "thesis": s.get("thesis") or "", "origin": "contract",
                 "provenance": {k: v["level"] for k, v in sl.items() if v}}
-        sc, why = normalize(flat, close or 0, atr or 0, em_pct, today, earnings_date,
-                            (reg.get("PINE_STOP") or {}).get("price") or 0.0)
+        _pine_st_cand = (reg.get("PINE_STOP") or {}).get("price") or 0.0
+        _pine_st_ref = _pine_st_cand if str(reg.get("ATR_FLOOR_STOP", {}).get("source", "")).startswith("PINE_STOP") else 0.0
+        sc, why = normalize(flat, close or 0, atr or 0, em_pct, today, earnings_date, _pine_st_ref)
         if not sc:
             fails.append(f"scenarios[{i}]: {why}")
             continue
@@ -1664,7 +1685,53 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
     q = quant if quant is not None else (facts.get("quant") or {})
     links = _dedupe_sources(source_links if source_links is not None else (facts.get("source_links") or []))
     dec = decision_label(watch, res, facts)
+
+    # Build clean watch dictionary for embedded json:watch_levels block
+    sp = copy.deepcopy(watch.get("shares_plan") or {})
+    if not sp and lv:
+        p_val = lambda k: (lv.get(k) or {}).get("price")
+        sp = {
+            "side": side or "LONG",
+            "entry_type": res.get("entry_kind", "ZONE"),
+            "entry_zone_low": p_val("entry_low") or 0.0,
+            "entry_zone_high": p_val("entry_high") or 0.0,
+            "breakout_level": p_val("trigger") or 0.0,
+            "breakout_stop": 0.0,
+            "tactical_stop": p_val("stop") or 0.0,
+            "target_1": p_val("target_1") or 0.0,
+            "target_2": p_val("target_2") or 0.0,
+        }
+    e_stance = watch.get("earnings_stance") or res.get("stance")
+    e_rationale = watch.get("earnings_rationale") or (obj.get("earnings_rationale") if obj else "")
+    k_val = watch.get("kind") or facts.get("kind") or "NEW"
+    if e_stance and "earnings_stance" not in sp:
+        sp["earnings_stance"] = e_stance
+
+    clean_watch = {
+        "ticker": ticker,
+        "date": date_str,
+        "side": side or watch.get("side", "LONG"),
+        "verdict": watch.get("verdict") or res.get("verdict") or "NO_TRADE",
+        "conviction": watch.get("conviction", 5),
+        "engine": "contract",
+        "kind": k_val,
+        "earnings_stance": e_stance,
+        "earnings_rationale": e_rationale,
+        "levels_source": watch.get("levels_source", "contract"),
+        "setup_lane": watch.get("setup_lane", "WATCH_SHADOW"),
+        "actionable": watch.get("actionable", 0),
+        "shares_plan": sp,
+        "options_plan": copy.deepcopy(watch.get("options_plan") or {}),
+        "options_menu": copy.deepcopy(watch.get("options_menu") or {}),
+        "invalidation": copy.deepcopy(watch.get("invalidation") or {}),
+        "scenarios": watch.get("scenarios") or [],
+        "level_gate_rejected": bool(watch.get("level_gate_rejected") or fails),
+        "gate_reasons": watch.get("gate_reasons") or fails or [],
+    }
+    json_block = f"```json:watch_levels\n{json.dumps(clean_watch, indent=2, default=str)}\n```"
+
     lines = [f"# {ticker} | ⚖️ SENIOR PM ARBITRATION ({date_str}) · {side.lower()} side", "",
+             json_block, "",
              *_decision({**watch, "_obj": o}, res, facts, fails, h, dec, display[0] if display else None)]
 
     if o.get("thesis") or o.get("why_now") or o.get("edge"):
@@ -1715,12 +1782,12 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
 
     for key, title in (("fundamentals", "## 📊 FUNDAMENTALS"), ("technicals", "## 📈 TECHNICALS"),
                        ("market_context", "## 🌐 MARKET CONTEXT")):
-        items = [hk(f"{key}[{i}]", t) for i, t in enumerate(o.get(key) or [])]
+        items = [hk(f"{key}[{i}]", t) for i, t in enumerate(_as_list(o.get(key)))]
         if items:
             lines += [title, *[f"- {t}" for t in items], ""]
     if include_transmission:
         lines += _transmission_lines(res, facts, h)
-    items = [hk(f"news_synthesis[{i}]", t) for i, t in enumerate(o.get("news_synthesis") or [])]
+    items = [hk(f"news_synthesis[{i}]", t) for i, t in enumerate(_as_list(o.get("news_synthesis")))]
     if items:
         lines += ["## 📰 NEWS", *[f"- {t}" for t in items], ""]
     if q:
@@ -1736,10 +1803,10 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
 
     if o.get("risks") or o.get("wrong_if") or o.get("case_against"):
         lines += ["## ⚠️ RISKS & THE CASE AGAINST",
-                  *[f"- {hk(f'risks[{i}]', t)}" for i, t in enumerate(o.get("risks") or [])]]
+                  *[f"- {hk(f'risks[{i}]', t)}" for i, t in enumerate(_as_list(o.get("risks")))]]
         if o.get("wrong_if"):
             lines.append(f"- **This thesis is wrong if:** {hk('wrong_if', o['wrong_if'])}")
-        lines += [f"- {hk(f'case_against[{i}]', t)}" for i, t in enumerate(o.get("case_against") or [])]
+        lines += [f"- {hk(f'case_against[{i}]', t)}" for i, t in enumerate(_as_list(o.get("case_against")))]
         lines.append("")
 
     if not fails and any(lv.values()):
@@ -1749,7 +1816,7 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
     if extra_md:
         lines += [humanize(extra_md, *display) if display else extra_md, ""]
 
-    ruling = [(t, [hk(f"{key}[{i}]", x) for i, x in enumerate(v)])
+    ruling = [(t, [hk(f"{key}[{i}]", x) for i, x in enumerate(_as_list(v))])
               for t, v, key in (("Where both reports agree", o.get("concurrence"), "concurrence"),
                                 ("Where they disagree", o.get("conflicts"), "conflicts")) if v]
     lines += ["## ⚖️ THE JUDGE'S FINAL RULING"]
@@ -1960,15 +2027,15 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
         "catalysts": [{"date": c.get("date"), "event": esc(c.get("event")),
                        "if_good": esc(c.get("if_good")), "if_bad": esc(c.get("if_bad"))}
                       for c in res.get("catalysts") or []],
-        "fundamentals": [esc(t) for t in o.get("fundamentals") or []],
-        "technicals": [esc(t) for t in o.get("technicals") or []],
-        "market_context": [esc(t) for t in o.get("market_context") or []],
-        "news": [esc(t) for t in o.get("news_synthesis") or []],
-        "risks": [esc(t) for t in o.get("risks") or []],
-        "case_against": [esc(t) for t in o.get("case_against") or []],
+        "fundamentals": [esc(t) for t in _as_list(o.get("fundamentals"))],
+        "technicals": [esc(t) for t in _as_list(o.get("technicals"))],
+        "market_context": [esc(t) for t in _as_list(o.get("market_context"))],
+        "news": [esc(t) for t in _as_list(o.get("news_synthesis"))],
+        "risks": [esc(t) for t in _as_list(o.get("risks"))],
+        "case_against": [esc(t) for t in _as_list(o.get("case_against"))],
         "wrong_if": esc(o.get("wrong_if")), "vs_alternatives": esc(o.get("vs_alternatives")),
-        "concurrence": [esc(t) for t in o.get("concurrence") or []],
-        "conflicts": [esc(t) for t in o.get("conflicts") or []],
+        "concurrence": [esc(t) for t in _as_list(o.get("concurrence"))],
+        "conflicts": [esc(t) for t in _as_list(o.get("conflicts"))],
         "earnings": {"date": facts.get("earnings_date"), "days": facts.get("earnings_days"),
                      "stance": res.get("stance"), "rationale": esc(o.get("earnings_rationale")),
                      "median_move": q.get("earnings_move_median")},
@@ -2201,13 +2268,14 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                          quant=quant, source_links=source_links, include_transmission=False)
         sources_md = "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
         adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
+        adv_reasoning = os.getenv("ADVERSARY_REASONING")
         adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user, "ADVERSARY_MODEL", False, 8000,
-                        reasoning=os.getenv("ADVERSARY_REASONING", "none"))
+                        reasoning=adv_reasoning if adv_reasoning is not None else "low")
         if not adversary_has_verdict(adv_text):
             # A reasoning model can spend the whole budget thinking and return its thoughts as content.
             logger.warning(f"[{ticker}] adversary gave no verdict ({len(adv_text)} chars); retrying")
             adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user + "\n\nYour reply must be exactly PASS, or FAIL: plus one sentence. No other text.",
-                            "ADVERSARY_MODEL", False, 16000, reasoning="none")
+                            "ADVERSARY_MODEL", False, 16000, reasoning=adv_reasoning if adv_reasoning is not None else "low")
         adversary = adversary_verdict(adv_text)
         if adversary != "PASS":
             if adversary_has_verdict(adv_text):
@@ -2240,8 +2308,10 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             sp["recommended_shares"] = compute_position_shares(fill, sp["tactical_stop"])
             sp.setdefault("entry_max", round(entry_max_for_rr(sp["target_1"], sp["tactical_stop"], _rr_floor()), 2))
         if watch["scenarios"]:
+            _pine_st_cand = (reg.get("PINE_STOP") or {}).get("price") or 0.0
+            _pine_st_ref = _pine_st_cand if str(reg.get("ATR_FLOOR_STOP", {}).get("source", "")).startswith("PINE_STOP") else 0.0
             kept = attach_scenarios(watch, ticker, spot, atr or 0, em_pct, e_date, today=today, allow_unskip=False,
-                                    pine_stop=(reg.get("PINE_STOP") or {}).get("price") or 0.0)
+                                    pine_stop=_pine_st_ref)
         else:
             kept = []
             cancel_unfilled(ticker, date_str)

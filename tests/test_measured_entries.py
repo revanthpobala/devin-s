@@ -100,7 +100,7 @@ class TestFill:
         b = _bars([(100, 100, 100, 100), (101, 103, 100, 102), (102, 116, 101, 114)])
         r = tp.fill_ticket(100.0, 95.0, 115.0, b)
         assert r["filled_price"] == 101 and r["outcome"] == "TARGET_HIT" and r["mature"] == 1
-        assert r["r_multiple"] == pytest.approx((115 - 101 - 0.0005 * 216) / 5)
+        assert r["r_multiple"] == pytest.approx((115 - 101 - tp._fee(101, 115)) / 5)
 
     def test_stop_first_same_bar(self):
         b = _bars([(100, 100, 100, 100), (101, 116, 94, 100)])

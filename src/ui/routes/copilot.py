@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -355,7 +356,9 @@ def copilot_chat_endpoint(req: CopilotChatRequest):
                     use_tools=True,
                     use_openrouter=True,
                     model=chat_cfg["model"],
-                    max_tokens=4096,
+                    max_tokens=8192,
+                    chat_ticker=ticker_u,
+                    date_str=date_str,
                 )
             except Exception as llm_err:
                 response_text = f"⚠️ **OpenRouter Chat Error:** {llm_err}"
@@ -380,10 +383,14 @@ def copilot_chat_endpoint(req: CopilotChatRequest):
                         use_tools=True,
                         use_openrouter=False,
                         max_tokens=4096,
+                        chat_ticker=ticker_u,
+                        date_str=date_str,
                     )
                 except Exception as llm_err:
                     response_text = f"⚠️ **LLM Inference Error:** {llm_err}"
 
+        from src.clients.llm_client import _clean_llm_response
+        response_text = _clean_llm_response(response_text)
         _save_chat_turn(session_id, ticker_u, date_str, "assistant", response_text)
 
         return {
@@ -586,6 +593,8 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
             last_token_t = None
             busy_notice_sent = False
             generating_notice_sent = False
+            all_executed_tool_records = []
+            total_tool_ms = 0
 
             try:
                 while turn < max_turns:
@@ -617,7 +626,7 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     create_kwargs = {
                         "model": model_name,
                         "messages": messages,
-                        "max_tokens": 4096,
+                        "max_tokens": 8192 if is_openrouter else 4096,
                         "temperature": 0.2,
                         "stream": True,
                     }
@@ -626,6 +635,7 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     else:
                         create_kwargs["extra_body"] = {
                             "include_reasoning": True,
+                            "reasoning": {"max_tokens": 1000},
                             "provider": {"allow_fallbacks": True},
                         }
 
@@ -674,7 +684,15 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     try:
                         stream_response = open_task.result()
                     except Exception as stream_call_err:
-                        if tools_enabled and ("400" in str(stream_call_err) or "tool" in str(stream_call_err).lower()):
+                        err_s = str(stream_call_err).lower()
+                        if "reasoning" in err_s and "extra_body" in create_kwargs:
+                            create_kwargs["extra_body"] = {"include_reasoning": True, "provider": {"allow_fallbacks": True}}
+                            try:
+                                stream_response = await _open_stream_with_retries(client, create_kwargs)
+                            except Exception:
+                                create_kwargs.pop("extra_body", None)
+                                stream_response = await _open_stream_with_retries(client, create_kwargs)
+                        elif tools_enabled and ("400" in err_s or "tool" in err_s):
                             tools_enabled = False
                             create_kwargs.pop("tools", None)
                             create_kwargs.pop("tool_choice", None)
@@ -743,8 +761,16 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                                 last_token_t = now_t
                                 busy_notice_sent = False
                                 turn_content_chunks.append(delta_content)
-                                # Suppress streaming raw <tool_call> and <think> XML markup to client
-                                if "<tool_call>" not in delta_content and "<function=" not in delta_content and "<think>" not in delta_content and "</think>" not in delta_content:
+                                # Suppress streaming raw <tool_call>, <think>, and tool draft markup to client
+                                is_tool_chunk = bool(
+                                    "<tool_call>" in delta_content
+                                    or "<function=" in delta_content
+                                    or "<parameter=" in delta_content
+                                    or "<think>" in delta_content
+                                    or "</think>" in delta_content
+                                    or re.search(r"(?i)\b(?:Plan of tool calls|fetch_[a-zA-Z0-9_]+|call:fetch_)\b", delta_content)
+                                )
+                                if not is_tool_chunk and not tool_calls_acc:
                                     full_answer_chunks.append(delta_content)
                                     yield f"data: {json.dumps({'token': delta_content})}\n\n"
                             reasoning_delta = getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", None)
@@ -783,6 +809,8 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     if not tool_calls_acc and turn < max_turns:
                         from src.clients.llm_client import _parse_text_tool_calls
                         raw_turn_text = "".join(turn_content_chunks)
+                        if not raw_turn_text.strip() and turn_reasoning_chunks:
+                            raw_turn_text = "".join(turn_reasoning_chunks)
                         text_tcs = _parse_text_tool_calls(raw_turn_text)
                         if text_tcs:
                             for idx, tc in enumerate(text_tcs):
@@ -796,10 +824,27 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     if not tool_calls_acc:
                         # Generation finished; no further tools needed
                         if not turn_content_chunks and turn_reasoning_chunks:
-                            reasoning_fallback = "".join(turn_reasoning_chunks).strip()
-                            if reasoning_fallback and "<tool_call>" not in reasoning_fallback:
-                                full_answer_chunks.append(reasoning_fallback)
-                                yield f"data: {json.dumps({'token': reasoning_fallback})}\n\n"
+                            # If model only generated reasoning without content or tools, and turns remain,
+                            # force a direct synthesis turn rather than dumping internal scratchpad!
+                            if turn < max_turns:
+                                logger.info(f"[Copilot Stream] Turn {turn} emitted reasoning only ({len(''.join(turn_reasoning_chunks))} chars). Forcing direct synthesis turn {turn + 1}...")
+                                messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        f"Now provide your direct, final markdown answer to: '{question_text}'. "
+                                        f"Do NOT output internal scratchpads, reasoning chains, or tool lists. Answer the user directly."
+                                    )
+                                })
+                                continue
+                            else:
+                                # Clean reasoning fallback as absolute last resort
+                                reasoning_fallback = "".join(turn_reasoning_chunks).strip()
+                                reasoning_clean = re.sub(r"(?i)(?:^|\n)\s*(?:Plan of tool calls|Let me think|The user is asking|Drafting tools)[\s\S]*?(?=\n\n|\Z)", "", reasoning_fallback)
+                                reasoning_clean = re.sub(r"(?i)(?:^|\n)\s*\d+\.\s+fetch_[a-zA-Z0-9_]+[^\n]*", "", reasoning_clean).strip()
+                                reasoning_clean = re.sub(r"(?i)\b(?:execute_python_code|get_candles|fetch_[a-zA-Z0-9_]+)\s*\([\s\S]*?\)", "", reasoning_clean).strip()
+                                if reasoning_clean and "<tool_call>" not in reasoning_clean:
+                                    full_answer_chunks.append(reasoning_clean)
+                                    yield f"data: {json.dumps({'token': reasoning_clean})}\n\n"
                         break
 
                     # Append assistant message with emitted tool calls
@@ -823,7 +868,7 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     # Inform UI of active tool execution (live timeline start)
                     tool_names = [tc["name"] for tc in tool_calls_acc.values() if tc.get("name")]
                     if tool_names:
-                        yield f"data: {json.dumps({'status': 'tool_start', 'tools': tool_names})}\n\n"
+                        yield f"data: {json.dumps({'status': 'tool_start', 'tools': tool_names, 'clear_tokens': True})}\n\n"
 
                     # Execute all tools concurrently in parallel threadpool
                     _tool_t0 = asyncio.get_event_loop().time()
@@ -879,24 +924,31 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                         ],
                         'total_ms': _tool_ms,
                     }
+                    all_executed_tool_records.extend(tool_done_payload['tools'])
+                    total_tool_ms += _tool_ms
                     yield f"data: {json.dumps(tool_done_payload)}\n\n"
 
-                import re
+                from src.clients.llm_client import _clean_llm_response
                 raw_full = "".join(full_answer_chunks)
-                complete_answer = re.sub(r"<think>.*?</think>", "", raw_full, flags=re.DOTALL)
-                if "<think>" in complete_answer and "</think>" not in complete_answer:
-                    complete_answer = complete_answer.split("<think>")[0]
-                complete_answer = re.sub(r"<tool_call>.*?</tool_call>", "", complete_answer, flags=re.DOTALL)
-                complete_answer = re.sub(r"<function=.*?>.*?</function>", "", complete_answer, flags=re.DOTALL)
-                complete_answer = re.sub(r"<parameter=.*?>.*?</parameter>", "", complete_answer, flags=re.DOTALL)
-                complete_answer = re.sub(r"</?[a-zA-Z0-9_]+>", "", complete_answer)
-                complete_answer = re.sub(r"⚙️\s*\*Executing live tool.*?\(s\):.*?\*", "", complete_answer)
-                complete_answer = complete_answer.strip()
+                complete_answer = _clean_llm_response(raw_full)
                 if complete_answer and len(complete_answer) > 3:
-                    _save_chat_turn(session_id, ticker_u, date_str, "assistant", complete_answer)
+                    save_content = complete_answer
+                    if all_executed_tool_records:
+                        tools_meta = json.dumps({'tools': all_executed_tool_records, 'total_ms': total_tool_ms})
+                        save_content = f"<!-- tools: {tools_meta} -->\n\n{complete_answer}"
+                    try:
+                        from src.logic.anti_hallucination import audit_llm_response
+                        _audit = audit_llm_response(complete_answer)
+                        if _audit.get("violations"):
+                            logger.warning(f"[COPILOT ANTI-HALLUCINATION AUDIT] {session_id} - {_audit['violations']}")
+                        elif _audit.get("warnings"):
+                            logger.debug(f"[COPILOT ANTI-HALLUCINATION AUDIT] {session_id} - {_audit['warnings']}")
+                    except Exception as e_aud:
+                        logger.debug(f"[COPILOT ANTI-HALLUCINATION AUDIT] Skipped: {e_aud}")
+                    _save_chat_turn(session_id, ticker_u, date_str, "assistant", save_content)
                     answer_saved = True
 
-                yield f"data: {json.dumps({'done': True, 'session_id': session_id})}\n\n"
+                yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': all_executed_tool_records, 'total_ms': total_tool_ms})}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as stream_err:
                 if not (await request.is_disconnected()):

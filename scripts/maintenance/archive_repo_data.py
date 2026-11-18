@@ -105,9 +105,13 @@ class ArchivalEngine:
     def __init__(
         self,
         dest_dir: Path,
-        days_raw: int = 30,
-        days_triage: int = 30,
-        days_logs: int = 7,
+        days_raw: int = 20,
+        days_triage: int = 20,
+        days_reports: int = 20,
+        days_chat: int = 20,
+        days_alerts: int = 20,
+        days_jobs: int = 20,
+        days_logs: int = 10,
         days_backups: int = 7,
         max_log_mb: float = 20.0,
         dry_run: bool = True,
@@ -115,6 +119,10 @@ class ArchivalEngine:
         self.dest_dir = Path(dest_dir).resolve()
         self.days_raw = days_raw
         self.days_triage = days_triage
+        self.days_reports = days_reports
+        self.days_chat = days_chat
+        self.days_alerts = days_alerts
+        self.days_jobs = days_jobs
         self.days_logs = days_logs
         self.days_backups = days_backups
         self.max_log_bytes = int(max_log_mb * 1024 * 1024)
@@ -122,15 +130,24 @@ class ArchivalEngine:
 
         self.cutoff_raw = datetime.now() - timedelta(days=days_raw)
         self.cutoff_triage = datetime.now() - timedelta(days=days_triage)
+        self.cutoff_reports = datetime.now() - timedelta(days=days_reports)
+        self.cutoff_chat = datetime.now() - timedelta(days=days_chat)
+        self.cutoff_alerts = datetime.now() - timedelta(days=days_alerts)
+        self.cutoff_jobs = datetime.now() - timedelta(days=days_jobs)
         self.cutoff_logs = datetime.now() - timedelta(days=days_logs)
         self.cutoff_backups = datetime.now() - timedelta(days=days_backups)
 
         # Statistics
         self.planned_raw_dirs: List[Tuple[Path, int, int]] = []
         self.planned_triage_dirs: List[Tuple[Path, int, int]] = []
+        self.planned_reports_dirs: List[Tuple[Path, int, int]] = []
         self.planned_auto_logs: List[Tuple[Path, int]] = []
         self.planned_root_logs: List[Tuple[Path, int]] = []
         self.planned_backup_items: List[Tuple[Path, int, int]] = []
+        self.planned_chat_count: int = 0
+        self.planned_alerts_count: int = 0
+        self.planned_watch_alerts_count: int = 0
+        self.planned_jobs_count: int = 0
 
     def scan_all(self, category: str = "all") -> Dict[str, Any]:
         """Scan active repository directories and collect candidate items for archival."""
@@ -148,6 +165,18 @@ class ArchivalEngine:
                 self.planned_triage_dirs,
             )
 
+        if category in ("all", "reports"):
+            self._scan_reports()
+
+        if category in ("all", "chat"):
+            self._scan_chat()
+
+        if category in ("all", "alerts"):
+            self._scan_alerts()
+
+        if category in ("all", "jobs"):
+            self._scan_jobs()
+
         if category in ("all", "logs"):
             self._scan_auto_logs()
             self._scan_root_logs()
@@ -158,6 +187,7 @@ class ArchivalEngine:
         total_bytes = (
             sum(sz for _, sz, _ in self.planned_raw_dirs)
             + sum(sz for _, sz, _ in self.planned_triage_dirs)
+            + sum(sz for _, sz, _ in self.planned_reports_dirs)
             + sum(sz for _, sz in self.planned_auto_logs)
             + sum(sz for _, sz in self.planned_root_logs)
             + sum(sz for _, sz, _ in self.planned_backup_items)
@@ -165,9 +195,13 @@ class ArchivalEngine:
         total_files = (
             sum(fc for _, _, fc in self.planned_raw_dirs)
             + sum(fc for _, _, fc in self.planned_triage_dirs)
+            + sum(fc for _, _, fc in self.planned_reports_dirs)
             + len(self.planned_auto_logs)
             + len(self.planned_root_logs)
             + sum(fc for _, _, fc in self.planned_backup_items)
+            + self.planned_chat_count
+            + self.planned_alerts_count
+            + self.planned_jobs_count
         )
 
         return {
@@ -175,9 +209,13 @@ class ArchivalEngine:
             "total_files": total_files,
             "raw_count": len(self.planned_raw_dirs),
             "triage_count": len(self.planned_triage_dirs),
+            "reports_count": len(self.planned_reports_dirs),
             "auto_logs_count": len(self.planned_auto_logs),
             "root_logs_count": len(self.planned_root_logs),
             "backups_count": len(self.planned_backup_items),
+            "chat_count": self.planned_chat_count,
+            "alerts_count": self.planned_alerts_count,
+            "jobs_count": self.planned_jobs_count,
         }
 
     def _scan_date_subdirs(
@@ -236,6 +274,66 @@ class ArchivalEngine:
             except (OSError, FileNotFoundError):
                 pass
 
+    def _scan_reports(self) -> None:
+        for parent in (REPO_ROOT / "reports", REPO_ROOT / "data" / "reports"):
+            self._scan_date_subdirs(parent, self.cutoff_reports, self.planned_reports_dirs)
+
+    def _scan_chat(self) -> None:
+        db_path = REPO_ROOT / "data" / "research_watch.db"
+        if not db_path.exists():
+            return
+        try:
+            import sqlite3
+            cutoff_iso = self.cutoff_chat.isoformat()
+            with sqlite3.connect(str(db_path)) as conn:
+                r = conn.execute(
+                    "SELECT count(*) FROM copilot_chat_history WHERE created_at < ?", (cutoff_iso,)
+                ).fetchone()
+                if r:
+                    self.planned_chat_count = r[0]
+        except Exception as e:
+            logger.debug(f"Chat scan skipped: {e}")
+
+    def _scan_alerts(self) -> None:
+        db_path = REPO_ROOT / "data" / "trading_alerts.db"
+        cutoff_d = self.cutoff_alerts.strftime("%Y-%m-%d")
+        if db_path.exists():
+            try:
+                import sqlite3
+                with sqlite3.connect(str(db_path)) as conn:
+                    r = conn.execute("SELECT count(*) FROM alerts WHERE date < ?", (cutoff_d,)).fetchone()
+                    if r:
+                        self.planned_alerts_count = r[0]
+            except Exception as e:
+                logger.debug(f"Alerts scan skipped: {e}")
+
+        rw_path = REPO_ROOT / "data" / "research_watch.db"
+        if rw_path.exists():
+            try:
+                import sqlite3
+                with sqlite3.connect(str(rw_path)) as conn:
+                    r = conn.execute("SELECT count(*) FROM watch_alerts WHERE date < ?", (cutoff_d,)).fetchone()
+                    if r:
+                        self.planned_watch_alerts_count = r[0]
+            except Exception as e:
+                logger.debug(f"Watch alerts scan skipped: {e}")
+
+    def _scan_jobs(self) -> None:
+        rw_path = REPO_ROOT / "data" / "research_watch.db"
+        cutoff_iso = self.cutoff_jobs.isoformat()
+        if rw_path.exists():
+            try:
+                import sqlite3
+                with sqlite3.connect(str(rw_path)) as conn:
+                    r = conn.execute(
+                        "SELECT count(*) FROM active_research_jobs WHERE status IN ('COMPLETED', 'FAILED', 'ERROR', 'TIMEOUT') AND started_at < ?",
+                        (cutoff_iso,)
+                    ).fetchone()
+                    if r:
+                        self.planned_jobs_count = r[0]
+            except Exception as e:
+                logger.debug(f"Jobs scan skipped: {e}")
+
     def print_manifest(self) -> None:
         """Display detailed dry-run manifest to user."""
         print("=" * 80)
@@ -257,18 +355,33 @@ class ArchivalEngine:
             for p, sz, fc in sorted(self.planned_triage_dirs, key=lambda x: x[0].name):
                 print(f"   • {p.name:<12} -> {format_bytes(sz):>10} ({fc:>4} files)")
 
-        print(f"\n3. Automated Ticker Execution Logs in data/logs (Cutoff > {self.days_logs} days):")
+        print(f"\n3. Historical Reports Folders (Cutoff > {self.days_reports} days / {self.cutoff_reports.strftime('%Y-%m-%d')}):")
+        if not self.planned_reports_dirs:
+            print("   (None qualify for archival)")
+        else:
+            for p, sz, fc in sorted(self.planned_reports_dirs, key=lambda x: x[0].name):
+                print(f"   • {p.name:<12} -> {format_bytes(sz):>10} ({fc:>4} files)")
+
+        print(f"\n4. Copilot Chat Messages (Cutoff > {self.days_chat} days / {self.cutoff_chat.strftime('%Y-%m-%d')}):")
+        print(f"   • {self.planned_chat_count:,} messages qualifying for archival")
+
+        print(f"\n5. Historical Alerts & Jobs (Cutoff > {self.days_alerts} days):")
+        print(f"   • {self.planned_alerts_count:,} trading alerts in trading_alerts.db")
+        print(f"   • {self.planned_watch_alerts_count:,} watch alerts in research_watch.db")
+        print(f"   • {self.planned_jobs_count:,} completed/failed jobs in research_watch.db")
+
+        print(f"\n6. Automated Ticker Execution Logs in data/logs (Cutoff > {self.days_logs} days):")
         auto_logs_bytes = sum(sz for _, sz in self.planned_auto_logs)
         print(f"   • Total Files: {len(self.planned_auto_logs):,} files ({format_bytes(auto_logs_bytes)})")
 
-        print(f"\n4. Active Large/Stale Logs in logs/ (> {format_bytes(self.max_log_bytes)} or > {self.days_logs} days):")
+        print(f"\n7. Active Large/Stale Logs in logs/ (> {format_bytes(self.max_log_bytes)} or > {self.days_logs} days):")
         if not self.planned_root_logs:
             print("   (None qualify for archival)")
         else:
             for p, sz in self.planned_root_logs:
                 print(f"   • {p.name:<25} -> {format_bytes(sz):>10} (will rotate & keep last 5,000 lines)")
 
-        print(f"\n5. Database Backups in data/backups (Cutoff > {self.days_backups} days):")
+        print(f"\n8. Database Backups in data/backups (Cutoff > {self.days_backups} days):")
         if not self.planned_backup_items:
             print("   (None qualify for archival)")
         else:
@@ -339,6 +452,90 @@ class ArchivalEngine:
                     errors.append(f"Verification failed for {zip_path.name}; source retained.")
             except Exception as e:
                 errors.append(f"Failed archiving {folder}: {e}")
+
+        # 2b. Archive Reports Dirs (> 20 days)
+        if self.planned_reports_dirs:
+            rep_dest = self.dest_dir / "reports"
+            rep_dest.mkdir(parents=True, exist_ok=True)
+            for folder, sz, fc in self.planned_reports_dirs:
+                zip_path = rep_dest / f"{folder.name}.zip"
+                logger.info(f"Archiving reports directory {folder.name} ({format_bytes(sz)}, {fc} files)...")
+                try:
+                    self._zip_directory(folder, zip_path)
+                    if self._verify_zip(zip_path):
+                        shutil.rmtree(folder)
+                        archived_bytes += sz
+                        archived_files += fc
+                    else:
+                        errors.append(f"Verification failed for {zip_path.name}; source retained.")
+                except Exception as e:
+                    errors.append(f"Failed archiving {folder}: {e}")
+
+        # 2c. Archive Chat History (> 20 days)
+        if self.planned_chat_count > 0:
+            chat_dest = self.dest_dir / "chat"
+            chat_dest.mkdir(parents=True, exist_ok=True)
+            archive_jsonl = chat_dest / "copilot_chat_history_archive.jsonl"
+            db_path = REPO_ROOT / "data" / "research_watch.db"
+            cutoff_iso = self.cutoff_chat.isoformat()
+            try:
+                import sqlite3, json
+                with sqlite3.connect(str(db_path)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    rows = conn.execute("SELECT * FROM copilot_chat_history WHERE created_at < ?", (cutoff_iso,)).fetchall()
+                    with open(archive_jsonl, "a", encoding="utf-8") as f_out:
+                        for row in rows:
+                            f_out.write(json.dumps(dict(row)) + "\n")
+                    conn.execute("DELETE FROM copilot_chat_history WHERE created_at < ?", (cutoff_iso,))
+                    conn.commit()
+                    conn.execute("VACUUM")
+                logger.info(f"Archived and pruned {len(rows):,} chat messages to {archive_jsonl.name}.")
+                archived_files += len(rows)
+            except Exception as e_chat:
+                errors.append(f"Failed archiving chat history: {e_chat}")
+
+        # 2d. Archive Alerts (> 20 days)
+        if self.planned_alerts_count > 0:
+            alerts_dest = self.dest_dir / "alerts"
+            alerts_dest.mkdir(parents=True, exist_ok=True)
+            arch_db = alerts_dest / "trading_alerts_archive.db"
+            src_db = REPO_ROOT / "data" / "trading_alerts.db"
+            cutoff_d = self.cutoff_alerts.strftime("%Y-%m-%d")
+            try:
+                import sqlite3
+                with sqlite3.connect(str(src_db)) as conn:
+                    conn.execute(f"ATTACH DATABASE '{arch_db}' AS archive")
+                    conn.execute("CREATE TABLE IF NOT EXISTS archive.alerts AS SELECT * FROM main.alerts WHERE 0")
+                    conn.execute("INSERT INTO archive.alerts SELECT * FROM main.alerts WHERE date < ?", (cutoff_d,))
+                    conn.execute("DELETE FROM main.alerts WHERE date < ?", (cutoff_d,))
+                    conn.commit()
+                    conn.execute("DETACH DATABASE archive")
+                    conn.execute("VACUUM")
+                logger.info(f"Archived {self.planned_alerts_count:,} alerts to {arch_db.name}.")
+                archived_files += self.planned_alerts_count
+            except Exception as e_alr:
+                errors.append(f"Failed archiving alerts: {e_alr}")
+
+        # 2e. Prune Watch Alerts & Jobs (> 20 days)
+        if self.planned_watch_alerts_count > 0 or self.planned_jobs_count > 0:
+            rw_path = REPO_ROOT / "data" / "research_watch.db"
+            cutoff_d = self.cutoff_alerts.strftime("%Y-%m-%d")
+            cutoff_iso = self.cutoff_jobs.isoformat()
+            try:
+                import sqlite3
+                with sqlite3.connect(str(rw_path)) as conn:
+                    if self.planned_watch_alerts_count > 0:
+                        conn.execute("DELETE FROM watch_alerts WHERE date < ?", (cutoff_d,))
+                    if self.planned_jobs_count > 0:
+                        conn.execute(
+                            "DELETE FROM active_research_jobs WHERE status IN ('COMPLETED', 'FAILED', 'ERROR', 'TIMEOUT') AND started_at < ?",
+                            (cutoff_iso,)
+                        )
+                    conn.commit()
+                    conn.execute("VACUUM")
+                logger.info(f"Pruned {self.planned_watch_alerts_count} old watch alerts and {self.planned_jobs_count} completed jobs.")
+            except Exception as e_rw:
+                errors.append(f"Failed pruning research_watch tables: {e_rw}")
 
         # 3. Archive Auto Logs (Grouped by month to avoid 4,000 individual files in archive)
         if self.planned_auto_logs:
@@ -479,8 +676,20 @@ class ArchivalEngine:
         temp_gz.rename(dest_gz)
 
         # Atomically truncate and write tail
-        with open(log_path, "wb") as f_out:
-            f_out.writelines(tail_lines)
+        try:
+            with open(log_path, "r+b") as f_out:
+                f_out.seek(0)
+                f_out.writelines(tail_lines)
+                f_out.truncate()
+                f_out.flush()
+        except Exception:
+            try:
+                with open(log_path, "w", encoding="utf-8", errors="replace") as f_out:
+                    for tl in tail_lines:
+                        f_out.write(tl.decode("utf-8", errors="replace") if isinstance(tl, bytes) else str(tl))
+            except Exception:
+                with open(log_path, "wb") as f_out:
+                    f_out.writelines(tail_lines)
 
 
 def main():
@@ -495,20 +704,44 @@ def main():
     parser.add_argument(
         "--days-raw",
         type=int,
-        default=30,
-        help="Retention period in days for raw scrape date folders (default: 30 days / 1 month)",
+        default=20,
+        help="Retention period in days for raw scrape date folders (default: 20)",
     )
     parser.add_argument(
         "--days-triage",
         type=int,
-        default=30,
-        help="Retention period in days for triage date folders (default: 30 days / 1 month)",
+        default=20,
+        help="Retention period in days for triage date folders (default: 20)",
+    )
+    parser.add_argument(
+        "--days-reports",
+        type=int,
+        default=20,
+        help="Retention period in days for reports date folders (default: 20)",
+    )
+    parser.add_argument(
+        "--days-chat",
+        type=int,
+        default=20,
+        help="Retention period in days for copilot chat history (default: 20)",
+    )
+    parser.add_argument(
+        "--days-alerts",
+        type=int,
+        default=20,
+        help="Retention period in days for trading alerts & watch alerts (default: 20)",
+    )
+    parser.add_argument(
+        "--days-jobs",
+        type=int,
+        default=20,
+        help="Retention period in days for completed/failed research jobs (default: 20)",
     )
     parser.add_argument(
         "--days-logs",
         type=int,
-        default=7,
-        help="Retention period in days for automated per-ticker execution logs (default: 7)",
+        default=10,
+        help="Retention period in days for automated per-ticker execution logs (default: 10)",
     )
     parser.add_argument(
         "--days-backups",
@@ -524,7 +757,7 @@ def main():
     )
     parser.add_argument(
         "--category",
-        choices=["all", "raw", "triage", "logs", "backups"],
+        choices=["all", "raw", "triage", "reports", "chat", "alerts", "jobs", "logs", "backups"],
         default="all",
         help="Specific category to scan/archive (default: all)",
     )
@@ -546,6 +779,10 @@ def main():
         dest_dir=args.dest,
         days_raw=args.days_raw,
         days_triage=args.days_triage,
+        days_reports=args.days_reports,
+        days_chat=args.days_chat,
+        days_alerts=args.days_alerts,
+        days_jobs=args.days_jobs,
         days_logs=args.days_logs,
         days_backups=args.days_backups,
         max_log_mb=args.max_log_size_mb,

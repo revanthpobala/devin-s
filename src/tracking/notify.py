@@ -242,12 +242,21 @@ def _send_ntfy(title: str, body: str, tier: str) -> bool:
 
 
 def _smtp_configured() -> bool:
-    return bool(config.GMAIL_EMAIL and config.GMAIL_APP_PASSWORD)
+    """Outbound notification emails are disabled by default to keep the TradingView inbox clean.
+    To enable, explicitly set NOTIFY_ENABLE_EMAIL=true and configure NOTIFY_EMAIL_TO.
+    """
+    if str(os.getenv("NOTIFY_DISABLE_EMAIL", "true")).lower() in ("1", "true", "yes"):
+        return False
+    if str(os.getenv("NOTIFY_ENABLE_EMAIL", "false")).lower() not in ("1", "true", "yes"):
+        return False
+    return bool(config.GMAIL_EMAIL and config.GMAIL_APP_PASSWORD and os.getenv("NOTIFY_EMAIL_TO"))
 
 
 def _send_email(subject: str, body: str, tier: str) -> bool:
-    """Send from the same Gmail account the ingester reads."""
-    recipient = os.getenv("NOTIFY_EMAIL_TO") or config.GMAIL_EMAIL
+    """Send from the Gmail account only if explicitly enabled to a separate recipient."""
+    if not _smtp_configured():
+        return False
+    recipient = os.getenv("NOTIFY_EMAIL_TO")
     if not recipient:
         return False
     msg = EmailMessage()

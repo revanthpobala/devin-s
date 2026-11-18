@@ -334,6 +334,9 @@ def init_watch_db():
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_research_timings_job_id ON research_timings(job_id)"
             )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_watch_alerts_ticker ON watch_alerts(ticker, triggered_at)"
+            )
             conn.commit()
 
 

@@ -67,6 +67,12 @@ SPX_CONSTITUENTS_CSV = BASE_DIR / "EveryDay" / "SPX-constituents.csv"
 LOOP_MODE = os.getenv("LOOP_MODE", "false").lower() in ("true", "1", "yes")
 POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL", "60"))
 
+# Log retention & pruning settings (keep last 10 days, safe archive mode)
+LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "10"))
+LOG_PRUNE_ACTION = os.getenv("LOG_PRUNE_ACTION", "archive").strip().lower()
+LOG_PRUNE_INTERVAL_HOURS = int(os.getenv("LOG_PRUNE_INTERVAL_HOURS", "24"))
+LOG_MAX_ROOT_MB = float(os.getenv("LOG_MAX_ROOT_MB", "20.0"))
+
 # Level engine (plan/no-lost-movers.md, A4): one alert per (ticker, level, day),
 # and an N-minute cooldown between same-level alerts so a flickering quote cannot
 # re-fire the same cross. Per-day dedupe is durable (watch_alerts COUNT); the

@@ -188,6 +188,11 @@ def _latest_dossier_plan(ticker: str, dossier_date: Optional[str] = None) -> Opt
         watch_candidates.extend(sub_root.glob(f"*/{safe}/{safe}_watch_levels.json"))
         thesis_candidates.extend(sub_root.glob(f"*/{safe}/{safe}_thesis.json"))
 
+    if dossier_date:
+        d_str = str(dossier_date)[:10]
+        watch_candidates = [p for p in watch_candidates if str(p.parent.parent.name)[:10] <= d_str]
+        thesis_candidates = [p for p in thesis_candidates if str(p.parent.parent.name)[:10] <= d_str]
+
     def prefers(paths: List[Path]) -> List[Path]:
         return [p for p in paths if dossier_date and str(p.parent.parent.name).startswith(str(dossier_date)[:10])]
 

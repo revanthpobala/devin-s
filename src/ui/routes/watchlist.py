@@ -66,12 +66,13 @@ class CreateWatchTargetRequest(BaseModel):
 
 
 @router.get("/api/watch-targets")
-def get_watch_targets():
+def get_watch_targets(refresh: bool = False):
     """Fetch active stalking targets and enrich with tactical trade ideas and real-time Schwab quotes."""
     now_ts = time.time()
-    cached = _WATCH_TARGETS_CACHE.get("all_targets")
-    if cached and (now_ts - cached[0] < _WATCH_TARGETS_CACHE_TTL):
-        return cached[1]
+    if not refresh:
+        cached = _WATCH_TARGETS_CACHE.get("all_targets")
+        if cached and (now_ts - cached[0] < _WATCH_TARGETS_CACHE_TTL):
+            return cached[1]
 
     try:
         from src.logic.trade_ideas_generator import generate_trade_ideas_for_target
@@ -104,6 +105,21 @@ def get_watch_targets():
                         item["parsed_json"] = json.loads(item["raw_json"])
                     except Exception:
                         item["parsed_json"] = {}
+
+                # Lift strategy lane, action codes, ext_z, rev_zone, and thesis if missing on item
+                pj = item.get("parsed_json") or {}
+                if not item.get("setup_lane") and pj.get("setup_lane"):
+                    item["setup_lane"] = pj.get("setup_lane")
+                if item.get("action_long") is None and pj.get("action_long") is not None:
+                    item["action_long"] = pj.get("action_long")
+                if item.get("ext_z") is None and pj.get("ext_z") is not None:
+                    item["ext_z"] = pj.get("ext_z")
+                if item.get("rev_zone_long") is None and pj.get("rev_zone_long") is not None:
+                    item["rev_zone_long"] = pj.get("rev_zone_long")
+                if not item.get("thesis") and pj.get("thesis"):
+                    item["thesis"] = pj.get("thesis")
+                if not item.get("entry_max") and pj.get("shares_plan", {}).get("entry_max"):
+                    item["entry_max"] = pj["shares_plan"]["entry_max"]
 
                 sym = item.get("ticker", "").upper()
 
@@ -744,3 +760,20 @@ def create_watch_target_endpoint(req: CreateWatchTargetRequest):
     except Exception as e:
         logger.error(f"Error creating watch target: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/api/etf-flow")
+def api_get_etf_flow():
+    """Big 4 ETF Macro & Dealer Gamma Flow Matrix (SPY, QQQ, IWM, SMH)."""
+    try:
+        from src.data.etf_flow_engine import get_etf_matrix, get_etf_regime_summary
+        matrix = get_etf_matrix()
+        return {
+            "status": "ok",
+            "matrix": matrix,
+            "summary": get_etf_regime_summary(matrix),
+        }
+    except Exception as e:
+        logger.error(f"Error fetching ETF flow matrix: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+

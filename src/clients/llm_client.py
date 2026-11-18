@@ -220,50 +220,105 @@ class _DummyToolCall:
 def _parse_text_tool_calls(text: str) -> list:
     """
     Parse text-based tool calls emitted by local LLM models when raw text formatting is used.
-    Supports XML-style (<tool_call><function=...><parameter=...>...</parameter></function></tool_call>)
-    and JSON-style (<tool_call>{"name": "...", "arguments": {...}}</tool_call>).
+    Supports:
+    1. XML-style (<tool_call><function=...><parameter=...>...</parameter></function></tool_call>)
+    2. JSON-style (<tool_call>{"name": "...", "arguments": {...}}</tool_call>)
+    3. Python invocation style (e.g. execute_python_code(ticker="...", code="..."))
     """
-    if not text or ("<tool_call>" not in text and "<function=" not in text):
+    if not text:
         return []
 
     parsed_calls = []
 
     # 1. XML style: <tool_call><function=name><parameter=key>val</parameter></function></tool_call>
-    xml_matches = list(re.finditer(r"<tool_call>\s*<function=([^>]+)>([\s\S]*?)</function>\s*</tool_call>", text))
-    if not xml_matches:
-        xml_matches = list(re.finditer(r"<function=([^>]+)>([\s\S]*?)</function>", text))
+    if "<tool_call>" in text or "<function=" in text:
+        xml_matches = list(re.finditer(r"<tool_call>\s*<function=([^>]+)>([\s\S]*?)</function>\s*</tool_call>", text))
+        if not xml_matches:
+            xml_matches = list(re.finditer(r"<function=([^>]+)>([\s\S]*?)</function>", text))
 
-    for idx, match in enumerate(xml_matches):
-        fn_name = match.group(1).strip()
-        fn_body = match.group(2)
-        args = {}
-        for p_match in re.finditer(r"<parameter=([^>]+)>([\s\S]*?)</parameter>", fn_body):
-            p_name = p_match.group(1).strip()
-            p_val = p_match.group(2).strip()
-            args[p_name] = p_val
+        for idx, match in enumerate(xml_matches):
+            fn_name = match.group(1).strip()
+            fn_body = match.group(2)
+            args = {}
+            for p_match in re.finditer(r"<parameter=([^>]+)>([\s\S]*?)</parameter>", fn_body):
+                p_name = p_match.group(1).strip()
+                p_val = p_match.group(2).strip()
+                args[p_name] = p_val
 
-        call_id = f"call_text_{int(time.time())}_{idx}"
-        dummy_tc = _DummyToolCall(call_id, fn_name, args)
-        parsed_calls.append(dummy_tc)
+            call_id = f"call_text_{int(time.time())}_{idx}"
+            dummy_tc = _DummyToolCall(call_id, fn_name, args)
+            parsed_calls.append(dummy_tc)
 
-    # 2. JSON style inside <tool_call> tags
+        # 2. JSON style inside <tool_call> tags
+        if not parsed_calls:
+            json_matches = list(re.finditer(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", text))
+            for idx, match in enumerate(json_matches):
+                try:
+                    j_data = json.loads(match.group(1))
+                    fn_name = j_data.get("name") or j_data.get("function", {}).get("name")
+                    fn_args = j_data.get("arguments") or j_data.get("function", {}).get("arguments") or {}
+                    if isinstance(fn_args, str):
+                        try:
+                            fn_args = json.loads(fn_args)
+                        except Exception:
+                            pass
+                    if fn_name:
+                        call_id = f"call_text_json_{int(time.time())}_{idx}"
+                        parsed_calls.append(_DummyToolCall(call_id, fn_name, fn_args if isinstance(fn_args, dict) else {}))
+                except Exception:
+                    pass
+
+    # 3. Python-style function invocation syntax for known tool names
     if not parsed_calls:
-        json_matches = list(re.finditer(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", text))
-        for idx, match in enumerate(json_matches):
-            try:
-                j_data = json.loads(match.group(1))
-                fn_name = j_data.get("name") or j_data.get("function", {}).get("name")
-                fn_args = j_data.get("arguments") or j_data.get("function", {}).get("arguments") or {}
-                if isinstance(fn_args, str):
-                    try:
-                        fn_args = json.loads(fn_args)
-                    except Exception:
-                        pass
-                if fn_name:
-                    call_id = f"call_text_json_{int(time.time())}_{idx}"
-                    parsed_calls.append(_DummyToolCall(call_id, fn_name, fn_args if isinstance(fn_args, dict) else {}))
-            except Exception:
-                pass
+        known_tools = {
+            "execute_python_code", "get_candles", "fetch_gex", "fetch_options_chain",
+            "get_realtime_quote", "fetch_finnhub_news", "fetch_alpaca_news",
+            "fetch_darkpool_levels", "scrape_tradingview_options_finder",
+            "fetch_prediction_market", "invoke_skill", "run_quantitative_plugin",
+            "run_monte_carlo_simulation", "fetch_historical_zone_analytics",
+            "detect_candlestick_patterns", "fetch_tastytrade_volatility_and_options",
+            "fetch_schwab_options_flow", "fetch_options_flow", "fetch_macro_etf_flow",
+            "fetch_schwab_positions", "fetch_filled_trades", "fetch_earnings_release",
+            "fetch_sec_filings", "scrape_tradingview_chart", "query_schwab_screener"
+        }
+        if any(tool_name in text for tool_name in known_tools):
+            tools_regex = '|'.join(re.escape(t) for t in sorted(known_tools, key=len, reverse=True))
+            py_pattern = re.compile(
+                rf'\b({tools_regex})\s*\(([\s\S]*?)\)(?=\s*(?:\b(?:{tools_regex})\s*\(|\n\n|\Z))'
+            )
+            for idx, m in enumerate(py_pattern.finditer(text)):
+                fn_name = m.group(1)
+                raw_call = f"{fn_name}({m.group(2)})"
+                call_args = None
+                try:
+                    import ast
+                    tree = ast.parse(raw_call)
+                    if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Call):
+                        call_node = tree.body[0].value
+                        args_dict = {}
+                        for kw in call_node.keywords:
+                            try:
+                                args_dict[kw.arg] = ast.literal_eval(kw.value)
+                            except Exception:
+                                pass
+                        if args_dict:
+                            call_args = args_dict
+                except Exception:
+                    pass
+
+                if not call_args:
+                    # Fallback simple regex extraction for ticker and code/levels
+                    call_args = {}
+                    m_tick = re.search(r'ticker\s*=\s*[\'"]([A-Za-z0-9_.\-]+)[\'"]', m.group(2))
+                    if m_tick:
+                        call_args["ticker"] = m_tick.group(1)
+                    m_code = re.search(r'code\s*=\s*(?:"""([\s\S]*?)"""|\'\'\'([\s\S]*?)\'\'\'|[\'"]([\s\S]*?)[\'"])', m.group(2))
+                    if m_code:
+                        call_args["code"] = m_code.group(1) or m_code.group(2) or m_code.group(3) or ""
+
+                if call_args:
+                    call_id = f"call_text_py_{int(time.time())}_{idx}"
+                    parsed_calls.append(_DummyToolCall(call_id, fn_name, call_args))
 
     return parsed_calls
 
@@ -574,6 +629,34 @@ TOOLS = [
                     },
                 },
                 "required": ["ticker"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_options_flow",
+            "description": "Queries real-time institutional options flow, unusual sweeps, whale blocks, Put/Call volume ratio, session traded dollar premiums, and 4-pillar AI flow intelligence (Institutional Bias, Whale Clusters, Dealer GEX, Tactical Playbook) for any stock or ETF ticker (e.g. 'SPY', 'QQQ', 'NVDA', 'AAPL'). Use when the user asks about options flow, sweeps, whale activity, or smart money positioning.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ticker": {
+                        "type": "string",
+                        "description": "The stock or ETF ticker symbol (e.g. 'SPY', 'QQQ', 'NVDA')",
+                    },
+                },
+                "required": ["ticker"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_macro_etf_flow",
+            "description": "Fetches the Big 4 Macro ETF Flow & Dealer Gamma Exposure matrix across SPY, QQQ, IWM, and SMH (gamma flips, call/put walls, intermarket spreads, and options flow regimes). Use when the user asks about macro market regime, index options flow, semiconductor drag, or market-wide positioning.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
             },
         },
     },
@@ -1385,6 +1468,25 @@ def execute_python_code_tool(code: str, ticker: str = "AMD", date_str: str = Non
     if df_daily.empty and not df.empty:
         df_daily = df.copy(deep=True)
 
+    if not df_daily.empty and "date" in df_daily.columns:
+        try:
+            if not isinstance(df_daily.index, pd.DatetimeIndex):
+                dt_idx = pd.to_datetime(df_daily["date"], errors="coerce")
+                if not dt_idx.isna().all():
+                    df_daily.index = dt_idx
+        except Exception:
+            pass
+
+    if not df.empty and any(c in df.columns for c in ("date", "time")):
+        try:
+            c_name = "date" if "date" in df.columns else "time"
+            if not isinstance(df.index, pd.DatetimeIndex):
+                dt_idx = pd.to_datetime(df[c_name], errors="coerce")
+                if not dt_idx.isna().all():
+                    df.index = dt_idx
+        except Exception:
+            pass
+
     try:
         import scipy
         import scipy.stats as stats
@@ -2007,11 +2109,18 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
         res_str = run_quantitative_plugin_tool(ticker, plugin_name="tastytrade_volatility", date_str=date_str, is_independent=is_independent)
         artifact_cache.save(date_str, ticker, cache_key, res_str)
         return res_str
-    elif function_name == "fetch_schwab_options_flow":
+    elif function_name in ("fetch_schwab_options_flow", "fetch_options_flow", "get_options_flow"):
         from src.clients.schwab_client import get_unusual_options_flow
-        logger.info(f"LLM executed tool: fetch_schwab_options_flow(ticker='{ticker}')")
-        res_str = get_unusual_options_flow(ticker)
-        artifact_cache.save(date_str, ticker, cache_key, res_str)
+        t_req = (args.get("ticker") or ticker or "").upper()
+        logger.info(f"LLM executed tool: {function_name}(ticker='{t_req}')")
+        res_str = get_unusual_options_flow(t_req)
+        artifact_cache.save(date_str, t_req, cache_key, res_str)
+        return res_str
+    elif function_name in ("fetch_macro_etf_flow", "get_macro_etf_flow"):
+        from src.data.etf_flow_engine import get_etf_regime_summary
+        logger.info(f"LLM executed tool: {function_name}()")
+        res_str = get_etf_regime_summary()
+        artifact_cache.save(date_str, "GLOBAL", cache_key, res_str)
         return res_str
     elif function_name == "fetch_gex":
         t_req = (args.get("ticker") or ticker or "").upper()
@@ -2155,9 +2264,39 @@ def _extract_text(message) -> str:
         or getattr(message, "reasoning", None)
     )
     if reasoning:
-        logger.warning("LLM returned empty content; using reasoning_content as fallback.")
-        return reasoning
+        cleaned_reasoning = _clean_llm_response(reasoning)
+        if cleaned_reasoning and "<tool_call>" not in cleaned_reasoning:
+            logger.warning("LLM returned empty content; using sanitized reasoning as fallback.")
+            return cleaned_reasoning
     return ""
+
+
+def _clean_llm_response(text: str) -> str:
+    """Sanitize LLM output by removing thinking traces, raw tool calls, draft tool plans,
+    and unclosed scratchpad tags cut off mid-generation."""
+    if not text:
+        return ""
+    cleaned = text
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<thinking>.*?</thinking>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<function=.*?>.*?</function>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<parameter=.*?>.*?</parameter>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<!--\s*tools:[\s\S]*?-->", "", cleaned)
+    cleaned = re.sub(r"⚙️\s*\*Executing live tool.*?\(s\):.*?\*", "", cleaned)
+    cleaned = re.sub(r"(?i)(?:^|\n)\s*Plan of tool calls:?[\s\S]*?(?=\n\n|\Z)", "", cleaned)
+    cleaned = re.sub(r"(?i)(?:^|\n)\s*\d+\.\s+fetch_[a-zA-Z0-9_]+[^\n]*", "", cleaned)
+    cleaned = re.sub(r"(?i)(?:^|\n)\s*call:fetch_[a-zA-Z0-9_]+[^\n]*", "", cleaned)
+    # Strip unclosed thinking or tool call tags
+    if "<think>" in cleaned and "</think>" not in cleaned:
+        cleaned = cleaned.split("<think>")[0]
+    if "<thinking>" in cleaned and "</thinking>" not in cleaned:
+        cleaned = cleaned.split("<thinking>")[0]
+    if "<tool_call>" in cleaned and "</tool_call>" not in cleaned:
+        cleaned = cleaned.split("<tool_call>")[0]
+    if "<function=" in cleaned and "</function>" not in cleaned:
+        cleaned = cleaned.split("<function=")[0]
+    return cleaned.strip()
 
 
 def _extract_json_response(llm_response: str) -> dict:
@@ -2390,6 +2529,8 @@ def query_local_llm(
     max_tool_batches: int | None = None,
     stats_out: dict | None = None,
     reasoning_effort: str | None = None,
+    chat_ticker: str | None = None,
+    date_str: str | None = None,
 ) -> str:
     """
     Run inference via local FastAPI Unsloth server, Meta AI, NVIDIA NIM (free), or OpenRouter,
@@ -2402,11 +2543,17 @@ def query_local_llm(
     when None, META_LLM (or OPENROUTER_MODEL) env is used.
     """
     try:
+        from src.logic.anti_hallucination import ensure_anti_hallucination_directive
+        if system_prompt:
+            system_prompt = ensure_anti_hallucination_directive(system_prompt)
+
         if messages and isinstance(messages, list):
             # Use pre-constructed multi-turn chat messages
             messages = list(messages)
             if system_prompt and (not messages or messages[0].get("role") != "system"):
                 messages.insert(0, {"role": "system", "content": system_prompt})
+            elif messages and messages[0].get("role") == "system":
+                messages[0]["content"] = ensure_anti_hallucination_directive(messages[0].get("content") or "")
         else:
             user_content = []
             if user_prompt and user_prompt.strip():
@@ -2480,6 +2627,7 @@ def query_local_llm(
             tool_mandate = (
                 "\n\n[QUANTITATIVE EXECUTION & AUTONOMOUS RESEARCH MANDATE]:\n"
                 "You have full access to real-time market data, quantitative execution, and analytical tools:\n"
+                "- `execute_python_code`: Execute Python code in a secure sandboxed environment with read-only market data. Pre-loaded with pandas `pd`, numpy `np`, math, datetime, the 300-bar dataframe `df`, `df_daily` (recent daily bars with DatetimeIndex), `df_intraday` (5m candles), and Data Window `dw`. Use `print(...)` to output calculated values.\n"
                 "- `get_candles`: Deterministic daily/5m/1m candles plus, per named level, crossed-or-not, first-touch time, held-on-close, and R:R at market. Use it for every level question — never compute crossings yourself.\n"
                 "- `fetch_gex`: Net Dealer Gamma Exposure (GEX in $/1%), zero-gamma flip point, call/put walls, and regime.\n"
                 "- `fetch_options_chain`: Look up live bid/ask, Greeks, open interest, and strike geometry.\n"
@@ -2537,6 +2685,17 @@ def query_local_llm(
                 stats_out["tool_rounds"] = tool_call_count
                 stats_out["tool_calls"] = total_individual_tool_calls
                 stats_out["tokens"] = len(res_text) // 4
+            try:
+                from src.logic.anti_hallucination import audit_llm_response
+                audit = audit_llm_response(res_text)
+                if audit.get("violations"):
+                    logger.warning(f"[ANTI-HALLUCINATION AUDIT] {len(audit['violations'])} violation(s): {audit['violations']}")
+                elif audit.get("warnings"):
+                    logger.debug(f"[ANTI-HALLUCINATION AUDIT] warnings: {audit['warnings']}")
+                if isinstance(stats_out, dict):
+                    stats_out["anti_hallucination"] = audit
+            except Exception as e_audit:
+                logger.debug(f"[ANTI-HALLUCINATION AUDIT] Check skipped: {e_audit}")
 
         while tool_call_count < MAX_TOOL_CALLS:
             try:
@@ -2566,6 +2725,16 @@ def query_local_llm(
                     raise _req_exc[0]
                 response = _req_result[0]
             except Exception as e:
+                err_str = str(e).lower()
+                # If OpenRouter rejects reasoning config (e.g. "Reasoning is mandatory for this endpoint and cannot be disabled")
+                if provider == "openrouter" and "reasoning" in err_str and ("mandatory" in err_str or "cannot be disabled" in err_str or "unsupported" in err_str):
+                    extra = kwargs.get("extra_body")
+                    if isinstance(extra, dict) and "reasoning" in extra:
+                        logger.warning(
+                            f"OpenRouter rejected reasoning payload ({e}); retrying with reasoning enabled (low effort)."
+                        )
+                        extra["reasoning"] = {"effort": "low"}
+                        continue
                 # If tool calling fails (HTTP 400 or HTTP 500 JSON parse errors) — retry cleanly without tools.
                 if attach_tools and ("400" in str(e) or "500" in str(e) or "tool" in str(e).lower()):
                     logger.warning(
@@ -2614,7 +2783,12 @@ def query_local_llm(
                 def _process_tool_call(tool_call):
                     fn_name = getattr(getattr(tool_call, "function", None), "name", "unknown")
                     try:
-                        tool_result = execute_tool_call(tool_call, date_str=sim_date, is_independent=is_ind)
+                        tool_result = execute_tool_call(
+                            tool_call,
+                            date_str=date_str or sim_date,
+                            is_independent=is_ind,
+                            chat_ticker=chat_ticker,
+                        )
                         tool_result_str = tool_result if isinstance(tool_result, str) else str(tool_result)
                     except Exception as e_tool:
                         logger.error(f"Error executing tool {fn_name}: {e_tool}")
@@ -2745,17 +2919,7 @@ def query_local_llm(
                 if not full_content:
                     logger.error(f"API returned empty content. Full response: {response}")
                     
-                final_text = full_content.strip()
-                final_text = re.sub(r'<think>.*?</think>', '', final_text, flags=re.DOTALL).strip()
-                final_text = re.sub(r'<thinking>.*?</thinking>', '', final_text, flags=re.DOTALL).strip()
-                final_text = re.sub(r'<tool_call>.*?</tool_call>', '', final_text, flags=re.DOTALL).strip()
-                final_text = re.sub(r'<function=.*?</function>', '', final_text, flags=re.DOTALL).strip()
-                # If there's an unclosed <think> tag, strip everything after it
-                if "<think>" in final_text and "</think>" not in final_text:
-                    final_text = final_text.split("<think>")[0].strip()
-                if "<thinking>" in final_text and "</thinking>" not in final_text:
-                    final_text = final_text.split("<thinking>")[0].strip()
-                    
+                final_text = _clean_llm_response(full_content)
                 _populate_stats(final_text)
                 return final_text
 
@@ -2764,15 +2928,7 @@ def query_local_llm(
         kwargs.pop("tools", None)
         kwargs.pop("tool_choice", None)
         final_response = _create_completion(client, provider, **kwargs)
-        final_text = _extract_text(final_response.choices[0].message).strip()
-        final_text = re.sub(r'<think>.*?</think>', '', final_text, flags=re.DOTALL).strip()
-        final_text = re.sub(r'<thinking>.*?</thinking>', '', final_text, flags=re.DOTALL).strip()
-        final_text = re.sub(r'<tool_call>.*?</tool_call>', '', final_text, flags=re.DOTALL).strip()
-        final_text = re.sub(r'<function=.*?</function>', '', final_text, flags=re.DOTALL).strip()
-        if "<think>" in final_text and "</think>" not in final_text:
-            final_text = final_text.split("<think>")[0].strip()
-        if "<thinking>" in final_text and "</thinking>" not in final_text:
-            final_text = final_text.split("<thinking>")[0].strip()
+        final_text = _clean_llm_response(_extract_text(final_response.choices[0].message))
         _populate_stats(final_text)
         return final_text
 

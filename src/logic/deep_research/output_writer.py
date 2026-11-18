@@ -169,7 +169,7 @@ def save_model_b_report(
 ) -> str:
     """Clean, validate and persist Model B (independent) output. Returns clean text."""
     if not ind_response:
-        logger.error(f"[{ticker}] Model B (Independent) returned empty response.")
+        logger.debug(f"[{ticker}] Model B (Independent) skipped or returned empty response.")
         return ""
 
     text = _strip_tool_artifacts(ind_response)

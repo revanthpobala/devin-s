@@ -2711,7 +2711,7 @@
               </div>
               <div>
                 <div style="font-size:11px; font-weight:700; color:var(--text-muted);">ENTRY ACCUMULATION ZONE</div>
-                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--cyan);">$${sp.entry_zone_low ? Number(sp.entry_zone_low).toFixed(2) : '--'} – $${sp.entry_zone_high ? Number(sp.entry_zone_high).toFixed(2) : '--'}</div>
+                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--cyan);">${(sp.entry_zone_low && sp.entry_zone_high && Number(sp.entry_zone_low) > 0) ? ('$' + Number(sp.entry_zone_low).toFixed(2) + ' – $' + Number(sp.entry_zone_high).toFixed(2)) : (sp.entry_max ? ('Pullback Only (≤ $' + Number(sp.entry_max).toFixed(2) + ')') : (sp.entry_type === 'NO_ENTRY' ? 'No Entry at Spot (Wait for Setup)' : '--'))}</div>
               </div>
               <div>
                 <div style="font-size:11px; font-weight:700; color:var(--text-muted);">TACTICAL STOP LOSS</div>
@@ -3823,6 +3823,40 @@
         }
       }
 
+      // 1b. Extract tools execution metadata comment if present and convert to visual badges
+      let toolsHtml = '';
+      const toolsMatch = cleanText.match(/<!--\s*tools:\s*([\s\S]*?)\s*-->/i);
+      if (toolsMatch) {
+        try {
+          const toolsData = JSON.parse(toolsMatch[1]);
+          const toolsList = Array.isArray(toolsData) ? toolsData : (toolsData.tools || []);
+          const totalMs = toolsData.total_ms || 0;
+          if (toolsList.length > 0) {
+            const toolLabelMap = {
+              execute_python_code: '🐍 Python Math Sandbox',
+              get_candles: '📊 Verified Candles & Levels',
+              fetch_gex: '⚡ Gamma Exposure (GEX)',
+              fetch_options_chain: '📈 Live Options Chain',
+              get_realtime_quote: '⏱️ Live Quote',
+              fetch_options_flow: '🌊 Options Flow Tape',
+              query_schwab_screener: '🔍 Schwab Screener',
+              fetch_earnings_release: '📄 SEC 8-K Press Release',
+              fetch_sec_filings: '📑 SEC EDGAR Filings',
+              fetch_darkpool_levels: '🏦 Dark Pool Liquidity',
+            };
+            const rows = toolsList.map(t => {
+              const name = t.name || '';
+              const label = toolLabelMap[name] || name;
+              const ok = t.ok !== false;
+              const timeStr = t.ms ? `${t.ms}ms` : '';
+              return `<span class="pill ${ok ? 'emerald' : 'rose'}" style="font-size:10px; padding:2px 7px; display:inline-flex; align-items:center; gap:4px; font-weight:600;">${ok ? '✓' : '✕'} ${escapeHtml(label)} ${timeStr ? `<span style="opacity:0.75; font-size:9px;">${timeStr}</span>` : ''}</span>`;
+            }).join(' ');
+            toolsHtml = `<div class="copilot-tools-banner" style="margin-bottom:10px; display:flex; flex-wrap:wrap; gap:5px; align-items:center; padding:6px 9px; border-radius:6px; background:rgba(6,182,212,0.06); border:1px solid rgba(6,182,212,0.25);"><span style="font-size:10.5px; opacity:0.85; font-weight:700; color:var(--cyan);">⚙️ Executed Tools:</span> ${rows} ${totalMs ? `<span style="font-size:9.5px; opacity:0.6; margin-left:auto;">${totalMs}ms total</span>` : ''}</div>`;
+          }
+        } catch (_) {}
+        cleanText = cleanText.replace(toolsMatch[0], '').trim();
+      }
+
       if (bindingBlockContent) {
         const hasDisagreements = /disagrees/i.test(bindingBlockContent);
         const innerMd = bindingBlockContent.replace(/^>\s?/gm, '');
@@ -3918,6 +3952,9 @@
       }
       if (bindingLevelsHtml) {
         html = bindingLevelsHtml + html;
+      }
+      if (toolsHtml) {
+        html = toolsHtml + html;
       }
       return html;
     }
@@ -4545,11 +4582,19 @@
       const msgs = document.getElementById('copilot-messages');
       const userHtml = escapeHtml(q).replace(/\n/g, '<br/>');
       msgs.innerHTML += `<div class="chat-bubble chat-user">${userHtml}</div>`;
-      msgs.innerHTML += `<div class="chat-bubble chat-assistant" id="copilot-loading-bubble">⏳ Thinking...</div>`;
+
+      const streamBubble = document.createElement('div');
+      streamBubble.className = 'chat-bubble chat-assistant';
+      streamBubble.innerHTML = `<div class="copilot-stream-tools" style="display:none; margin-bottom:8px;"></div><div class="copilot-stream-body"><span style="opacity:0.75;">⏳ Connecting to Rev Copilot...</span></div>`;
+      msgs.appendChild(streamBubble);
       msgs.scrollTop = msgs.scrollHeight;
 
+      const toolsEl = streamBubble.querySelector('.copilot-stream-tools');
+      const bodyEl = streamBubble.querySelector('.copilot-stream-body');
+      let streamContent = '';
+
       try {
-        const res = await fetch('/api/copilot/chat', {
+        const res = await fetch('/api/copilot/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -4562,22 +4607,116 @@
           })
         });
 
-        const loadingBubble = document.getElementById('copilot-loading-bubble');
-        if (loadingBubble) loadingBubble.remove();
-
-        if (res.ok) {
-          const ans = await res.json();
-          const ansText = ans.response || ans.answer || ans.content || 'No response';
-          msgs.innerHTML += `<div class="chat-bubble chat-assistant">${parseMarkdown(ansText)}</div>`;
-          State.copilotHistory.push({ role: 'user', content: q });
-          State.copilotHistory.push({ role: 'assistant', content: ansText });
-        } else {
-          msgs.innerHTML += `<div class="chat-bubble chat-assistant" style="color:var(--rose);">Error communicating with Copilot.</div>`;
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}: ${res.statusText}`);
         }
-      } catch (e) {
-        const loadingBubble = document.getElementById('copilot-loading-bubble');
-        if (loadingBubble) loadingBubble.remove();
-        msgs.innerHTML += `<div class="chat-bubble chat-assistant" style="color:var(--rose);">Request failed: ${e.message}</div>`;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        let executedTools = [];
+        let totalToolMs = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith(':')) continue;
+            if (trimmed === 'data: [DONE]') continue;
+            if (trimmed.startsWith('data: ')) {
+              try {
+                const data = JSON.parse(trimmed.substring(6));
+                if (data.status === 'tool_start') {
+                  const toolList = data.tools || [];
+                  if (toolsEl) {
+                    toolsEl.style.display = 'block';
+                    toolsEl.innerHTML = `<div style="font-size:11px; padding:5px 9px; border-radius:6px; background:rgba(6,182,212,0.1); border:1px solid rgba(6,182,212,0.3); color:var(--cyan); font-weight:600;"><span style="animation:spin 1s linear infinite; display:inline-block;">⚙️</span> Executing live tool(s): <strong>${toolList.join(', ')}</strong>...</div>`;
+                  }
+                  msgs.scrollTop = msgs.scrollHeight;
+                } else if (data.status === 'tool_done') {
+                  const tools = data.tools || [];
+                  executedTools = tools;
+                  totalToolMs = data.total_ms || 0;
+                  if (toolsEl && tools.length > 0) {
+                    toolsEl.style.display = 'flex';
+                    toolsEl.style.flexWrap = 'wrap';
+                    toolsEl.style.gap = '4px';
+                    toolsEl.style.alignItems = 'center';
+                    const toolLabelMap = {
+                      execute_python_code: '🐍 Python Math Sandbox',
+                      get_candles: '📊 Verified Candles & Levels',
+                      fetch_gex: '⚡ Gamma Exposure (GEX)',
+                      fetch_options_chain: '📈 Live Options Chain',
+                      get_realtime_quote: '⏱️ Live Quote',
+                      fetch_options_flow: '🌊 Options Flow Tape',
+                      query_schwab_screener: '🔍 Schwab Screener',
+                      fetch_earnings_release: '📄 SEC 8-K Press Release',
+                      fetch_sec_filings: '📑 SEC EDGAR Filings',
+                      fetch_darkpool_levels: '🏦 Dark Pool Liquidity',
+                    };
+                    toolsEl.innerHTML = `<span style="font-size:10px; font-weight:700; opacity:0.8; color:var(--cyan);">⚙️ Tools:</span>` + tools.map(t => `<span class="pill ${t.ok ? 'emerald' : 'rose'}" style="font-size:10px; padding:1px 6px;">${t.ok ? '✓' : '✕'} ${escapeHtml(toolLabelMap[t.name] || t.name)} (${t.ms}ms)</span>`).join(' ');
+                  }
+                  msgs.scrollTop = msgs.scrollHeight;
+                } else if (data.status === 'thinking') {
+                  if (!streamContent && bodyEl) {
+                    bodyEl.innerHTML = `<span style="opacity:0.6; font-style:italic;">💭 Analyzing market telemetry & quantitative models...</span>`;
+                  }
+                } else if (data.token) {
+                  streamContent += data.token;
+                  if (bodyEl) {
+                    bodyEl.innerHTML = parseMarkdown(streamContent);
+                  }
+                  msgs.scrollTop = msgs.scrollHeight;
+                } else if (data.error) {
+                  streamContent = `⚠️ **Error:** ${escapeHtml(data.error)}`;
+                  if (bodyEl) bodyEl.innerHTML = parseMarkdown(streamContent);
+                  break;
+                }
+              } catch (_) {}
+            }
+          }
+        }
+
+        if (bodyEl && !streamContent) {
+          bodyEl.innerHTML = `<span style="color:var(--rose); font-style:italic;">⚠️ No response received from model. Please retry.</span>`;
+        } else if (bodyEl) {
+          bodyEl.innerHTML = parseMarkdown(streamContent);
+        }
+        State.copilotHistory.push({ role: 'user', content: q });
+        State.copilotHistory.push({ role: 'assistant', content: streamContent });
+
+      } catch (streamErr) {
+        // Fallback to non-streaming endpoint
+        try {
+          const fbRes = await fetch('/api/copilot/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              question: q,
+              prompt: q,
+              ticker: State.ticker,
+              date: State.date,
+              session_id: State.copilotSessionId,
+              history: State.copilotHistory
+            })
+          });
+          if (fbRes.ok) {
+            const fbAns = await fbRes.json();
+            const ansText = fbAns.answer || fbAns.response || 'No response';
+            streamBubble.innerHTML = parseMarkdown(ansText);
+            State.copilotHistory.push({ role: 'user', content: q });
+            State.copilotHistory.push({ role: 'assistant', content: ansText });
+          } else {
+            throw new Error(`HTTP ${fbRes.status}`);
+          }
+        } catch (fbErr) {
+          streamBubble.innerHTML = `<div style="color:var(--rose);">Error communicating with Copilot: ${escapeHtml(streamErr.message)}</div>`;
+        }
       }
       msgs.scrollTop = msgs.scrollHeight;
     }

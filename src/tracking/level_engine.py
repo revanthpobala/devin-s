@@ -284,18 +284,18 @@ def rearm_for_new_day(levels: List[ArmedLevel], today_str: str) -> None:
             lv.last_fired_at = None
 
 
-def _bars_frame(ticker: str, start_date: str):
+def _bars_frame(ticker: str, start_date: str, allow_network: bool = True):
     """Daily bars via the shared helper, or None. Imported lazily to avoid a cycle."""
     try:
         from src.tracking.execution_validator import get_bars_since_date
-        return get_bars_since_date(ticker, start_date)
+        return get_bars_since_date(ticker, start_date, allow_network=allow_network)
     except Exception as e:  # pragma: no cover - network/offline path
         logger.debug(f"[level_engine] get_bars_since_date failed for {ticker}: {e}")
         return None
 
 
 def bars_high_20d_and_adv20(
-    ticker: str, as_of: Optional[str] = None
+    ticker: str, as_of: Optional[str] = None, allow_network: bool = True
 ) -> Tuple[Optional[float], Optional[float]]:
     """(prior 20-day high, ADV20) from daily bars; (None, None) when unavailable.
 
@@ -318,7 +318,7 @@ def bars_high_20d_and_adv20(
                 d_obj = datetime.now().date()
         else:
             d_obj = datetime.now().date() - timedelta(days=1)
-        bars = _bars_frame(ticker, (d_obj - timedelta(days=45)).strftime("%Y-%m-%d"))
+        bars = _bars_frame(ticker, (d_obj - timedelta(days=45)).strftime("%Y-%m-%d"), allow_network=allow_network)
         if bars is None or len(bars) == 0:
             return None, None
         try:

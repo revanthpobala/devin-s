@@ -17,7 +17,7 @@
 <link href="/static/css/base.css?v=88" rel="stylesheet"/>
 <link href="/static/css/layout.css?v=88" rel="stylesheet"/>
 <link href="/static/css/components.css?v=88" rel="stylesheet"/>
-<link href="/static/css/modals.css?v=88" rel="stylesheet"/>
+<link href="/static/css/modals.css?v=89" rel="stylesheet"/>
 </head>
 <body>
 <!-- Top Navigation Ribbon -->
@@ -49,6 +49,10 @@
 <a class="nav-item" href="/portfolio" id="nav-item-portfolio" onclick="event.preventDefault(); App.navigateTo('portfolio')">
 <span class="nav-icon">💼</span>
 <span class="nav-label">Portfolio</span>
+</a>
+<a class="nav-item" href="/options-flow" id="nav-item-flow">
+<span class="nav-icon">🌊</span>
+<span class="nav-label">Flow</span>
 </a>
 <a class="nav-item" href="/intraday" id="nav-item-intraday" style="display:none" onclick="event.preventDefault(); App.navigateTo('intraday')">
 <span class="nav-icon">⚡</span>
@@ -846,6 +850,45 @@
 </div>
 </div>
 </div>
+<!-- DEDICATED INSTITUTIONAL OPTIONS FLOW & TAPE MODAL -->
+<div class="modal-overlay" id="options-flow-modal" onclick="if(event.target === this) AppDesk.closeOptionsFlowModal()" style="display:none; z-index:1150; align-items:center; justify-content:center; overflow-y:auto; padding:20px 10px;">
+  <div class="modal-content" style="max-width: 1320px; width: 96vw; height: 90vh; max-height: 90vh; min-height: 0; margin: auto; display:flex; flex-direction:column; padding:0; overflow:hidden; border-radius:12px; box-shadow:var(--shadow-modal); background:var(--bg-surface); border:1px solid var(--border);">
+    <!-- Modal Header -->
+    <div style="flex-shrink: 0; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--bg-subtle); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+      <div style="display:flex; align-items:center; gap:12px;">
+        <span style="font-size:22px;">🔥</span>
+        <div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span id="of-modal-ticker" style="font-family:'Outfit',sans-serif; font-size:20px; font-weight:900; color:var(--cyan);">SPY</span>
+            <span style="font-size:12px; font-weight:800; color:var(--text-muted); letter-spacing:0.5px;">INSTITUTIONAL OPTIONS FLOW &amp; WHALE TAPE</span>
+          </div>
+          <div id="of-modal-subtitle" style="font-size:11px; color:var(--text-dim);">Live Schwab Option Chain Volume, Open Interest &amp; Cumulative Dollar Premium</div>
+        </div>
+      </div>
+      <!-- Quick ETF Switcher & Actions -->
+      <div style="display:flex; align-items:center; gap:8px;">
+        <div id="of-modal-indexes-strip" style="display:flex; align-items:center; gap:4px; background:var(--bg-card); padding:3px 6px; border-radius:6px; border:1px solid var(--border);">
+          <a href="/options-flow/SPY" target="_blank" class="btn secondary" style="font-size:10.5px; font-weight:800; padding:2px 8px; color:var(--cyan); text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, 'SPY')" title="SPY Flow (Ctrl/Cmd+Click for new tab)">SPY</a>
+          <a href="/options-flow/QQQ" target="_blank" class="btn secondary" style="font-size:10.5px; font-weight:800; padding:2px 8px; color:var(--cyan); text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, 'QQQ')" title="QQQ Flow (Ctrl/Cmd+Click for new tab)">QQQ</a>
+          <a href="/options-flow/IWM" target="_blank" class="btn secondary" style="font-size:10.5px; font-weight:800; padding:2px 8px; color:var(--cyan); text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, 'IWM')" title="IWM Flow (Ctrl/Cmd+Click for new tab)">IWM</a>
+          <a href="/options-flow/SMH" target="_blank" class="btn secondary" style="font-size:10.5px; font-weight:800; padding:2px 8px; color:var(--cyan); text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, 'SMH')" title="SMH Flow (Ctrl/Cmd+Click for new tab)">SMH</a>
+        </div>
+        <div style="display:flex; align-items:center; gap:4px;">
+          <input id="of-custom-ticker" type="text" placeholder="TICKER" style="width:68px; padding:3px 7px; font-size:11px; font-weight:800; font-family:'JetBrains Mono',monospace; text-transform:uppercase; background:var(--bg-input); border:1px solid var(--border); border-radius:5px; color:var(--text-main);" onkeydown="if(event.key==='Enter'){const v=this.value.trim().toUpperCase(); if(v) AppDesk.openOptionsFlowModal(v);}" />
+          <button class="btn secondary" style="font-size:10px; font-weight:800; padding:3px 7px;" onclick="const v=document.getElementById('of-custom-ticker').value.trim().toUpperCase(); if(v) AppDesk.openOptionsFlowModal(v);">Go</button>
+        </div>
+        <a id="of-modal-open-tab" href="/options-flow/SPY" target="_blank" class="btn secondary" style="font-size:10.5px; font-weight:800; padding:3px 9px; color:var(--cyan); border:1px solid var(--border); text-decoration:none;" title="Open this ticker in dedicated page / new tab">↗ Dedicated Page</a>
+        <button class="btn secondary" id="of-modal-btn-refresh" onclick="AppDesk.refreshOptionsFlowModal()" style="font-size:11px; font-weight:700; padding:4px 10px;">🔄 Refresh</button>
+        <button class="modal-action-btn close" onclick="AppDesk.closeOptionsFlowModal()" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <!-- Modal Body (Dynamic Container) -->
+    <div id="options-flow-modal-body" style="flex:1 1 0%; min-height:0; max-height:100%; overflow-y:auto; overflow-x:hidden; padding:16px 20px; display:flex; flex-direction:column; gap:14px; background:var(--bg-base); scroll-behavior:smooth; -webkit-overflow-scrolling:touch; scrollbar-width:thin;">
+      <!-- Populated dynamically by AppDesk._drawDedicatedOptionsFlow -->
+    </div>
+  </div>
+</div>
+
 <!-- 3-Model Research Viewer Modal with Right-Side Copilot Chat -->
 <div class="modal-overlay" id="report-modal">
 <div class="modal-content" id="report-modal-content" onclick="AppSwing.handleModalHeaderClick(event)" style="max-width: 1480px; width: 96vw; height: 92vh;">
@@ -1420,7 +1463,7 @@
 <script src="/static/js/logs.js?v=88"></script>
 <script src="/static/js/alerts.js?v=90"></script>
 <script src="/static/js/chat.js?v=91"></script>
-<script src="/static/js/desk.js?v=100"></script>
+<script src="/static/js/desk.js?v=114"></script>
 <script src="/static/js/tv_hover.js?v=88"></script>
 <script src="/static/js/app.js?v=90"></script>
 <script src="/static/js/notifications.js?v=4"></script>

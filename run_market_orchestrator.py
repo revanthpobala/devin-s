@@ -132,6 +132,7 @@ def main():
 
     python_exe = _get_python_exe()
     tracker_process = None
+    etf_flow_process = None
     external_llm_running = False
     eod_screener_date = None
     eod_screener_process = None
@@ -234,8 +235,29 @@ def main():
                     )
                     logger.info(f"Email Alert Ingestor started (PID {tracker_process.pid}).")
 
+                # Start Dedicated Big 4 ETF Flow & GEX Scanner Loop if not already running
+                if etf_flow_process is None or etf_flow_process.poll() is not None:
+                    if etf_flow_process is not None:
+                        logger.warning("ETF Flow Scanner exited unexpectedly — restarting...")
+                    else:
+                        logger.info("Market is open. Starting Big 4 ETF Flow Scanner (60s loop)...")
+
+                    etf_flow_process = subprocess.Popen(
+                        [python_exe, "-m", "src.data.etf_flow_engine", "--loop", "--interval", "60"],
+                        cwd=config.BASE_DIR,
+                    )
+                    logger.info(f"ETF Flow Scanner started (PID {etf_flow_process.pid}).")
+
             else:
                 # Outside control window (after 8:00 PM MT or weekends) — shut down services to free GPU/CPU
+                if etf_flow_process is not None and etf_flow_process.poll() is None:
+                    if eod_screener_process is None or eod_screener_process.poll() is not None:
+                        logger.info("Control window closed. Shutting down ETF Flow Scanner...")
+                        etf_flow_process.terminate()
+                        etf_flow_process.wait()
+                        etf_flow_process = None
+                        logger.info("ETF Flow Scanner stopped.")
+
                 if tracker_process is not None and tracker_process.poll() is None:
                     if eod_screener_process is None or eod_screener_process.poll() is not None:
                         logger.info("Control window closed (8:00 PM MT). Shutting down Email Alert Ingestor...")
@@ -322,6 +344,11 @@ def main():
             tracker_process.terminate()
             tracker_process.wait()
             logger.info("Email Alert Ingestor terminated.")
+
+        if etf_flow_process is not None and etf_flow_process.poll() is None:
+            etf_flow_process.terminate()
+            etf_flow_process.wait()
+            logger.info("ETF Flow Scanner terminated.")
 
         if unsloth_process is not None and unsloth_process.poll() is None:
             unsloth_process.terminate()

@@ -302,6 +302,17 @@ def _pine_drift(
 
     if plan.get("one_r_target"):
         pine_map.pop("target_1")
+
+    # If Pine has no active entry zone or pine stop is an ancient outlier (>2.5 ATR or >25% below close),
+    # do not enforce drift against a phantom stop.
+    has_entry_keys = any(k in dw for k in ("Long Entry Zone Bot", "long_entry_zone_bot", "Long Entry Zone Top", "long_entry_zone_top"))
+    has_pine_zone = bool(_dw_num(dw, "Long Entry Zone Bot", "long_entry_zone_bot") or _dw_num(dw, "Long Entry Zone Top", "long_entry_zone_top"))
+    close_px = _dw_num(dw, "close", "Close")
+    pine_st_val = _dw_num(dw, "Long Stop Loss", "long_stop_loss")
+    if pine_st_val > 0 and close_px > 0:
+        if (has_entry_keys and not has_pine_zone) or (close_px - pine_st_val) > 2.5 * atr or pine_st_val < close_px * 0.75:
+            pine_map.pop("stop", None)
+
     for plan_key, pine_keys in pine_map.items():
         llm_keys = llm_field_to_pine_keys[plan_key]
         pine_val = _dw_num(dw, *pine_keys)
@@ -402,7 +413,7 @@ AFTER_CLOSE_PRINT_DONE_ET = (16, 30)
 
 
 def earnings_days_for(ticker: str, date_str: Optional[str] = None, dw: Optional[Dict[str, Any]] = None,
-                      now_et: Optional[Any] = None) -> Optional[int]:
+                      now_et: Optional[Any] = None, allow_network: bool = True) -> Optional[int]:
     """Trading days to the next earnings from date_str (today if absent); None when unknown or when a print dated
     today is already out (Data Window carries the EPS, or it is past 16:30 ET and any after-close report has landed)."""
     from datetime import date, datetime
@@ -418,7 +429,7 @@ def earnings_days_for(ticker: str, date_str: Optional[str] = None, dw: Optional[
         signal_d = date.today()
     from src.clients.earnings_client import get_next_earnings_days
 
-    days = get_next_earnings_days(ticker, as_of_date=signal_d)
+    days = get_next_earnings_days(ticker, as_of_date=signal_d, allow_network=allow_network)
     dw_days = _dw_num(dw or {}, "earnings_days", "days_to_earnings", "bars_to_earnings")
     if dw_days > 0 and (days is None or dw_days < days):
         days = int(dw_days)
@@ -561,7 +572,7 @@ def validate_levels(
                 f"[LEVEL_GATE] {ticker or 'plan'}: trigger ${breakout_level:.4f} kept, "
                 f"{'breakout ' if dual else ''}targets rebuilt to T1 ${rebuilt_t1:.2f} / T2 ${rebuilt_t2:.2f} via {basis}."
             )
-        bs_val = float(plan.get("breakout_stop") or 0.0)
+        bs_val = float(plan.get("breakout_stop") or stop or 0.0)
         bt1 = float(plan.get("breakout_target_1") or 0.0) or target_1
         if bs_val > 0 and bt1 > breakout_level and breakout_level > bs_val:
             rr_at_trigger = round((bt1 - breakout_level) / (breakout_level - bs_val), 4)
@@ -630,6 +641,14 @@ def validate_levels(
         fill = breakout_level if (entry_type == "BREAKOUT" and breakout_level > 0) else (entry_low if entry_low > 0 else entry_high)
         if atr > 0 and fill > 0:
             pine_stop = _dw_num(dw, "Long Stop Loss", "long_stop_loss")
+            has_entry_keys = any(k in dw for k in ("Long Entry Zone Bot", "long_entry_zone_bot", "Long Entry Zone Top", "long_entry_zone_top"))
+            has_pine_zone = bool(_dw_num(dw, "Long Entry Zone Bot", "long_entry_zone_bot") or _dw_num(dw, "Long Entry Zone Top", "long_entry_zone_top"))
+            # Only respect pine_stop if Pine actually has an active long entry zone,
+            # and pine_stop is not an absurd stale outlier (> 2.5 ATR or > 25% below fill)
+            if pine_stop > 0:
+                if (has_entry_keys and not has_pine_zone) or (fill - pine_stop) > 2.5 * atr or pine_stop < fill * 0.75:
+                    pine_stop = 0.0
+
             from src.tracking.rr_config import STOP_ATR_MIN
             max_allowed_stop = trade_rules.max_allowed_stop(fill, atr, pine_stop)
             basis = "Pine stop" if (pine_stop > 0 and pine_stop <= max_allowed_stop + 0.01) else f"fill - {STOP_ATR_MIN:.2f}*ATR (0.7 ATR noise floor)"
@@ -662,14 +681,23 @@ def validate_levels(
     plan["deferred"] = bool(deferred_limit or deferred_breakout)
     rr_at_zone = round((target_1 - entry_high) / (entry_high - stop), 4) if deferred_limit else None
     plan["rr_at_zone"] = rr_at_zone
-    rr_gate_value = rr_at_zone if rr_at_zone is not None else rr_at_market
+    if deferred_breakout and rr_at_trigger > 0:
+        rr_gate_value = rr_at_trigger
+    elif rr_at_zone is not None:
+        rr_gate_value = rr_at_zone
+    else:
+        rr_gate_value = rr_at_market
 
     # Planned R:R floor to T1 (non-measured lanes)
     if has_shares_entry and not is_measured_lane and not plan.get("one_r_target"):
         from src.tracking.rr_config import min_rr as _floor
         planned_floor = min(LEVEL_RR_FLOOR, _floor())
-        mid_entry = _zone_midpoint(entry_low, entry_high) if (entry_low and entry_high) else entry_high
-        rr = _planned_rr(entry_low, mid_entry, stop, target_1, side)
+        if entry_type == "BREAKOUT" and breakout_level > 0:
+            bo_stop = float(plan.get("breakout_stop") or stop)
+            rr = _planned_rr(breakout_level, breakout_level, bo_stop, target_1, side)
+        else:
+            mid_entry = _zone_midpoint(entry_low, entry_high) if (entry_low and entry_high) else entry_high
+            rr = _planned_rr(entry_low, mid_entry, stop, target_1, side)
         if rr < planned_floor:
             reasons.append(
                 f"planned R:R {rr:.4f} to T1 below floor {planned_floor}"
@@ -679,7 +707,7 @@ def validate_levels(
     if has_shares_entry:
         from src.tracking.rr_config import min_rr as at_market_floor
         if rr_gate_value < at_market_floor():
-            basis = "zone-top" if rr_at_zone is not None else "at-market"
+            basis = "trigger" if (deferred_breakout and rr_at_trigger > 0) else ("zone-top" if rr_at_zone is not None else "at-market")
             reasons.append(
                 f"{basis} R:R {rr_gate_value:.3f} below {at_market_floor():.3f} floor "
                 f"for lane {setup_lane or 'DEFAULT'}"

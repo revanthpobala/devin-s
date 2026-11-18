@@ -113,6 +113,24 @@ def probe_once() -> Dict[str, Any]:
     return row
 
 
+def link_up(window_s: float = 90.0) -> bool:
+    """False only when the probes inside the last `window_s` seconds all failed. Unknown (no recent probe) counts as up."""
+    try:
+        with open(probe_path(), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            tail = f.read().decode("utf-8", "ignore").splitlines()[1:]
+        rows = [json.loads(x) for x in tail[-6:] if x.strip().endswith("}")]
+    except (OSError, ValueError):
+        return True
+    now = time.time()
+    recent = [r for r in rows if now - float(r.get("ts") or 0) <= window_s]
+    if not recent:
+        return True
+    return any((h.get("tcp") or {}).get("ok") for r in recent for h in r["hosts"].values()) or \
+        any((v or {}).get("ok") for r in recent for v in r["raw"].values())
+
+
 def _trim(path: Path) -> None:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()

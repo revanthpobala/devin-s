@@ -54,8 +54,8 @@ def test_due_jobs_schedule(monkeypatch):
     mon_before = datetime(2026, 10, 12, 9, 0, tzinfo=ET)
     sat = datetime(2026, 10, 17, 17, 0, tzinfo=ET)
     tue_mid = datetime(2026, 10, 13, 11, 0, tzinfo=ET)
-    done = {"last_backup_date": "2026-10-12", "last_chain_date": "2026-10-12"}
-    assert bt.due_jobs(mon_after, {}) == ["backup", "chain", "sweep"]
+    done = {"last_backup_date": "2026-10-12", "last_chain_date": "2026-10-12", "last_log_prune_date": "2026-10-12"}
+    assert bt.due_jobs(mon_after, {}) == ["backup", "prune_logs", "chain", "sweep"]
     assert bt.due_jobs(mon_after, done) == ["sweep"]
     swept = {**done, "last_sweep_date": "2026-10-12"}
     assert bt.due_jobs(mon_after, swept) == ["score"]
@@ -66,11 +66,11 @@ def test_due_jobs_schedule(monkeypatch):
     assert bt.due_jobs(mon_after, {**cf_done, "last_scorecard_date": "2026-10-12"}) == []
     assert bt.due_jobs(mon_after, {**swept, "last_score_attempt_ts": mon_after.timestamp() - 60}) == ["counterfactual"]
     # Missed close: Saturday and Tuesday morning catch up on the last completed session.
-    assert bt.due_jobs(sat, {"last_backup_date": "2026-10-17"}) == ["chain", "sweep"]
-    assert bt.due_jobs(sat, {"last_backup_date": "2026-10-17", "last_chain_date": "2026-10-16", "last_sweep_date": "2026-10-16"}) == ["score"]
-    assert bt.due_jobs(mon_before, {"last_backup_date": "2026-10-12"}) == ["chain", "sweep"]
+    assert bt.due_jobs(sat, {"last_backup_date": "2026-10-17", "last_log_prune_date": "2026-10-17"}) == ["chain", "sweep"]
+    assert bt.due_jobs(sat, {"last_backup_date": "2026-10-17", "last_log_prune_date": "2026-10-17", "last_chain_date": "2026-10-16", "last_sweep_date": "2026-10-16"}) == ["score"]
+    assert bt.due_jobs(mon_before, {"last_backup_date": "2026-10-12", "last_log_prune_date": "2026-10-12"}) == ["chain", "sweep"]
     # Mid-session chain quotes belong to the live day, so the chain waits; sweep and score still catch up.
-    assert bt.due_jobs(tue_mid, {"last_backup_date": "2026-10-13", "last_chain_date": "2026-10-09"}, session="2026-10-12") == ["sweep"]
+    assert bt.due_jobs(tue_mid, {"last_backup_date": "2026-10-13", "last_log_prune_date": "2026-10-13", "last_chain_date": "2026-10-09"}, session="2026-10-12") == ["sweep"]
 
 
 def test_backup_copies_and_prunes(tmp_path, monkeypatch):

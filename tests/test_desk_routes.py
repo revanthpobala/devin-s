@@ -378,12 +378,14 @@ def test_desk_today_ignores_the_unresearched_placeholders(client):
         )
 
 
-def test_the_real_schema_columns_survive_the_read_path(client):
+def test_the_real_schema_columns_survive_the_read_path(client, monkeypatch):
     """The 6-column stub never had these; every one of them is read back over the API.
 
     The desk's `/api/desk/today` payload for this fixture is live-Schwab dependent (it reaches out
     for quotes), so the deterministic consumer of the fixture is the watchlist read it backs.
     """
+    from src.clients import schwab_client
+    monkeypatch.setattr(schwab_client, "_QUOTE_CACHE", {})
     response = client.get("/api/watch-targets")
     assert response.status_code == 200
     row = next(t for t in response.json()["targets"] if t["ticker"] == "MSFT")

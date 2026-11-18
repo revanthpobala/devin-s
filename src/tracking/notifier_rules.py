@@ -91,13 +91,31 @@ def _order_line(o: Dict[str, Any]) -> str:
 
 
 def position_line(ticker: str, rec: Dict[str, Any], price: Optional[float], days_to_earnings: Optional[int] = None) -> str:
+    ticker = str(ticker or "").upper()
     entry, stop, target = _num(rec.get("entry_price")), _num(rec.get("stop")), _num(rec.get("target"))
-    if price is None or entry is None or stop is None or entry <= stop:
-        return f"[{ticker}] no live price or no stop: cannot be risk-checked"
-    r_now = (price - entry) / (entry - stop)
-    parts = [f"[{ticker}] {price:.2f}", f"stop {stop:.2f} ({100 * (price - stop) / price:.1f}% away)",
+    if price is None:
+        price = _num(rec.get("last_price"))
+    if price is None:
+        return f"[{ticker}] no live price: cannot be risk-checked"
+    if stop is None:
+        return f"[{ticker}] no stop: cannot be risk-checked"
+    if entry is None:
+        return f"[{ticker}] no entry price: cannot be risk-checked"
+
+    side = str(rec.get("side") or "LONG").upper()
+    long = "SHORT" not in side
+
+    initial_stop = _num(rec.get("initial_stop")) or stop
+    initial_risk = (entry - initial_stop) if long else (initial_stop - entry)
+    if initial_risk is None or initial_risk <= 0:
+        initial_risk = abs(entry - stop) if entry != stop else 1.0
+
+    r_now = ((price - entry) if long else (entry - price)) / initial_risk
+    pct_away = (100.0 * abs(price - stop) / price) if price > 0 else 0.0
+    parts = [f"[{ticker}] {price:.2f}", f"stop {stop:.2f} ({pct_away:.1f}% away)",
              f"{r_now:+.2f}R", f"T1 {target:.2f}" if target else "no T1"]
-    if price <= stop:
+    breached = price <= stop if long else price >= stop
+    if breached:
         parts.append("STOP BREACHED")
     if days_to_earnings is not None and 0 <= days_to_earnings <= 7:
         parts.append(f"earnings in {days_to_earnings}d")

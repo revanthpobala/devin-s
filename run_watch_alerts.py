@@ -78,6 +78,7 @@ def sync_reports_to_watchlist(
     target_date: Optional[str] = None,
     target_ticker: Optional[str] = None,
     sync_tastytrade: Optional[bool] = None,
+    force: bool = False,
 ) -> int:
     """Discover all generated research reports and index their structured levels into SQLite & Tastytrade.
     
@@ -129,7 +130,7 @@ def sync_reports_to_watchlist(
 
     logger.info(f"Indexing research levels for {len(tickers)} ticker(s) on date '{date_str}'...")
     for t in sorted(tickers):
-        data = extract_watch_levels_from_report(t, date_str)
+        data = extract_watch_levels_from_report(t, date_str, overwrite=force)
         if data and data.get("level_gate_rejected"):
             # Arbitration already gated and logged this plan (display-only file); re-validating it here would
             # double-log the rejection and, after a gate change, could resurrect a stale plan as a watch target.
@@ -191,6 +192,9 @@ def sync_reports_to_watchlist(
                 "spot": data.get("current_price") or data.get("spot") or dw_dict.get("Close"),
                 "source": data.get("source", "judge"),
                 "is_judge": str(data.get("source", "judge")).lower() in ("judge", "arbitration"),
+                "earnings_stance": data.get("earnings_stance") or (data.get("shares_plan") or {}).get("earnings_stance"),
+                "earnings_rationale": data.get("earnings_rationale") or (data.get("shares_plan") or {}).get("earnings_rationale"),
+                "kind": data.get("kind") or "NEW",
             }
             try:
                 _ok, _reasons = validate_levels(plan, dw_dict, data.get("side", "LONG"), ticker=t, date_str=date_str)
@@ -441,12 +445,14 @@ def _leg_targets(pv: Dict[str, Any], price: float, breakout_cross: bool = False)
 
 
 _BARS_STATS_CACHE: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+_BARS_STATS_CACHE_TS: float = 0.0
+_BARS_STATS_CACHE_TTL: float = 900.0  # 15 minutes TTL for daily bar stats
 
 
 def _bars_stats_for_ticker(
-    ticker: str, dw: Optional[Dict[str, Any]] = None
+    ticker: str, dw: Optional[Dict[str, Any]] = None, allow_network: bool = True
 ) -> Tuple[Optional[float], Optional[float]]:
-    """(prior 20-day high, ADV20) for a ticker, one fetch per cycle.
+    """(prior 20-day high, ADV20) for a ticker, cached with TTL.
 
     The live Data Window carries the 20-day high when present; ADV20 only exists on
     daily bars. Both bar-derived numbers use the LAST COMPLETED sessions — the plan
@@ -454,6 +460,7 @@ def _bars_stats_for_ticker(
     date (that made RVOL a stale denominator when a thesis was days old). Absent
     means absent — a missing 20d high simply arms no HIGH_20D level, and a missing
     ADV20 leaves crosses tagged unmeasured, never dropped.
+    When allow_network=False, skips external network requests.
     """
     key = (ticker.upper(), dw_high20_key(dw))
     if key in _BARS_STATS_CACHE:
@@ -465,7 +472,7 @@ def _bars_stats_for_ticker(
             if v > 0:
                 dw_high = v
                 break
-    bars_high, adv20 = bars_high_20d_and_adv20(ticker)
+    bars_high, adv20 = bars_high_20d_and_adv20(ticker, allow_network=allow_network)
     _BARS_STATS_CACHE[key] = (dw_high if dw_high > 0 else bars_high, adv20)
     return _BARS_STATS_CACHE[key]
 
@@ -681,7 +688,7 @@ def _rescore_at_market(
         from src.logic.level_validation import earnings_days_for
         from src.logic.order_ticket import EARNINGS_BLOCK_DAYS
 
-        _ed = earnings_days_for(ticker)
+        _ed = earnings_days_for(ticker, allow_network=False)
         if _ed is not None and 0 <= _ed <= EARNINGS_BLOCK_DAYS:
             running_reasons.append(f"earnings in {_ed} trading days (blocked inside {EARNINGS_BLOCK_DAYS})")
     except Exception as e_earn:
@@ -820,14 +827,17 @@ def _collect_armed_coverage(existing_syms: set) -> List[Dict[str, Any]]:
                 # derived facts — absent means absent, the gate fails closed on them.
                 action_long = triage.get("action_long")
                 fade_long = triage.get("fade_long")
+                zone = long_p.get("zone") or []
+                zone_low = _f(zone[0]) if len(zone) > 0 else _f(long_p.get("entry_zone_low"))
+                zone_high = _f(zone[1]) if len(zone) > 1 else _f(long_p.get("entry_zone_high"))
                 armed[sym] = {
                     "ticker": sym,
                     "date": d.name,
                     "side": str(triage.get("side") or "LONG").upper(),
-                    "entry_zone_low": None,
-                    "entry_zone_high": None,
-                    "breakout_level": None,
-                    "breakout_stop": None,
+                    "entry_zone_low": zone_low if zone_low and zone_low > 0 else None,
+                    "entry_zone_high": zone_high if zone_high and zone_high > 0 else None,
+                    "breakout_level": _f(long_p.get("breakout_level")) or None,
+                    "breakout_stop": _f(long_p.get("breakout_stop")) or None,
                     "tactical_stop": _f(long_p.get("stop")),
                     "target_1": _f(long_p.get("target") or long_p.get("target_1")),
                     "target_2": _f(long_p.get("target_2")),
@@ -862,7 +872,7 @@ def _process_coverage_row(
 
     plan_identity = str(c.get("thesis_id") or f"{ticker}_{date_str or ''}")
     dw_compact = _live_datawindow(c)
-    _high, adv20 = _bars_stats_for_ticker(ticker, dw_compact)
+    _high, adv20 = _bars_stats_for_ticker(ticker, dw_compact, allow_network=False)
     state = get_engine_state(
         ticker, plan=_plan_view_from_row(c), plan_identity=plan_identity,
         side=side, high_20d=_high, last_price=None,
@@ -903,7 +913,10 @@ def _process_coverage_row(
         ticker, live_price, c, side, now_et, cross_kinds, today_str,
         reached_target=bool(hit_t1 or hit_t2),
     )
-    logger.info(f"[{ticker}] (coverage) Spot: ${live_price:.2f} | crossings: {cross_kinds or 'none'}")
+    if cross_kinds or hit_t1 or hit_t2:
+        logger.info(f"[{ticker}] (coverage) Spot: ${live_price:.2f} | crossings: {cross_kinds or 'none'}")
+    else:
+        logger.debug(f"[{ticker}] (coverage) Spot: ${live_price:.2f} | crossings: none")
 
 
 def _apply_running_rescore(
@@ -1082,9 +1095,12 @@ def _verdict_line(v: Dict[str, Any]) -> str:
 
 def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
     """Run one single price polling and trigger evaluation cycle across all active watch targets."""
-    # The 20-day stats cache is per cycle: one fetch per ticker per poll, so a slow
-    # day's ADV20 and 20-day high can never go stale across the daemon's lifetime.
-    _BARS_STATS_CACHE.clear()
+    # Daily bar stats (20-day high and ADV20) are cached with TTL to avoid redundant fetches across 60s cycles
+    global _BARS_STATS_CACHE_TS
+    _now = time.time()
+    if _now - _BARS_STATS_CACHE_TS > _BARS_STATS_CACHE_TTL:
+        _BARS_STATS_CACHE.clear()
+        _BARS_STATS_CACHE_TS = _now
     # 1. Automatically sync all active PASS suggestions (last 21 days) into watch_targets
     try:
         sync_active_suggestions_to_watch_targets(lookback_days=21)
@@ -1107,6 +1123,19 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
 
     logger.info(f"Evaluating {len(targets)} armed name(s) + {len(coverage)} dossier(s) through the level engine...")
     updated_targets = []
+
+    # Update and log Big 4 ETF Macro & Gamma Flow Matrix (SPY, QQQ, IWM, SMH)
+    etf_matrix = None
+    try:
+        from src.data.etf_flow_engine import get_etf_matrix
+        etf_matrix = get_etf_matrix()
+        logger.info(
+            f"[ETF FLOW] Regime: {etf_matrix.get('master_regime')} | "
+            f"SMH-QQQ: {etf_matrix.get('semi_lead_spread', 0.0):+.2f}% | "
+            f"IWM-SPY: {etf_matrix.get('breadth_lead_spread', 0.0):+.2f}%"
+        )
+    except Exception as e_etf:
+        logger.debug(f"ETF flow check failed: {e_etf}")
 
     target_syms = [t["ticker"] for t in targets if t.get("ticker")]
     coverage_syms = [c["ticker"] for c in coverage]
@@ -1656,6 +1685,7 @@ if __name__ == "__main__":
         action="store_true",
         help="With --repair-breakouts: enforce each active row's trigger on the stored plan of record (the GOOGL 355-vs-356.83 case)",
     )
+    parser.add_argument("--force", action="store_true", help="Force overwrite/re-extract existing watch levels")
 
     args = parser.parse_args()
 
@@ -1683,7 +1713,7 @@ if __name__ == "__main__":
         should_sync_tt = args.sync_tastytrade or (
             os.getenv("ENABLE_TASTYTRADE_ALERTS", "0").lower() in ("1", "true", "yes")
         )
-        indexed = sync_reports_to_watchlist(args.date, args.ticker, sync_tastytrade=should_sync_tt)
+        indexed = sync_reports_to_watchlist(args.date, args.ticker, sync_tastytrade=should_sync_tt, force=args.force)
         logger.info(f"Indexed {indexed} report(s) into Watchlist DB (Tastytrade alerts: {'ENABLED' if should_sync_tt else 'DISABLED'}).")
 
     if args.loop:

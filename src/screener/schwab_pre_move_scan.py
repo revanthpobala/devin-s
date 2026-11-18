@@ -377,6 +377,9 @@ def stage1_fast_filter(
         ):
             # Mover and Breakout Lane (VST, NRG, momentum runners breaking out above zone)
             lane = "UNMEASURED"
+        elif pos_52w < 25.0 or (pct_chg <= -3.0 and vol_ratio >= 1.15) or (pct_chg >= 1.5 and pos_52w <= 35.0):
+            # Reversal & V-Bottom Recovery Lane: Deep discount (pos_52w < 25%), capitulation volume selloff, or sharp bounce off bottom
+            lane = "REVERSAL"
         elif headroom_52w >= 15.0 and 18.0 <= pos_52w <= 68.0 and -4.5 <= pct_chg <= 2.5:
             lane = "BASING"
         elif pos_52w > 68.0 and headroom_52w < 15.0 and -4.5 <= pct_chg <= 3.5:
@@ -394,8 +397,9 @@ def stage1_fast_filter(
             funnel_tracker["stage1_passed"][lane_key] = funnel_tracker["stage1_passed"].get(lane_key, 0) + 1
 
         setup_name = (
-            "Ground-Floor Base" if lane == "BASING"
-            else ("Trend Continuation Leader" if lane == "CONTINUATION" else "Unmeasured Mover Breakout")
+            "V-Bottom Reversal / Recovery" if lane == "REVERSAL"
+            else ("Ground-Floor Base" if lane == "BASING"
+            else ("Trend Continuation Leader" if lane == "CONTINUATION" else "Unmeasured Mover Breakout"))
         )
 
         candidates.append(
@@ -563,33 +567,40 @@ def evaluate_technical_coiling(
     )
 
     # 1. Primary Trend & Bullish Moving Average Alignment:
-    # Must be above rising 200 SMA (or within 2%)
-    if last_close < (sma200 * 0.98):
-        return None
+    if lane == "REVERSAL":
+        # Reversal & V-Bottom Lane:
+        # Stock was beaten down / in capitulation; price must be stabilizing at or above recent 10-bar swing low
+        swing_lo_test = float(lows.iloc[-10:].min()) if len(lows) >= 10 else float(lows.min())
+        if last_close < (swing_lo_test * 0.98):
+            return None
+    else:
+        # Must be above rising 200 SMA (or within 2%)
+        if last_close < (sma200 * 0.98):
+            return None
 
-    # Disqualify downtrend / relief-bounce traps:
-    # Price must not be capped underneath a declining 50 SMA
-    if last_close < (sma50 * 0.995):
-        return None
+        # Disqualify downtrend / relief-bounce traps:
+        # Price must not be capped underneath a declining 50 SMA
+        if last_close < (sma50 * 0.995):
+            return None
 
-    # 20 EMA must be above 50 SMA (bullish moving average alignment; no death crosses)
-    if ema20 < (sma50 * 0.985):
-        return None
+        # 20 EMA must be above 50 SMA (bullish moving average alignment; no death crosses)
+        if ema20 < (sma50 * 0.985):
+            return None
 
-    # 50 SMA must be healthy relative to 200 SMA (Stage 1 base or Stage 2 advance)
-    if sma50 < (sma200 * 0.98):
-        return None
+        # 50 SMA must be healthy relative to 200 SMA (Stage 1 base or Stage 2 advance)
+        if sma50 < (sma200 * 0.98):
+            return None
 
     # Extension limits (25% for basing, 35% for continuation leaders, up to 45% for unmeasured movers)
     ext_200_pct = (last_close - sma200) / sma200 * 100
     max_ext = 45.0 if lane == "UNMEASURED" else (35.0 if lane == "CONTINUATION" else 25.0)
-    if ext_200_pct > max_ext:
+    if lane != "REVERSAL" and ext_200_pct > max_ext:
         return None
 
     # 2. Gate 2: Relative Strength vs SPY over 20 days
     ticker_20d_return = (last_close - float(closes.iloc[-21])) / float(closes.iloc[-21]) if len(closes) >= 21 else 0.0
     relative_strength = ticker_20d_return - spy_20d_return  # Excess return vs SPY
-    min_rs = 0.0 if lane in ("CONTINUATION", "UNMEASURED") else -0.10
+    min_rs = 0.0 if lane in ("CONTINUATION", "UNMEASURED") else (-0.75 if lane == "REVERSAL" else -0.10)
     if relative_strength < min_rs:
         return None
 
@@ -612,6 +623,9 @@ def evaluate_technical_coiling(
 
         if not (break_20d and rvol_ok and move_ok):
             return None
+    elif lane == "REVERSAL":
+        # Reversal & V-Bottom: price holds near recent swing low or lower BB / support
+        pass
     else:
         max_dist = 4.5 if lane == "CONTINUATION" else 3.5
         near_ema20_lane = dist_ema20_pct <= max_dist and last_close >= (ema20 * 0.985)
@@ -660,8 +674,12 @@ def evaluate_technical_coiling(
 
     # 8. Revanth Proxy R:R & Structural Stop (with buffer below support):
     swing_lo = float(lows.iloc[-10:].min()) if len(lows) >= 10 else float(lows.min())
-    target_hi = round(high_60d * 1.12, 2) if (lane in ("CONTINUATION", "UNMEASURED") or high_60d <= last_close) else high_60d
-    sup_ref = min(s for s in (swing_lo, ema20, sma50) if s is not None and s > 0)
+    if lane == "REVERSAL":
+        target_hi = round(max(ema20, last_close * 1.10), 2)
+        sup_ref = swing_lo
+    else:
+        target_hi = round(high_60d * 1.12, 2) if (lane in ("CONTINUATION", "UNMEASURED") or high_60d <= last_close) else high_60d
+        sup_ref = min(s for s in (swing_lo, ema20, sma50) if s is not None and s > 0)
     stop_calc = round(min(sup_ref - (0.25 * atr20), last_close * 0.95), 2)
     raw_risk = last_close - stop_calc
     long_risk = max(0.50, min(raw_risk, last_close * 0.15)) if raw_risk > 0 else 0.50
@@ -674,6 +692,8 @@ def evaluate_technical_coiling(
 
     if lane == "UNMEASURED":
         setup_posture = "Unmeasured Mover Breakout"
+    elif lane == "REVERSAL":
+        setup_posture = "V-Bottom Reversal / Recovery"
     elif lane == "CONTINUATION":
         setup_posture = "Trend Continuation (20 EMA Pullback Stalking)"
     else:
@@ -697,12 +717,21 @@ def evaluate_technical_coiling(
 
     # Strict Quality Gate for Long Basing Setups:
     stage = pine_metrics.get("weinstein_stage")
-    if stage is not None and stage in (3, 4) and lane != "UNMEASURED":
+    if stage is not None and stage in (3, 4) and lane not in ("UNMEASURED", "REVERSAL"):
         return None  # Stage 4 is a declining falling knife; Stage 3 is topping distribution.
 
     score = pine_metrics.get("priority_score")
-    if score is not None and score < 50.0 and lane != "UNMEASURED":
+    if score is not None and score < 50.0 and lane not in ("UNMEASURED", "REVERSAL"):
         return None  # Weak setup below conviction threshold.
+
+    if lane == "REVERSAL":
+        p_str = (bull_pattern or "").lower()
+        has_rev_pattern = any(k in p_str for k in ("hammer", "harami", "engulfing", "star", "piercing", "doji", "reversal", "coil", "compression"))
+        rsi2_val = pine_metrics.get("connors_rsi_raw") or pine_metrics.get("connors_rsi3") or 50.0
+        is_rsi_os = rsi2_val <= 25.0
+        is_rev_zone = (pine_metrics.get("rev_zone_long") or 0.0) >= 2.0 or bool(pine_metrics.get("is_extreme_reversal"))
+        if not (has_rev_pattern or is_rsi_os or is_rev_zone):
+            return None
 
 
 
@@ -832,12 +861,12 @@ def run_stage2_technical_scan(
     if funnel_tracker:
         funnel_tracker["stage2_passed"] = len(survivors)
 
-    # Sort deterministically: PB funnel > proxy R:R > Extreme reversal > Squeeze active > Long R:R.
+    # Sort deterministically: PB funnel > Extreme reversal / Reversal lane > proxy R:R > Squeeze active > Long R:R.
     survivors.sort(
         key=lambda x: (
             bool(x.get("pb_funnel")),
+            bool(x.get("is_extreme_reversal", False)) or x.get("lane") == "REVERSAL",
             float(x.get("proxy_rr", x.get("long_rr", 0.0)) or 0.0),
-            bool(x.get("is_extreme_reversal", False)),
             bool(x.get("squeeze_on", False)),
             float(x.get("long_rr", 0.0)),
             float(x.get("headroom_pct", 0.0))
@@ -1313,8 +1342,8 @@ def _dispatch_eligible(cand: Dict[str, Any], require_pb: bool = False) -> Tuple[
         return is_qual, f"SCREENER_SHORT_{tier}"
     if side == "LONG":
         lane = str(cand.get("lane") or "").upper()
-        if lane == "UNMEASURED" or cand.get("screener_setup") == "Unmeasured Mover Breakout":
-            return True, "SCREENER_UNMEASURED_MOVER"
+        if lane in ("UNMEASURED", "REVERSAL") or cand.get("screener_setup") in ("Unmeasured Mover Breakout", "V-Bottom Reversal / Recovery"):
+            return True, f"SCREENER_{lane}"
         if bool(cand.get("pb_funnel")):
             return True, "SCREENER_PB"
         if require_pb:
@@ -1553,6 +1582,16 @@ def run_autonomous_screener_pipeline(
                         earn_gate = rec.get("earnings_gate", "PASS")
                         quality_pass, send, rank_score, has_plan = _deep_research_gate(triage_d, earn_gate)
                         send_to_deep = bool(send)
+
+                    # Screener priority override: If screener flagged as HIGH_PRIORITY / score >= 60 / REVERSAL,
+                    # don't drop on raw_send=False unless local triage explicitly issued a CUT.
+                    if not send_to_deep and triage_verdict != "CUT":
+                        p_tier = getattr(p, "priority_tier", "")
+                        p_score = getattr(p, "score", 0)
+                        p_lane = getattr(p, "cand_lane", "")
+                        if p_tier == "HIGH_PRIORITY" or p_score >= 60 or p_lane == "REVERSAL":
+                            logger.info(f"[{sym}] Screener priority override: qualifying {p_tier} (score={p_score}, lane={p_lane}) for deep research.")
+                            send_to_deep = True
                 except Exception as e_gate:
                     logger.warning(f"[{sym}] Error checking deep research eligibility: {e_gate}")
                     send_to_deep = False
@@ -1771,8 +1810,8 @@ def run_schwab_pre_move_scan(
         # Quality Gate: Never pad with junk or declining tickers
         qualified_longs = [
             s for s in final_survivors
-            if (s.get("lane") == "UNMEASURED" or float(s.get("priority_score", 0.0)) >= 50.0)
-            and s.get("weinstein_stage") not in (3, 4)
+            if (s.get("lane") in ("UNMEASURED", "REVERSAL") or float(s.get("priority_score", 0.0)) >= 50.0)
+            and (s.get("lane") == "REVERSAL" or s.get("weinstein_stage") not in (3, 4))
         ]
         seen_syms = set()
         deduped_longs = []

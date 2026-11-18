@@ -46,7 +46,7 @@ window.AppChat = {
     const map = {
       today: 'Today', swing: 'Swing Desk', watchlist: 'Watchlist', portfolio: 'Portfolio',
       intraday: 'Intraday', alerts: 'Alerts', trades: 'Trades', screener: 'Screener',
-      logs: 'Logs', journal: 'Journal', record: 'Record',
+      logs: 'Logs', journal: 'Journal', record: 'Record', flow: 'Options Flow Desk',
     };
     return map[desk] || 'Desk';
   },
@@ -58,8 +58,36 @@ window.AppChat = {
     if (desk === 'today') return this.buildTodayDeskContext();
     if (desk === 'watchlist') return this.buildWatchlistDeskContext();
     if (desk === 'intraday') return this.buildIntradayDeskContext();
+    if (desk === 'flow') return this.buildFlowDeskContext();
 
     return { name: `${this.deskLabel()} Desk`, context: `**ACTIVE DESK:** User is viewing the ${this.deskLabel()} desk. They have not focused a specific ticker, so treat their question as being about this desk's data (not a single stock).` };
+  },
+
+  buildFlowDeskContext() {
+    const desk = window.AppDesk;
+    const data = (desk && desk._currentOptionsFlowData) || {};
+    const sym = (data.ticker || (desk && desk._currentOptionsFlowTicker) || 'SPY').toUpperCase();
+    const spot = data.underlying_price ? `$${Number(data.underlying_price).toFixed(2)}` : 'n/a';
+    const pc = data.put_to_call != null ? Number(data.put_to_call).toFixed(2) : 'n/a';
+    const zSetup = data.zero_dte_setup || (data.ai_summary && data.ai_summary.zero_dte_setup);
+
+    const lines = [
+      `**LIVE OPTIONS FLOW & WHALE TAPE DESK (${sym})**`,
+      `• Spot Quote: ${spot} | Put/Call Volume Ratio: ${pc} | Sentiment: ${data.sentiment_label || data.flow_sentiment || 'Active'}`,
+    ];
+    if (zSetup) {
+      lines.push(`• 0DTE SETUP: ${zSetup.play || ''} (${zSetup.verdict_label || ''}, Conviction: ${zSetup.conviction || 7}/10)`);
+      lines.push(`  Entry: ${zSetup.entry || '--'} | Stop: ${zSetup.stop || '--'} | Target: ${zSetup.target1 || '--'}`);
+      lines.push(`  Why: ${zSetup.why || ''}`);
+    }
+    const topWhales = (data.anomalies || []).slice(0, 5);
+    if (topWhales.length) {
+      lines.push(`• Top Whale Orders on Tape:`);
+      topWhales.forEach(w => {
+        lines.push(`  - ${w.expiry} $${w.strike} ${w.c_p || w.type} ($${((w.premium||0)/1e6).toFixed(1)}M · ${w.vol_to_oi||1}x OI · ${w.side||'Mid'})`);
+      });
+    }
+    return { name: `Options Flow (${sym})`, context: lines.join('\n') };
   },
 
   buildTodayDeskContext() {
@@ -311,9 +339,10 @@ window.AppChat = {
 
     // 2. If report modal is open or source is modal
     if (isModalOpen || source === 'modal') {
-      const sym = (window.AppState.activeChatTicker || (window.AppState.currentReportData ? window.AppState.currentReportData.ticker : '') || 'STOCK').toUpperCase();
-      const currentTab = window.AppState.activeDossierTab || 'plan';
-      const data = window.AppState.currentReportData || {};
+      const sym = (window.AppState.activeChatTicker || (window.AppState.currentReportData ? window.AppState.currentReportData.ticker : '') || (window.State && window.State.ticker) || 'STOCK').toUpperCase();
+      const currentTab = window.AppState.activeDossierTab || (window.State && window.State.activeTab) || 'plan';
+      const data = window.AppState.currentReportData || (window.State && window.State.reportData) || {};
+      const bodyEl = document.getElementById('modal-body') || document.getElementById('dossier-content');
 
       if (currentTab === 'optflow' || currentTab === 'flow') {
         const optPane = document.getElementById('pane-tab-optflow');
@@ -335,31 +364,43 @@ window.AppChat = {
           context: `**CURRENTLY VISIBLE OPTIONS FLOW TABLE FOR ${sym}:**\n${tableText || 'Options Flow view active.'}`
         };
       } else if (currentTab === 'dp') {
-        const text = document.getElementById('modal-body') ? document.getElementById('modal-body').innerText.slice(0, 4000) : '';
+        const text = bodyEl ? bodyEl.innerText.slice(0, 4000) : '';
         return {
           name: `Dark Pool Tape (${sym})`,
           context: `**CURRENTLY VISIBLE DARK POOL / OFF-EXCHANGE ORDER FLOW FOR ${sym}:**\n${text || 'Dark Pool view active.'}`
         };
       } else if (currentTab === 'arb') {
-        const text = data.arbitration_md || (document.getElementById('modal-body') ? document.getElementById('modal-body').innerText : '');
+        const text = data.arbitration_md || (bodyEl ? bodyEl.innerText : '');
         return {
           name: `PM Arbitration (${sym})`,
           context: `**PM ARBITRATION RULING FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Arbitration view active.'}`
         };
       } else if (currentTab === 'sum' || currentTab === 'modela') {
-        const text = data.summary_md || (document.getElementById('modal-body') ? document.getElementById('modal-body').innerText : '');
+        const text = data.summary_md || (bodyEl ? bodyEl.innerText : '');
         return {
           name: `Model A Synthesis (${sym})`,
           context: `**MODEL A SYNTHESIS DOSSIER FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Synthesis view active.'}`
         };
       } else if (currentTab === 'ind' || currentTab === 'modelb') {
-        const text = data.independent_md || (document.getElementById('modal-body') ? document.getElementById('modal-body').innerText : '');
+        const text = data.independent_md || (bodyEl ? bodyEl.innerText : '');
         return {
           name: `Model B Independent (${sym})`,
           context: `**MODEL B INDEPENDENT REPORT FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Independent Report view active.'}`
         };
+      } else if (currentTab === 'local') {
+        const text = data.local_dossier_md || (bodyEl ? bodyEl.innerText : '');
+        return {
+          name: `Local Dossier (${sym})`,
+          context: `**LOCAL RESEARCH DOSSIER FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Local Dossier view active.'}`
+        };
+      } else if (currentTab === 'dec') {
+        const text = bodyEl ? bodyEl.innerText : '';
+        return {
+          name: `Decision Dashboard (${sym})`,
+          context: `**DECISION DASHBOARD & RADAR FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Decision view active.'}`
+        };
       } else {
-        const text = (document.getElementById('pane-tab-suggested') ? document.getElementById('pane-tab-suggested').innerText : (document.getElementById('modal-body') ? document.getElementById('modal-body').innerText : ''));
+        const text = (document.getElementById('pane-tab-suggested') ? document.getElementById('pane-tab-suggested').innerText : (bodyEl ? bodyEl.innerText : ''));
         return {
           name: `Suggested Position (${sym})`,
           context: `**CURRENTLY VISIBLE SUGGESTED POSITION SETUP FOR ${sym}:**\n${text ? text.slice(0, 4500) : 'Position Setup view active.'}`
@@ -450,8 +491,11 @@ window.AppChat = {
 
     let targetEl = null;
     if (isModalOpen || source === 'modal') {
-      const activePane = document.querySelector('#report-modal .tab-pane.active') || document.querySelector('#report-modal .modal-content');
-      targetEl = activePane || reportModal;
+      const activePane = document.querySelector('#report-modal .tab-pane.active') ||
+        document.querySelector('#report-modal .modal-content') ||
+        document.getElementById('dossier-content') ||
+        document.querySelector('.main-content-layout');
+      targetEl = activePane || reportModal || document.body;
     } else {
       targetEl = document.querySelector('.main-desks-column') || document.body;
     }
@@ -459,6 +503,9 @@ window.AppChat = {
     if (!targetEl) return;
 
     try {
+      if (typeof window.ensureHtml2Canvas === 'function') {
+        await window.ensureHtml2Canvas();
+      }
       if (typeof html2canvas === 'function') {
         const snapBtn = document.getElementById(isSidebar ? 'btn-rev-snap-view' : 'btn-modal-snap-view');
         if (snapBtn) snapBtn.innerText = '⏳';
@@ -642,26 +689,29 @@ window.AppChat = {
 
   // ---- Modal Copilot Width Resizing & Dragging ----
   applyModalChatWidth(px) {
-    const container = document.getElementById('modal-split-container');
-    const drawer = document.getElementById('modal-copilot-drawer');
+    const container = document.getElementById('modal-split-container') || document.querySelector('.main-content-layout');
+    const drawer = document.getElementById('modal-copilot-drawer') || document.getElementById('copilot-pane');
     if (!drawer) return;
     const maxW = container ? container.clientWidth * 0.68 : window.innerWidth * 0.65;
     const clamped = Math.max(280, Math.min(px, maxW));
     drawer.style.width = `${clamped}px`;
     drawer.style.flex = 'none';
+    document.documentElement.style.setProperty('--copilot-w', `${clamped}px`);
+    document.documentElement.style.setProperty('--modal-copilot-w', `${clamped}px`);
     return clamped;
   },
 
   initModalChatResize() {
+    this.initPasteListeners();
     this.initChatInputVerticalResize();
     try {
-      const saved = parseFloat(localStorage.getItem('modal_copilot_w'));
+      const saved = parseFloat(localStorage.getItem('modal_copilot_w') || localStorage.getItem('research_copilot_w'));
       if (saved >= 280) this.applyModalChatWidth(saved);
     } catch (e) {}
 
-    const resizer = document.getElementById('modal-chat-resizer');
-    const drawer = document.getElementById('modal-copilot-drawer');
-    const modalContent = document.querySelector('#report-modal .modal-content');
+    const resizer = document.getElementById('modal-chat-resizer') || document.getElementById('copilot-resizer');
+    const drawer = document.getElementById('modal-copilot-drawer') || document.getElementById('copilot-pane');
+    const modalContent = document.querySelector('#report-modal .modal-content') || document.querySelector('.main-content-layout') || document.body;
     if (!resizer || !drawer || resizer._hasResizeListener) return;
 
     resizer._hasResizeListener = true;
@@ -888,7 +938,12 @@ window.AppChat = {
     panel.style.display = 'block';
     listEl.innerHTML = '<div style="color:var(--text-muted); font-size:11.5px; text-align:center; padding:10px;">⏳ Loading 15-day chats...</div>';
 
-    const sym = isModal ? ((window.AppState.currentReportData && window.AppState.currentReportData.ticker) || null) : null;
+    const sym = isModal ? (
+      window.AppState.activeChatTicker ||
+      (window.AppState.currentReportData && window.AppState.currentReportData.ticker) ||
+      (window.State && window.State.ticker) ||
+      null
+    ) : null;
     const sessions = await this.loadPriorSessions(15, isModal ? sym : null);
 
     if (!sessions || sessions.length === 0) {
@@ -955,8 +1010,17 @@ window.AppChat = {
       if (isModal) {
         this._modalSessionId = sessionId;
         window.AppState.modalChatHistory = messages.map(m => ({ role: m.role, content: m.content, date: m.date, created_at: m.created_at }));
-        const sym = (window.AppState.currentReportData && window.AppState.currentReportData.ticker) || 'STOCK';
-        const date = (window.AppState.currentReportData && window.AppState.currentReportData.date) || '';
+        const sym = (
+          window.AppState.activeChatTicker ||
+          (window.AppState.currentReportData && window.AppState.currentReportData.ticker) ||
+          (window.State && window.State.ticker) ||
+          'STOCK'
+        ).toUpperCase().trim();
+        const date = (
+          (window.AppState.currentReportData && window.AppState.currentReportData.ticker === sym && window.AppState.currentReportData.date) ||
+          (window.State && window.State.date) ||
+          ''
+        );
         const key = `${sym}_${date}`;
         if (!window.AppState.modalChatHistories) window.AppState.modalChatHistories = {};
         window.AppState.modalChatHistories[key] = window.AppState.modalChatHistory;
@@ -1177,11 +1241,27 @@ window.AppChat = {
 
     thread.innerHTML = history.map(m => {
       if (m.role === 'user') {
-        return `<div class="rc-msg rc-msg-user">${m.content}</div>`;
+        return `<div class="rc-msg rc-msg-user">${this.escapeHtml(m.content)}</div>`;
       } else {
+        let content = m.content || '';
+        let toolsHtml = m.toolsHtml || '';
+        if (!toolsHtml && typeof content === 'string') {
+          const toolsMatch = content.match(/<!--\s*tools:\s*([\s\S]*?)\s*-->/i);
+          if (toolsMatch) {
+            try {
+              const toolsData = JSON.parse(toolsMatch[1]);
+              const toolsList = Array.isArray(toolsData) ? toolsData : (toolsData.tools || []);
+              const totalMs = toolsData.total_ms || 0;
+              toolsHtml = this._renderToolsHtml(toolsList, totalMs);
+            } catch (e) {}
+            content = content.replace(toolsMatch[0], '').trim();
+          }
+        }
+        content = this._sanitizeChatContent(content);
         return `<div class="rc-msg rc-msg-assistant">
           <div class="rc-msg-head"><span class="rc-msg-who">⚡ REV CHAT</span></div>
-          <div class="rc-msg-body">${window.AppUtils.renderMarkdown(m.content)}</div>
+          ${toolsHtml}
+          <div class="rc-msg-body">${window.AppUtils.renderMarkdown(content)}</div>
         </div>`;
       }
     }).join('');
@@ -1202,6 +1282,13 @@ window.AppChat = {
   },
 
   setRevChatFocus(ticker) {
+    if (typeof ticker !== 'string') {
+      if (ticker && typeof ticker.then === 'function') {
+        ticker.then(t => { if (typeof t === 'string') this.setRevChatFocus(t); });
+        return;
+      }
+      return this.clearRevChatFocus();
+    }
     const t = (ticker || '').trim().toUpperCase();
     if (!t || ['GENERAL', 'AUTO', 'NONE', 'ALL', 'STOCK', 'MARKET'].includes(t)) {
       return this.clearRevChatFocus();
@@ -1609,27 +1696,43 @@ window.AppChat = {
   // line with no progress. Now each tool gets a row with a live spinner, then a resolved
   // duration when it lands, so long research passes visibly progress.
   _rcToolLabel(name) {
-    const n = String(name || '').replace(/^get_realtime_quote$/, 'get_realtime_quote');
     const map = {
-      fetch_earnings_calendar: '📅 Earnings calendar',
-      search_web: '🔎 Web search',
-      fetch_finnhub_news: '📰 Finnhub news',
-      fetch_alpaca_news: '📰 Alpaca news',
-      get_realtime_quote: '💹 Live quote',
-      fetch_options_chain: '🧮 Options chain',
-      scrape_tradingview_options_finder: '📈 TV strategy finder',
-      fetch_historical_zone_and_regime_analytics: '🕰️ Zone & regime analytics',
-      fetch_tastytrade_volatility_and_options: '🌊 Tastytrade vol metrics',
-      run_quantitative_plugin: '🧪 Quantitative plugin',
-      execute_python_code: '🐍 Python sandbox',
-      fetch_prior_research: '📚 Prior research',
-      detect_candlestick_patterns: '🕯️ Candlestick patterns',
+      get_realtime_quote: '💹 Live Quote',
+      fetch_options_chain: '🧮 Options Chain',
+      fetch_finnhub_news: '📰 Finnhub News',
+      fetch_alpaca_news: '📰 Alpaca News',
+      fetch_earnings_calendar: '📅 Earnings Calendar',
+      search_web: '🔎 Web Search',
+      scrape_tradingview_options_finder: '📈 TV Strategy Finder',
+      scrape_tradingview_chart: '🔄 TV Chart Scraper',
+      fetch_historical_zone_and_regime_analytics: '🕰️ Zone & Regime Analytics',
+      fetch_tastytrade_volatility_and_options: '🌊 Tastytrade Vol Metrics',
+      run_quantitative_plugin: '🧪 Quantitative Plugin',
+      run_monte_carlo_simulation: '🎲 Monte Carlo Simulation',
+      fetch_schwab_options_flow: '🔥 Schwab Options Flow',
+      fetch_gex: '⚡ Gamma Exposure (GEX)',
+      fetch_schwab_positions: '💼 Schwab Positions',
+      fetch_filled_trades: '📝 Filled Trades',
+      fetch_prior_research: '📚 Prior Research',
+      get_prior_plan_outcome: '🎯 Prior Plan Outcome',
+      get_candles: '📊 Historical Candles',
+      detect_candlestick_patterns: '🕯️ Candlestick Patterns',
+      fetch_darkpool_levels: '🛡️ Dark Pool Tape',
+      fetch_sec_filings: '🏛️ SEC EDGAR Filings',
+      fetch_earnings_release: '📑 Earnings Release',
+      fetch_prediction_market: '🎲 Prediction Markets',
+      invoke_skill: '🧠 Institutional Skill',
+      execute_python_code: '🐍 Python Math Sandbox',
+      query_schwab_screener: '🔍 Schwab Screener',
     };
-    return map[n] || `⚙️ ${n || 'tool'}`;
+    const n = String(name || '').toLowerCase().trim();
+    if (map[n]) return map[n];
+    const pretty = n.replace(/^fetch_|^get_|^run_/, '').replace(/_/g, ' ');
+    return `⚙️ ${pretty.charAt(0).toUpperCase() + pretty.slice(1)}`;
   },
 
   _rcToolStart(bubble, tools) {
-    if (!bubble || !tools.length) return;
+    if (!bubble || !tools || !tools.length) return;
     let box = bubble.querySelector('.rc-tool-timeline');
     if (!box) {
       box = document.createElement('div');
@@ -1639,7 +1742,8 @@ window.AppChat = {
       else bubble.appendChild(box);
     }
     tools.forEach((name) => {
-      if (box.querySelector(`[data-tool="${CSS.escape(String(name))}"]`)) return;
+      const escTool = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(name)) : String(name).replace(/"/g, '\\"');
+      if (box.querySelector(`[data-tool="${escTool}"]`)) return;
       const row = document.createElement('div');
       row.className = 'rc-tool-row is-running';
       row.dataset.tool = String(name);
@@ -1656,7 +1760,8 @@ window.AppChat = {
     tools.forEach((t) => {
       const name = typeof t === 'string' ? t : (t && t.name);
       if (!name) return;
-      const row = box.querySelector(`[data-tool="${CSS.escape(String(name))}"]`);
+      const escTool = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(name)) : String(name).replace(/"/g, '\\"');
+      const row = box.querySelector(`[data-tool="${escTool}"]`);
       if (!row) return;
       const ok = typeof t === 'object' && t ? t.ok !== false : true;
       const ms = typeof t === 'object' && t && t.ms ? t.ms : 0;
@@ -1670,6 +1775,41 @@ window.AppChat = {
     const existing = box.querySelector('.rc-tool-foot');
     if (existing) existing.remove();
     box.appendChild(foot);
+  },
+
+  _sanitizeChatContent(content) {
+    if (!content || typeof content !== 'string') return '';
+    let c = content;
+    c = c.replace(/<think>[\s\S]*?<\/think>/gi, '');
+    c = c.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
+    c = c.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '');
+    c = c.replace(/<function=[\s\S]*?<\/function>/gi, '');
+    c = c.replace(/<parameter=[\s\S]*?<\/parameter>/gi, '');
+    c = c.replace(/⚙️\s*\*Executing live tool.*?\(s\):.*?\*/gi, '');
+    c = c.replace(/(?:^|\n)\s*Plan of tool calls:?[\s\S]*?(?=\n\n|$)/gi, '');
+    c = c.replace(/(?:^|\n)\s*\d+\.\s+fetch_[a-zA-Z0-9_]+[^\n]*/gi, '');
+    c = c.replace(/(?:^|\n)\s*call:fetch_[a-zA-Z0-9_]+[^\n]*/gi, '');
+    return c.trim();
+  },
+
+  _renderToolsHtml(tools, totalMs = 0) {
+    if (!tools || !tools.length) return '';
+    const rows = tools.map((t) => {
+      const name = typeof t === 'string' ? t : (t && t.name);
+      if (!name) return '';
+      const ok = typeof t === 'object' && t ? t.ok !== false : true;
+      const ms = typeof t === 'object' && t && t.ms ? t.ms : 0;
+      const timeStr = ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : (ms ? ms + 'ms' : '');
+      const escName = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(String(name)) : String(name).replace(/"/g, '\\"');
+      return `<div class="rc-tool-row ${ok ? 'is-done' : 'is-error'}" data-tool="${escName}">
+        <span class="rc-tool-spinner">${ok ? '✓' : '✕'}</span>
+        <span class="rc-tool-name">${this._rcToolLabel(name)}</span>
+        <span class="rc-tool-time">${timeStr}</span>
+      </div>`;
+    }).filter(Boolean).join('');
+
+    const footText = totalMs >= 1000 ? `data pass complete · ${(totalMs / 1000).toFixed(1)}s` : (totalMs ? `data pass complete · ${totalMs}ms` : 'data pass complete');
+    return `<div class="rc-tool-timeline" style="display:block;">${rows}<div class="rc-tool-foot">${footText}</div></div>`;
   },
 
   // ---- Streaming renderer: throttled markdown + live telemetry -----------------------------  // Rendering full markdown on every token is what made long answers feel static and janky.
@@ -1799,7 +1939,12 @@ window.AppChat = {
       // their subject. These turns are context only - they are not rendered into this thread.
       let cleanHistory = (window.AppState.revChatHistory || [])
         .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content && !m.pending)
-        .map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content : String(m.content) }));
+        .map(m => {
+          let c = typeof m.content === 'string' ? m.content : String(m.content);
+          c = this._sanitizeChatContent(c.replace(/<!--\s*tools:[\s\S]*?-->/gi, ''));
+          return { role: m.role, content: c };
+        })
+        .filter(m => m.content && m.content.length > 0);
 
       if (cleanHistory.length < 2 && Array.isArray(window.AppState.revChatCrossTurns) && window.AppState.revChatCrossTurns.length) {
         const bridge = window.AppState.revChatCrossTurns.slice(-4);
@@ -1986,9 +2131,11 @@ window.AppChat = {
                     const snippet = this._rcThinkingBuf.replace(/\s+/g, ' ').slice(-140);
                     this._flushRcStreamRender(assistantBubble, `> 💭 *Reasoning:* ...${snippet}\n\n_Formulating institutional response..._`, chatHeaderTitle, false);
                   }
-                } else if (data.status === 'tool_start') {
+                } else if (data.status === 'tool_start' || data.clear_tokens) {
                   fullAnswer = '';
                   this._rcToolStart(assistantBubble, data.tools || []);
+                  const contentBody = assistantBubble.querySelector('.rc-msg-body');
+                  if (contentBody) contentBody.innerHTML = `<em>⚙️ Running live quantitative tools...</em>`;
                 } else if (data.status === 'tool_done') {
                   this._rcToolDone(assistantBubble, data.tools || [], data.total_ms || 0);
                 } else if (data.token) {
@@ -2151,10 +2298,17 @@ window.AppChat = {
   },
 
   renderModalCopilotChat() {
-    const sym = (window.AppState.activeChatTicker || (window.AppState.currentReportData && window.AppState.currentReportData.ticker) || 'STOCK').toUpperCase().trim();
-    const date = (window.AppState.currentReportData && window.AppState.currentReportData.ticker === sym)
-      ? (window.AppState.currentReportData.date || '')
-      : '';
+    const sym = (
+      window.AppState.activeChatTicker ||
+      (window.AppState.currentReportData && window.AppState.currentReportData.ticker) ||
+      (window.State && window.State.ticker) ||
+      'STOCK'
+    ).toUpperCase().trim();
+    const date = (
+      (window.AppState.currentReportData && window.AppState.currentReportData.ticker === sym && window.AppState.currentReportData.date) ||
+      (window.State && window.State.date) ||
+      ''
+    );
     const thread = document.getElementById('modal-chat-thread');
     if (!thread) return;
 
@@ -2169,11 +2323,33 @@ window.AppChat = {
 
     let historyHtml = history.map(m => {
       if (m.role === 'user') {
-        return `<div style="align-self:flex-end; max-width:85%; background:var(--blue); color:#ffffff; border-radius:10px; padding:8px 12px; font-size:12.5px; line-height:1.4; box-shadow:0 1px 3px rgba(0,0,0,0.08);">${m.displayHtml || m.content}</div>`;
+        return `<div class="rc-msg rc-msg-user" style="align-self:flex-end; max-width:85%; background:var(--blue); color:#ffffff; border-radius:10px; padding:8px 12px; font-size:12.5px; line-height:1.4; box-shadow:0 1px 3px rgba(0,0,0,0.08);">${m.displayHtml || this.escapeHtml(m.content)}</div>`;
       } else {
-        return `<div style="align-self:flex-start; max-width:92%; background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:10px 14px; font-size:12.5px; line-height:1.5; color:var(--text-main); box-shadow:var(--shadow-card);">
-          <div style="font-size:10px; font-weight:700; color:var(--blue); margin-bottom:4px;">🤖 COPILOT ANALYSIS</div>
-          <div>${window.AppUtils.renderMarkdown(m.content)}</div>
+        let content = m.content || '';
+        let toolsHtml = m.toolsHtml || '';
+        if (!toolsHtml && typeof content === 'string') {
+          const toolsMatch = content.match(/<!--\s*tools:\s*([\s\S]*?)\s*-->/i);
+          if (toolsMatch) {
+            try {
+              const toolsData = JSON.parse(toolsMatch[1]);
+              const toolsList = Array.isArray(toolsData) ? toolsData : (toolsData.tools || []);
+              const totalMs = toolsData.total_ms || 0;
+              toolsHtml = this._renderToolsHtml(toolsList, totalMs);
+            } catch (e) {}
+            content = content.replace(toolsMatch[0], '').trim();
+          }
+        }
+        content = this._sanitizeChatContent(content);
+        const provBadge = m.providerTag ? `<span class="pill" style="font-size:9.5px; padding:1px 6px; margin-left:6px;">${this.escapeHtml(m.providerTag)}</span>` : '';
+        return `<div class="rc-msg rc-msg-assistant" style="align-self:flex-start; max-width:92%; background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:10px 14px; font-size:12.5px; line-height:1.5; color:var(--text-main); box-shadow:var(--shadow-card);">
+          <div class="rc-msg-head" style="font-size:10px; font-weight:700; color:var(--blue); margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; align-items:center; gap:6px;">
+              <span>🤖 COPILOT ANALYSIS</span>
+              ${provBadge}
+            </div>
+          </div>
+          ${toolsHtml}
+          <div class="rc-msg-body">${window.AppUtils.renderMarkdown(content)}</div>
         </div>`;
       }
     }).join('');
@@ -2219,14 +2395,21 @@ window.AppChat = {
         ? window.AppUtils.renderMarkdown(stream.fullAnswer)
         : `<em>${stream.statusText || 'Connecting to local model stream...'}</em>`;
       const titleColor = stream.fullAnswer ? 'var(--emerald-light)' : 'var(--blue)';
+      const provBadge = stream.providerTag
+        ? `<span id="modal-stream-provider-badge" class="pill" style="font-size:9.5px; padding:1px 6px;">${this.escapeHtml(stream.providerTag)}</span>`
+        : `<span id="modal-stream-provider-badge" class="pill" style="font-size:9.5px; padding:1px 6px; display:none;"></span>`;
 
       historyHtml += `
-        <div id="modal-assistant-stream-bubble" style="align-self:flex-start; max-width:92%; background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:10px 14px; font-size:12.5px; line-height:1.5; color:var(--text-main); box-shadow:var(--shadow-card);">
-          <div style="font-size:10px; font-weight:700; color:${titleColor}; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
-            <span>🤖 COPILOT ANALYSIS (${sym})</span>
+        <div id="modal-assistant-stream-bubble" class="rc-msg rc-msg-assistant" style="align-self:flex-start; max-width:92%; background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:10px 14px; font-size:12.5px; line-height:1.5; color:var(--text-main); box-shadow:var(--shadow-card);">
+          <div class="rc-msg-head" style="font-size:10px; font-weight:700; color:${titleColor}; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; align-items:center; gap:6px;">
+              <span class="rc-msg-who">🤖 COPILOT ANALYSIS (${sym})</span>
+              ${provBadge}
+            </div>
             <button class="btn danger" onclick="AppChat.stopModalCopilotStream('${sym}')" style="padding:1px 6px; font-size:9.5px; font-weight:700; cursor:pointer;">⏹ Stop</button>
           </div>
-          <div id="modal-stream-content">${streamContent}</div>
+          ${stream.toolsHtml || ''}
+          <div id="modal-stream-content" class="rc-msg-body rc-streaming">${streamContent}</div>
         </div>
       `;
     }
@@ -2298,6 +2481,7 @@ window.AppChat = {
       explicitTicker ||
       window.AppState.activeChatTicker ||
       (window.AppState.currentReportData ? window.AppState.currentReportData.ticker : '') ||
+      (window.State && window.State.ticker) ||
       ''
     ).toUpperCase().trim();
     if (!sym) {
@@ -2307,11 +2491,21 @@ window.AppChat = {
         if (m) sym = m[1].toUpperCase().trim();
       }
     }
+    if (!sym) {
+      const quickIn = document.getElementById('quick-ticker-input') || document.getElementById('hdr-ticker-sym');
+      if (quickIn) {
+        const val = (quickIn.value || quickIn.innerText || '').replace('$', '').trim();
+        if (val) sym = val.toUpperCase();
+      }
+    }
     if (!sym) sym = 'STOCK';
 
     let date = explicitDate || '';
     if (!date && window.AppState.currentReportData && window.AppState.currentReportData.ticker === sym) {
       date = window.AppState.currentReportData.date || '';
+    }
+    if (!date && window.State && window.State.date) {
+      date = window.State.date;
     }
     if (!date && window.AppState.activeChats) {
       const chat = window.AppState.activeChats.find(c => (c.ticker || '').toUpperCase().trim() === sym);
@@ -2389,7 +2583,12 @@ window.AppChat = {
       // Clean history for payload (only valid string content and roles)
       const cleanHistory = targetHistory
         .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content)
-        .map(m => ({ role: m.role, content: typeof m.content === 'string' ? m.content : String(m.content) }));
+        .map(m => {
+          let c = typeof m.content === 'string' ? m.content : String(m.content);
+          c = this._sanitizeChatContent(c.replace(/<!--\s*tools:[\s\S]*?-->/gi, ''));
+          return { role: m.role, content: c };
+        })
+        .filter(m => m.content && m.content.length > 0);
 
       targetHistory.push({ role: 'user', content: question, displayHtml: userDisplayHtml });
       window.AppState.modalChatHistories[key] = targetHistory;
@@ -2408,7 +2607,9 @@ window.AppChat = {
         isStreaming: true,
         fullAnswer: '',
         statusText: `Connecting to AI Copilot...`,
-        sessionId: this._modalSessionId
+        sessionId: this._modalSessionId,
+        toolsHtml: '',
+        providerTag: ''
       };
       if (!window.AppState.modalStreams) window.AppState.modalStreams = {};
       window.AppState.modalStreams[key] = streamObj;
@@ -2474,9 +2675,17 @@ window.AppChat = {
                   }
                 } else if (data.status === 'provider') {
                   const provTag = data.provider === 'local' ? '⚡ GPU' : `🌐 ${data.model || 'Cloud'}`;
+                  streamObj.providerTag = provTag;
                   const titleEl = document.getElementById('modal-copilot-title');
                   if (titleEl) {
-                    titleEl.innerText = `🤖 Copilot Intelligence · ${provTag}`;
+                    titleEl.innerText = `💬 AI COPILOT · ${provTag}`;
+                  }
+                  if (window.AppState.activeChatTicker === sym) {
+                    const provBadgeEl = document.getElementById('modal-stream-provider-badge');
+                    if (provBadgeEl) {
+                      provBadgeEl.textContent = provTag;
+                      provBadgeEl.style.display = 'inline-block';
+                    }
                   }
                 } else if (data.status === 'slot_notice' || data.notice) {
                   streamObj.statusText = data.notice || '';
@@ -2499,6 +2708,38 @@ window.AppChat = {
                       }
                     }
                   }
+                } else if (data.status === 'tool_start' || data.clear_tokens) {
+                  streamObj.statusText = '';
+                  streamObj.fullAnswer = '';
+                  if (window.AppState.activeChatTicker === sym) {
+                    const bubble = document.getElementById('modal-assistant-stream-bubble');
+                    if (bubble) {
+                      this._rcToolStart(bubble, data.tools || []);
+                      const box = bubble.querySelector('.rc-tool-timeline');
+                      if (box) streamObj.toolsHtml = box.outerHTML;
+                    }
+                    const contentEl = document.getElementById('modal-stream-content');
+                    if (contentEl) {
+                      contentEl.innerHTML = `<em>⚙️ Running live quantitative tools...</em>`;
+                    }
+                    const thread = document.getElementById('modal-chat-thread');
+                    if (thread) thread.scrollTop = thread.scrollHeight;
+                  }
+                } else if (data.status === 'tool_done') {
+                  if (window.AppState.activeChatTicker === sym) {
+                    const bubble = document.getElementById('modal-assistant-stream-bubble');
+                    if (bubble) {
+                      this._rcToolDone(bubble, data.tools || [], data.total_ms || 0);
+                      const box = bubble.querySelector('.rc-tool-timeline');
+                      if (box) streamObj.toolsHtml = box.outerHTML;
+                    }
+                    const contentEl = document.getElementById('modal-stream-content');
+                    if (contentEl && !streamObj.fullAnswer) {
+                      contentEl.innerHTML = `<em>Synthesizing institutional analysis...</em>`;
+                    }
+                    const thread = document.getElementById('modal-chat-thread');
+                    if (thread) thread.scrollTop = thread.scrollHeight;
+                  }
                 } else if (data.token) {
                   streamObj.fullAnswer += data.token;
                   if (window.AppState.activeChatTicker === sym) {
@@ -2506,7 +2747,10 @@ window.AppChat = {
                     const thread = document.getElementById('modal-chat-thread');
                     if (contentEl) {
                       contentEl.innerHTML = window.AppUtils.renderMarkdown(streamObj.fullAnswer);
-                      if (thread) thread.scrollTop = thread.scrollHeight;
+                      if (thread) {
+                        const nearBottom = (thread.scrollHeight - thread.scrollTop - thread.clientHeight) < 90;
+                        if (nearBottom) thread.scrollTop = thread.scrollHeight;
+                      }
                     } else {
                       this.renderModalCopilotChat();
                     }
@@ -2526,7 +2770,15 @@ window.AppChat = {
         }
 
         if (streamObj.fullAnswer.trim()) {
-          targetHistory.push({ role: 'assistant', content: streamObj.fullAnswer });
+          const bubble = document.getElementById('modal-assistant-stream-bubble');
+          const timelineBox = bubble ? bubble.querySelector('.rc-tool-timeline') : null;
+          const toolsHtml = timelineBox ? timelineBox.outerHTML : (streamObj.toolsHtml || '');
+          targetHistory.push({
+            role: 'assistant',
+            content: streamObj.fullAnswer,
+            toolsHtml: toolsHtml,
+            providerTag: streamObj.providerTag || ''
+          });
           window.AppState.modalChatHistories[key] = targetHistory;
         }
       } catch (e) {

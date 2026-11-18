@@ -297,22 +297,132 @@ window.AppSwing = {
         }
       }
 
-      if (candidates.length === 0) {
+      this._currentScreenerCandidates = candidates;
+      this._currentScreenerData = data;
+      this.updateScreenerFilterCounts(candidates);
+      this.renderSchwabScreenerTable();
+    } catch (e) {
+      console.error(`Failed loading Schwab screener candidates: ${e}`);
+      container.innerHTML = `<div style="color:var(--red-light); font-size:12px; padding:8px;">Failed loading screener: ${e.message}</div>`;
+    }
+  },
+
+  setScreenerFilter(filterKey) {
+    this._currentScreenerFilter = (filterKey || 'ALL').toUpperCase();
+    ['ALL', 'REVERSALS', 'SQUEEZE', 'NR7', 'RUNWAY'].forEach(k => {
+      const btn = document.getElementById(`ssf-${k.toLowerCase()}`);
+      if (btn) {
+        btn.classList.toggle('active', this._currentScreenerFilter === k);
+      }
+    });
+    this.renderSchwabScreenerTable();
+  },
+
+  isReversalCandidate(c, isShort) {
+    if (!c) return false;
+    if (c.is_extreme_reversal) return true;
+    if (isShort) {
+      if (c.rev_zone_short !== undefined && Number(c.rev_zone_short) >= 4.0) return true;
+      if (c.weinstein_stage === 3 || c.weinstein_stage === 4) return true;
+      const p = (c.pattern || '').toLowerCase();
+      if (p.includes('reversal') || p.includes('star') || p.includes('engulfing') || p.includes('man') || p.includes('harami') || p.includes('crows') || p.includes('shooting')) return true;
+      const s = (c.screener_setup || '').toLowerCase();
+      if (s.includes('exhaustion') || s.includes('fade') || s.includes('reversal')) return true;
+    } else {
+      if (c.rev_zone_long !== undefined && Number(c.rev_zone_long) >= 2.0) return true;
+      if (c.weinstein_stage === 5 || c.weinstein_stage === 1) return true;
+      const lane = (c.lane || '').toUpperCase();
+      if (lane === 'REVERSAL' || lane === 'OVERSOLD' || lane === 'UNMEASURED') return true;
+      const p = (c.pattern || '').toLowerCase();
+      if (p.includes('reversal') || p.includes('hammer') || p.includes('harami') || p.includes('engulfing') || p.includes('morning') || p.includes('piercing') || p.includes('doji') || p.includes('hikkake')) return true;
+      const s = (c.screener_setup || '').toLowerCase();
+      if (s.includes('reversal') || s.includes('oversold') || s.includes('recovery') || s.includes('v-bottom')) return true;
+    }
+    return false;
+  },
+
+  updateScreenerFilterCounts(candidates) {
+    const list = candidates || [];
+    const isShort = this._screenerSide === 'short';
+    const setB = (id, count) => {
+      const el = document.getElementById(id);
+      if (el) el.innerText = count;
+    };
+    setB('ssf-count-all', list.length);
+
+    // Adapt button labels and titles to the current screener side (Long Bases vs Ceiling Exhaustion)
+    const revBtn = document.getElementById('ssf-reversals');
+    if (revBtn) {
+      revBtn.innerHTML = isShort
+        ? `⚡ Ceiling Stalls &amp; Fades (<span id="ssf-count-reversals">0</span>)`
+        : `⚡ V-Bottom Reversals &amp; Recovery (<span id="ssf-count-reversals">0</span>)`;
+      revBtn.title = isShort
+        ? "Exhaustion at highs: Connors Overbought Zone (Z1+), Weinstein Stage 3/4 Distribution/Decline, or Bearish Reversal Pattern"
+        : "V-Bottom Reversals & Recovery: Connors Extreme Reversal (Z1+), Weinstein Stage 5 Recovery, or Bullish Reversal Pattern";
+    }
+
+    const runwayBtn = document.getElementById('ssf-runway');
+    if (runwayBtn) {
+      runwayBtn.innerHTML = isShort
+        ? `📉 Downside Runway (8%+) (<span id="ssf-count-runway">0</span>)`
+        : `🚀 Open Runway (12%+) (<span id="ssf-count-runway">0</span>)`;
+      runwayBtn.title = isShort
+        ? "Substantial profit runway (>=8% downside room to 50 SMA support)"
+        : "Substantial upside headroom (>=12% to next resistance)";
+    }
+
+    setB('ssf-count-reversals', list.filter(c => this.isReversalCandidate(c, isShort)).length);
+    setB('ssf-count-squeeze', list.filter(c => Boolean(c.squeeze_on)).length);
+    setB('ssf-count-nr7', list.filter(c => Boolean(c.nr7)).length);
+    setB('ssf-count-runway', list.filter(c => (isShort ? (c.downside_to_50sma !== undefined && Number(c.downside_to_50sma) >= 8.0) : (c.headroom_pct !== undefined && Number(c.headroom_pct) >= 12.0))).length);
+  },
+
+  renderSchwabScreenerTable() {
+    const container = document.getElementById('schwab-screener-container');
+    if (!container) return;
+    const all = this._currentScreenerCandidates || [];
+    const filterKey = (this._currentScreenerFilter || 'ALL').toUpperCase();
+    const isShort = this._screenerSide === 'short';
+
+    let candidates = all;
+    if (filterKey === 'REVERSALS') {
+      candidates = all.filter(c => this.isReversalCandidate(c, isShort));
+    } else if (filterKey === 'SQUEEZE') {
+      candidates = all.filter(c => Boolean(c.squeeze_on));
+    } else if (filterKey === 'NR7') {
+      candidates = all.filter(c => Boolean(c.nr7));
+    } else if (filterKey === 'RUNWAY') {
+      candidates = all.filter(c => (isShort ? (c.downside_to_50sma !== undefined && Number(c.downside_to_50sma) >= 8.0) : (c.headroom_pct !== undefined && Number(c.headroom_pct) >= 12.0)));
+    }
+
+    if (candidates.length === 0) {
+      if (all.length > 0) {
         container.innerHTML = `
-          <div style="color:var(--text-muted); font-size:12.5px; padding:16px 8px; text-align:center;">
-            <span>No ${isShort ? 'ceiling exhaustion' : 'pre-move compression'} setups found for ${data.date || 'today'}. Click <strong>"${isShort ? 'Scan Ceiling Exhaustion' : 'Scan Long Bases'}"</strong> above to scan the 983 Schwab constituents live!</span>
+          <div style="color:var(--text-muted); font-size:12.5px; padding:24px 8px; text-align:center;">
+            <span>No candidates match filter <strong>"${filterKey}"</strong> out of ${all.length} scanned setups.</span>
+            <div style="margin-top:8px;">
+              <button class="btn secondary" onclick="AppSwing.setScreenerFilter('ALL')" style="padding:3px 10px; font-size:11.5px; font-weight:700;">Show All ${all.length} Setups</button>
+            </div>
           </div>
         `;
-        return;
+      } else {
+        const dStr = (this._currentScreenerData && this._currentScreenerData.date) ? this._currentScreenerData.date : 'today';
+        container.innerHTML = `
+          <div style="color:var(--text-muted); font-size:12.5px; padding:16px 8px; text-align:center;">
+            <span>No ${isShort ? 'ceiling exhaustion' : 'pre-move compression'} setups found for ${dStr}. Click <strong>"${isShort ? 'Scan Ceiling Exhaustion' : 'Scan Long Bases'}"</strong> above to scan the 983 Schwab constituents live!</span>
+          </div>
+        `;
       }
+      return;
+    }
 
-      let html = '';
-      if (!isShort) {
-        // LONG BASING TABLE
-        html = `
-          <table class="data-table" style="width:100%; border-collapse:collapse; font-size:12px;">
-            <thead>
-              <tr style="border-bottom:1px solid var(--border); background:var(--bg-subtle);">
+    let html = '';
+    if (!isShort) {
+      // LONG BASING TABLE
+      html = `
+        <table class="data-table" style="width:100%; border-collapse:collapse; font-size:12px;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border); background:var(--bg-subtle);">
                 <th style="text-align:left; padding:8px 10px;">Ticker</th>
                 <th style="text-align:right; padding:8px 10px;">Price</th>
                 <th style="text-align:right; padding:8px 10px;">Stop Floor</th>
@@ -461,6 +571,7 @@ window.AppSwing = {
               <td style="padding:8px 10px; color:var(--blue); font-weight:600;">
                 ${setup} (${sup})
                 ${c.pattern && c.pattern !== 'Support Coil' ? `<div style="font-size:11px; margin-top:2px; font-weight:700; color:#059669;" title="TA-Lib Bullish Candlestick Pattern">🕯️ ${c.pattern}</div>` : ''}
+                ${(c.lane === 'REVERSAL' || c.is_extreme_reversal || (c.rev_zone_long && Number(c.rev_zone_long) >= 2.0)) ? `<div style="margin-top:3px;"><span class="badge" style="background:rgba(168,85,247,0.18); color:#c084fc; border:1px solid #a855f7; font-weight:800; font-size:10px;" title="Quiet Smart Money / Whale Absorption: Reversal candle with volume exhaustion at floor">🐳 Whale Absorption</span></div>` : ''}
               </td>
               <td style="text-align:center; padding:8px 10px;">${postureBadge}</td>
               <td style="text-align:center; padding:8px 10px;">${sqzBadge}</td>
@@ -469,6 +580,9 @@ window.AppSwing = {
               <td style="text-align:center; padding:8px 10px;">${ttBadge}</td>
               <td style="text-align:center; padding:8px 10px;">
                 <div style="display:inline-flex; gap:5px; align-items:center;">
+                  <a href="/options-flow?ticker=${encodeURIComponent(sym)}" target="_blank" class="btn secondary" style="padding:2px 7px; font-size:11px; font-weight:700; color:var(--cyan); text-decoration:none; display:inline-flex; align-items:center; gap:2px;" title="Inspect Institutional Whale Options Flow & Dealer Gamma for $${sym}">
+                    🌊 Flow ↗
+                  </a>
                   <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${encodeURIComponent(sym)}&interval=D" target="_blank" class="btn secondary" style="padding:2px 7px; font-size:11px; font-weight:700; color:var(--blue); text-decoration:none; display:inline-flex; align-items:center; gap:2px;" title="Open directly in TradingView with Rev - Enhanced v2 & R-VRVP Indicators">
                     📊 Rev v2 ↗
                   </a>
@@ -625,10 +739,6 @@ window.AppSwing = {
 
       html += `</tbody></table>`;
       container.innerHTML = html;
-    } catch (e) {
-      console.error(`Failed loading Schwab screener candidates: ${e}`);
-      container.innerHTML = `<div style="color:var(--red-light); font-size:12px; padding:8px;">Failed loading screener: ${e.message}</div>`;
-    }
   },
 
   async runSchwabScreenerScan() {
@@ -1560,6 +1670,99 @@ window.AppSwing = {
     return this.openReportModalLegacy(date, ticker, initialTab);
   },
 
+  _candidateList: [],
+
+  async initCandidateList(date = null) {
+    try {
+      const queryDate = (date && date !== 'latest') ? `?date=${encodeURIComponent(date)}` : '';
+      const res = await fetch(`/api/reports${queryDate}`);
+      if (res.ok) {
+        const d = await res.json();
+        const activeDate = (date && date !== 'latest') ? date : (d.selected_date || (d.dates && d.dates[0]) || '');
+        const reports = (d.reports_by_date && d.reports_by_date[activeDate]) || [];
+        const candidates = reports.map(r => (typeof r === 'string' ? r : (r.ticker || '')).toUpperCase()).filter(Boolean);
+        if (candidates.length) {
+          this._candidateList = candidates;
+          this.updateCandidateNav();
+          return;
+        }
+      }
+    } catch (e) {}
+
+    // Fallback: try /api/research/candidates
+    try {
+      const res = await fetch(`/api/research/candidates${date ? '?date=' + encodeURIComponent(date) : ''}`);
+      if (res.ok) {
+        const d = await res.json();
+        if (d.candidates && d.candidates.length) {
+          this._candidateList = d.candidates.map(c => String(c).toUpperCase());
+          this.updateCandidateNav();
+          return;
+        }
+      }
+    } catch (e) {}
+
+    // Fallback: use screener candidates if available
+    if (this._currentScreenerCandidates && this._currentScreenerCandidates.length) {
+      this._candidateList = this._currentScreenerCandidates.map(c => (c.ticker || c.symbol || '').toUpperCase()).filter(Boolean);
+      this.updateCandidateNav();
+    }
+  },
+
+  updateCandidateNav(currentTicker = null) {
+    const sym = (currentTicker || (window.AppState ? window.AppState.activeChatTicker : '') || '').toUpperCase();
+    const counterEl = document.getElementById('modal-candidate-counter');
+    const prevBtn = document.getElementById('modal-btn-prev-candidate');
+    const nextBtn = document.getElementById('modal-btn-next-candidate');
+    if (!counterEl) return;
+
+    if (!this._candidateList || this._candidateList.length === 0) {
+      counterEl.innerText = sym || '--';
+      return;
+    }
+
+    const idx = this._candidateList.indexOf(sym);
+    if (idx !== -1) {
+      counterEl.innerText = `${idx + 1} / ${this._candidateList.length}`;
+      if (prevBtn) prevBtn.disabled = false;
+      if (nextBtn) nextBtn.disabled = false;
+
+      // Automatically prefetch adjacent candidate dossiers in background for instant switching
+      if (window.AppApi && window.AppApi.prefetchReportBundle) {
+        const nextSym = this._candidateList[(idx + 1) % this._candidateList.length];
+        const prevSym = this._candidateList[(idx - 1 + this._candidateList.length) % this._candidateList.length];
+        if (nextSym && nextSym !== sym) window.AppApi.prefetchReportBundle(null, nextSym);
+        if (prevSym && prevSym !== sym && prevSym !== nextSym) window.AppApi.prefetchReportBundle(null, prevSym);
+      }
+    } else {
+      counterEl.innerText = `${sym} (?/${this._candidateList.length})`;
+    }
+  },
+
+  prevCandidate() {
+    if (!this._candidateList || this._candidateList.length === 0) return;
+    const sym = ((window.AppState ? window.AppState.activeChatTicker : '') || '').toUpperCase();
+    let idx = this._candidateList.indexOf(sym);
+    if (idx <= 0) idx = this._candidateList.length - 1;
+    else idx--;
+    const target = this._candidateList[idx];
+    if (target) {
+      this.openReportModal(null, target);
+    }
+  },
+
+  nextCandidate() {
+    if (!this._candidateList || this._candidateList.length === 0) return;
+    const sym = ((window.AppState ? window.AppState.activeChatTicker : '') || '').toUpperCase();
+    let idx = this._candidateList.indexOf(sym);
+    if (idx === -1 || idx >= this._candidateList.length - 1) idx = 0;
+    else idx++;
+    const target = this._candidateList[idx];
+    if (target) {
+      this.openReportModal(null, target);
+    }
+  },
+
   handleTickerClick(evt, ticker, date = null, initialTab = null) {
     if (evt) {
       if (evt.stopPropagation) evt.stopPropagation();
@@ -1714,6 +1917,12 @@ window.AppSwing = {
     if (directUrlBtn) {
       directUrlBtn.href = `/research/${chat.ticker}`;
       directUrlBtn.title = `Open standalone /research/${chat.ticker} in a new tab`;
+    }
+
+    if (!this._candidateList || !this._candidateList.length) {
+      this.initCandidateList(actualDate);
+    } else {
+      this.updateCandidateNav(chat.ticker);
     }
 
     if (window.AppChat && typeof window.AppChat.updateSidebarFocusBadge === 'function') {
@@ -3174,13 +3383,48 @@ window.AppSwing = {
     await this.launchResearch(null, true);
   },
 
-  switchDossierTab(tab) {
+  _modalSubTabs: {
+    arb: 'directive',
+    plan: 'calc',
+    chart: 'tv',
+    flow: 'options',
+  },
+
+  switchDossierSubTab(primaryTab, subTab) {
+    if (!this._modalSubTabs) this._modalSubTabs = {};
+    this._modalSubTabs[primaryTab] = subTab;
+    this.switchDossierTab(primaryTab, subTab);
+  },
+
+  switchDossierTab(tab, subTab = null) {
+    // Aliases for backwards compatibility
+    const tabAliases = {
+      'local': 'dec',
+      'tv': 'chart',
+      'sum': 'arb',
+      'ind': 'arb',
+      'dp': 'flow',
+      'pnl': 'flow',
+    };
+    if (tab === 'tv') subTab = 'tv';
+    if (tab === 'sum') subTab = 'model_a';
+    if (tab === 'ind') subTab = 'model_b';
+    if (tab === 'dp') subTab = 'darkpool';
+    if (tab === 'pnl') subTab = 'pnl';
+    if (tabAliases[tab]) tab = tabAliases[tab];
+
+    if (!this._modalSubTabs) this._modalSubTabs = {};
+    if (subTab) {
+      this._modalSubTabs[tab] = subTab;
+    }
+
     window.AppState.activeDossierTab = tab;
     if (window.AppState.activeChats && window.AppState.activeChatTicker) {
       const activeChat = window.AppState.activeChats.find(c => c.ticker === window.AppState.activeChatTicker);
       if (activeChat) activeChat.activeTab = tab;
     }
-    ['plan', 'local', 'arb', 'sum', 'ind', 'trades', 'history', 'chart', 'tv', 'flow', 'dp', 'pnl'].forEach(t => {
+
+    ['dec', 'arb', 'plan', 'chart', 'flow', 'trades', 'history'].forEach(t => {
       const btn = document.getElementById(`tab-${t}-btn`);
       if (btn) btn.className = `tab-btn ${t === tab ? 'active' : ''}`;
     });
@@ -3189,323 +3433,86 @@ window.AppSwing = {
     const data = window.AppState.currentReportData;
     if (!bodyEl || !data) return;
 
-    if (tab === 'plan') {
-      this.togglePositionsPane(false);
-      this.renderSuggestedPositionsFullTab(data, bodyEl);
-    } else if (tab === 'trades') {
-      this.togglePositionsPane(false);
-      this.renderTradesTab(data.ticker);
-    } else if (tab === 'local') {
-      const localContent = data.local_dossier_md || (data.arbitration_md && data.arbitration_md.includes('LOCAL RESEARCH DOSSIER') ? data.arbitration_md : null);
-      if (localContent) {
-        const bannerHtml = `
-          <div style="background:linear-gradient(135deg, rgba(6,182,212,0.1), rgba(59,130,246,0.06)); border:1px solid rgba(6,182,212,0.28); border-radius:8px; padding:10px 14px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-            <div>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <span style="font-weight:700; color:var(--cyan); font-size:12.5px;">📑 LOCAL RESEARCH &amp; TRIAGE DOSSIER</span>
-                <span class="pill cyan" style="font-size:9.5px; padding:1px 6px;">LOCAL-FIRST AI</span>
-                <span class="pill blue" style="font-size:9.5px; padding:1px 6px;">${data.date || 'Today'}</span>
-              </div>
-              <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
-                Generated via deterministic pre-filter, #ponytail quantitative assessment, and local Qwen triage.
-              </div>
+    const currentSub = this._modalSubTabs[tab];
+
+    if (tab === 'dec') {
+      const localContent = data.local_dossier_md || data.arbitration_md || data.summary_md || '';
+      const spotStr = (data.live_price || data.spot_price) ? `$${Number(data.live_price || data.spot_price).toFixed(2)}` : '--';
+      const verdict = (data.verdict || data.decision || 'RESEARCH').toUpperCase();
+      const styleReason = data.style_reason || (data.style && data.style.reason) || '';
+
+      const heroHtml = `
+        <div style="background:linear-gradient(135deg, rgba(6,182,212,0.1), rgba(59,130,246,0.06)); border:1px solid rgba(6,182,212,0.28); border-radius:8px; padding:12px 16px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span style="font-weight:800; color:var(--text-main); font-size:14px; font-family:'Outfit',sans-serif;">🧭 $${data.ticker} · Decision Hero</span>
+              <span class="badge in_zone" style="font-size:10.5px; padding:2px 8px; font-weight:800;">${verdict}</span>
+              <span class="pill cyan" style="font-size:10px; padding:1px 6px;">Spot ${spotStr}</span>
+              <span class="pill blue" style="font-size:10px; padding:1px 6px;">${data.date || 'Today'}</span>
             </div>
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
-                🔬 Run Deep Research
-              </button>
-              <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.switchDossierTab('tv')">
-                📈 Live Chart
-              </button>
-              <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppChat.startFreshModalSession()">
-                🔄 Fresh Copilot
-              </button>
-            </div>
+            ${styleReason ? `<div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;"><em>Style:</em> ${styleReason}</div>` : ''}
           </div>
-        `;
-        bodyEl.innerHTML = bannerHtml + window.AppUtils.renderMarkdown(localContent);
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
+              🔬 Run Deep Research
+            </button>
+            <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.switchDossierTab('chart', 'tv')">
+              📈 Live Chart
+            </button>
+            <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.switchDossierTab('plan')">
+              🎯 Trade Plan
+            </button>
+            <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppChat.startFreshModalSession()">
+              🔄 Fresh Copilot
+            </button>
+          </div>
+        </div>
+      `;
+
+      if (localContent) {
+        bodyEl.innerHTML = heroHtml + window.AppUtils.renderMarkdown(localContent);
       } else {
-        bodyEl.innerHTML = `
+        bodyEl.innerHTML = heroHtml + `
           <div style="padding:40px; text-align:center; color:var(--text-muted);">
-            <h3>No Local Dossier Available</h3>
-            <p>No local triage dossier recorded for <strong>${data.ticker}</strong> on ${data.date || 'this date'}.</p>
+            <h3>No Decision Dossier Available</h3>
+            <p>No triage dossier recorded for <strong>${data.ticker}</strong> on ${data.date || 'this date'}.</p>
             <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:12px; padding:6px 14px; margin-top:10px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
               🔬 Run Research Now
             </button>
           </div>
         `;
       }
+
     } else if (tab === 'arb') {
-      const arbContent = (data.arbitration_md && !data.arbitration_md.includes('LOCAL RESEARCH DOSSIER')) ? data.arbitration_md : null;
-      if (arbContent) {
-        const pnlBannerHtml = `
-          <div style="background:linear-gradient(135deg, rgba(6,182,212,0.08), rgba(16,185,129,0.06)); border:1px solid rgba(6,182,212,0.25); border-radius:8px; padding:8px 14px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <span style="font-size:12px; font-weight:700; color:var(--text-main);">📊 Suggested Trade Levels &amp; P&amp;L Map visualizer is available in its dedicated tab.</span>
-            <button class="btn secondary" onclick="AppSwing.switchDossierTab('pnl')" style="font-size:11px; padding:3px 10px; cursor:pointer;">Open P&amp;L Map ↗</button>
-          </div>
-        `;
-        bodyEl.innerHTML = pnlBannerHtml + window.AppUtils.renderMarkdown(arbContent);
-      } else {
-        bodyEl.innerHTML = `
-          <div style="padding:40px; text-align:center; color:var(--text-muted);">
-            <div style="font-size:24px; margin-bottom:10px;">⚖️</div>
-            <h3 style="color:var(--text-main); margin-bottom:8px;">Senior PM Arbitration Pending</h3>
-            <p style="max-width:500px; margin:0 auto 16px; font-size:12px; line-height:1.5;">
-              Multi-model quantitative deep research and PM arbitration have not yet been executed for <strong>${data.ticker}</strong> on ${data.date || 'this date'}.
-            </p>
-            <div style="display:flex; justify-content:center; gap:8px;">
-              <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
-                🔬 Run Deep Research
-              </button>
-              <button class="btn secondary" style="font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.switchDossierTab('local')">
-                📑 View Local Dossier
-              </button>
-            </div>
-          </div>
-        `;
-      }
-    } else if (tab === 'sum') {
-      const sumContent = (data.summary_md && !data.summary_md.includes('LOCAL RESEARCH DOSSIER')) ? data.summary_md : null;
-      if (sumContent) {
-        bodyEl.innerHTML = window.AppUtils.renderMarkdown(sumContent);
-      } else {
-        bodyEl.innerHTML = `
-          <div style="padding:40px; text-align:center; color:var(--text-muted);">
-            <div style="font-size:24px; margin-bottom:10px;">📊</div>
-            <h3 style="color:var(--text-main); margin-bottom:8px;">Model A Synthesis Pending</h3>
-            <p style="max-width:500px; margin:0 auto 16px; font-size:12px; line-height:1.5;">
-              Deep research synthesis has not yet been executed for <strong>${data.ticker}</strong> on ${data.date || 'this date'}.
-            </p>
-            <div style="display:flex; justify-content:center; gap:8px;">
-              <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
-                🔬 Run Deep Research
-              </button>
-              <button class="btn secondary" style="font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.switchDossierTab('local')">
-                📑 View Local Dossier
-              </button>
-            </div>
-          </div>
-        `;
-      }
-    } else if (tab === 'ind') {
-      const indContent = (data.independent_md && !data.independent_md.includes('LOCAL RESEARCH DOSSIER')) ? data.independent_md : null;
-      if (indContent) {
-        const bannerHtml = `
-          <div style="background:linear-gradient(135deg, rgba(139,92,246,0.1), rgba(59,130,246,0.06)); border:1px solid rgba(139,92,246,0.28); border-radius:8px; padding:10px 14px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-            <div>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <span style="font-weight:700; color:var(--violet); font-size:12.5px;">📐 MODEL B (Independent Quant & Macro)</span>
-                <span class="pill purple" style="font-size:9.5px; padding:1px 6px;">ISOLATED CONTEXT</span>
-              </div>
-              <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
-                Objective macro & volume profile thesis. Two-Pass protocol active: clarifies ambiguities before locking execution.
-              </div>
-            </div>
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button class="btn" style="background:var(--violet); color:#fff; font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.askIndependentCopilot('two_pass')">
-                ⚡ What Is Going On? (State Check)
-              </button>
-              <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppSwing.askIndependentCopilot('plan')">
-                🎯 Tactical Execution Plan
-              </button>
-              <button class="btn secondary" style="font-size:11px; padding:4px 10px; cursor:pointer;" onclick="AppChat.startFreshModalSession()">
-                🔄 Fresh Chat
-              </button>
-            </div>
-          </div>
-        `;
-        bodyEl.innerHTML = bannerHtml + window.AppUtils.renderMarkdown(indContent);
-      } else {
-        bodyEl.innerHTML = `
-          <div style="padding:40px; text-align:center; color:var(--text-muted);">
-            <div style="font-size:24px; margin-bottom:10px;">🧭</div>
-            <h3 style="color:var(--text-main); margin-bottom:8px;">Model B Independent Research Pending</h3>
-            <p style="max-width:500px; margin:0 auto 16px; font-size:12px; line-height:1.5;">
-              Independent macro & quant thesis has not yet been executed for <strong>${data.ticker}</strong> on ${data.date || 'this date'}.
-            </p>
-            <div style="display:flex; justify-content:center; gap:8px;">
-              <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
-                🔬 Run Deep Research
-              </button>
-              <button class="btn secondary" style="font-size:11.5px; padding:6px 14px; cursor:pointer;" onclick="AppSwing.switchDossierTab('local')">
-                📑 View Local Dossier
-              </button>
-            </div>
-          </div>
-        `;
-      }
-    } else if (tab === 'history') {
-      this.togglePositionsPane(false);
-      const timeline = data.historical_timeline || [];
-      const ticker = data.ticker || 'STOCK';
-      const curDate = data.date;
+      const sub = currentSub || 'directive';
+      const arbContent = data.arbitration_md || '';
+      const sumContent = data.summary_md || '';
+      const indContent = data.independent_md || '';
+      const debateContent = data.debate_json || '';
 
-      const rows = timeline.map(item => {
-        const isCurrent = (item.date === curDate);
-        const spotStr = item.spot ? `$${Number(item.spot).toFixed(2)}` : '--';
-        const vClass = (window.AppUtils && typeof window.AppUtils.getVerdictBadgeClass === 'function')
-          ? window.AppUtils.getVerdictBadgeClass(item.verdict)
-          : '';
-        const vStyle = vClass === 'in_zone'
-          ? 'color:#065f46; border-color:#a7f3d0; background:#ecfdf5;'
-          : (vClass === 'danger'
-            ? 'color:#991b1b; border-color:#fecaca; background:#fef2f2;'
-            : (vClass === 'stalking'
-              ? 'color:#92400e; border-color:#fde68a; background:#fffbeb;'
-              : 'color:#1d4ed8; border-color:#bfdbfe; background:#eff6ff;'));
-        
-        const rowBg = isCurrent ? 'background:rgba(59,130,246,0.08);' : '';
-        const badge = isCurrent ? '<span class="pill blue" style="font-size:9.5px; padding:1px 6px; margin-left:4px; font-weight:800;">CURRENT</span>' : '';
-
-        let cleanPreview = (item.preview || '')
-          .replace(/```[a-zA-Z0-9_:]*/g, '')
-          .replace(/```/g, '')
-          .trim();
-
-        // If preview is a raw JSON block (e.g. from legacy watch_levels block)
-        if (cleanPreview.startsWith('{') || cleanPreview.includes('"shares_plan"') || cleanPreview.includes('"ticker":')) {
-          const mEzLow = cleanPreview.match(/"entry_zone_low":\s*([0-9.]+)/);
-          const mEzHigh = cleanPreview.match(/"entry_zone_high":\s*([0-9.]+)/);
-          const mStop = cleanPreview.match(/"tactical_stop":\s*([0-9.]+)/);
-          const mT1 = cleanPreview.match(/"target_1":\s*([0-9.]+)/);
-          const mT2 = cleanPreview.match(/"target_2":\s*([0-9.]+)/);
-          const mOpt = cleanPreview.match(/"structure":\s*"([^"]+)"/);
-          const mBreak = cleanPreview.match(/"breakout_level":\s*([0-9.]+)/);
-
-          const parts = [];
-          if (mEzLow && mEzHigh) parts.push(`🎯 Entry Limit: $${mEzLow[1]} – $${mEzHigh[1]}`);
-          else if (mEzLow) parts.push(`🎯 Entry Limit: $${mEzLow[1]}`);
-          if (mStop) parts.push(`🛑 Stop: $${mStop[1]}`);
-          if (mT1) parts.push(`🏁 T1: $${mT1[1]}`);
-          if (mT2) parts.push(`🏁 T2: $${mT2[1]}`);
-          if (mBreak) parts.push(`🚀 Breakout: $${mBreak[1]}`);
-          if (mOpt) parts.push(`⚡ Options: ${mOpt[1]}`);
-          if (parts.length > 0) {
-            cleanPreview = parts.join(' · ');
-          } else {
-            cleanPreview = cleanPreview.replace(/[{}\"\':]/g, ' ').replace(/\s+/g, ' ').trim();
-          }
-        }
-
-        // Clean out any raw markdown formatting, bullets, asterisks, brackets
-        cleanPreview = cleanPreview
-          .replace(/\*\*/g, '')
-          .replace(/__+/g, '')
-          .replace(/^\s*[\*\-\•]\s*/, '')
-          .replace(/\s+[\*\-\•]\s+/g, ' · ')
-          .replace(/\s*\*\s*/g, ' · ')
-          .replace(/\[\s*([^\]]+)\s*\]/g, '$1')
-          .trim();
-
-        return `
-          <tr style="${rowBg} cursor:pointer;" onclick="AppSwing.switchReportDate('${item.date}')" title="Click to view full research report for ${item.date}">
-            <td style="font-family:'JetBrains Mono',monospace; font-weight:700; white-space:nowrap;">
-              <span style="color:var(--text-main); font-size:13px;">${item.date}</span> ${badge}
-            </td>
-            <td style="font-family:'JetBrains Mono',monospace; color:var(--text-main); font-weight:800; font-size:13px;">
-              ${spotStr}
-            </td>
-            <td>
-              <span class="pill ${vClass}" style="font-size:10.5px; padding:3px 8px; font-weight:700; white-space:nowrap; ${vStyle}">${item.verdict}</span>
-            </td>
-            <td style="font-size:12.5px; color:var(--text-main); line-height:1.55; white-space:normal; min-width:320px; max-width:600px; word-break:break-word;">
-              ${cleanPreview}
-            </td>
-            <td>
-              <button class="btn secondary" onclick="event.stopPropagation(); AppSwing.switchReportDate('${item.date}')" style="padding:4px 10px; font-size:11px; white-space:nowrap; ${isCurrent ? 'opacity:0.6;' : ''}" ${isCurrent ? 'disabled' : ''}>
-                ${isCurrent ? 'Active Date' : '📖 View Report'}
-              </button>
-            </td>
-          </tr>
-        `;
-      }).join('');
-
-      bodyEl.innerHTML = `
-        <div style="padding:10px 4px;">
-          <!-- Thesis Evolution Header Banner -->
-          <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:16px 20px; margin-bottom:20px;">
-            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
-              <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:18px;">📜</span>
-                <span style="font-family:'Outfit',sans-serif; font-size:16px; font-weight:800; color:var(--text-main);">${ticker} Research History &amp; Thesis Drift</span>
-                <span class="pill blue" style="font-size:11px; padding:2px 8px;">${timeline.length} Total Dates</span>
-              </div>
-              <button class="btn secondary" onclick="AppChat.sendModalCopilotMsg('Compare today to prior research dates for ${ticker}. What changed, what was the price then vs now, and was the earlier analysis right or wrong?')" style="font-size:11.5px; padding:5px 12px; cursor:pointer;">
-                💬 Ask Copilot: What Changed &amp; Was the AI Right?
-              </button>
-            </div>
-            <p style="font-size:12.5px; color:var(--text-muted); margin:0; line-height:1.5;">
-              Every research run, trade decision, and price milestone is permanently indexed in the filesystem. 
-              Click any date row below to inspect what the AI concluded when the stock was at earlier price levels (e.g. at compression base vs current expansion).
-            </p>
-          </div>
-
-          <!-- Chronological Research Archive Table -->
-          <div class="watchlist-table-wrap">
-            <table class="watchlist-table">
-              <thead>
-                <tr>
-                  <th style="width:160px;">RESEARCH DATE</th>
-                  <th style="width:110px;">SPOT PRICE</th>
-                  <th style="width:160px;">VERDICT</th>
-                  <th style="min-width:320px;">THESIS HIGHLIGHTS &amp; SUMMARY</th>
-                  <th style="width:130px;">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${rows}
-              </tbody>
-            </table>
-          </div>
+      const subNavHtml = `
+        <div class="subtab-nav-strip" style="display:flex; align-items:center; gap:6px; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:8px;">
+          <button class="btn secondary ${sub === 'directive' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('arb', 'directive')" style="font-size:11px; font-weight:700;">⚖️ PM Directive</button>
+          <button class="btn secondary ${sub === 'model_a' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('arb', 'model_a')" style="font-size:11px; font-weight:700;">📊 Model A (Dual-Pass)</button>
+          <button class="btn secondary ${sub === 'model_b' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('arb', 'model_b')" style="font-size:11px; font-weight:700;">🧭 Model B (Independent)</button>
+          <button class="btn secondary ${sub === 'debate' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('arb', 'debate')" style="font-size:11px; font-weight:700;">🐂/🐻 Debate &amp; Rebuttals</button>
         </div>
       `;
-    } else if (tab === 'chart') {
-      let html = '';
-      if (data.zoom_chart_url) {
-        html += `<h3>90-Day Zoomed Chart</h3><img src="${data.zoom_chart_url}" class="chart-img" alt="Zoom Chart"/>`;
+
+      let inner = '';
+      if (sub === 'directive') {
+        inner = arbContent ? window.AppUtils.renderMarkdown(arbContent) : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>PM Arbitration Pending</h3><p>Run Deep Research to trigger Quantitative PM Arbitration.</p></div>';
+      } else if (sub === 'model_a') {
+        inner = sumContent ? window.AppUtils.renderMarkdown(sumContent) : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Model A Synthesis Pending</h3></div>';
+      } else if (sub === 'model_b') {
+        inner = indContent ? window.AppUtils.renderMarkdown(indContent) : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Model B Independent Research Pending</h3></div>';
+      } else if (sub === 'debate') {
+        inner = debateContent ? `<pre style="background:var(--bg-subtle); padding:16px; border-radius:6px; overflow-x:auto; font-size:11.5px; font-family:'JetBrains Mono',monospace;">${typeof debateContent === 'object' ? JSON.stringify(debateContent, null, 2) : window.AppUtils.escapeHtml(debateContent)}</pre>` : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Debate Transcript Pending</h3></div>';
       }
-      if (data.plain_chart_url) {
-        html += `<h3>Plain Multi-Year Chart</h3><img src="${data.plain_chart_url}" class="chart-img" alt="Plain Chart"/>`;
-      }
-      if (!html) html = '<em>No chart images available for this ticker.</em>';
-      bodyEl.innerHTML = html;
-    } else if (tab === 'tv') {
-      const sym = (data.ticker || 'META').toUpperCase();
-      const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-      const interval = this._tvInterval || 'D';
-      bodyEl.innerHTML = `
-        <div style="height:100%; display:flex; flex-direction:column; min-height:600px; padding:0;">
-          <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 14px; background:var(--bg-subtle); border-bottom:1px solid var(--border); flex-shrink:0;">
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span style="font-weight:800; font-size:13px; color:var(--text-main);">📈 Real-Time TradingView (${sym})</span>
-              <span class="pill green" style="font-size:9.5px; padding:1px 6px;"><span class="dot pulse"></span>Interactive Stream</span>
-            </div>
-            <div style="display:flex; align-items:center; gap:5px;">
-              <button class="btn secondary ${interval==='D'?'active':''}" onclick="AppSwing.setTradingViewInterval('D')" style="padding:2px 8px; font-size:11px; font-weight:700;">1D</button>
-              <button class="btn secondary ${interval==='60'?'active':''}" onclick="AppSwing.setTradingViewInterval('60')" style="padding:2px 8px; font-size:11px; font-weight:700;">1H</button>
-              <button class="btn secondary ${interval==='15'?'active':''}" onclick="AppSwing.setTradingViewInterval('15')" style="padding:2px 8px; font-size:11px; font-weight:700;">15m</button>
-              <button class="btn secondary ${interval==='5'?'active':''}" onclick="AppSwing.setTradingViewInterval('5')" style="padding:2px 8px; font-size:11px; font-weight:700;">5m</button>
-              <button class="btn secondary ${interval==='W'?'active':''}" onclick="AppSwing.setTradingViewInterval('W')" style="padding:2px 8px; font-size:11px; font-weight:700;">1W</button>
-              <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${encodeURIComponent(sym)}&interval=D" target="_blank" class="btn secondary" style="padding:2px 10px; font-size:11px; font-weight:700; color:var(--blue); text-decoration:none; margin-left:6px; display:inline-flex; align-items:center; gap:4px;" title="Open in your logged-in TradingView session with the Rev - Enhanced v2 layout">
-                🚀 Open Personal Layout (All Indicators) ↗
-              </a>
-            </div>
-          </div>
-          <div style="flex:1; width:100%; min-height:550px; background:var(--bg-surface); position:relative;">
-            <iframe id="tradingview-embed-frame"
-              src="https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(interval)}&hidesidetoolbar=0&symboledit=1&saveimage=1&toolbarbg=f1f3f6&studies=%5B%5D&theme=${theme}&style=1&timezone=America%2FNew_York"
-              style="width:100%; height:100%; min-height:550px; border:none;"
-              allowtransparency="true"
-              scrolling="no">
-            </iframe>
-          </div>
-        </div>
-      `;
-    } else if (tab === 'flow') {
-      this.renderOptionsFlowTab(data.ticker);
-    } else if (tab === 'dp') {
-      this.renderDarkPoolTab(data.ticker);
-    } else if (tab === 'pnl') {
+
+      bodyEl.innerHTML = subNavHtml + inner;
+
+    } else if (tab === 'plan') {
       this.togglePositionsPane(false);
       let graphHtml = '';
       if (window.TradeLevelGraph && typeof window.TradeLevelGraph.renderLevelGraphHtml === 'function') {
@@ -3514,14 +3521,17 @@ window.AppSwing = {
       if (!graphHtml) {
         bodyEl.innerHTML = `
           <div style="padding:40px; text-align:center; color:var(--text-muted);">
-            <div style="font-size:24px; margin-bottom:10px;">📊</div>
-            <h3 style="color:var(--text-main); margin-bottom:8px;">No P&amp;L Map Available</h3>
+            <div style="font-size:24px; margin-bottom:10px;">🎯</div>
+            <h3 style="color:var(--text-main); margin-bottom:8px;">Trade Plan Pending</h3>
             <p style="font-size:12px;">Structured entry, stop, and target levels have not been generated yet for <strong>${data.ticker}</strong>.</p>
+            <button class="btn" style="background:var(--cyan); color:#000; font-weight:700; font-size:12px; padding:6px 14px; margin-top:10px; cursor:pointer;" onclick="AppSwing.triggerDeepResearch('${data.ticker}', '${data.date}')">
+              🔬 Run Deep Research
+            </button>
           </div>
         `;
       } else {
         bodyEl.innerHTML = `
-          <div style="padding:16px 20px; max-width:1050px; margin:0 auto; font-family:'Outfit',sans-serif;">
+          <div style="padding:12px 16px; max-width:1100px; margin:0 auto;">
             ${graphHtml}
           </div>
         `;
@@ -3529,6 +3539,134 @@ window.AppSwing = {
           window.TradeLevelGraph.attachHandlers(bodyEl);
         }
       }
+
+    } else if (tab === 'chart') {
+      const sub = currentSub || 'tv';
+      const zoomUrl = data.zoom_chart_url;
+      const plainUrl = data.plain_chart_url;
+      const sym = (data.ticker || 'STOCK').toUpperCase();
+
+      const subNavHtml = `
+        <div class="subtab-nav-strip" style="display:flex; align-items:center; gap:6px; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:8px;">
+          <button class="btn secondary ${sub === 'tv' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('chart', 'tv')" style="font-size:11px; font-weight:700;">⚡ Live Interactive Chart</button>
+          <button class="btn secondary ${sub === 'zoom' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('chart', 'zoom')" style="font-size:11px; font-weight:700;">🔍 90-Day Zoom Tactical</button>
+          <button class="btn secondary ${sub === 'naked' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('chart', 'naked')" style="font-size:11px; font-weight:700;">📊 Daily Naked Structure</button>
+        </div>
+      `;
+
+      let inner = '';
+      if (sub === 'tv') {
+        inner = `
+          <div id="modal-tv-chart-wrap" style="height:100%; min-height:580px; display:flex; flex-direction:column; border:1px solid var(--border); border-radius:8px; overflow:hidden;"></div>
+        `;
+      } else if (sub === 'zoom') {
+        inner = zoomUrl ? `
+          <div style="background:var(--bg-subtle); padding:12px; border-radius:8px; border:1px solid var(--border);">
+            <div style="font-size:12px; font-weight:700; color:var(--text-main); margin-bottom:8px;">🔍 90-Day Zoom Tactical Chart (with Indicators &amp; Volume Profile Nodes)</div>
+            <img src="${zoomUrl}" class="chart-img" alt="${sym} Zoom Chart" style="max-width:100%; border-radius:6px; cursor:pointer;" onclick="window.open('${zoomUrl}', '_blank')"/>
+          </div>
+        ` : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>No 90-Day Zoom Chart</h3><p>Screenshots are captured during deep research scrape passes.</p></div>';
+      } else if (sub === 'naked') {
+        inner = plainUrl ? `
+          <div style="background:var(--bg-subtle); padding:12px; border-radius:8px; border:1px solid var(--border);">
+            <div style="font-size:12px; font-weight:700; color:var(--text-main); margin-bottom:8px;">📊 Naked Daily Multi-Year Macro Structure</div>
+            <img src="${plainUrl}" class="chart-img" alt="${sym} Plain Chart" style="max-width:100%; border-radius:6px; cursor:pointer;" onclick="window.open('${plainUrl}', '_blank')"/>
+          </div>
+        ` : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>No Naked Daily Chart</h3><p>Screenshots are captured during deep research scrape passes.</p></div>';
+      }
+
+      bodyEl.innerHTML = subNavHtml + inner;
+
+      if (sub === 'tv') {
+        setTimeout(() => {
+          const wrap = document.getElementById('modal-tv-chart-wrap');
+          if (wrap && window.TradeLevelGraph && typeof window.TradeLevelGraph.renderFullInteractiveChart === 'function') {
+            window.TradeLevelGraph.renderFullInteractiveChart(wrap, data);
+          }
+        }, 20);
+      }
+
+    } else if (tab === 'flow') {
+      this.togglePositionsPane(false);
+      const sub = currentSub || 'options';
+      const subNavHtml = `
+        <div class="subtab-nav-strip" style="display:flex; align-items:center; gap:6px; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:8px;">
+          <button class="btn secondary ${sub === 'options' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('flow', 'options')" style="font-size:11px; font-weight:700;">🔥 Options Flow &amp; GEX</button>
+          <button class="btn secondary ${sub === 'darkpool' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('flow', 'darkpool')" style="font-size:11px; font-weight:700;">🟣 Dark Pool Levels</button>
+          <button class="btn secondary ${sub === 'pnl' ? 'active' : ''}" onclick="AppSwing.switchDossierSubTab('flow', 'pnl')" style="font-size:11px; font-weight:700;">📊 P&amp;L Map Visualizer</button>
+        </div>
+      `;
+
+      bodyEl.innerHTML = subNavHtml + `<div id="modal-flow-content">Loading order flow...</div>`;
+      const flowWrap = document.getElementById('modal-flow-content');
+
+      if (sub === 'options') {
+        this.renderOptionsFlowTab(data.ticker);
+      } else if (sub === 'darkpool') {
+        this.renderDarkPoolTab(data.ticker);
+      } else if (sub === 'pnl') {
+        let graphHtml = '';
+        if (window.TradeLevelGraph && typeof window.TradeLevelGraph.renderLevelGraphHtml === 'function') {
+          graphHtml = window.TradeLevelGraph.renderLevelGraphHtml(data);
+        }
+        if (flowWrap) {
+          flowWrap.innerHTML = graphHtml || '<em>No P&amp;L map available.</em>';
+          if (window.TradeLevelGraph && typeof window.TradeLevelGraph.attachHandlers === 'function') {
+            window.TradeLevelGraph.attachHandlers(flowWrap);
+          }
+        }
+      }
+
+    } else if (tab === 'trades') {
+      this.togglePositionsPane(false);
+      this.renderTradesTab(data.ticker);
+
+    } else if (tab === 'history') {
+      this.togglePositionsPane(false);
+      const timeline = data.historical_timeline || [];
+      const curDate = data.date;
+
+      const rows = timeline.map(item => {
+        const isCurrent = (item.date === curDate);
+        const spotStr = item.spot ? `$${Number(item.spot).toFixed(2)}` : '--';
+        const vClass = (window.AppUtils && typeof window.AppUtils.getVerdictBadgeClass === 'function')
+          ? window.AppUtils.getVerdictBadgeClass(item.verdict)
+          : '';
+        return `
+          <tr style="${isCurrent ? 'background:rgba(6,182,212,0.12); font-weight:700;' : ''}">
+            <td style="padding:8px 12px; font-family:'JetBrains Mono',monospace;">${item.date}${isCurrent ? ' <span class="pill cyan" style="font-size:9px; padding:1px 5px;">CURRENT</span>' : ''}</td>
+            <td style="padding:8px 12px; font-family:'JetBrains Mono',monospace;">${spotStr}</td>
+            <td style="padding:8px 12px;"><span class="badge ${vClass}">${item.verdict || 'NONE'}</span></td>
+            <td style="padding:8px 12px; font-size:11px; color:var(--text-muted);">${item.note || '--'}</td>
+            <td style="padding:8px 12px; text-align:right;">
+              <button class="btn secondary" style="font-size:10.5px; padding:2px 8px;" onclick="AppSwing.openReportModal('${item.date}', '${data.ticker}')">Inspect ↗</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      bodyEl.innerHTML = `
+        <div style="padding:16px 20px; max-width:980px; margin:0 auto;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div style="font-weight:800; font-size:14px; color:var(--text-main);">📜 Historical Research Timeline &amp; Thesis Drift ($${data.ticker})</div>
+            <span style="font-size:11px; color:var(--text-muted);">${timeline.length} historical passes recorded</span>
+          </div>
+          <table style="width:100%; border-collapse:collapse; background:var(--bg-subtle); border-radius:6px; overflow:hidden; font-size:12px;">
+            <thead>
+              <tr style="border-bottom:1px solid var(--border); text-align:left; color:var(--text-muted); font-size:10.5px; text-transform:uppercase;">
+                <th style="padding:8px 12px;">Date</th>
+                <th style="padding:8px 12px;">Spot</th>
+                <th style="padding:8px 12px;">Verdict</th>
+                <th style="padding:8px 12px;">Key Driver / Drift</th>
+                <th style="padding:8px 12px; text-align:right;">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows || '<tr><td colspan="5" style="padding:24px; text-align:center; color:var(--text-muted);">No history recorded yet for this ticker.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      `;
     }
   },
 
@@ -3630,26 +3768,12 @@ window.AppSwing = {
     const host = document.getElementById('tv-modal-chart-host');
     if (!host) return;
 
-    const rawSym = this._currentTvModalTicker || 'SPY';
-    let prefExch = 'AUTO';
-    try {
-      prefExch = localStorage.getItem('tv_hover_exchange') || 'AUTO';
-    } catch (e) {}
-    const sym = (!rawSym.includes(':') && prefExch && prefExch !== 'AUTO') ? `${prefExch}:${rawSym}` : rawSym;
-    const interval = this._currentTvModalInterval || 'D';
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    const theme = isDark ? 'dark' : 'light';
-    const toolbarBg = isDark ? '1e293b' : 'f1f3f6';
-
-    host.innerHTML = `
-      <iframe
-        id="tv-modal-iframe"
-        src="https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(interval)}&hidesidetoolbar=0&symboledit=1&saveimage=1&toolbarbg=${toolbarBg}&studies=%5B%5D&theme=${theme}&style=1&timezone=America%2FNew_York"
-        style="width:100%; height:100%; min-height:500px; border:none;"
-        allowtransparency="true"
-        scrolling="no">
-      </iframe>
-    `;
+    const rawSym = (this._currentTvModalTicker || 'SPY').trim().toUpperCase();
+    if (window.TradeLevelGraph && typeof window.TradeLevelGraph.renderFullInteractiveChart === 'function') {
+      window.TradeLevelGraph.renderFullInteractiveChart(host, { ticker: rawSym });
+    } else {
+      host.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">Chart loading...</div>`;
+    }
   },
 
   closeTradingViewModal() {
@@ -3730,7 +3854,7 @@ window.AppSwing = {
       const diffPct = (diff / spot) * 100;
       const sign = diff >= 0 ? '+' : '';
       const color = diff >= 0 ? '#059669' : '#dc2626';
-      diffEl.innerHTML = `<span style="color:${color}; font-weight:700;">(${sign}$${diff.toFixed(2)} / ${sign}${diffPct.toFixed(2)}% vs Spot $${spot.toFixed(2)})</span>`;
+      diffEl.innerHTML = `<span style="color:${color}; font-weight:700;" title="${sign}$${diff.toFixed(2)} (${sign}${diffPct.toFixed(2)}%) vs Spot $${spot.toFixed(2)}">(${sign}${diffPct.toFixed(1)}%)</span>`;
     } else if (diffEl) {
       diffEl.innerHTML = '';
     }
@@ -3739,11 +3863,11 @@ window.AppSwing = {
   _optionsFlowFilter: 'ALL',
 
   async renderOptionsFlowTab(ticker, forceRefresh = false) {
-    const bodyEl = document.getElementById('modal-body');
-    if (!bodyEl) return;
+    const targetEl = document.getElementById('modal-flow-content') || document.getElementById('modal-body');
+    if (!targetEl) return;
     const sym = (ticker || 'STOCK').toUpperCase();
 
-    bodyEl.innerHTML = `
+    targetEl.innerHTML = `
       <div style="padding:40px; text-align:center; color:var(--text-muted);">
         <span class="dot pulse" style="background:#f59e0b; margin-right:6px;"></span>
         <strong>Querying Schwab API for 90-day institutional sweeps on ${sym}...</strong>
@@ -3753,7 +3877,7 @@ window.AppSwing = {
     try {
       const data = await window.AppApi.getOptionsFlow(sym, forceRefresh);
       if (!data || data.status === 'error') {
-        bodyEl.innerHTML = `
+        targetEl.innerHTML = `
           <div style="padding:20px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px;">
             <div style="font-weight:700; color:#dc2626; margin-bottom:8px;">⚠️ Options Flow Notice</div>
             <p style="font-size:13px; color:var(--text-muted); line-height:1.5;">${data ? data.error : 'Could not load options flow.'}</p>
@@ -3767,7 +3891,7 @@ window.AppSwing = {
       this._drawOptionsFlowUI(data);
 
     } catch (e) {
-      bodyEl.innerHTML = `
+      targetEl.innerHTML = `
         <div style="padding:20px; color:#dc2626;">
           <strong>Error fetching Schwab options flow:</strong> ${e.message}
         </div>
@@ -3782,8 +3906,8 @@ window.AppSwing = {
   },
 
   _drawOptionsFlowUI(data) {
-    const bodyEl = document.getElementById('modal-body');
-    if (!bodyEl || !data) return;
+    const targetEl = document.getElementById('modal-flow-content') || document.getElementById('modal-body');
+    if (!targetEl || !data) return;
 
     const sym = data.ticker;
     const spot = data.underlying_price ? `$${Number(data.underlying_price).toFixed(2)}` : '--';
@@ -3852,13 +3976,17 @@ window.AppSwing = {
           <td style="font-family:'JetBrains Mono',monospace; font-weight:700; font-size:12px; color:#f8fafc;">$${Number(a.price || a.mid || 0).toFixed(2)}</td>
           <td>${bsBadge}</td>
           <td>${typeBadge}</td>
-          <td style="font-family:'JetBrains Mono',monospace; font-weight:800; font-size:12px; color:#fff;">${Number(a.size || a.volume || 0).toLocaleString()}</td>
+          <td style="font-family:'JetBrains Mono',monospace; font-weight:800; font-size:12px; color:#fff;">
+            ${Number(a.size || a.volume || 0).toLocaleString()}
+            ${isPurple ? `<div style="font-size:9.5px; color:#c084fc; font-weight:800; margin-top:2px;">🟣 ${a.vol_to_oi ? Number(a.vol_to_oi).toFixed(1) + 'x OI' : 'Vol > OI'}</div>` : ''}
+            ${isWhale ? `<div style="font-size:9.5px; color:#fdba74; font-weight:800; margin-top:2px;">🟠 $1M+ Whale</div>` : ''}
+          </td>
           <td style="font-family:'JetBrains Mono',monospace; font-weight:800; font-size:12.5px; color:${isCall ? '#10b981' : '#f43f5e'}; text-align:right;">${premStr}</td>
         </tr>
       `;
     }).join('');
 
-    bodyEl.innerHTML = `
+    targetEl.innerHTML = `
       <div style="display:flex; flex-direction:column; gap:14px; padding:4px; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#0f172a; border-radius:10px; color:#f8fafc;">
         
         <!-- Cheddar Flow Top Analytics Bar -->
@@ -3974,11 +4102,11 @@ window.AppSwing = {
   },
 
   async renderDarkPoolTab(ticker, forceRefresh = false) {
-    const bodyEl = document.getElementById('modal-body');
-    if (!bodyEl) return;
+    const targetEl = document.getElementById('modal-flow-content') || document.getElementById('modal-body');
+    if (!targetEl) return;
     const sym = (ticker || 'STOCK').toUpperCase();
 
-    bodyEl.innerHTML = `
+    targetEl.innerHTML = `
       <div style="padding:48px 20px; text-align:center; color:var(--text-muted); font-family:var(--font-mono, monospace);">
         <div style="font-size:32px; margin-bottom:12px; display:inline-block; animation:pulse 1.5s infinite;">🟣</div>
         <div style="font-size:14px; font-weight:700; color:var(--text-main);">Querying On-Demand Dark Pool Tape for $${sym}...</div>
@@ -3992,7 +4120,7 @@ window.AppSwing = {
         : fetch(`/api/darkpool/${encodeURIComponent(sym)}${forceRefresh ? '?force=true' : ''}`).then(r => r.json()));
 
       if (!dp || dp.status !== 'ok') {
-        bodyEl.innerHTML = `
+        targetEl.innerHTML = `
           <div style="padding:30px; text-align:center; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; margin:20px;">
             <div style="font-size:28px; margin-bottom:8px;">⚠️</div>
             <div style="font-weight:700; color:#dc2626; font-size:14px; margin-bottom:6px;">Dark Pool Data Unavailable</div>
@@ -4019,7 +4147,7 @@ window.AppSwing = {
           ? 'background:rgba(244,63,94,0.12); color:#f43f5e; border:1px solid rgba(244,63,94,0.3);' 
           : 'background:rgba(56,189,248,0.12); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);');
 
-      bodyEl.innerHTML = `
+      targetEl.innerHTML = `
         <div class="dp-container">
           <!-- Header Bar -->
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:4px;">
@@ -4602,11 +4730,48 @@ if (document.readyState === 'complete' || document.readyState === 'interactive')
   });
 }
 
-// Global Keyboard Shortcut: Escape to close TV Chart Modal or Report Modal
+// Global Keyboard Shortcuts for In-App Research Modal & TV Chart Modal
 document.addEventListener('keydown', (e) => {
+  const isTyping = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable;
+  const repModal = document.getElementById('report-modal');
+  const isRepModalOpen = repModal && repModal.style.display !== 'none' && !repModal.classList.contains('minimized');
+
   if (e.key === 'Escape') {
     if (window.AppSwing && typeof window.AppSwing.closeTradingViewModal === 'function') {
       window.AppSwing.closeTradingViewModal();
+    }
+    if (isRepModalOpen && window.AppSwing && typeof window.AppSwing.closeReportModal === 'function') {
+      window.AppSwing.closeReportModal();
+    }
+    const ofModal = document.getElementById('options-flow-modal');
+    if (ofModal && ofModal.style.display !== 'none' && window.AppDesk && typeof window.AppDesk.closeOptionsFlowModal === 'function') {
+      window.AppDesk.closeOptionsFlowModal();
+    }
+    return;
+  }
+
+  if (isRepModalOpen && !isTyping) {
+    if (e.key === '[' || e.key === 'k' || e.key === 'K') {
+      e.preventDefault();
+      if (window.AppSwing && typeof window.AppSwing.prevCandidate === 'function') {
+        window.AppSwing.prevCandidate();
+      }
+      return;
+    }
+    if (e.key === ']' || e.key === 'j' || e.key === 'J') {
+      e.preventDefault();
+      if (window.AppSwing && typeof window.AppSwing.nextCandidate === 'function') {
+        window.AppSwing.nextCandidate();
+      }
+      return;
+    }
+    if (['1', '2', '3', '4', '5', '6', '7'].includes(e.key)) {
+      e.preventDefault();
+      const tabMap = { '1': 'dec', '2': 'arb', '3': 'plan', '4': 'chart', '5': 'flow', '6': 'trades', '7': 'history' };
+      if (window.AppSwing && typeof window.AppSwing.switchDossierTab === 'function') {
+        window.AppSwing.switchDossierTab(tabMap[e.key]);
+      }
+      return;
     }
   }
 });

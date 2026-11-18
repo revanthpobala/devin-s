@@ -834,7 +834,7 @@ def run_deep_research(
             stats_a = {}
             stats_b = {}
 
-            skip_b = (chosen_tier == "LITE")
+            skip_b = os.getenv("SKIP_MODEL_B", "0").lower() in ("1", "true", "yes")
             reports_dir = config.BASE_DIR / "reports" / date_str
             reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -894,7 +894,7 @@ def run_deep_research(
                 else:
                     record_research_timing(
                         ticker=ticker, target_date=date_str, stage="MODEL_B",
-                        seconds=0.0, tier=chosen_tier, job_id=job_id, details="Skipped in LITE",
+                        seconds=0.0, tier=chosen_tier, job_id=job_id, details=f"Skipped in {chosen_tier}",
                     )
 
                 clean_response, _ = save_model_a_report(
@@ -939,8 +939,9 @@ def run_deep_research(
                     *(ctx.market_events_sections or []),
                     ("Market tape (code)", ctx.market_tape_block),
                 ]
+                inputs_text = f"REPORT A\n{clean_response}" + (f"\n\nREPORT B\n{clean_ind_response}" if clean_ind_response else "")
                 run_contract(ticker, date_str, dw_dict, side=doc_side, setup_lane=resolved_lane, kind=kind,
-                             captured_at=captured_at, inputs_md=f"REPORT A\n{clean_response}\n\nREPORT B\n{clean_ind_response}",
+                             captured_at=captured_at, inputs_md=inputs_text,
                              sources=sources, position_block=active_pos_block, tdir=tdir, raw_dir=raw_dir,
                              reports_dir=reports_dir, csv_path=paths["dw_csv"], lane_prior_win=lane_prior_win,
                              lane_prior_ev=lane_prior_ev, report_a=clean_response, report_b=clean_ind_response,

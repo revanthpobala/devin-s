@@ -831,7 +831,7 @@ def run_arbitration(
         if not is_terminal and is_geo_valid:
             spot_rr = ((t1 - curr_spot) / (curr_spot - st)) if (curr_spot > st) else 0.0
             if spot_rr < active_floor:
-                calc_limit = round((t1 + active_floor * st) / (1.0 + active_floor), 2)
+                calc_limit = int(((t1 + active_floor * st) / (1.0 + active_floor)) * 100) / 100.0
                 try:
                     atr_chk = float(atr_at_signal or (atr14_val if atr14_val and atr14_val != "N/A" else 1.0))
                 except Exception:

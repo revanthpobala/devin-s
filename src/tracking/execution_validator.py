@@ -40,10 +40,11 @@ def _get_last_closed_session_date() -> str:
     return d.strftime("%Y-%m-%d")
 
 
-def get_bars_since_date(symbol: str, start_date: str) -> Optional[Any]:
+def get_bars_since_date(symbol: str, start_date: str, allow_network: bool = True) -> Optional[Any]:
     """
     Fetch daily OHLC bars for a symbol from start_date to today (inclusive).
     Uses in-memory cache with 60s TTL, verifying that the cached range covers start_date.
+    When allow_network=False, skips yfinance network downloads and only checks memory/local CSV.
     """
     sym = (symbol or "").upper().strip()
     if not sym or sym.startswith("^"):
@@ -104,6 +105,9 @@ def get_bars_since_date(symbol: str, start_date: str) -> Optional[Any]:
                             return sub
     except Exception as e_csv:
         logger.debug(f"Local CSV check failed for {sym}: {e_csv}")
+
+    if not allow_network:
+        return None
 
     # 2. Fallback to yfinance with silenced logger and strict 2.0s timeout
     try:

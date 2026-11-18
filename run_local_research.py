@@ -150,6 +150,21 @@ def run_local_research(
     force_tickers: set | None = None,
     regenerate: bool = False,
 ):
+    from src.tracking.research_gate import set_research_active
+    tgt = target_ticker.upper() if target_ticker else None
+    set_research_active(True, duration_seconds=600.0, reason=f"Local research: {tgt or 'survivors'}")
+    try:
+        _run_local_research_body(target_date, target_ticker, force_tickers, regenerate)
+    finally:
+        set_research_active(False)
+
+
+def _run_local_research_body(
+    target_date: str | None = None,
+    target_ticker: str | None = None,
+    force_tickers: set | None = None,
+    regenerate: bool = False,
+):
     logger.info("=" * 60)
     logger.info("STARTING LOCAL-LLM RESEARCH PHASE (News + Triage, FREE)")
     logger.info("=" * 60)

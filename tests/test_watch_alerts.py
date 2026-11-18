@@ -20,7 +20,10 @@ from run_watch_alerts import evaluate_watch_cycle
 @pytest.fixture(autouse=True)
 def _mock_watch_alerts_network():
     with patch("src.clients.quote_router.quote_router.get_watchlist_quotes_batch", return_value={}), \
-         patch("src.tracking.execution_validator.get_bars_since_date", return_value=None):
+         patch("src.tracking.execution_validator.get_bars_since_date", return_value=None), \
+         patch("src.clients.earnings_client.get_next_earnings_days", return_value=None), \
+         patch("run_watch_alerts._collect_armed_coverage", return_value=[]), \
+         patch("run_watch_alerts.bars_high_20d_and_adv20", return_value=(0.0, 0.0)):
         yield
 
 

@@ -785,6 +785,16 @@
               </div>
             </div>
 
+            <!-- Quick Setup Filters for Schwab Screener -->
+            <div id="schwab-screener-filter-bar" style="display:flex; align-items:center; gap:6px; margin: 12px 0 10px 0; flex-wrap:wrap;">
+              <span style="font-size:11px; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px; margin-right:4px;">Filter Setups:</span>
+              <button class="tab-pill-btn active" id="ssf-all" onclick="AppSwing.setScreenerFilter('ALL')">All Candidates (<span id="ssf-count-all">0</span>)</button>
+              <button class="tab-pill-btn" id="ssf-reversals" onclick="AppSwing.setScreenerFilter('REVERSALS')" style="border-color:rgba(16,185,129,0.4); color:var(--emerald-light); font-weight:700;" title="V-Bottom Reversals &amp; Recovery: Connors Extreme Reversal (Z1+), Weinstein Stage 5 Recovery, or TA-Lib Reversal Pattern">⚡ V-Bottom Reversals &amp; Recovery (<span id="ssf-count-reversals">0</span>)</button>
+              <button class="tab-pill-btn" id="ssf-squeeze" onclick="AppSwing.setScreenerFilter('SQUEEZE')" style="color:#059669;" title="Bollinger inside Keltner Volatility Squeeze">🔥 Squeeze (<span id="ssf-count-squeeze">0</span>)</button>
+              <button class="tab-pill-btn" id="ssf-nr7" onclick="AppSwing.setScreenerFilter('NR7')" style="color:#2563eb;" title="NR7 Narrowest Range in 7 days Compression">📦 NR7 Bar (<span id="ssf-count-nr7">0</span>)</button>
+              <button class="tab-pill-btn" id="ssf-runway" onclick="AppSwing.setScreenerFilter('RUNWAY')" style="color:var(--cyan-glow);" title="Substantial profit runway (>=12% upside or >=8% short downside)">🚀 Open Runway (<span id="ssf-count-runway">0</span>)</button>
+            </div>
+
             <!-- Screener Survivors Table / Cards -->
             <div id="schwab-screener-container" style="overflow-x:auto;">
               <div style="color:var(--text-muted); font-size:13px; padding:12px 0;">Loading screener candidates...</div>
@@ -966,6 +976,9 @@
               </button>
               <button class="tab-pill-btn" data-tab="RESEARCHED" onclick="AppWatchlist.setFilterTab('RESEARCHED')" style="color:var(--cyan-glow); font-weight:800;" title="All tickers with completed deep research dossiers">
                 🔬 Researched Targets <span class="pill cyan" style="font-size:10px; padding:1px 5px;" id="count-tab-researched">0</span>
+              </button>
+              <button class="tab-pill-btn" data-tab="REVERSALS" onclick="AppWatchlist.setFilterTab('REVERSALS')" style="color:var(--emerald-light); font-weight:800; border-color:rgba(16,185,129,0.4);" title="Oversold &amp; Reversal Setups: Action Code 20 Reversal Buy, Ext Z &lt;= -1.5, or Oversold Lane">
+                ⚡ Reversals / V-Bottoms <span class="pill green" style="font-size:10px; padding:1px 5px; font-weight:800;" id="count-tab-reversals">0</span>
               </button>
               <button class="tab-pill-btn" data-tab="IN_ZONE" onclick="AppWatchlist.setFilterTab('IN_ZONE')">
                 🎯 In Zone <span class="pill green" style="font-size:10px; padding:1px 5px;" id="count-tab-in-zone">0</span>

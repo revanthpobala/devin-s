@@ -703,12 +703,21 @@ def _build_today_payload_sync() -> Dict[str, Any]:
         regime=market_regime,
         open_positions=feedback_data.get("open_positions") or [],
     ))
+
+    etf_flow = None
+    try:
+        from src.data.etf_flow_engine import get_etf_matrix
+        etf_flow = _timed_call("etf_flow", get_etf_matrix)
+    except Exception as e_ef:
+        logger.debug(f"Failed attaching ETF flow to today payload: {e_ef}")
+
     _BUILD_TIMINGS["total"] = round(time.time() - _t_build, 2)
 
     return {
         "build_timings": dict(_BUILD_TIMINGS),
         "market_pulse": market_pulse,
         "market_regime": market_regime,
+        "etf_flow": etf_flow,
         "action_panel": action_panel,
         "top_opportunities": top_opportunities,
         "actionable_alerts": actionable_alerts,

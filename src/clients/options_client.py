@@ -227,6 +227,10 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
     """Fetch live options chain from Alpaca's snapshot endpoint. Returns a
     compact, high-density markdown table string (Calls + Puts unified, or single-side),
     filtered to near-the-money liquid strikes and standard monthly expiries."""
+    from src.clients import net_health
+
+    if not net_health.link_up():
+        return None
     key, secret = _alpaca_creds()
     if not key or not secret:
         logger.warning("Alpaca options credentials missing.")
@@ -318,6 +322,10 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
 def _fetch_yfinance_chain(ticker: str, intent: dict) -> Optional[str]:
     """Fetch live options chain for strikes/expiries via yfinance. Returns a
     compact, high-density markdown table string, or None on failure."""
+    from src.clients import net_health
+
+    if not net_health.link_up():
+        return None
     try:
         import yfinance as yf
 

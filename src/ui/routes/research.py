@@ -34,6 +34,7 @@ from src.ui.services.research_queue import (
     chat_reserve_count,
     dispatch_next_queued_job,
     find_live_research_pid,
+    is_research_process_alive,
     get_active_deep_research_count,
     get_active_full_research_count,
     get_active_mid_research_count,
@@ -783,10 +784,24 @@ def _build_local_research_dossier(target_date: str, ticker_u: str, fetch_live_pr
     live_spot = None
     if fetch_live_price:
         try:
-            from src.clients.price_client import get_current_price
-            live_spot = get_current_price(ticker_u)
+            from src.clients.quote_router import quote_router
+            with quote_router._cache_lock:
+                cached_q = quote_router._cache_surveillance.get(ticker_u) or quote_router._cache_execution.get(ticker_u)
+                if cached_q and cached_q[1] and cached_q[1].last_price > 0:
+                    live_spot = cached_q[1].last_price
         except Exception:
             pass
+        if not live_spot:
+            try:
+                with get_db() as conn:
+                    r = conn.cursor().execute(
+                        "SELECT last_price FROM watch_targets WHERE ticker = ? AND last_price > 0 ORDER BY date DESC LIMIT 1",
+                        (ticker_u,)
+                    ).fetchone()
+                    if r and r["last_price"]:
+                        live_spot = float(r["last_price"])
+            except Exception:
+                pass
 
     move_since_bar_pct = 0.0
     if spot_price and live_spot:
@@ -1222,8 +1237,8 @@ def get_report_bundle(date: str, ticker: str):
 
     summary_md, independent_md, arbitration_md = _read_dossier_files(target_date)
 
-    # Check local research dossier for target date
-    local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u)
+    # Check local research dossier for target date (fast non-blocking, no WAN price fetch)
+    local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
 
     # Fallback to an older date if target_date has no deep research reports
     if not summary_md and not independent_md and not arbitration_md:
@@ -1234,7 +1249,7 @@ def get_report_bundle(date: str, ticker: str):
             if alt_s or alt_i or alt_a:
                 summary_md, independent_md, arbitration_md = alt_s, alt_i, alt_a
                 target_date = alt_d
-                local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u)
+                local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
                 break
 
     # Do not mirror summary_md into arbitration_md or vice versa.
@@ -1273,7 +1288,7 @@ def get_report_bundle(date: str, ticker: str):
                     break
 
         if not chosen_doc:
-            loc_md, loc_wl = _build_local_research_dossier(d_str, ticker_u)
+            loc_md, loc_wl = _build_local_research_dossier(d_str, ticker_u, fetch_live_price=False)
             if loc_md and loc_wl:
                 v = loc_wl.get("verdict", "WATCH")
                 c = loc_wl.get("conviction")
@@ -1444,13 +1459,26 @@ def get_report_bundle(date: str, ticker: str):
             "is_current": (d_str == date),
         })
 
-    from src.clients.price_client import get_current_price
-    live_price = get_current_price(ticker_u)
+    # Fast non-blocking resolution for live_price in dossier bundle:
+    # 1. Check in-memory quote cache from quote_router (0ms)
+    # 2. Check latest recorded price from watch_targets DB (1ms)
+    # DO NOT perform synchronous WAN network requests (which block and hang 30s outside market hours or on Schwab timeouts).
+    # The client UI immediately queries /api/quote/{ticker} asynchronously in the background.
+    live_price = None
+    try:
+        from src.clients.quote_router import quote_router
+        with quote_router._cache_lock:
+            cached_q = quote_router._cache_surveillance.get(ticker_u) or quote_router._cache_execution.get(ticker_u)
+            if cached_q and cached_q[1] and cached_q[1].last_price > 0:
+                live_price = cached_q[1].last_price
+    except Exception:
+        pass
+
     if not live_price:
         try:
             with get_db() as conn:
                 r = conn.cursor().execute(
-                    "SELECT last_price FROM watch_targets WHERE ticker = ? ORDER BY date DESC LIMIT 1",
+                    "SELECT last_price FROM watch_targets WHERE ticker = ? AND last_price > 0 ORDER BY date DESC LIMIT 1",
                     (ticker_u,)
                 ).fetchone()
                 if r and r["last_price"]:
@@ -1536,15 +1564,35 @@ def get_report_bundle(date: str, ticker: str):
         from src.logic.trade_ideas_generator import generate_trade_ideas_for_target
         if watch_levels:
             sp = watch_levels.get("shares_plan") or {}
+            op = watch_levels.get("options_plan") or {}
+            om = watch_levels.get("options_menu") or {}
+            opt_summary = (
+                op.get("summary")
+                or (om.get("tactical_spread") or {}).get("summary")
+                or (om.get("income_or_csp") or {}).get("summary")
+                or op.get("structure")
+            )
+            opt_struct = (
+                op.get("structure")
+                or (om.get("tactical_spread") or {}).get("structure")
+                or "Bull Call Spread"
+            )
             target_dict = {
                 "ticker": ticker_u,
                 "last_price": live_price,
+                "entry_type": sp.get("entry_type"),
+                "entry_max": sp.get("entry_max"),
+                "breakout_level": sp.get("breakout_level"),
+                "breakout_stop": sp.get("breakout_stop"),
                 "entry_zone_low": sp.get("entry_zone_low"),
                 "entry_zone_high": sp.get("entry_zone_high"),
                 "tactical_stop": sp.get("tactical_stop"),
                 "target_1": sp.get("target_1"),
                 "target_2": sp.get("target_2"),
-                "options_summary": (watch_levels.get("options_plan") or {}).get("summary"),
+                "verdict": watch_levels.get("verdict"),
+                "judge_verdict": watch_levels.get("judge_verdict"),
+                "options_summary": opt_summary,
+                "options_structure": opt_struct,
             }
             trade_ideas = generate_trade_ideas_for_target(target_dict)
     except Exception as te:
@@ -1552,7 +1600,7 @@ def get_report_bundle(date: str, ticker: str):
 
     if not arbitration_md and not summary_md and not independent_md:
         if not local_dossier_md:
-            local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u)
+            local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
         if local_dossier_md:
             if not watch_levels and local_wl:
                 watch_levels = local_wl
@@ -1592,13 +1640,13 @@ def get_report_bundle(date: str, ticker: str):
     else:
         # Deep research reports exist on disk! Also ensure local_dossier_md is populated
         if not local_dossier_md:
-            local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u)
+            local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
 
     if not watch_levels:
         if local_wl:
             watch_levels = local_wl
         else:
-            _, local_wl = _build_local_research_dossier(target_date, ticker_u)
+            _, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
             if local_wl:
                 watch_levels = local_wl
 
@@ -1669,6 +1717,34 @@ def get_report_json(ticker: str, date: Optional[str] = None):
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"report json unreadable: {e}")
+
+
+@router.get("/api/research/candidates")
+def get_research_candidates(date: Optional[str] = None):
+    """List of candidate tickers that have reports for the given date (or latest date)."""
+    rep_root = config.BASE_DIR / "reports"
+    if not rep_root.exists():
+        return {"date": date or "", "candidates": []}
+    target_date = date
+    if not target_date or not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date):
+        date_dirs = sorted([d.name for d in rep_root.iterdir() if d.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", d.name)], reverse=True)
+        target_date = date_dirs[0] if date_dirs else ""
+    if not target_date:
+        return {"date": "", "candidates": []}
+    date_dir = rep_root / target_date
+    if not date_dir.exists():
+        return {"date": target_date, "candidates": []}
+    tickers = []
+    for f in sorted(date_dir.glob("*_report.json")):
+        sym = f.stem.replace("_report", "").upper()
+        if sym and sym not in tickers:
+            tickers.append(sym)
+    if not tickers:
+        for f in sorted(date_dir.glob("*_summary.md")):
+            sym = f.stem.replace("_summary", "").upper()
+            if sym and sym not in tickers:
+                tickers.append(sym)
+    return {"date": target_date, "candidates": tickers}
 
 
 @router.get("/api/research/{ticker}/candles")
@@ -1807,6 +1883,119 @@ def get_ticker_quote(ticker: str):
     }
 
 
+_INDEX_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_INDEX_LOCK = threading.Lock()
+
+
+@router.get("/api/indexes")
+def get_market_indexes(refresh: bool = False):
+    """
+    Fetch live real-time quotes and daily performance for major market indexes
+    (SPY, QQQ, IWM, DIA, SMH, VIX). Cached for 6s to prevent broker throttling.
+    """
+    global _INDEX_CACHE
+    now = time.time()
+    if not refresh and _INDEX_CACHE["data"] and (now - _INDEX_CACHE["ts"]) < 6.0:
+        return _INDEX_CACHE["data"]
+
+    with _INDEX_LOCK:
+        if not refresh and _INDEX_CACHE["data"] and (now - _INDEX_CACHE["ts"]) < 6.0:
+            return _INDEX_CACHE["data"]
+
+        try:
+            etf_syms = ["SPY", "QQQ", "IWM", "DIA", "SMH"]
+            schwab_quotes = {}
+            try:
+                from src.clients.schwab_client import get_realtime_quotes_batch
+                schwab_quotes = get_realtime_quotes_batch(etf_syms) or {}
+            except Exception as e:
+                logger.debug(f"Schwab index batch quote error: {e}")
+
+            # VIX quote via quote router / yahoo
+            vix_dict = {}
+            try:
+                from src.clients.price_client import get_realtime_quote_data
+                vix_dict = get_realtime_quote_data("^VIX") or {}
+            except Exception as e:
+                logger.debug(f"VIX quote error: {e}")
+
+            if not vix_dict.get("last_price"):
+                try:
+                    from src.clients.quote_router import get_quote_router
+                    qr = get_quote_router()
+                    vq = qr.get_index_quote("VIX")
+                    if vq and vq.last_price > 0:
+                        vix_dict = {
+                            "last_price": vq.last_price,
+                            "net_change": vq.net_change,
+                            "net_percent_change": vq.net_percent_change,
+                        }
+                except Exception as e:
+                    logger.debug(f"Quote router VIX fallback error: {e}")
+
+            # Fallback for any missing ETF
+            missing = [s for s in etf_syms if not (schwab_quotes.get(s, {}).get("last_price"))]
+            fb_quotes = {}
+            if missing:
+                try:
+                    from src.clients.price_client import get_current_prices_batch
+                    fb_quotes = get_current_prices_batch(missing, context="surveillance") or {}
+                except Exception:
+                    pass
+
+            name_map = {
+                "SPY": "S&P 500",
+                "QQQ": "Nasdaq 100",
+                "IWM": "Russell 2000",
+                "DIA": "Dow Jones",
+                "SMH": "Semiconductors",
+            }
+
+            indexes = []
+            for s in etf_syms:
+                sq = schwab_quotes.get(s, {})
+                px = float(sq.get("last_price") or fb_quotes.get(s) or 0.0)
+                chg = float(sq.get("net_change") or 0.0)
+                chg_pct = round(float(sq.get("net_percent_change") or 0.0), 2)
+                indexes.append({
+                    "symbol": s,
+                    "name": name_map.get(s, s),
+                    "price": round(px, 2) if px > 0 else None,
+                    "change": round(chg, 2) if px > 0 else 0.0,
+                    "change_pct": chg_pct if px > 0 else 0.0,
+                    "volume": int(sq.get("volume") or 0),
+                })
+
+            vix_val = float(vix_dict.get("last_price") or 0.0)
+            vix_chg = float(vix_dict.get("net_change") or 0.0)
+            vix_pct = round(float(vix_dict.get("net_percent_change") or 0.0), 2)
+            indexes.append({
+                "symbol": "VIX",
+                "name": "Volatility",
+                "price": round(vix_val, 2) if vix_val > 0 else None,
+                "change": round(vix_chg, 2),
+                "change_pct": vix_pct,
+                "volume": 0,
+            })
+
+            res = {
+                "status": "ok",
+                "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+                "indexes": indexes,
+            }
+            _INDEX_CACHE = {"data": res, "ts": now}
+            return res
+        except Exception as e:
+            logger.error(f"Error fetching market indexes: {e}")
+            if _INDEX_CACHE.get("data"):
+                return _INDEX_CACHE["data"]
+            return {
+                "status": "error",
+                "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+                "indexes": [],
+                "error": str(e),
+            }
+
 
 @router.get("/api/options-flow/{ticker}")
 def get_options_flow_endpoint(ticker: str, refresh: bool = False):
@@ -1832,14 +2021,18 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
             "anomalies": [],
         }
 
-    # 2. Enrich with live spot quote from QuoteRouter if missing or zero
-    if not data.get("underlying_price"):
-        try:
-            q = qr.get_quote(sym)
-            if q and q.last_price > 0:
+    # 2. Enrich with live spot quote and daily change from QuoteRouter
+    try:
+        q = qr.get_quote(sym)
+        if q and q.last_price > 0:
+            if not data.get("underlying_price"):
                 data["underlying_price"] = q.last_price
-        except Exception as e:
-            logger.debug(f"Could not fetch spot quote for {sym}: {e}")
+            if data.get("net_change") is None and q.net_change is not None:
+                data["net_change"] = q.net_change
+            if data.get("net_percent_change") is None and q.net_percent_change is not None:
+                data["net_percent_change"] = q.net_percent_change
+    except Exception as e:
+        logger.debug(f"Could not fetch spot quote for {sym}: {e}")
 
     # 3. Enrich with Tastytrade institutional volatility metrics
     try:
@@ -1908,12 +2101,25 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
     elif data.get("status") == "ok":
         data["data_source"] = "Schwab Institutional Sweeps + Tastytrade Volatility"
 
-    # 5. Persist daily snapshot to 30-day historical options ledger
+    # 5. Enrich with Unusual Whales-style AI summary & 0DTE Action Setup
+    try:
+        from src.data.etf_flow_engine import generate_options_flow_ai_summary
+        ai_res = generate_options_flow_ai_summary(sym, data)
+        data["ai_summary"] = ai_res
+        data["zero_dte_setup"] = ai_res.get("zero_dte_setup")
+    except Exception as e_ai:
+        logger.debug(f"Failed to generate AI options flow summary for {sym}: {e_ai}")
+
+    # 6. Persist daily snapshot to 30-day historical options ledger
     try:
         from src.tracking.options_history_manager import record_options_snapshot
         record_options_snapshot(data)
     except Exception as e_hist:
         logger.debug(f"Failed to record options snapshot for {sym}: {e_hist}")
+
+    # 7. Attach latest index prices if cached
+    if _INDEX_CACHE.get("data"):
+        data["indexes"] = _INDEX_CACHE["data"].get("indexes", [])
 
     return data
 
@@ -2340,21 +2546,42 @@ def get_research_jobs(date: Optional[str] = None):
             else:
                 if item["status"] == "RUNNING":
                     pid = item.get("pid")
-                    is_alive = bool(pid and psutil.pid_exists(pid))
+                    is_alive = is_research_process_alive(pid, ticker_sym, job_id)
                     if not is_alive:
                         live_pid = find_live_research_pid(ticker_sym, job_id)
                         if live_pid:
                             is_alive = True
                             item["pid"] = live_pid
 
-                    if not is_alive and item.get("stage") not in ("SCRAPING", "STARTING"):
-                        if has_rep:
-                            item["status"] = "COMPLETED"
-                            item["stage"] = "DONE"
-                        else:
-                            item["status"] = "FAILED"
-                            item["stage"] = "ERROR"
-                            item["error_message"] = "Process terminated before generating report"
+                    if not is_alive:
+                        started_dt = None
+                        if item.get("started_at"):
+                            try:
+                                started_dt = datetime.fromisoformat(item["started_at"])
+                                if started_dt.tzinfo is None:
+                                    started_dt = started_dt.replace(tzinfo=timezone.utc)
+                            except Exception:
+                                pass
+                        elapsed_s = (datetime.now(timezone.utc) - started_dt).total_seconds() if started_dt else 9999
+                        if elapsed_s > 120 or item.get("stage") not in ("SCRAPING", "STARTING"):
+                            if has_rep:
+                                item["status"] = "COMPLETED"
+                                item["stage"] = "DONE"
+                                new_err = None
+                            else:
+                                item["status"] = "FAILED"
+                                item["stage"] = "ERROR"
+                                new_err = "Process terminated before generating report"
+                                item["error_message"] = new_err
+                            try:
+                                with get_db() as c_db:
+                                    c_db.cursor().execute(
+                                        "UPDATE active_research_jobs SET status = ?, stage = ?, completed_at = ?, error_message = ? WHERE job_id = ? AND status = 'RUNNING'",
+                                        (item["status"], item["stage"], datetime.now(timezone.utc).isoformat(), new_err, job_id),
+                                    )
+                                    c_db.commit()
+                            except Exception:
+                                pass
                 else:
                     is_alive = False
 
@@ -2494,10 +2721,7 @@ def trigger_research(req: ResearchRequest):
             is_alive = thread.is_alive() if thread else False
             existing_pid = existing["pid"] if "pid" in existing.keys() else None
             if not is_alive and existing_pid:
-                try:
-                    is_alive = psutil.pid_exists(existing_pid)
-                except Exception:
-                    is_alive = False
+                is_alive = is_research_process_alive(existing_pid, ticker_u, jid)
 
             if not is_alive:
                 live_pid = find_live_research_pid(ticker_u, jid)
@@ -2735,7 +2959,7 @@ def kill_research_job_endpoint(job_id: str):
         job = c.execute("SELECT * FROM active_research_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if job:
             pid = job["pid"]
-            if pid and psutil.pid_exists(pid) and pid != os.getpid():
+            if is_research_process_alive(pid, job["ticker"], job_id) and pid != os.getpid():
                 try:
                     parent = psutil.Process(pid)
                     for child in parent.children(recursive=True):
@@ -2844,9 +3068,9 @@ def get_research_job_endpoint(job_id: str):
             is_alive = True
         elif job_row.get("status") == "RUNNING":
             pid = job_row.get("pid")
-            is_alive = bool(pid and psutil.pid_exists(pid))
+            ticker_sym = job_row.get("ticker", "")
+            is_alive = is_research_process_alive(pid, ticker_sym, jid)
             if not is_alive:
-                ticker_sym = job_row.get("ticker", "")
                 live_pid = find_live_research_pid(ticker_sym, jid)
                 if live_pid:
                     is_alive = True
@@ -2970,7 +3194,11 @@ def get_job_logs_endpoint(
             is_alive = True
         elif job_row.get("status") == "RUNNING":
             pid = job_row.get("pid")
-            is_alive = bool(pid and psutil.pid_exists(pid))
+            is_alive = is_research_process_alive(pid, t_sym, jid)
+            if not is_alive:
+                live_pid = find_live_research_pid(t_sym, jid)
+                if live_pid:
+                    is_alive = True
 
     return {
         "status": "ok",

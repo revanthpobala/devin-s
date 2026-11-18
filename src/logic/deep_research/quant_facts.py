@@ -104,10 +104,11 @@ def daily_bars(symbol: str, cache_dir: Path, allow_stale: bool = True) -> Tuple[
     if path.exists():
         try:
             meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
-            if meta.get("date") == today and (meta.get("settled") or not settled):
-                bars = _parse_csv_bars(path)
-                if bars:
-                    return bars, "yfinance cache"
+            if meta.get("date") == today:
+                if meta.get("settled") or not settled:
+                    bars = _parse_csv_bars(path)
+                    if bars:
+                        return bars, "yfinance cache"
             elif allow_stale:
                 bars = _parse_csv_bars(path)
                 if bars:

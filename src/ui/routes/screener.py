@@ -162,11 +162,12 @@ def get_schwab_screener_candidates(date: Optional[str] = Query(None), side: str 
                             continue
                         score = float(c.get("priority_score", 0.0))
                         stg = c.get("weinstein_stage")
-                        if req_side != "short" and stg in (3, 4):
+                        cand_lane = str(c.get("lane") or "").upper()
+                        if req_side != "short" and stg in (3, 4) and cand_lane != "REVERSAL":
                             continue
                         if req_side == "short" and stg == 2 and not c.get("is_extreme_reversal"):
                             continue
-                        if c.get("lane") != "UNMEASURED" and score > 0 and score < 50.0:
+                        if cand_lane not in ("UNMEASURED", "REVERSAL") and score > 0 and score < 50.0:
                             continue
                         filtered.append(c)
 

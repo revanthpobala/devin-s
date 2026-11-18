@@ -27,6 +27,13 @@ from src.ui.services import today_service as ts
 
 @pytest.fixture(autouse=True)
 def _fresh_cache():
+    ts.stop_today_service()
+    for lock in ts._PAYLOAD_LOCKS.values():
+        if lock.locked():
+            try:
+                lock.release()
+            except Exception:
+                pass
     with ts._CACHE_LOCK:
         for key in [k for k in ts._CACHE if not k.endswith(("_ts", "_build_s"))]:
             ts._CACHE[key] = None
@@ -35,6 +42,13 @@ def _fresh_cache():
     ts._TRIGGER_EVENT.clear()
     ts._FORCE_NEXT_CYCLE = False
     yield
+    ts.stop_today_service()
+    for lock in ts._PAYLOAD_LOCKS.values():
+        if lock.locked():
+            try:
+                lock.release()
+            except Exception:
+                pass
     ts._TRIGGER_EVENT.clear()
     ts._FORCE_NEXT_CYCLE = False
 

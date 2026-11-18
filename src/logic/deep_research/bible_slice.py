@@ -49,14 +49,17 @@ def route_sections(dw: dict) -> set:
     ext_z = g.get("ext_z_self")
     rr = g.get("long_rr_at_market")
     fade = bool(g.get("fade_long"))
-    if (_num((dw or {}).get("Long Rev Zone")) or 0) >= 1 or action == 20:
+    rev_zone = _num((dw or {}).get("Long Rev Zone") or (dw or {}).get("rev_zone_long") or (dw or {}).get("Rev Zone Long")) or 0
+    stage = _num((dw or {}).get("Stage 1 Base 2 Up 3 Top 4 Down") or (dw or {}).get("_weinstein_stage") or (dw or {}).get("weinstein_stage")) or 0
+
+    if rev_zone >= 1 or action == 20:
         extra.add(9)
-    if g.get("long_in_zone") or fade or (rr is not None and rr >= 2) or (ext_z is not None and ext_z >= 1.5) \
-            or action in (11, 12, 16, 17, 20):
+    if g.get("long_in_zone") or fade or (rr is not None and rr >= 2) or (ext_z is not None and abs(ext_z) >= 1.5) \
+            or action in (11, 12, 16, 17, 20) or rev_zone >= 1 or stage == 4:
         extra.add(16)
-    if fade or (ext_z is not None and ext_z >= 1.5) or (_num((dw or {}).get("Energy IV Rank Pct")) or 0) >= 50:
+    if fade or (ext_z is not None and abs(ext_z) >= 1.5) or (_num((dw or {}).get("Energy IV Rank Pct") or (dw or {}).get("iv_rank")) or 0) >= 50 or rev_zone >= 1:
         extra.add(17)
-    if fade or (ext_z is not None and ext_z >= 1.5) or (g.get("long_in_zone") and rr is not None and rr < 2):
+    if fade or (ext_z is not None and abs(ext_z) >= 1.5) or (g.get("long_in_zone") and rr is not None and rr < 2) or rev_zone >= 1:
         extra.add(11)
     return extra
 

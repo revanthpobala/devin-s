@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,10 +20,109 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
+BRAVE_ANSWERS_ENDPOINT = "https://api.search.brave.com/res/v1/chat/completions"
+
+_PARALLEL_CREDITS_EXHAUSTED = False
+_BRAVE_LIMIT_EXCEEDED = False
+_BRAVE_ANSWERS_LIMIT_EXCEEDED = False
+
+
+def ask_brave_answers(question: str) -> dict:
+    """Query Brave Answers API (api.search.brave.com/res/v1/chat/completions).
+    Returns {"text": str, "citations": [{"title": str, "url": str}]}.
+    Used as an AI search grounding engine alongside Google Grounding.
+    """
+    global _BRAVE_ANSWERS_LIMIT_EXCEEDED
+    if _BRAVE_ANSWERS_LIMIT_EXCEEDED:
+        return {"text": "", "citations": []}
+    key = os.getenv("BRAVE_ANSWERS_SEARCH_KEY")
+    if not key:
+        return {"text": "", "citations": []}
+    try:
+        payload = json.dumps({
+            "model": "brave",
+            "messages": [{"role": "user", "content": question}],
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            BRAVE_ANSWERS_ENDPOINT,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Subscription-Token": key,
+                "Authorization": f"Bearer {key}",
+                "User-Agent": "stock-research/1.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+        full_content = ""
+        try:
+            data = json.loads(raw)
+            full_content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        except Exception:
+            # Fall back to SSE stream line parsing if streamed
+            for line in raw.split("\n"):
+                if line.startswith("data: ") and line.strip() != "data: [DONE]":
+                    try:
+                        chunk = json.loads(line[6:])
+                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        full_content += delta.get("content", "")
+                    except Exception:
+                        pass
+        clean_content = re.sub(r"<usage>.*?</usage>", "", full_content, flags=re.DOTALL).strip()
+        if not clean_content:
+            return {"text": "", "citations": []}
+        return {
+            "text": clean_content,
+            "citations": [{"title": "Brave AI Answers Grounding", "url": "https://search.brave.com"}],
+        }
+    except urllib.error.HTTPError as e:
+        err_msg = ""
+        try:
+            err_msg = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        if e.code in (401, 402, 429) or any(x in err_msg.lower() for x in ("insufficient credit", "usage limit exceeded", "rate limit")):
+            _BRAVE_ANSWERS_LIMIT_EXCEEDED = True
+            logger.warning("Brave Answers API credits exhausted or rate-limited (HTTP %d). Disabling Brave Answers backend.", e.code)
+        else:
+            logger.debug(f"Brave Answers API error for '{question[:60]}': {e}")
+        return {"text": "", "citations": []}
+    except Exception as e:
+        logger.debug(f"Brave Answers search failed for '{question[:60]}': {e}")
+        return {"text": "", "citations": []}
+
+
+def _search_brave_answers(query: str, max_results: int = 3) -> list:
+    """Wrapper around ask_brave_answers for search_web result format."""
+    res = ask_brave_answers(query)
+    text = res.get("text", "").strip()
+    if not text:
+        return []
+    paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 30]
+    out = []
+    if paragraphs:
+        for i, p in enumerate(paragraphs[:max_results]):
+            out.append({
+                "title": f"Brave AI Catalyst ({query}) [{i+1}]" if i > 0 else f"Brave AI Catalyst: {query}",
+                "href": "https://search.brave.com",
+                "body": p,
+            })
+    else:
+        out.append({
+            "title": f"Brave AI Catalyst: {query}",
+            "href": "https://search.brave.com",
+            "body": text[:1500],
+        })
+    return out
 
 
 def _search_parallel(query: str, max_results: int = 3) -> list:
     """Parallel.ai Search API via REST. Provides LLM-optimized, citation-backed excerpts."""
+    global _PARALLEL_CREDITS_EXHAUSTED
+    if _PARALLEL_CREDITS_EXHAUSTED:
+        return []
     key = os.getenv("PARALLEL_API_KEY")
     if not key:
         return []
@@ -52,6 +152,18 @@ def _search_parallel(query: str, max_results: int = 3) -> list:
                 }
             )
         return out
+    except urllib.error.HTTPError as e:
+        err_msg = ""
+        try:
+            err_msg = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        if e.code in (401, 402) or any(x in err_msg.lower() for x in ("insufficient credit", "expired", "payment required")):
+            _PARALLEL_CREDITS_EXHAUSTED = True
+            logger.warning("Parallel.ai credits exhausted or expired (HTTP %d). Disabling Parallel search backend.", e.code)
+        else:
+            logger.debug(f"Parallel search HTTP error for '{query}': {e}")
+        return []
     except Exception as e:
         logger.debug(f"Parallel search failed for '{query}': {e}")
         return []
@@ -80,6 +192,9 @@ def _search_ddgs(query: str, max_results: int = 3) -> list:
 
 def _search_brave(query: str, max_results: int = 3) -> list:
     """Brave Search API (api.search.brave.com). Fast privacy-focused web index."""
+    global _BRAVE_LIMIT_EXCEEDED
+    if _BRAVE_LIMIT_EXCEEDED:
+        return []
     key = os.getenv("BRAVE_SEARCH_API_KEY")
     if not key:
         return []
@@ -113,6 +228,18 @@ def _search_brave(query: str, max_results: int = 3) -> list:
                 }
             )
         return out
+    except urllib.error.HTTPError as e:
+        err_msg = ""
+        try:
+            err_msg = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        if e.code in (401, 402, 429) or any(x in err_msg.lower() for x in ("usage limit exceeded", "rate limit")):
+            _BRAVE_LIMIT_EXCEEDED = True
+            logger.warning("Brave search API usage limit exceeded (HTTP %d). Disabling Brave search backend.", e.code)
+        else:
+            logger.debug(f"Brave search HTTP error for '{query}': {e}")
+        return []
     except Exception as e:
         logger.debug(f"Brave search failed for '{query}': {e}")
         return []
@@ -177,13 +304,15 @@ def search_web(query: str, max_results: int = 3, backend: str = "auto") -> list:
                 aggregated_results.append(r)
 
     # Concurrently query available search backends in parallel
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         future_to_engine = {}
-        if backend in ("auto", "brave", "all"):
+        if backend in ("auto", "brave", "all") and os.getenv("BRAVE_SEARCH_API_KEY") and not _BRAVE_LIMIT_EXCEEDED:
             future_to_engine[executor.submit(_search_brave, query, max_results)] = "Brave"
+        if backend in ("auto", "brave_answers", "all") and os.getenv("BRAVE_ANSWERS_SEARCH_KEY") and not _BRAVE_ANSWERS_LIMIT_EXCEEDED:
+            future_to_engine[executor.submit(_search_brave_answers, query, max_results)] = "BraveAnswers"
         if backend in ("auto", "ddgs", "all"):
             future_to_engine[executor.submit(_search_ddgs, query, max_results)] = "DDGS"
-        if backend in ("auto", "parallel", "all") and os.getenv("PARALLEL_API_KEY"):
+        if backend in ("auto", "parallel", "all") and os.getenv("PARALLEL_API_KEY") and not _PARALLEL_CREDITS_EXHAUSTED:
             future_to_engine[executor.submit(_search_parallel, query, max_results)] = "Parallel"
 
         for future in as_completed(future_to_engine):

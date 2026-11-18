@@ -62,15 +62,20 @@
       let entryLow = sp.entry_zone_low ? Number(sp.entry_zone_low) : null;
       let entryHigh = sp.entry_zone_high ? Number(sp.entry_zone_high) : null;
       if (!entryLow && !entryHigh) {
-        const parsedLimit = matchNum([
-          /Resting\s+(?:GTC\s+)?Limit\s*@\s*\$?([0-9,.]+)/i,
-          /Limit\s*(?:entry)?\s*@\s*\$?([0-9,.]+)/i,
-          /Entry\s*(?:Zone|Limit)?\s*:\s*\$?([0-9,.]+)\s*[–\-]\s*\$?([0-9,.]+)/i,
-          /Entry\s*(?:Zone|Limit)?\s*:\s*\$?([0-9,.]+)/i
-        ]);
-        if (parsedLimit) {
-          entryLow = parsedLimit;
-          entryHigh = parsedLimit;
+        if (sp.entry_max && Number(sp.entry_max) > 0) {
+          entryLow = Number(sp.entry_max);
+          entryHigh = Number(sp.entry_max);
+        } else {
+          const parsedLimit = matchNum([
+            /Resting\s+(?:GTC\s+)?Limit\s*@\s*\$?([0-9,.]+)/i,
+            /Limit\s*(?:entry)?\s*@\s*\$?([0-9,.]+)/i,
+            /Entry\s*(?:Zone|Limit)?\s*:\s*\$?([0-9,.]+)\s*[–\-]\s*\$?([0-9,.]+)/i,
+            /Entry\s*(?:Zone|Limit)?\s*:\s*\$?([0-9,.]+)/i
+          ]);
+          if (parsedLimit) {
+            entryLow = parsedLimit;
+            entryHigh = parsedLimit;
+          }
         }
       }
       if (!entryLow && entryHigh) entryLow = entryHigh;
@@ -491,7 +496,7 @@
                 📊 $${plan.ticker} SUGGESTED TRADE LEVELS &amp; P&amp;L MAP
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(6, 182, 212, 0.15); color:var(--cyan, #06b6d4); border:1px solid rgba(6, 182, 212, 0.35); padding:2px 8px;">
-                ${plan.side} LIMIT
+                ${sp.entry_type === 'NO_ENTRY' ? 'PULLBACK ONLY (NO CHASE)' : (plan.side + ' ' + (sp.entry_type || 'LIMIT'))}
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(245, 158, 11, 0.15); color:${plan.liveStatusColor}; border:1px solid ${plan.liveStatusColor}55; padding:2px 8px;">
                 ${plan.liveStatusBadge}
@@ -500,11 +505,15 @@
                 <span class="pill" style="font-size:11px; font-weight:800; background:rgba(244, 63, 94, 0.15); color:var(--rose, #f43f5e); border:1px solid rgba(244, 63, 94, 0.4); padding:2px 8px;">
                   🛑 LEVEL GATE REJECTED
                 </span>
+              ` : (sp.entry_type === 'NO_ENTRY' ? `
+                <span class="pill" style="font-size:11px; font-weight:800; background:rgba(6, 182, 212, 0.15); color:var(--cyan, #06b6d4); border:1px solid rgba(6, 182, 212, 0.4); padding:2px 8px;">
+                  🛡️ CAPITAL PRESERVED
+                </span>
               ` : `
                 <span class="pill" style="font-size:11px; font-weight:800; background:rgba(16, 185, 129, 0.15); color:var(--emerald, #10b981); border:1px solid rgba(16, 185, 129, 0.4); padding:2px 8px;">
                   ✅ GEOMETRY VERIFIED
                 </span>
-              `}
+              `)}
             </div>
 
             <!-- View Switcher & Share Sizing Pill Buttons -->
@@ -759,6 +768,403 @@
         });
 
       chartEl._lwChart = chart;
+    },
+
+    // -------------------------------------------------------------------------
+    // 4B. FULL INTERACTIVE TRADINGVIEW CHART WITH OHLCV, MAs & LEVELS
+    // -------------------------------------------------------------------------
+    renderFullInteractiveChart(containerEl, data, options = {}) {
+      if (!containerEl) return;
+      if (!window.LightweightCharts) {
+        containerEl.innerHTML = `
+          <div style="height:100%; min-height:480px; display:flex; align-items:center; justify-content:center; color:var(--text-muted); flex-direction:column; gap:12px;">
+            <span style="font-size:32px;">📈</span>
+            <div style="font-weight:700; font-size:14px; color:var(--text-main);">Loading TradingView Lightweight Chart Engine...</div>
+          </div>
+        `;
+        return;
+      }
+
+      const sym = (data.ticker || options.ticker || 'STOCK').toUpperCase();
+      const plan = this.parsePlan(data) || {};
+      const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
+
+      // Clean existing chart instance and observers if present
+      if (containerEl._chartInstance) {
+        try { containerEl._chartInstance.remove(); } catch (e) {}
+        containerEl._chartInstance = null;
+      }
+      if (containerEl._resizeObserver) {
+        try { containerEl._resizeObserver.disconnect(); } catch (e) {}
+        containerEl._resizeObserver = null;
+      }
+
+      containerEl.innerHTML = `
+        <div class="tv-interactive-wrapper" style="height:100%; display:flex; flex-direction:column; min-height:580px; background:var(--bg-surface, #0f172a); border-radius:8px; overflow:hidden;">
+          <!-- Chart Header Toolbar -->
+          <div class="tv-interactive-toolbar" style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:8px 14px; background:var(--bg-subtle, #1e293b); border-bottom:1px solid var(--border, #334155); flex-shrink:0;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span style="font-weight:800; font-size:14px; color:var(--text-main, #f8fafc); font-family:'Outfit',sans-serif;">📈 $${sym}</span>
+              <span id="tv-chart-spot-pill" class="pill green" style="font-size:10px; padding:2px 7px; font-family:'JetBrains Mono',monospace;">
+                <span class="dot pulse"></span><span id="tv-chart-spot-val">${plan.livePrice ? '$' + plan.livePrice.toFixed(2) : (plan.spotPrice ? '$' + plan.spotPrice.toFixed(2) : 'Daily Stream')}</span>
+              </span>
+            </div>
+
+            <!-- Timeframe Ranges -->
+            <div style="display:flex; align-items:center; gap:4px;" id="tv-chart-ranges">
+              <span style="font-size:10px; color:var(--text-muted); font-weight:700; margin-right:2px; text-transform:uppercase;">Range:</span>
+              <button class="btn secondary tv-range-btn" data-bars="21" style="padding:2px 7px; font-size:10.5px; font-weight:700;">1M</button>
+              <button class="btn secondary tv-range-btn" data-bars="63" style="padding:2px 7px; font-size:10.5px; font-weight:700;">3M</button>
+              <button class="btn secondary tv-range-btn active" data-bars="126" style="padding:2px 7px; font-size:10.5px; font-weight:700; background:var(--cyan, #06b6d4); color:#000;">6M</button>
+              <button class="btn secondary tv-range-btn" data-bars="252" style="padding:2px 7px; font-size:10.5px; font-weight:700;">1Y</button>
+              <button class="btn secondary tv-range-btn" data-bars="9999" style="padding:2px 7px; font-size:10.5px; font-weight:700;">ALL</button>
+            </div>
+
+            <!-- Indicators & Direct TV Link -->
+            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+              <button class="btn secondary tv-ind-btn active" id="tv-btn-ema20" style="padding:2px 7px; font-size:10px; font-weight:700; color:#06b6d4; border-color:#06b6d4;" title="Toggle 20 EMA">EMA 20</button>
+              <button class="btn secondary tv-ind-btn active" id="tv-btn-sma50" style="padding:2px 7px; font-size:10px; font-weight:700; color:#f59e0b; border-color:#f59e0b;" title="Toggle 50 SMA">SMA 50</button>
+              <button class="btn secondary tv-ind-btn active" id="tv-btn-sma200" style="padding:2px 7px; font-size:10px; font-weight:700; color:#a78bfa; border-color:#a78bfa;" title="Toggle 200 SMA">SMA 200</button>
+              <button class="btn secondary tv-ind-btn active" id="tv-btn-levels" style="padding:2px 7px; font-size:10px; font-weight:700; color:#10b981; border-color:#10b981;" title="Toggle Deep Research Trade Levels">Levels</button>
+              <button class="btn secondary" id="tv-btn-fit" style="padding:2px 8px; font-size:10.5px; font-weight:700;" title="Fit chart view">⛶ Fit</button>
+              <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${encodeURIComponent(sym)}&interval=D" target="_blank" class="btn secondary" style="padding:2px 10px; font-size:11px; font-weight:800; color:var(--blue, #38bdf8); text-decoration:none; margin-left:4px; display:inline-flex; align-items:center; gap:4px; border-color:var(--blue, #38bdf8);" title="Open your logged-in TradingView session with the Rev - Enhanced v2 layout (Pine indicators, drawing tools & cloud alerts)">
+                🚀 Personal Layout (jPAQSlZC) ↗
+              </a>
+            </div>
+          </div>
+
+          <!-- Chart Body -->
+          <div id="tv-interactive-canvas-wrap" style="flex:1; width:100%; min-height:520px; position:relative;">
+            <div id="tv-chart-loading" style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--text-muted); background:var(--bg-surface); z-index:3; font-size:12px; font-weight:600; gap:8px;">
+              <span class="dot pulse" style="background:#06b6d4;"></span>
+              <span>Fetching real OHLCV candle history for $${sym}...</span>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const canvasWrap = containerEl.querySelector('#tv-interactive-canvas-wrap');
+      const loadingEl = containerEl.querySelector('#tv-chart-loading');
+
+      const chart = window.LightweightCharts.createChart(canvasWrap, {
+        width: canvasWrap.clientWidth || 900,
+        height: canvasWrap.clientHeight || 540,
+        layout: {
+          background: { type: 'solid', color: isDark ? '#0c1220' : '#ffffff' },
+          textColor: isDark ? '#94a3b8' : '#334155',
+        },
+        grid: {
+          vertLines: { color: isDark ? 'rgba(51, 72, 102, 0.22)' : 'rgba(226, 232, 240, 0.6)' },
+          horzLines: { color: isDark ? 'rgba(51, 72, 102, 0.22)' : 'rgba(226, 232, 240, 0.6)' },
+        },
+        crosshair: {
+          mode: window.LightweightCharts.CrosshairMode ? window.LightweightCharts.CrosshairMode.Normal : 1,
+        },
+        rightPriceScale: {
+          borderColor: isDark ? '#334866' : '#cbd5e1',
+          scaleMargins: { top: 0.1, bottom: 0.2 },
+        },
+        timeScale: {
+          borderColor: isDark ? '#334866' : '#cbd5e1',
+          timeVisible: true,
+          secondsVisible: false,
+        },
+      });
+
+      containerEl._chartInstance = chart;
+
+      // Candlestick Series
+      const candleSeries = chart.addCandlestickSeries({
+        upColor: '#10b981',
+        downColor: '#f43f5e',
+        borderDownColor: '#f43f5e',
+        borderUpColor: '#10b981',
+        wickDownColor: '#f43f5e',
+        wickUpColor: '#10b981',
+      });
+
+      // Volume Series (overlay on bottom 20% of pane)
+      const volumeSeries = chart.addHistogramSeries({
+        priceFormat: { type: 'volume' },
+        priceScaleId: '',
+        scaleMargins: { top: 0.8, bottom: 0 },
+      });
+
+      // Moving Average Line Series
+      const ema20Series = chart.addLineSeries({ color: '#06b6d4', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const sma50Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const sma200Series = chart.addLineSeries({ color: '#a78bfa', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+
+      // ResizeObserver
+      if (window.ResizeObserver) {
+        const ro = new ResizeObserver(entries => {
+          for (const entry of entries) {
+            if (entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+              try {
+                chart.applyOptions({
+                  width: entry.contentRect.width,
+                  height: entry.contentRect.height,
+                });
+              } catch (e) {}
+            }
+          }
+        });
+        ro.observe(canvasWrap);
+        containerEl._resizeObserver = ro;
+      }
+
+      // Fetch Real Candles
+      fetch(`/api/research/${encodeURIComponent(sym)}/candles?limit=260`)
+        .then(r => r.ok ? r.json() : Promise.reject(new Error(`Candle HTTP ${r.status}`)))
+        .then(res => {
+          if (loadingEl) loadingEl.style.display = 'none';
+          const raw = res.candles || [];
+          const seen = new Set();
+          const bars = raw
+            .filter(b => b && b.time && b.close && !seen.has(b.time) && seen.add(b.time))
+            .sort((a, b) => (a.time < b.time ? -1 : 1))
+            .map(b => ({
+              time: b.time,
+              open: +b.open,
+              high: +b.high,
+              low: +b.low,
+              close: +b.close,
+              volume: +b.volume || 0,
+            }));
+
+          if (!bars.length) {
+            if (loadingEl) {
+              loadingEl.style.display = 'flex';
+              loadingEl.innerText = `No price history available for ${sym}.`;
+            }
+            return;
+          }
+
+          candleSeries.setData(bars.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
+
+          // Volume Data
+          const volData = bars.map(b => ({
+            time: b.time,
+            value: b.volume,
+            color: b.close >= b.open ? 'rgba(16, 185, 129, 0.4)' : 'rgba(244, 63, 94, 0.4)',
+          }));
+          volumeSeries.setData(volData);
+
+          // Calculate Moving Averages over full candle array
+          const closes = bars.map(b => b.close);
+
+          // EMA 20
+          const ema20Data = [];
+          const k20 = 2 / 21;
+          let ema20 = null;
+          for (let i = 0; i < bars.length; i++) {
+            if (ema20 === null) {
+              if (i >= 19) {
+                let s = 0;
+                for (let j = 0; j <= i; j++) s += closes[j];
+                ema20 = s / (i + 1);
+                ema20Data.push({ time: bars[i].time, value: ema20 });
+              }
+            } else {
+              ema20 = closes[i] * k20 + ema20 * (1 - k20);
+              ema20Data.push({ time: bars[i].time, value: ema20 });
+            }
+          }
+          ema20Series.setData(ema20Data);
+
+          // SMA 50
+          const sma50Data = [];
+          let sum50 = 0;
+          for (let i = 0; i < bars.length; i++) {
+            sum50 += closes[i];
+            if (i >= 50) sum50 -= closes[i - 50];
+            if (i >= 49) {
+              sma50Data.push({ time: bars[i].time, value: sum50 / 50 });
+            }
+          }
+          sma50Series.setData(sma50Data);
+
+          // SMA 200
+          const sma200Data = [];
+          let sum200 = 0;
+          for (let i = 0; i < bars.length; i++) {
+            sum200 += closes[i];
+            if (i >= 200) sum200 -= closes[i - 200];
+            if (i >= 199) {
+              sma200Data.push({ time: bars[i].time, value: sum200 / 200 });
+            }
+          }
+          sma200Series.setData(sma200Data);
+
+          // Add Trade Level Lines
+          const priceLines = [];
+          const LS = window.LightweightCharts.LineStyle || { Solid: 0, Dotted: 1, Dashed: 2 };
+
+          if (plan.t2) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: plan.t2,
+              color: '#34d399',
+              lineWidth: 2,
+              lineStyle: LS.Dashed,
+              axisLabelVisible: true,
+              title: `T2 $${plan.t2.toFixed(2)} (+${plan.rr2 ? plan.rr2.toFixed(1) + 'R' : ''})`,
+            }));
+          }
+          if (plan.t1) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: plan.t1,
+              color: '#10b981',
+              lineWidth: 2,
+              lineStyle: LS.Solid,
+              axisLabelVisible: true,
+              title: `T1 $${plan.t1.toFixed(2)} (+${plan.rr1 ? plan.rr1.toFixed(2) + 'R' : ''})`,
+            }));
+          }
+          if (plan.entryPrice) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: plan.entryPrice,
+              color: '#06b6d4',
+              lineWidth: 2,
+              lineStyle: LS.Solid,
+              axisLabelVisible: true,
+              title: `LIMIT $${plan.entryPrice.toFixed(2)}`,
+            }));
+          }
+          if (plan.breakout && Math.abs(plan.breakout - plan.entryPrice) > 0.05) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: plan.breakout,
+              color: '#fbbf24',
+              lineWidth: 1.5,
+              lineStyle: LS.Dashed,
+              axisLabelVisible: true,
+              title: `TRIGGER $${plan.breakout.toFixed(2)}`,
+            }));
+          }
+          if (plan.stop) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: plan.stop,
+              color: '#f43f5e',
+              lineWidth: 2,
+              lineStyle: LS.Solid,
+              axisLabelVisible: true,
+              title: `STOP $${plan.stop.toFixed(2)} (-1.0R)`,
+            }));
+          }
+          const spotVal = plan.livePrice || plan.spotPrice || (bars.length ? bars[bars.length - 1].close : null);
+          if (spotVal) {
+            priceLines.push(candleSeries.createPriceLine({
+              price: spotVal,
+              color: '#f59e0b',
+              lineWidth: 1.5,
+              lineStyle: LS.Dotted,
+              axisLabelVisible: true,
+              title: `LIVE $${spotVal.toFixed(2)}`,
+            }));
+          }
+
+          // Initial 6M Zoom View (126 bars)
+          const initialBars = Math.min(126, bars.length);
+          chart.timeScale().setVisibleLogicalRange({
+            from: bars.length - initialBars,
+            to: bars.length - 1,
+          });
+
+          // Wire Range Buttons
+          const rangeBtns = containerEl.querySelectorAll('.tv-range-btn');
+          rangeBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+              rangeBtns.forEach(b => {
+                b.classList.remove('active');
+                b.style.background = '';
+                b.style.color = '';
+              });
+              btn.classList.add('active');
+              btn.style.background = 'var(--cyan, #06b6d4)';
+              btn.style.color = '#000';
+              const n = parseInt(btn.dataset.bars, 10) || 126;
+              if (n >= bars.length) {
+                chart.timeScale().fitContent();
+              } else {
+                chart.timeScale().setVisibleLogicalRange({
+                  from: bars.length - n,
+                  to: bars.length - 1,
+                });
+              }
+            });
+          });
+
+          // Wire Indicator Buttons
+          const emaBtn = containerEl.querySelector('#tv-btn-ema20');
+          let emaVisible = true;
+          if (emaBtn) {
+            emaBtn.addEventListener('click', () => {
+              emaVisible = !emaVisible;
+              ema20Series.applyOptions({ visible: emaVisible });
+              emaBtn.classList.toggle('active', emaVisible);
+              emaBtn.style.opacity = emaVisible ? '1' : '0.45';
+            });
+          }
+
+          const sma50Btn = containerEl.querySelector('#tv-btn-sma50');
+          let sma50Visible = true;
+          if (sma50Btn) {
+            sma50Btn.addEventListener('click', () => {
+              sma50Visible = !sma50Visible;
+              sma50Series.applyOptions({ visible: sma50Visible });
+              sma50Btn.classList.toggle('active', sma50Visible);
+              sma50Btn.style.opacity = sma50Visible ? '1' : '0.45';
+            });
+          }
+
+          const sma200Btn = containerEl.querySelector('#tv-btn-sma200');
+          let sma200Visible = true;
+          if (sma200Btn) {
+            sma200Btn.addEventListener('click', () => {
+              sma200Visible = !sma200Visible;
+              sma200Series.applyOptions({ visible: sma200Visible });
+              sma200Btn.classList.toggle('active', sma200Visible);
+              sma200Btn.style.opacity = sma200Visible ? '1' : '0.45';
+            });
+          }
+
+          const levelsBtn = containerEl.querySelector('#tv-btn-levels');
+          let levelsVisible = true;
+          if (levelsBtn) {
+            levelsBtn.addEventListener('click', () => {
+              levelsVisible = !levelsVisible;
+              priceLines.forEach(pl => {
+                try {
+                  if (levelsVisible) {
+                    candleSeries.createPriceLine(pl.options());
+                  } else {
+                    candleSeries.removePriceLine(pl);
+                  }
+                } catch (e) {}
+              });
+              levelsBtn.classList.toggle('active', levelsVisible);
+              levelsBtn.style.opacity = levelsVisible ? '1' : '0.45';
+            });
+          }
+
+          const fitBtn = containerEl.querySelector('#tv-btn-fit');
+          if (fitBtn) {
+            fitBtn.addEventListener('click', () => {
+              chart.timeScale().fitContent();
+            });
+          }
+        })
+        .catch(err => {
+          if (loadingEl) {
+            loadingEl.style.display = 'flex';
+            loadingEl.innerHTML = `
+              <div style="text-align:center; color:#f43f5e;">
+                <div style="font-weight:700;">Could not load candles for $${sym}</div>
+                <div style="font-size:11px; margin-top:4px; color:var(--text-muted);">${err.message}</div>
+                <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${encodeURIComponent(sym)}&interval=D" target="_blank" class="btn secondary" style="margin-top:10px; display:inline-block; font-size:11px; font-weight:700; color:var(--blue);">🚀 Open TradingView Layout (jPAQSlZC) ↗</a>
+              </div>
+            `;
+          }
+        });
     },
 
     // -------------------------------------------------------------------------

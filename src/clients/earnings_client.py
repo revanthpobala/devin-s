@@ -120,10 +120,11 @@ def _grounded_date(sym: str, last_report: Optional[date]) -> Optional[date]:
     return d
 
 
-def resolve_next_earnings_date(ticker: str) -> tuple[Optional[date], str]:
+def resolve_next_earnings_date(ticker: str, allow_network: bool = True) -> tuple[Optional[date], str]:
     """Next earnings date and the source that supplied it, cached 12h on disk.
 
     Order: Tastytrade expected-report-date, yfinance, Google grounding (cadence-checked).
+    When allow_network=False, only returns the result if already present in disk cache.
     """
     sym = (ticker or "").strip().upper()
     if not sym or sym in ("UNKNOWN", "NONE"):
@@ -139,6 +140,9 @@ def resolve_next_earnings_date(ticker: str) -> tuple[Optional[date], str]:
                 return d, cached.get("source", "cache")
         except Exception:
             pass
+
+    if not allow_network:
+        return None, "none"
 
     last_report: Optional[date] = None
     found: Optional[date] = None
@@ -184,10 +188,14 @@ def _bdays_between(start: date, end: date) -> int:
 
 
 
-def get_next_earnings_days(ticker: str, as_of_date: Optional[Any] = None) -> int | None:
+def get_next_earnings_days(
+    ticker: str, as_of_date: Optional[Any] = None, allow_network: bool = True
+) -> int | None:
     """Deterministic next-earnings-date lookup via yfinance. None if unavailable -
     should be the rare exception for S&P 500 large-caps, not the common case, but
-    callers MUST handle it gracefully (see format_earnings_fact_block)."""
+    callers MUST handle it gracefully (see format_earnings_fact_block).
+    When allow_network=False, skips external network requests and only uses disk cache.
+    """
     try:
         from datetime import date, datetime
         import pandas as pd
@@ -209,8 +217,11 @@ def get_next_earnings_days(ticker: str, as_of_date: Optional[Any] = None) -> int
                 is_past = True
 
         if not is_past:
-            nd, _src = resolve_next_earnings_date(ticker)
+            nd, _src = resolve_next_earnings_date(ticker, allow_network=allow_network)
             return _bdays_between(ref_date, nd) if nd else None
+
+        if not allow_network:
+            return None
 
         import concurrent.futures
 

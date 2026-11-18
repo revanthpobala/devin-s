@@ -45,7 +45,7 @@ def fetch_market_events(date_str: str, cache_root: Path) -> Dict[str, Any]:
     if path.exists():
         try:
             out = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(out, dict) and out.get("topic") == "market_events":
+            if isinstance(out, dict) and out.get("topic") == "market_events" and bool(str(out.get("text") or "").strip()):
                 return out
         except Exception:
             pass

@@ -26,6 +26,15 @@ def today_page():
     return _serve_page("today.html")
 
 
+@router.get("/options-flow", response_class=FileResponse)
+@router.get("/options-flow/{ticker}", response_class=FileResponse)
+@router.get("/flow", response_class=FileResponse)
+@router.get("/flow/{ticker}", response_class=FileResponse)
+def options_flow_page(ticker: str = "SPY"):
+    """Serve dedicated standalone Options Flow & Whale Tape page."""
+    return _serve_page("options_flow.html")
+
+
 @router.get("/radar", response_class=FileResponse)
 @router.get("/swing", response_class=FileResponse)
 def radar_page():

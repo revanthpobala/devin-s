@@ -110,10 +110,10 @@ def get_all_lock_stats() -> Dict[str, Any]:
     }
 
 
-def get_readonly_connection(db_path: Path | str, timeout: float = 2.0) -> sqlite3.Connection:
+def get_readonly_connection(db_path: Path | str, timeout: float = 10.0) -> sqlite3.Connection:
     """
     Open a dedicated read-only SQLite WAL connection that never waits on writers.
-    Uses query_only=ON and short busy_timeout (2s) so readers never hang.
+    Uses query_only=ON and resilient busy_timeout (10s) so readers never fail on brief write locks.
     """
     path_obj = Path(db_path).resolve()
     if not path_obj.exists():
@@ -149,10 +149,10 @@ def get_readonly_connection(db_path: Path | str, timeout: float = 2.0) -> sqlite
 from contextlib import contextmanager, nullcontext
 
 @contextmanager
-def readonly_connection(db_path: Path | str, timeout: float = 2.0):
+def readonly_connection(db_path: Path | str, timeout: float = 10.0):
     """
     Context manager yielding a read-only WAL connection that is automatically closed on exit.
-    Does not acquire any write lock.
+    Does not acquire any write lock. Resilient 10s busy timeout.
     """
     conn = get_readonly_connection(db_path, timeout=timeout)
     try:

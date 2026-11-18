@@ -3356,6 +3356,12 @@ Guidelines:
       (2) Intraday Level Verification: If the user asks whether price touched or crossed that level today, ALWAYS call `get_candles(ticker, levels=[...])` — never guess or compute crossings mentally.
       (3) Dynamic Quantitative Simulation: If the user asks for a price level not covered in the stored scenarios, use `execute_python_code` to model the exact Greeks, P(Touch), Monte Carlo distribution, or options spread payoff.
       (4) Never invent ad-hoc levels or dismiss modeled conditional scenarios. The system models what to do at each level ahead of time so the trader never has to guess in the heat of the tape.
+ 19. INSTITUTIONAL OPTIONS FLOW & WHALE TAPE MANDATE (fetch_options_flow & fetch_macro_etf_flow):
+    - When the user asks about options flow, sweeps, whale blocks, unusual volume anomalies, Put/Call volume ratio, or institutional options positioning on ANY stock or ETF (e.g. SPY, QQQ, NVDA, AAPL, IWM, SMH):
+      Call `fetch_options_flow(ticker='...')` in your FIRST response to retrieve live Schwab option chain tape, Put/Call volume ratios, traded dollar premiums, and top whale clusters.
+    - When the user asks about Big 4 Macro ETF flow, dealer Gamma Exposure (GEX), gamma flip inflection, or market-wide regime:
+      Call `fetch_macro_etf_flow()` to retrieve the institutional dealer regime across SPY, QQQ, IWM, and SMH.
+    - Ground your response in the tool's verified volume-to-OI anomalies, whale blocks, and 4-pillar flow intelligence. Inform the user they can also view the dedicated full-screen page at `/options-flow/{primary_ticker or 'SPY'}` or Ctrl/Cmd-click on any flow badge in the UI.
 {desk_directive}
 {portfolio_mode_directive}
 
@@ -3378,11 +3384,8 @@ Guidelines:
                 continue
             # Strip tool calls, parameters, and telemetry status badges from prior assistant turns
             if role == "assistant":
-                content = re.sub(r"<tool_call>.*?</tool_call>", "", content, flags=re.DOTALL)
-                content = re.sub(r"<function=.*?>.*?</function>", "", content, flags=re.DOTALL)
-                content = re.sub(r"⚙️\s*\*Executing live tool.*?\(s\):.*?\*", "", content)
-                content = re.sub(r"</?[a-zA-Z0-9_]+>", "", content)
-                content = content.strip()
+                from src.clients.llm_client import _clean_llm_response
+                content = _clean_llm_response(content)
                 if not content or len(content) < 15:
                     content = "_[Response was brief or interrupted]_"
             cleaned_turns.append({"role": role, "content": content})
@@ -3408,6 +3411,11 @@ Guidelines:
             history_text += f"**{r_label}:** {m['content']}\n\n"
         history_text += "---\n### CURRENT FOLLOW-UP QUESTION:\n"
     user_prompt = f"{history_text}User: {question}"
+
+    from src.logic.anti_hallucination import ensure_anti_hallucination_directive
+    system_prompt = ensure_anti_hallucination_directive(system_prompt)
+    if messages and messages[0].get("role") == "system":
+        messages[0]["content"] = ensure_anti_hallucination_directive(messages[0].get("content") or "")
 
     return system_prompt, messages, user_prompt, primary_ticker, date_str
 

@@ -309,21 +309,14 @@
               <span class="dot pulse"></span>
               <span>Loading Live Chart...</span>
             </div>
-            <iframe id="tv-hover-iframe" class="tv-hover-iframe" frameborder="0" scrolling="no" allowtransparency="true"></iframe>
+            <div id="tv-hover-lw-chart" style="width:100%; height:100%; position:relative;"></div>
           </div>
         `;
         document.body.appendChild(card);
       }
 
       this._cardEl = card;
-      this._iframeEl = document.getElementById('tv-hover-iframe');
       this._loadingEl = document.getElementById('tv-hover-loading');
-
-      if (this._iframeEl) {
-        this._iframeEl.addEventListener('load', () => {
-          if (this._loadingEl) this._loadingEl.style.opacity = '0';
-        });
-      }
 
       card.addEventListener('mouseenter', () => {
         this._isCardHovered = true;
@@ -682,15 +675,106 @@
     },
 
     _loadChartFrame(sym, interval) {
-      if (!this._iframeEl) return;
+      const container = document.getElementById('tv-hover-lw-chart');
+      if (!container) return;
 
-      const fullSym = this._getPrefixedSymbol(sym);
-      const expectedSrc = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(fullSym)}&interval=${encodeURIComponent(interval)}&hidesidetoolbar=1&symboledit=0&saveimage=0&toolbarbg=0f172a&studies=%5B%5D&theme=dark&style=1&timezone=America%2FNew_York`;
-
-      if (this._iframeEl.src !== expectedSrc) {
-        if (this._loadingEl) this._loadingEl.style.opacity = '1';
-        this._iframeEl.src = expectedSrc;
+      if (this._hoverChart) {
+        try { this._hoverChart.remove(); } catch (e) {}
+        this._hoverChart = null;
       }
+      container.innerHTML = '';
+      if (this._loadingEl) this._loadingEl.style.opacity = '1';
+
+      if (!window.LightweightCharts) return;
+
+      const chart = window.LightweightCharts.createChart(container, {
+        width: 580,
+        height: 350,
+        layout: {
+          background: { type: 'solid', color: '#0f172a' },
+          textColor: '#94a3b8',
+        },
+        grid: {
+          vertLines: { color: 'rgba(51, 72, 102, 0.2)' },
+          horzLines: { color: 'rgba(51, 72, 102, 0.2)' },
+        },
+        crosshair: {
+          mode: window.LightweightCharts.CrosshairMode ? window.LightweightCharts.CrosshairMode.Normal : 1,
+        },
+        rightPriceScale: {
+          borderColor: '#334866',
+        },
+        timeScale: {
+          borderColor: '#334866',
+          timeVisible: true,
+          secondsVisible: false,
+        },
+      });
+      this._hoverChart = chart;
+
+      const candleSeries = chart.addCandlestickSeries({
+        upColor: '#10b981',
+        downColor: '#f43f5e',
+        borderDownColor: '#f43f5e',
+        borderUpColor: '#10b981',
+        wickDownColor: '#f43f5e',
+        wickUpColor: '#10b981',
+      });
+
+      const ema20 = chart.addLineSeries({ color: '#06b6d4', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const sma50 = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+
+      fetch(`/api/research/${encodeURIComponent(sym)}/candles?limit=90`)
+        .then(r => r.ok ? r.json() : Promise.reject())
+        .then(res => {
+          if (this._currentSym !== sym) return;
+          if (this._loadingEl) this._loadingEl.style.opacity = '0';
+          const raw = res.candles || [];
+          const seen = new Set();
+          const bars = raw
+            .filter(b => b && b.time && b.close && !seen.has(b.time) && seen.add(b.time))
+            .sort((a, b) => (a.time < b.time ? -1 : 1))
+            .map(b => ({ time: b.time, open: +b.open, high: +b.high, low: +b.low, close: +b.close }));
+
+          if (!bars.length) return;
+          candleSeries.setData(bars);
+
+          // EMA 20
+          const closes = bars.map(b => b.close);
+          const emaData = [];
+          const k = 2 / 21;
+          let e = null;
+          for (let i = 0; i < bars.length; i++) {
+            if (e === null) {
+              if (i >= 19) {
+                let s = 0;
+                for (let j = 0; j <= i; j++) s += closes[j];
+                e = s / (i + 1);
+                emaData.push({ time: bars[i].time, value: e });
+              }
+            } else {
+              e = closes[i] * k + e * (1 - k);
+              emaData.push({ time: bars[i].time, value: e });
+            }
+          }
+          ema20.setData(emaData);
+
+          // SMA 50
+          if (bars.length >= 50) {
+            const smaData = [];
+            for (let i = 49; i < bars.length; i++) {
+              let s = 0;
+              for (let j = i - 49; j <= i; j++) s += closes[j];
+              smaData.push({ time: bars[i].time, value: s / 50 });
+            }
+            sma50.setData(smaData);
+          }
+
+          chart.timeScale().fitContent();
+        })
+        .catch(() => {
+          if (this._loadingEl) this._loadingEl.style.opacity = '0';
+        });
     },
 
     _getCompanyName(sym) {

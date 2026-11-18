@@ -36,6 +36,40 @@ from src.ui.state import (
 logger = logging.getLogger("ui_server")
 
 
+def is_research_process_alive(pid: Optional[int], ticker: str = "", job_id: Optional[str] = None) -> bool:
+    """Accurately verify if a given PID is genuinely an active research/scrape process.
+    Guards against OS PID recycling (e.g., svchost inheriting a dead research PID on Windows).
+    """
+    if not pid or not isinstance(pid, int) or pid <= 0:
+        return False
+    import psutil
+    try:
+        if not psutil.pid_exists(pid):
+            return False
+        proc = psutil.Process(pid)
+        name = (proc.name() or "").lower()
+        if not ("python" in name or "powershell" in name):
+            return False
+        cmdline = proc.cmdline()
+        if not cmdline:
+            return False
+        cmd_str = " ".join(cmdline).upper()
+        if not any(k in cmd_str for k in ("RUN_DEEP_RESEARCH.PY", "RUN_SWING_RESEARCH.PY", "RUN_LOCAL_RESEARCH.PY")):
+            return False
+        if job_id and job_id.upper() in cmd_str:
+            return True
+        if ticker:
+            t_upper = ticker.strip().upper()
+            if f"--TICKER {t_upper}" in cmd_str or f"-T {t_upper}" in cmd_str or f" {t_upper} " in cmd_str or cmd_str.endswith(f" {t_upper}"):
+                return True
+            return False
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    except Exception:
+        return False
+
+
 def find_live_research_pid(ticker: str, job_id: Optional[str] = None) -> Optional[int]:
     """Fast scan of python processes only to see if a research or scrape process is actively running."""
     import psutil
@@ -66,9 +100,18 @@ def _watch_orphaned_job(jid: str, ticker_sym: str, pid: int, t_date: str):
     """Monitor an alive process that was orphaned by UI restart until completion."""
     import psutil
     import time
+    start_time = time.monotonic()
+    MAX_ORPHAN_WAIT_SEC = 3600  # 1 hour max watch for orphaned process
     try:
         proc = psutil.Process(pid)
-        while proc.is_running():
+        while proc.is_running() and is_research_process_alive(pid, ticker_sym, jid):
+            if time.monotonic() - start_time > MAX_ORPHAN_WAIT_SEC:
+                logger.warning(f"⚠️ [Queue Recovery] Orphaned job {jid} ({ticker_sym}, PID {pid}) exceeded max watch time. Killing.")
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
             time.sleep(5)
     except (psutil.NoSuchProcess, Exception):
         pass
@@ -107,7 +150,7 @@ def rehydrate_active_jobs():
 
                 is_alive = False
                 effective_pid = None
-                if pid and psutil.pid_exists(pid):
+                if is_research_process_alive(pid, ticker_sym, jid):
                     is_alive = True
                     effective_pid = pid
                 else:
@@ -142,6 +185,8 @@ def rehydrate_active_jobs():
                         elif r_dict.get("started_at"):
                             try:
                                 last_active = datetime.fromisoformat(r_dict["started_at"])
+                                if last_active.tzinfo is None:
+                                    last_active = last_active.replace(tzinfo=timezone.utc)
                             except Exception:
                                 pass
 
@@ -236,7 +281,7 @@ def get_active_full_research_count() -> int:
                 count += 1
             elif jid in ACTIVE_RESEARCH_SUBPROCS and ACTIVE_RESEARCH_SUBPROCS[jid].poll() is None:
                 count += 1
-            elif r["pid"] and psutil.pid_exists(r["pid"]):
+            elif is_research_process_alive(r["pid"], r["ticker"], jid):
                 count += 1
             elif find_live_research_pid(r["ticker"], jid):
                 count += 1
@@ -272,7 +317,7 @@ def get_active_mid_research_count() -> int:
                 count += 1
             elif jid in ACTIVE_RESEARCH_SUBPROCS and ACTIVE_RESEARCH_SUBPROCS[jid].poll() is None:
                 count += 1
-            elif r["pid"] and psutil.pid_exists(r["pid"]):
+            elif is_research_process_alive(r["pid"], r["ticker"], jid):
                 count += 1
             elif find_live_research_pid(r["ticker"], jid):
                 count += 1
@@ -299,7 +344,7 @@ def get_active_local_research_count() -> int:
                 count += 1
             elif jid in ACTIVE_RESEARCH_SUBPROCS and ACTIVE_RESEARCH_SUBPROCS[jid].poll() is None:
                 count += 1
-            elif r["pid"] and psutil.pid_exists(r["pid"]):
+            elif is_research_process_alive(r["pid"], r["ticker"], jid):
                 count += 1
             elif find_live_research_pid(r["ticker"], jid):
                 count += 1
@@ -364,6 +409,103 @@ _WATCHDOG_THREAD: Optional[threading.Thread] = None
 _WATCHDOG_STOP = threading.Event()
 
 
+def reconcile_stale_running_jobs():
+    """Periodically check RUNNING jobs in SQLite to auto-reap dead/orphaned jobs and free up concurrency slots."""
+    try:
+        with get_db() as conn:
+            c = conn.cursor()
+            running = c.execute(
+                "SELECT job_id, ticker, pid, target_date, started_at, log_file, stage, mode FROM active_research_jobs WHERE status = 'RUNNING'"
+            ).fetchall()
+            for r in running:
+                jid = r["job_id"]
+                ticker_sym = r["ticker"]
+                pid = r["pid"]
+                t_date = r["target_date"] or datetime.now().strftime("%Y-%m-%d")
+
+                # 1. In-memory thread or subprocess actively running in current process
+                thread = ACTIVE_RESEARCH_WORKERS.get(jid)
+                subproc = ACTIVE_RESEARCH_SUBPROCS.get(jid)
+                if thread is not None and thread.is_alive():
+                    continue
+                if subproc is not None and subproc.poll() is None:
+                    continue
+
+                # 2. Check if genuine OS research process is alive
+                live_proc = is_research_process_alive(pid, ticker_sym, jid)
+                if not live_proc:
+                    found_pid = find_live_research_pid(ticker_sym, jid)
+                    if found_pid:
+                        live_proc = True
+                        c.execute("UPDATE active_research_jobs SET pid = ? WHERE job_id = ?", (found_pid, jid))
+                        conn.commit()
+
+                if live_proc:
+                    # Guard against runaway execution (local triage > 45m, deep > 120m)
+                    mode = r["mode"] or "full"
+                    max_runtime = 2700 if mode == "local_only" else 7200
+                    started_str = r["started_at"]
+                    if started_str:
+                        try:
+                            s_dt = datetime.fromisoformat(started_str)
+                            if s_dt.tzinfo is None:
+                                s_dt = s_dt.replace(tzinfo=timezone.utc)
+                            runtime_sec = (datetime.now(timezone.utc) - s_dt).total_seconds()
+                            if runtime_sec > max_runtime:
+                                log_p = Path(r["log_file"]) if r["log_file"] else (LOGS_DIR / f"{jid}.log")
+                                last_mod = log_p.stat().st_mtime if log_p.exists() else 0
+                                if (datetime.now().timestamp() - last_mod) > 600:
+                                    logger.warning(f"⏱️ [Queue Watchdog] Terminating runaway job {jid} ({ticker_sym}) running for {int(runtime_sec // 60)}m.")
+                                    target_p = pid if is_research_process_alive(pid, ticker_sym, jid) else find_live_research_pid(ticker_sym, jid)
+                                    if target_p:
+                                        try:
+                                            psutil.Process(target_p).kill()
+                                        except Exception:
+                                            pass
+                                    c.execute(
+                                        "UPDATE active_research_jobs SET status = 'FAILED', stage = 'ERROR', error_message = ?, completed_at = ? WHERE job_id = ?",
+                                        (f"Job timed out: exceeded maximum execution limit ({int(runtime_sec // 60)}m)", datetime.now(timezone.utc).isoformat(), jid)
+                                    )
+                                    conn.commit()
+                        except Exception:
+                            pass
+                    continue
+
+                # 3. Process is NOT alive in memory and NOT alive in OS:
+                # Allow a brief 120s grace period for newly started jobs
+                started_str = r["started_at"]
+                if started_str:
+                    try:
+                        s_dt = datetime.fromisoformat(started_str)
+                        if s_dt.tzinfo is None:
+                            s_dt = s_dt.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - s_dt).total_seconds() < 120 and r["stage"] in ("STARTING", "SCRAPING"):
+                            continue
+                    except Exception:
+                        pass
+
+                # Dead process -> reconcile to COMPLETED or FAILED
+                rep_file = config.BASE_DIR / "reports" / t_date / f"{ticker_sym}_summary.md"
+                arb_file = config.BASE_DIR / "reports" / t_date / f"{ticker_sym}_arbitration.md"
+                if rep_file.exists() or arb_file.exists():
+                    new_status = "COMPLETED"
+                    new_stage = "DONE"
+                    err_msg = None
+                else:
+                    new_status = "FAILED"
+                    new_stage = "ERROR"
+                    err_msg = "Process terminated before generating report"
+
+                c.execute(
+                    "UPDATE active_research_jobs SET status = ?, stage = ?, error_message = ?, completed_at = ? WHERE job_id = ?",
+                    (new_status, new_stage, err_msg, datetime.now(timezone.utc).isoformat(), jid)
+                )
+                conn.commit()
+                logger.info(f"🧹 [Queue Watchdog] Reconciled dead job {jid} ({ticker_sym}) -> {new_status}.")
+    except Exception as e:
+        logger.debug(f"Queue watchdog reconciliation error: {e}")
+
+
 def ensure_queue_watchdog():
     """Ensure a background watchdog thread is running to periodically drain the queue."""
     global _WATCHDOG_THREAD
@@ -374,6 +516,7 @@ def ensure_queue_watchdog():
         logger.info("🛡️ [Queue Watchdog] Background research queue monitor active.")
         while not _WATCHDOG_STOP.is_set():
             try:
+                reconcile_stale_running_jobs()
                 with get_db() as conn:
                     queued_count = conn.cursor().execute(
                         "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED'"

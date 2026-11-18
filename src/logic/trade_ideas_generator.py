@@ -152,12 +152,143 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
         # STALKING / IN-ZONE CANDIDATE
         ez_low = float(target.get("entry_zone_low") or 0.0)
         ez_high = float(target.get("entry_zone_high") or 0.0)
-        stop = float(target.get("tactical_stop") or 0.0)
-        t1 = float(target.get("target_1") or 0.0)
-        t2 = float(target.get("target_2") or 0.0)
-        opt_summary = target.get("options_summary") or "Defined-risk call debit spread"
+        stop = float(target.get("tactical_stop") or target.get("stop") or 0.0)
+        t1 = float(target.get("target_1") or target.get("t1") or target.get("target") or 0.0)
+        t2 = float(target.get("target_2") or target.get("t2") or 0.0)
+        breakout = float(target.get("breakout_level") or 0.0)
+        entry_type = str(target.get("entry_type") or "").upper()
+        entry_max = float(target.get("entry_max") or 0.0)
+        verdict = str(target.get("verdict") or target.get("judge_verdict") or "").upper()
+        opt_summary = target.get("options_summary") or ""
+        opt_struct = target.get("options_structure") or "Bull Call Spread"
 
-        if ez_low <= 0 or ez_high <= 0 or stop <= 0 or t1 <= 0 or stop >= ez_low or ez_high >= t1:
+        # ---------------------------------------------------------------------
+        # Case 1: DISCIPLINED WAIT / ANTI-CHASE (NO IMMEDIATE ENTRY AT SPOT)
+        # ---------------------------------------------------------------------
+        is_no_entry = (
+            entry_type in ("NO_ENTRY", "NONE", "WAIT", "AVOID")
+            or "WAIT" in verdict
+            or (ez_low <= 0 and ez_high <= 0 and breakout <= 0)
+        )
+        if is_no_entry and stop > 0 and t1 > stop:
+            spot_val = spot if spot > 0 else float(target.get("spot") or target.get("close") or 0.0)
+            spot_rr_str = ""
+            if spot_val > stop:
+                s_rr = (t1 - spot_val) / (spot_val - stop)
+                spot_rr_str = f" (spot R:R is {s_rr:.2f}:1)"
+
+            if entry_max > 0 and entry_max > stop:
+                action_text = (
+                    f"Current spot price (${spot_val:.2f}) does not meet the institutional 2.0:1 Reward-to-Risk floor{spot_rr_str} "
+                    f"to Target 1 (${t1:.2f}). Capital is preserved. Anti-chase rule enforced: do NOT buy at market. "
+                    f"Wait for a pullback to limit ceiling ${entry_max:.2f} or below to unlock a favorable ≥ 2.0:1 R:R profile."
+                    if spot_val > 0 else
+                    f"Institutional anti-chase rule enforced: wait for a pullback to limit ceiling ${entry_max:.2f} or below "
+                    f"to ensure minimum 2.0:1 Reward-to-Risk ratio to Target 1 (${t1:.2f}) against tactical stop ${stop:.2f}."
+                )
+                metrics_text = f"Wait for Pullback: ≤ ${entry_max:.2f} | Stop: ${stop:.2f} | Target 1: ${t1:.2f}"
+            else:
+                action_text = (
+                    f"Current price{spot_rr_str} does not offer favorable risk-to-reward relative to tactical stop "
+                    f"${stop:.2f} and Target 1 (${t1:.2f}). Anti-chase discipline enforced: no immediate entry recommended. "
+                    f"Wait for a deeper pullback or structural base."
+                )
+                metrics_text = f"Tactical Stop: ${stop:.2f} | Target 1: ${t1:.2f}"
+
+            ideas.append({
+                "id": "disciplined_wait",
+                "category": "DISCIPLINED WAIT",
+                "badge": "NO CHASE",
+                "color": "blue",
+                "title": f"No Immediate Entry at Current Price (${spot_val:.2f})" if spot_val > 0 else "Disciplined Wait: Anti-Chase Enforced",
+                "action": action_text,
+                "metrics": metrics_text,
+                "rationale": "Anti-chase discipline: entering above the limit ceiling degrades R:R below the 2.0:1 institutional desk standard."
+            })
+
+            # Defined-risk options alternative (if available)
+            if opt_summary and "NONE" not in opt_summary.upper():
+                ideas.append({
+                    "id": "options_spread",
+                    "category": "LEVERAGED VEHICLE",
+                    "badge": "DEFINED RISK",
+                    "color": "cyan",
+                    "title": f"Options Structure: {opt_struct}",
+                    "action": opt_summary,
+                    "metrics": f"Target 1: ${t1:.2f} | Tactical Stop: ${stop:.2f}",
+                    "rationale": "Defined-risk options vehicle allows asymmetric participation while capping capital risk."
+                })
+
+            # Invalidation Defense Line
+            ideas.append({
+                "id": "invalidation",
+                "category": "RISK DEFENSE",
+                "badge": "INVALIDATION",
+                "color": "rose",
+                "title": f"Structural Invalidation below ${stop:.2f}",
+                "action": (
+                    f"If a daily candle closes below ${stop:.2f}, the underlying recovery/accumulation thesis is dead. "
+                    f"Cancel all resting limit orders and do not initiate long exposure."
+                ),
+                "metrics": f"Stop Level: ${stop:.2f}",
+                "rationale": f"Stop Level: ${stop:.2f}"
+            })
+            return ideas
+
+        # ---------------------------------------------------------------------
+        # Case 2: MOMENTUM BREAKOUT TRIGGER
+        # ---------------------------------------------------------------------
+        if entry_type == "BREAKOUT" or (breakout > 0 and (ez_low <= 0 or breakout >= ez_high)):
+            if stop > 0 and breakout > stop and t1 > breakout:
+                risk_per_sh = abs(breakout - stop)
+                reward_per_sh = abs(t1 - breakout)
+                rr_ratio = (reward_per_sh / risk_per_sh) if risk_per_sh > 0 else 0.0
+
+                ideas.append({
+                    "id": "breakout_entry",
+                    "category": "ENTRY SETUP",
+                    "badge": "BUY STOP",
+                    "color": "emerald",
+                    "title": f"Momentum Breakout Trigger at ${breakout:.2f}",
+                    "action": (
+                        f"Place Buy Stop-Market order at ${breakout:.2f} on confirmation of volume expansion. "
+                        f"Risk ${risk_per_sh:.2f}/sh against tactical stop ${stop:.2f} to capture ${reward_per_sh:.2f}/sh upside "
+                        f"to Target 1 (${t1:.2f}). Reward/Risk ratio is 1 : {rr_ratio:.2f}."
+                    ),
+                    "metrics": f"Trigger: ${breakout:.2f} | Stop: ${stop:.2f} | R:R 1:{rr_ratio:.2f}",
+                    "rationale": f"Trigger: ${breakout:.2f} | Stop: ${stop:.2f} | R:R 1:{rr_ratio:.2f}"
+                })
+
+                if opt_summary and "NONE" not in opt_summary.upper():
+                    ideas.append({
+                        "id": "options_spread",
+                        "category": "LEVERAGED VEHICLE",
+                        "badge": "DEFINED RISK",
+                        "color": "cyan",
+                        "title": f"Options Structure: {opt_struct}",
+                        "action": opt_summary,
+                        "metrics": f"Target 1: ${t1:.2f} | Target 2: ${t2:.2f}" if t2 > 0 else f"Target 1: ${t1:.2f}",
+                        "rationale": f"Target 1: ${t1:.2f}"
+                    })
+
+                ideas.append({
+                    "id": "invalidation",
+                    "category": "RISK MANAGEMENT",
+                    "badge": "INVALIDATION",
+                    "color": "amber",
+                    "title": f"Cancel & Invalidate below ${stop:.2f}",
+                    "action": (
+                        f"If spot closes below ${stop:.2f} on a daily bar, cancel breakout trigger orders."
+                    ),
+                    "metrics": f"Stop Level: ${stop:.2f}",
+                    "rationale": f"Stop Level: ${stop:.2f}"
+                })
+                return ideas
+
+        # ---------------------------------------------------------------------
+        # Case 3: GENUINE INVALID GEOMETRY (CORRUPTED / MISSING LEVELS)
+        # ---------------------------------------------------------------------
+        if stop <= 0 or t1 <= 0 or stop >= t1 or (ez_low > 0 and stop >= ez_low) or (ez_high > 0 and ez_high >= t1) or (ez_low <= 0 and ez_high <= 0):
             ideas.append({
                 "id": "invalid_geometry",
                 "category": "INVALID GEOMETRY",
@@ -170,6 +301,9 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
             })
             return ideas
 
+        # ---------------------------------------------------------------------
+        # Case 4: STANDARD RESTING LIMIT BUY IN ACCUMULATION ZONE
+        # ---------------------------------------------------------------------
         risk_per_sh = abs(ez_high - stop)
         reward_per_sh = abs(t1 - ez_high)
         rr_ratio = (reward_per_sh / risk_per_sh) if risk_per_sh > 0 else 0.0
@@ -189,16 +323,17 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
             "rationale": f"Zone: ${ez_low:.2f}–${ez_high:.2f} | R:R 1:{rr_ratio:.2f}"
         })
 
-        ideas.append({
-            "id": "options_spread",
-            "category": "LEVERAGED VEHICLE",
-            "badge": "DEFINED RISK",
-            "color": "cyan",
-            "title": f"Options Structure: {target.get('options_structure') or 'Bull Call Spread'}",
-            "action": opt_summary,
-            "metrics": f"Target 1: ${t1:.2f} | Target 2: ${t2:.2f}",
-            "rationale": f"Target 1: ${t1:.2f} | Target 2: ${t2:.2f}"
-        })
+        if opt_summary and "NONE" not in opt_summary.upper():
+            ideas.append({
+                "id": "options_spread",
+                "category": "LEVERAGED VEHICLE",
+                "badge": "DEFINED RISK",
+                "color": "cyan",
+                "title": f"Options Structure: {opt_struct}",
+                "action": opt_summary,
+                "metrics": f"Target 1: ${t1:.2f} | Target 2: ${t2:.2f}" if t2 > 0 else f"Target 1: ${t1:.2f}",
+                "rationale": f"Target 1: ${t1:.2f} | Target 2: ${t2:.2f}" if t2 > 0 else f"Target 1: ${t1:.2f}"
+            })
 
         ideas.append({
             "id": "invalidation",

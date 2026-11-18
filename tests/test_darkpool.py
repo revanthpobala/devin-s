@@ -131,7 +131,7 @@ def test_darkpool_ai_summary_endpoint(test_client):
         assert data["status"] == "ok"
         assert data["ticker"] == "MSFT"
         assert "summary" in data
-        assert "Net Institutional Bias" in data["summary"]
+        assert "Inferred Flow" in data["summary"] or "Volume Clusters" in data["summary"]
         assert data["provider"] in ("rules_engine", "local_llm")
 
 

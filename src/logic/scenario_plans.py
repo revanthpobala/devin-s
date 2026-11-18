@@ -126,7 +126,11 @@ def normalize(s: Dict[str, Any], spot: float, atr: float, em_pct: float, today: 
 
     def _stop_cap(f: float) -> float:
         c = round(f - STOP_ATR_MIN * atr, 2)
-        return round(pine_stop, 2) if 0 < pine_stop < c else c
+        if 0 < pine_stop < c:
+            # Outlier protection: ignore phantom / ancient Pine stop (> 2.5 ATR or > 25% below fill)
+            if (f - pine_stop) <= 2.5 * atr and pine_stop >= f * 0.75:
+                return round(pine_stop, 2)
+        return c
 
     if not stop or stop > _stop_cap(fill):
         cap = _stop_cap(fill)

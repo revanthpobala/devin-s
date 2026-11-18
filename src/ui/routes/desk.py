@@ -193,6 +193,18 @@ def get_today(force: bool = False):
     return today_service.get_today_payload(force=force)
 
 
+@router.get("/etf-flow")
+def get_desk_etf_flow(force: bool = False):
+    """Return Big 4 ETF Macro Flow & Dealer Gamma Matrix (SPY, QQQ, IWM, SMH)."""
+    from src.data.etf_flow_engine import get_etf_matrix, get_etf_regime_summary
+    mat = get_etf_matrix(force_refresh=force)
+    return {
+        "status": "ok",
+        "matrix": mat,
+        "summary": get_etf_regime_summary(mat),
+    }
+
+
 @router.get("/books")
 def get_books():
     from src.tracking.book_scorecard import book_stats
@@ -298,6 +310,13 @@ def run_universe_sweep(queue: bool = True):
     return {"started": universe_sweep.start_background(queue)}
 
 
+@router.get("/research-feed")
+def get_research_feed():
+    """Deep Research feed health: link state, VIX (stale-labelled when the feed is down), cached quote ages."""
+    from src.logic.deep_research import feed
+    return feed.status()
+
+
 @router.get("/market-stress")
 def get_market_stress():
     """Latest daily stress score/action, weekly study (VIX>25, lead signals, backtest), last intraday check."""
@@ -398,7 +417,7 @@ def get_journal(
 
     try:
         with no_lock:
-            with readonly_connection(config.research_watch_db_path(), timeout=2.0) as conn:
+            with readonly_connection(config.research_watch_db_path(), timeout=10.0) as conn:
                 cursor = conn.cursor()
 
                 derived_status_sql = (
@@ -715,7 +734,7 @@ def get_record(
 
     try:
         with no_lock:
-            with readonly_connection(config.research_watch_db_path(), timeout=2.0) as conn:
+            with readonly_connection(config.research_watch_db_path(), timeout=10.0) as conn:
                 cursor = conn.cursor()
 
                 # A DB that has not run ensure_suggestions_schema() yet has no pb_funnel.
@@ -891,8 +910,11 @@ def get_record(
                         except Exception:
                             first_score_eta = None
 
+                all_closed_cnt = cursor.execute("SELECT count(*) FROM suggestions WHERE exit_date IS NOT NULL AND r_net IS NOT NULL").fetchone()[0]
+
                 return {
                     "total_scored": total_scored,
+                    "total_system_scored": all_closed_cnt,
                     "sum_r": sum_r,
                     "mean_r": mean_r,
                     "median_r": median_r,

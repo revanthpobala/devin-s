@@ -25,7 +25,8 @@ def _dw(**kw):
 
 
 def _run(plan, dw, earn=None):
-    with patch.object(lv, "earnings_days_for", return_value=earn):
+    with patch.object(lv, "earnings_days_for", return_value=earn), \
+         patch.object(lv, "_signal_bar_low", return_value=0.0):
         return validate_levels(plan, dw, "LONG", ticker="TEST", date_str="2026-10-15")
 
 

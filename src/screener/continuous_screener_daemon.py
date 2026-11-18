@@ -618,8 +618,11 @@ class ContinuousScreenerDaemon(threading.Thread):
                     pid_alive = False
                     if pid is not None:
                         try:
-                            import psutil
-                            pid_alive = psutil.pid_exists(pid)
+                            from src.ui.services.research_queue import is_research_process_alive
+                            row_keys = row.keys() if hasattr(row, "keys") else []
+                            ticker_val = row["ticker"] if "ticker" in row_keys else ""
+                            jid_val = row["job_id"] if "job_id" in row_keys else None
+                            pid_alive = is_research_process_alive(pid, ticker_val, jid_val)
                         except Exception:
                             pid_alive = False
                     started_dt = None

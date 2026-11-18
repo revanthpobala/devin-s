@@ -242,17 +242,17 @@ def test_api_report_bundle_markdown_loading(client):
     from src import config
     rep_dir = config.BASE_DIR / "reports" / "2026-09-30"
     rep_dir.mkdir(parents=True, exist_ok=True)
-    summary_p = rep_dir / "GOOGL_summary.md"
-    arb_p = rep_dir / "GOOGL_arbitration.md"
+    summary_p = rep_dir / "XYZ_summary.md"
+    arb_p = rep_dir / "XYZ_arbitration.md"
     if not summary_p.exists() or len(summary_p.read_text(encoding="utf-8")) < 100:
-        summary_p.write_text("# GOOGL Summary Report\n" + "x" * 150, encoding="utf-8")
+        summary_p.write_text("# XYZ Summary Report\n" + "x" * 150, encoding="utf-8")
     if not arb_p.exists() or len(arb_p.read_text(encoding="utf-8")) < 100:
-        arb_p.write_text("# GOOGL Arbitration Report\n" + "y" * 150, encoding="utf-8")
+        arb_p.write_text("# XYZ Arbitration Report\n" + "y" * 150, encoding="utf-8")
 
-    response = client.get("/api/report/latest/GOOGL")
+    response = client.get("/api/report/latest/XYZ")
     assert response.status_code == 200
     data = response.json()
-    assert data["ticker"] == "GOOGL"
+    assert data["ticker"] == "XYZ"
     assert data["date"] != ""
     assert data["has_deep_research"] is True
     assert len(data.get("summary_md") or "") > 100
@@ -302,6 +302,75 @@ def test_api_research_run_tier_support(client, monkeypatch):
     data = res.json()
     assert data["tier"] == "FULL"
     assert data["mode"] == "deep_only"
+
+
+def test_api_indexes_endpoint(client, monkeypatch):
+    """Verify /api/indexes returns structured quotes for key market indexes."""
+    import src.ui.routes.research as res_mod
+
+    # Reset cache to test live path
+    res_mod._INDEX_CACHE = {"data": None, "ts": 0.0}
+
+    res = client.get("/api/indexes")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "ok"
+    assert "indexes" in data
+    assert len(data["indexes"]) >= 6
+
+    symbols = [idx["symbol"] for idx in data["indexes"]]
+    for expected in ["SPY", "QQQ", "IWM", "DIA", "SMH", "VIX"]:
+        assert expected in symbols
+
+
+def test_quote_router_get_quote_method():
+    """Verify QuoteRouter.get_quote returns QuoteData for stocks and indices."""
+    import time
+    from src.clients.quote_router import get_quote_router, QuoteData
+    qr = get_quote_router()
+    assert hasattr(qr, "get_quote")
+
+    # Seed in-memory cache to guarantee deterministic test execution without external network dependency
+    with qr._cache_lock:
+        qr._cache_index["VIX"] = (time.time(), QuoteData(symbol="VIX", last_price=15.5, source="CACHE"))
+        qr._cache_surveillance["AAPL"] = (time.time(), QuoteData(symbol="AAPL", last_price=225.0, source="CACHE"))
+
+    # Index symbol test
+    q_idx = qr.get_quote("VIX")
+    assert q_idx is not None
+    assert q_idx.symbol in ("VIX", "^VIX")
+
+    # Regular ticker test (mocked execution or watchlist quote)
+    q_stock = qr.get_quote("AAPL")
+    assert q_stock is not None
+    assert q_stock.symbol == "AAPL"
+
+
+def test_api_indexes_error_resilience(client, monkeypatch):
+    """Verify /api/indexes safely falls back to cache on internal exception."""
+    import src.ui.routes.research as res_mod
+
+    cached = {
+        "status": "ok",
+        "timestamp": "12:00:00 PM",
+        "indexes": [{"symbol": "SPY", "name": "S&P 500", "price": 500.0, "change": 1.0, "change_pct": 0.2, "volume": 100}]
+    }
+    res_mod._INDEX_CACHE = {"data": cached, "ts": 1.0}
+
+    # Monkeypatch get_realtime_quotes_batch to raise
+    def _mock_raise(*args, **kwargs):
+        raise RuntimeError("Simulated broker network outage")
+
+    monkeypatch.setattr("src.clients.schwab_client.get_realtime_quotes_batch", _mock_raise)
+
+    # Calling with refresh=True to force bypassing cache check before lock
+    res = client.get("/api/indexes?refresh=true")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "ok"
+    assert data["indexes"][0]["symbol"] == "SPY"
+
+
 
 
 

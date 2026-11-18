@@ -780,7 +780,7 @@ window.AppStatus = {
                 <div style="font-size:10px; color:var(--text-muted); margin-top:2px;">Fast filter & Qwen news. Only SATISFIED setups enter Deep Research.</div>
               </div>
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
-                <button class="btn" onclick="AppStatus.rerunAllBotchedLocal()" title="Batch re-run Local Research & fresh scrape for all CUT or failed tickers" style="padding:2px 8px; font-size:9.5px; background:linear-gradient(135deg, #d97706, #b45309); color:#fff; border:none; border-radius:4px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:4px;">🔄 Re-run Botched</button>
+                <button class="btn" onclick="AppStatus.rerunAllBotchedLocal()" title="Batch re-run Local Research & fresh scrape for failed, killed, or bad-data tickers" style="padding:2px 8px; font-size:9.5px; background:linear-gradient(135deg, #d97706, #b45309); color:#fff; border:none; border-radius:4px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:4px;">🔄 Re-run Botched</button>
                 <span style="font-size:9.5px; color:var(--text-muted); font-weight:700;"
                       title="Active / queued / finished${this._queueDate ? ' — ' + escHtml(this._queueDate) : ' — all dates'}">
                   ${activeLocal.length}A · ${queuedLocal.length}Q · ${finishedLocal.length} done
@@ -1131,17 +1131,17 @@ window.AppStatus = {
     list.forEach(j => {
       const d = (j.stage_detail || '').toUpperCase();
       const s = (j.status || '').toUpperCase();
-      if (d.includes('CUT') || d.includes('FILTERED') || d.includes('BAD_DATA') || s === 'FAILED' || s === 'KILLED') {
+      if (d.includes('BAD_DATA') || d.includes('ERROR') || d.includes('TIMEOUT') || s === 'FAILED' || s === 'KILLED') {
         if (j.ticker && !botched.includes(j.ticker)) {
           botched.push(j.ticker);
         }
       }
     });
     if (botched.length === 0) {
-      alert("No botched or CUT local research jobs found in the queue.");
+      alert("No botched (failed, killed, or bad data) local research jobs found in the queue.");
       return;
     }
-    if (!confirm(`Re-run Local Research & fresh scrape for ${botched.length} tickers?\n\nTickers: ${botched.join(', ')}`)) {
+    if (!confirm(`Re-run Local Research & fresh scrape for ${botched.length} failed/botched ticker(s)?\n\nTickers: ${botched.join(', ')}`)) {
       return;
     }
     try {

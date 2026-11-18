@@ -4,11 +4,17 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os
+import threading
 from dataclasses import dataclass
 
+from src import config
 from src.clients.llm_client import query_local_llm
 
 logger = logging.getLogger(__name__)
+
+# Mutex to ensure local GPU inference never runs concurrently across threads,
+# preventing VRAM thrashing and slot context collisions on llama-server.
+_LOCAL_GPU_LOCK = threading.Lock()
 
 
 @dataclass
@@ -74,20 +80,21 @@ def _call_model(
             resp = None
 
     if not resp:
-        logger.info(f"[{ticker}] Executing {label} with Local GPU LLM Server...")
-        resp = query_local_llm(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            json_mode=False,
-            use_openrouter=False,
-            image_paths=image_paths,
-            use_tools=True,
-            disable_thinking=True,
-            max_tokens=16384,
-            summarize_tool_context=tool_ctx,
-            max_tool_batches=max_tool_batches,
-            stats_out=stats_out,
-        )
+        with _LOCAL_GPU_LOCK:
+            logger.info(f"[{ticker}] Executing {label} with Local GPU LLM Server...")
+            resp = query_local_llm(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=False,
+                use_openrouter=False,
+                image_paths=image_paths,
+                use_tools=True,
+                disable_thinking=True,
+                max_tokens=16384,
+                summarize_tool_context=tool_ctx,
+                max_tool_batches=max_tool_batches,
+                stats_out=stats_out,
+            )
     return resp or ""
 
 
@@ -124,10 +131,14 @@ def run_pass2(
         )
         return Pass2Result(response=response, ind_response="")
 
-    from src import config
-
-    if will_use_remote or config.LLM_LOCAL_CONCURRENCY >= 2:
-        logger.info(f"[{ticker}] Pass 2 — launching Models A & B CONCURRENTLY ({provider_label})...")
+    # If using remote API or if local llama-server has >= 2 concurrent slots configured,
+    # Models A & B can safely execute concurrently across parallel worker threads.
+    local_concurrency = getattr(config, "LLM_LOCAL_CONCURRENCY", 1)
+    if will_use_remote or local_concurrency >= 2:
+        logger.info(
+            f"[{ticker}] Pass 2 — launching Models A & B CONCURRENTLY "
+            f"({provider_label if will_use_remote else f'local-gpu, {local_concurrency} slots'})..."
+        )
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             fut_a = executor.submit(
                 _call_model, system_prompt, user_prompt, image_paths_model_a,

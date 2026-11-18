@@ -58,7 +58,7 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
     if path.exists():
         try:
             out = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(out, dict) and out.get("topic") == topic:
+            if isinstance(out, dict) and out.get("topic") == topic and bool(str(out.get("text") or "").strip()):
                 return out
         except Exception:
             pass
@@ -70,17 +70,58 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
     out = {"topic": topic, "title": title, "text": str(res.get("text") or ""),
            "citations": [c for c in (res.get("citations") or []) if isinstance(c, dict)
                          and c.get("url")]}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    except Exception as e:
-        logger.debug(f"[{ticker}] grounded {topic} cache write failed: {e}")
+
+    if not out["text"].strip():
+        try:
+            from src.clients.search_client import ask_brave_answers
+            formatted_q = question.format(t=ticker)
+            res_brave = ask_brave_answers(formatted_q)
+            if res_brave and res_brave.get("text", "").strip():
+                out["text"] = res_brave["text"].strip()
+                out["citations"] = res_brave.get("citations") or []
+                out["source_backend"] = "brave_answers"
+                logger.info(f"[{ticker}] Grounded {topic} populated via Brave Answers AI.")
+        except Exception as e_ba:
+            logger.debug(f"[{ticker}] Brave Answers fallback for {topic} failed: {e_ba}")
+
+    if not out["text"].strip():
+        try:
+            from src.clients.search_client import search_web
+            search_query = f"{ticker} {title} financial guidance news"
+            search_results = search_web(search_query, max_results=3)
+            if search_results:
+                paragraphs = []
+                fb_cites = []
+                for sr in search_results:
+                    b = str(sr.get("body") or "").strip()
+                    t = str(sr.get("title") or "").strip()
+                    u = str(sr.get("href") or "").strip()
+                    if b:
+                        paragraphs.append(f"{t}: {b}" if t else b)
+                    if u:
+                        fb_cites.append({"title": t or u, "url": u})
+                if paragraphs:
+                    out["text"] = "\n\n".join(paragraphs)
+                    out["citations"] = fb_cites
+                    out["source_backend"] = "search_web_fallback"
+                    logger.info(f"[{ticker}] Grounded {topic} populated via search_web fallback ({len(paragraphs)} items).")
+        except Exception as e_fb:
+            logger.debug(f"[{ticker}] search_web fallback for {topic} failed: {e_fb}")
+
+    if out["text"].strip():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.debug(f"[{ticker}] grounded {topic} cache write failed: {e}")
+    else:
+        logger.warning(f"[{ticker}] grounded {topic} returned empty text — NOT caching empty failure.")
     return out
 
 
 def fetch_grounded_pack(ticker: str, cache_dir: Path) -> List[Dict[str, Any]]:
-    """Ask the six questions in parallel (TOPICS order preserved). Returns one dict per topic."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(TOPICS)) as ex:
+    """Ask the six questions with controlled concurrency (max 2 parallel workers). Returns one dict per topic."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         return list(ex.map(lambda a: _ask_one(ticker, cache_dir, *a), TOPICS))
 
 

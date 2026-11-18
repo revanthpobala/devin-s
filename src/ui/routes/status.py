@@ -494,10 +494,9 @@ def get_logs(channel: str = "all", job_id: Optional[str] = None):
                     or (job_row["status"] != "RUNNING")
                 )
                 if job_row["status"] == "RUNNING" and not is_alive:
-                    import psutil
+                    from src.ui.services.research_queue import find_live_research_pid, is_research_process_alive
                     pid = job_row.get("pid")
-                    if not (pid and psutil.pid_exists(pid)):
-                        from src.ui.services.research_queue import find_live_research_pid
+                    if not is_research_process_alive(pid, job_row.get("ticker", ""), job_id):
                         live_pid = find_live_research_pid(job_row.get("ticker", ""), job_id)
                         if live_pid:
                             is_alive = True

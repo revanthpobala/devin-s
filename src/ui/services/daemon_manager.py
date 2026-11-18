@@ -335,8 +335,51 @@ def start_all_daemons():
     except Exception as e_notif:
         logger.warning(f"Notifier failed to start: {e_notif}")
 
+    # 9. Big 4 ETF Flow & GEX Scanner (SPY, QQQ, IWM, SMH)
+    try:
+        start_etf_flow_process()
+        append_log("🌊 [Startup] Big 4 ETF Flow & GEX Scanner started in background (logs/etf_flow.log).")
+    except Exception as e_etf:
+        logger.warning(f"ETF Flow Scanner failed to start: {e_etf}")
+
 
 _NOTIFIER = None
+_ETF_FLOW_PROC = None
+
+
+def stop_etf_flow_processes():
+    """Kill every etf_flow_engine loop process."""
+    import psutil
+    global _ETF_FLOW_PROC
+    _ETF_FLOW_PROC = None
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            cmd = " ".join(proc.cmdline()).lower()
+            if "python" in (proc.info.get("name") or "").lower() and "etf_flow_engine" in cmd:
+                proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+
+def start_etf_flow_process():
+    """Launch etf_flow_engine as a child background process of this server."""
+    global _ETF_FLOW_PROC
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    stop_etf_flow_processes()
+    time.sleep(0.5)
+    log_path = config.BASE_DIR / "logs" / "etf_flow.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    with open(log_path, "ab") as log:
+        _ETF_FLOW_PROC = subprocess.Popen(
+            [sys.executable, "-m", "src.data.etf_flow_engine", "--loop", "--interval", "60"],
+            cwd=str(config.BASE_DIR),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=flags,
+        )
 
 
 def stop_notifier_processes():
@@ -376,6 +419,10 @@ def start_notifier_process():
 def stop_all_daemons():
     """Cleanly stop background ingestor, auto-triage daemon, and continuous screener on shutdown."""
     from src.ui import state
+    try:
+        stop_etf_flow_processes()
+    except Exception:
+        pass
     try:
         stop_notifier_processes()
     except Exception:

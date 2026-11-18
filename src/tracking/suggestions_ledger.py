@@ -197,6 +197,9 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
         cursor.execute("DROP TABLE suggestions")
         cursor.execute("ALTER TABLE suggestions_v2 RENAME TO suggestions")
         cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_sugg ON suggestions(ticker, date, source)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_gate_date ON suggestions(gate_status, date)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_date ON suggestions(date)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_exit ON suggestions(exit_reason, exit_date)")
         conn.commit()
         logger.info("[ledger] Table rebuild completed successfully with ux_sugg index.")
     else:
@@ -281,6 +284,9 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
             logger.debug(f"[ledger] Coalesce before unique index warning: {e_d}")
 
         cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_sugg ON suggestions(ticker, date, source)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_gate_date ON suggestions(gate_status, date)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_date ON suggestions(date)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_exit ON suggestions(exit_reason, exit_date)")
 
         for col_def in [
             ("gate_status", "TEXT"),

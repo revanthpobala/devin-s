@@ -172,7 +172,7 @@ window.AppWatchlist = {
   setFilterTab(tab) {
     this._activeFilter = tab;
     this._currentPage = 1;
-    document.querySelectorAll('.tab-pill-btn').forEach(b => {
+    document.querySelectorAll('.tab-pill-btn[data-tab]').forEach(b => {
       b.classList.toggle('active', b.dataset.tab === tab);
     });
     this.render();
@@ -287,6 +287,28 @@ window.AppWatchlist = {
     return ids;
   },
 
+  isReversalSetup(t) {
+    if (!t) return false;
+    const al = t.action_long || (t.parsed_json && t.parsed_json.action_long);
+    const isCode20 = al === 20 || al === '20' || al === 'REVERSAL BUY';
+    const extZ = t.ext_z !== undefined && t.ext_z !== null ? Number(t.ext_z) : (t.parsed_json && t.parsed_json.ext_z !== undefined ? Number(t.parsed_json.ext_z) : null);
+    const isExtZ = extZ !== null && extZ <= -1.5;
+    const lane = (t.setup_lane || (t.parsed_json && t.parsed_json.setup_lane) || '').toUpperCase();
+    const isOversoldLane = lane.includes('OVERSOLD') || lane.includes('REVERSAL');
+    const isRevVerdict = (t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '').toUpperCase().includes('REVERSAL');
+    const rz = t.rev_zone_long !== undefined && t.rev_zone_long !== null ? Number(t.rev_zone_long) : (t.parsed_json && t.parsed_json.rev_zone_long !== undefined ? Number(t.parsed_json.rev_zone_long) : null);
+    const isRevZone = rz !== null && rz >= 4.0;
+
+    // Check thesis or notes for capitulation / oversold / bottoming keywords
+    const thesis = Array.isArray(t.thesis) ? t.thesis.join(' ') : (t.parsed_json && Array.isArray(t.parsed_json.thesis) ? t.parsed_json.thesis.join(' ') : String(t.thesis || ''));
+    const notes = String(t.notes || '');
+    const isCapitulation = (thesis + ' ' + notes).toLowerCase().includes('capitulation') ||
+      (thesis + ' ' + notes).toLowerCase().includes('v-bottom') ||
+      (thesis + ' ' + notes).toLowerCase().includes('oversold');
+
+    return isCode20 || isExtZ || isOversoldLane || isRevVerdict || isRevZone || isCapitulation;
+  },
+
   getFilteredTargets() {
     let list = this._allTargets || [];
 
@@ -301,6 +323,8 @@ window.AppWatchlist = {
       });
     } else if (this._activeFilter === 'RESEARCHED') {
       list = list.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
+    } else if (this._activeFilter === 'REVERSALS') {
+      list = list.filter(t => this.isReversalSetup(t));
     } else if (this._activeFilter === 'UNRESEARCHED') {
       list = list.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED');
     } else if (this._activeFilter === 'IN_TRADE') {
@@ -367,6 +391,7 @@ window.AppWatchlist = {
     const countAll = all.length;
     const countActionable = all.filter(t => this.isActionableNow(t)).length;
     const countResearched = all.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED').length;
+    const countReversals = all.filter(t => this.isReversalSetup(t)).length;
     const countUnresearched = all.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED').length;
     const countInZone = all.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE').length;
     const countStalking = all.filter(t => (t.status || '').toUpperCase() === 'STALKING').length;
@@ -384,6 +409,7 @@ window.AppWatchlist = {
     setBadge('count-tab-my-trades', countMyTrades);
     setBadge('count-tab-actionable', countActionable);
     setBadge('count-tab-researched', countResearched);
+    setBadge('count-tab-reversals', countReversals);
     setBadge('count-tab-unresearched', countUnresearched);
     setBadge('count-tab-in-zone', countInZone);
     setBadge('count-tab-stalking', countStalking);
@@ -530,11 +556,25 @@ window.AppWatchlist = {
     const targets = this.getFilteredTargets();
 
     if (targets.length === 0) {
-      container.innerHTML = `
-        <div style="text-align:center; padding:40px; color:var(--text-muted); font-size:13px;">
-          No targets found matching the current filter criteria.
-        </div>
-      `;
+      if (this._activeFilter === 'REVERSALS') {
+        container.innerHTML = `
+          <div style="text-align:center; padding:40px; color:var(--text-muted); font-size:13px;">
+            <div style="font-size:16px; font-weight:600; margin-bottom:8px; color:var(--text);">No V-Bottom / Reversal Watch Targets Found</div>
+            <div style="max-width:520px; margin:0 auto 16px auto; line-height:1.5;">
+              None of the currently saved active watch targets meet the oversold / capitulation reversal criteria.
+              You can scan the entire Schwab 1000 constituent universe for fresh V-bottom setups on the Screener desk, or view all saved targets.
+            </div>
+            <button onclick="AppWatchlist.setFilterTab('ALL')" class="btn-subtle" style="padding:6px 14px; font-size:12px; cursor:pointer; margin-right:8px;">Show All Targets</button>
+            <a href="/alerts" class="btn-subtle" style="padding:6px 14px; font-size:12px; text-decoration:none; display:inline-block;">Open Schwab Screener ↗</a>
+          </div>
+        `;
+      } else {
+        container.innerHTML = `
+          <div style="text-align:center; padding:40px; color:var(--text-muted); font-size:13px;">
+            No targets found matching the current filter criteria.
+          </div>
+        `;
+      }
       return;
     }
 
@@ -844,10 +884,14 @@ window.AppWatchlist = {
             <a href="/research/${t.ticker}" target="_blank" onclick="event.stopPropagation()" style="text-decoration:none; font-size:11px; color:var(--cyan); opacity:0.8; margin-left:-2px;" title="Open direct URL /research/${t.ticker} in new tab">🔗</a>
             ${(t.side === 'SHORT' || (stop > 0 && entryHigh > 0 && stop > entryHigh)) ? `<span class="pill red" style="font-size:9.5px; padding:1px 5px; font-weight:800;">🔴 SHORT</span>` : ''}
             ${isOpenPos ? `<span class="pill cyan" style="font-size:9.5px; padding:1px 5px; font-weight:800;" title="You hold an active position in ${t.ticker}">💼 ${posQty} SHS</span>` : ''}
+            ${this.isReversalSetup(t) ? `<span class="pill purple" style="font-size:9.5px; padding:1px 5px; font-weight:800; background:rgba(168,85,247,0.18); border:1px solid #a855f7; color:#c084fc;" title="V-Bottom Reversal / Quiet Institutional Accumulation Footprint">🐳 Smart Money</span>` : ''}
             ${(window.AppUtils && window.AppUtils.tradeStateBadge ? window.AppUtils.tradeStateBadge : () => '')(t.trade_state, 9.5)}
             <button class="btn secondary" onclick="AppSwing.openReportModal('${t.date}', '${t.ticker}')" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; background:rgba(6,182,212,0.1); border:1px solid rgba(6,182,212,0.4); color:var(--cyan); cursor:pointer; border-radius:2px; display:inline-flex; align-items:center; gap:4px;" title="Open ${t.ticker} Research Dossier">
               📑 Dossier
             </button>
+            <a href="/options-flow?ticker=${encodeURIComponent(t.ticker)}" target="_blank" class="btn secondary" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; text-decoration:none; color:var(--cyan); border:1px solid rgba(6,182,212,0.35); border-radius:2px; display:inline-flex; align-items:center; gap:2px;" title="Inspect Institutional Whale Options Flow for ${t.ticker}">
+              🌊 Flow ↗
+            </a>
             <button class="btn secondary" onclick="AppSwing.openTradingViewModal('${t.ticker}', 'D')" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; background:var(--bg-subtle); border:1px solid var(--border); color:var(--text-main); cursor:pointer; border-radius:2px; display:inline-flex; align-items:center; gap:4px;" title="Open Real-Time Interactive TradingView Chart">
               📈 Chart
             </button>

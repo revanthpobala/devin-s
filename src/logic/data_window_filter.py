@@ -244,6 +244,7 @@ _FIELD_LABELS = {
     "rsi2_net_r": ("rsi2 exit net r",),
     "rsi2_val": ("rsi2 rsi2", "rsi2",),
     "rsi2_atr14": ("rsi2 atr14",),
+    "atr": ("rsi2 atr14", "atr 14", "atr14", "atr",),
     "prev_ext_z": ("prev ext z", "prev_ext_z",),
     "golden_cross": ("golden cross",),
     "death_cross": ("death cross",),
@@ -970,8 +971,25 @@ def run_data_window_filter(
         and W["target"] is not None
         and W["stop"] < price < W["target"]
     ):
-        triage = "PASS"
-        reason = "oversold_lane"
+        atr_val = f.get("atr") or f.get("rsi2_atr14") or 0.0
+        # If stop is an ancient/detached outlier (> 2.5 ATR or > 25% below price), clamp to tight_stop or noise floor
+        if atr_val > 0 and ((price - W["stop"]) > 2.5 * atr_val or W["stop"] < price * 0.75):
+            if W.get("tight_stop") and 0 < W["tight_stop"] < price:
+                W["stop"] = W["tight_stop"]
+                f["long_stop_loss"] = W["tight_stop"]
+            else:
+                W["stop"] = round(price - STOP_ATR_MIN * atr_val, 2)
+                f["long_stop_loss"] = W["stop"]
+
+        m_risk = price - W["stop"]
+        m_reward = W["target"] - price
+        eff_rr = (m_reward / m_risk) if m_risk > 0 else 0.0
+        if eff_rr >= 1.0:
+            triage = "PASS"
+            reason = "oversold_lane"
+        else:
+            triage = "WATCH"
+            reason = "oversold_no_room"
     # C1/C2: MOMENTUM_BREAKOUT lane (UNMEASURED) for stage-2 names above the zone
     elif (
         W["side"] == "long"
@@ -1530,7 +1548,7 @@ def triage_ticker(
         ztop = verdict.get("long_top") or (long_p.get("zone", [None, None])[1] if len(long_p.get("zone", [])) > 1 else None)
         ma20 = data_window.get("ma20") or data_window.get("ma 20 fast") or data_window.get("ma 20")
         ma50 = data_window.get("ma50") or data_window.get("ma 50")
-        atr_val = data_window.get("atr") or (float(price) * 0.02)
+        atr_val = data_window.get("atr") or data_window.get("rsi2_atr14") or (float(price) * 0.02)
         try:
             price_flt = float(price)
             zbot_flt = float(zbot) if (zbot is not None and float(zbot) > 0) else None

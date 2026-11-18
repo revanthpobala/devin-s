@@ -198,7 +198,7 @@ def _apply_options_cleanup(data: dict, dw_data: dict, spot_price: float, safe_ti
             options_menu["tactical_spread"]["target_credit"] = 0.0
 
 
-def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dict[str, Any]]:
+def extract_watch_levels_from_report(ticker: str, date_str: str, overwrite: bool = False) -> Optional[Dict[str, Any]]:
     """Extract structured watch levels for a ticker on a date.
 
     Priority:
@@ -210,6 +210,9 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
     reports_dir = config.BASE_DIR / "reports" / date_str
     raw_dir = config.BASE_DIR / "data" / "raw" / date_str / safe_ticker
     triage_dir = config.BASE_DIR / "data" / "triage" / date_str
+
+    rep_watch_path = reports_dir / f"{safe_ticker}_watch_levels.json"
+    raw_watch_path = raw_dir / f"{safe_ticker}_watch_levels.json"
 
     summary_file = reports_dir / f"{safe_ticker}_summary.md"
     arbitration_file = reports_dir / f"{safe_ticker}_arbitration.md"
@@ -226,6 +229,29 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
     summary_text = summary_file.read_text(encoding="utf-8") if summary_file.exists() else ""
     arbitration_text = arbitration_file.read_text(encoding="utf-8") if arbitration_file.exists() else ""
     dw_data = json.loads(dw_file.read_text(encoding="utf-8")) if dw_file.exists() else {}
+
+    if not overwrite:
+        for p in (rep_watch_path, raw_watch_path):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("shares_plan"):
+                        is_stale = False
+                        if arbitration_file.exists():
+                            src_type = str(data.get("source", data.get("levels_source", ""))).lower()
+                            if src_type in ("regex", "summary", "model_a", ""):
+                                is_stale = True
+                            elif arbitration_file.stat().st_mtime > p.stat().st_mtime + 1.0:
+                                is_stale = True
+                        if not is_stale:
+                            if not data.get("earnings_stance") and arbitration_text:
+                                m_earn = re.search(r"-\s*\*\*Earnings:\*\*\s*(exit before|hold through|earnings play)", arbitration_text, re.IGNORECASE)
+                                if m_earn:
+                                    data["earnings_stance"] = m_earn.group(1).upper().replace(" ", "_")
+                            logger.info(f"[{safe_ticker}] Loaded existing watch_levels from {p.name} (engine={data.get('engine')}, rejected={data.get('level_gate_rejected')}).")
+                            return data
+                except Exception as e:
+                    logger.debug(f"[{safe_ticker}] Failed loading {p}: {e}")
 
     if not summary_text and not arbitration_text and not dw_data:
         logger.warning(f"[{safe_ticker}] No reports or datawindow found for date {date_str}.")
@@ -268,7 +294,10 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
         return None
 
     # ── 1. Embedded JSON Block Check ───────────────────────────────────────
-    for text_source in (arbitration_text, summary_text):
+    # If arbitration exists, arbitration is the authoritative binding directive!
+    # Model A's summary is draft input only and must NEVER supersede arbitration.
+    text_sources = [arbitration_text] if arbitration_text else ([summary_text] if summary_text else [])
+    for text_source in text_sources:
         if not text_source:
             continue
         m_block = re.search(
@@ -383,6 +412,11 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
                 # Apply options plan cleanup and negative-expectancy credit spread demotion
                 _apply_options_cleanup(data, dw_data, spot_price, safe_ticker)
 
+                if not data.get("earnings_stance"):
+                    m_earn = re.search(r"-\s*\*\*Earnings:\*\*\s*(exit before|hold through|earnings play)", text_source, re.IGNORECASE)
+                    if m_earn:
+                        data["earnings_stance"] = m_earn.group(1).upper().replace(" ", "_")
+
                 from src.logic.level_validation import validate_levels
                 val_plan = {
                     **(data.get("shares_plan") or {}),
@@ -392,15 +426,27 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
                     "side": data.get("side", "LONG"),
                     "setup_lane": data.get("setup_lane") or dw_data.get("setup_lane") or "WATCH_SHADOW",
                     "spot": spot_price,
+                    "earnings_stance": data.get("earnings_stance") or (data.get("shares_plan") or {}).get("earnings_stance"),
+                    "earnings_rationale": data.get("earnings_rationale") or (data.get("shares_plan") or {}).get("earnings_rationale"),
+                    "kind": data.get("kind") or "NEW",
+                    "is_judge": str(data.get("source", data.get("levels_source", "contract"))).lower() in ("contract", "judge", "arbitration"),
                 }
                 v_ok, v_reasons = validate_levels(val_plan, dw_data, data.get("side", "LONG"), ticker=safe_ticker, date_str=date_str)
                 data["level_gate_rejected"] = not v_ok
                 data["gate_reasons"] = v_reasons
 
-                # Persist to raw folder (date-scoped: a same-day rerun overwrites its own levels)
+                # Persist to raw and reports folders
                 save_path = raw_dir / f"{safe_ticker}_watch_levels.json"
-                save_path.parent.mkdir(parents=True, exist_ok=True)
-                save_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                if overwrite or not save_path.exists():
+                    save_path.parent.mkdir(parents=True, exist_ok=True)
+                    save_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                else:
+                    logger.info(f"[{safe_ticker}] {save_path.name} already exists — preserving existing file without overwrite.")
+
+                rep_save = reports_dir / f"{safe_ticker}_watch_levels.json"
+                if overwrite or not rep_save.exists():
+                    rep_save.parent.mkdir(parents=True, exist_ok=True)
+                    rep_save.write_text(json.dumps(data, indent=2), encoding="utf-8")
                 return data
             except Exception as e:
                 logger.debug(f"[{safe_ticker}] Failed to parse embedded json block: {e}")
@@ -786,6 +832,11 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
         "status": initial_status,
     }
 
+    if not result.get("earnings_stance"):
+        m_earn = re.search(r"-\s*\*\*Earnings:\*\*\s*(exit before|hold through|earnings play)", combined_text, re.IGNORECASE)
+        if m_earn:
+            result["earnings_stance"] = m_earn.group(1).upper().replace(" ", "_")
+
     from src.logic.level_validation import validate_levels
     val_plan = {
         **(result.get("shares_plan") or {}),
@@ -795,12 +846,24 @@ def extract_watch_levels_from_report(ticker: str, date_str: str) -> Optional[Dic
         "side": side,
         "setup_lane": result.get("setup_lane") or dw_data.get("setup_lane") or "WATCH_SHADOW",
         "spot": spot_price,
+        "earnings_stance": result.get("earnings_stance") or (result.get("shares_plan") or {}).get("earnings_stance"),
+        "earnings_rationale": result.get("earnings_rationale") or (result.get("shares_plan") or {}).get("earnings_rationale"),
+        "kind": result.get("kind") or "NEW",
+        "is_judge": str(result.get("source", "regex")).lower() in ("contract", "judge", "arbitration"),
     }
     v_ok, v_reasons = validate_levels(val_plan, dw_data, side, ticker=safe_ticker, date_str=date_str)
     result["level_gate_rejected"] = not v_ok
     result["gate_reasons"] = v_reasons
 
     save_path = raw_dir / f"{safe_ticker}_watch_levels.json"
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    save_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    if overwrite or not save_path.exists():
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    else:
+        logger.info(f"[{safe_ticker}] {save_path.name} already exists — preserving existing file without overwrite.")
+
+    rep_save = reports_dir / f"{safe_ticker}_watch_levels.json"
+    if overwrite or not rep_save.exists():
+        rep_save.parent.mkdir(parents=True, exist_ok=True)
+        rep_save.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result

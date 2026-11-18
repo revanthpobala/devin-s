@@ -256,15 +256,57 @@ window.AppApi = {
     return await res.json();
   },
 
-  async getReportBundle(date, ticker) {
+  _reportBundleCache: new Map(),
+  _reportBundleInFlight: new Map(),
+
+  async getReportBundle(date, ticker, forceRefresh = false) {
     if (date && !ticker) {
       ticker = date;
       date = 'latest';
     }
-    const d = date || 'latest';
-    const res = await fetch(`/api/report/${encodeURIComponent(d)}/${encodeURIComponent(ticker)}`);
-    if (!res.ok) throw new Error(`Failed to fetch report bundle: ${res.status}`);
-    return await res.json();
+    const d = (date || 'latest').trim();
+    const sym = (ticker || '').toUpperCase().trim();
+    const cacheKey = `${d}_${sym}`;
+    const now = Date.now();
+
+    if (!forceRefresh && this._reportBundleCache.has(cacheKey)) {
+      const hit = this._reportBundleCache.get(cacheKey);
+      if (now - hit.ts < 60000) { // 60s client-side instant cache
+        return hit.data;
+      }
+    }
+
+    if (this._reportBundleInFlight.has(cacheKey)) {
+      return await this._reportBundleInFlight.get(cacheKey);
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        const res = await fetch(`/api/report/${encodeURIComponent(d)}/${encodeURIComponent(sym)}`);
+        if (!res.ok) throw new Error(`Failed to fetch report bundle: ${res.status}`);
+        const data = await res.json();
+        this._reportBundleCache.set(cacheKey, { ts: Date.now(), data });
+        return data;
+      } finally {
+        this._reportBundleInFlight.delete(cacheKey);
+      }
+    })();
+
+    this._reportBundleInFlight.set(cacheKey, fetchPromise);
+    return await fetchPromise;
+  },
+
+  prefetchReportBundle(date, ticker) {
+    if (!ticker) return;
+    const d = (date || 'latest').trim();
+    const sym = ticker.toUpperCase().trim();
+    const cacheKey = `${d}_${sym}`;
+    if (this._reportBundleCache.has(cacheKey) || this._reportBundleInFlight.has(cacheKey)) return;
+    if (window.requestIdleCallback) {
+      window.requestIdleCallback(() => this.getReportBundle(d, sym).catch(() => {}));
+    } else {
+      setTimeout(() => this.getReportBundle(d, sym).catch(() => {}), 150);
+    }
   },
 
   async getTickerQuote(ticker) {
@@ -282,6 +324,13 @@ window.AppApi = {
       } catch (e) {}
     }));
     return results;
+  },
+
+  async getIndexQuotes(refresh = false) {
+    const url = `/api/indexes${refresh ? '?refresh=true' : ''}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to fetch index quotes: ${res.status}`);
+    return await res.json();
   },
 
   async getOptionsFlow(ticker, refresh = false) {

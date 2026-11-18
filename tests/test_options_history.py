@@ -19,9 +19,10 @@ def temp_db():
 
 def test_record_and_get_history(temp_db):
     mgr = temp_db
+    today_str = datetime.now().strftime("%Y-%m-%d")
     sample_data = {
         "ticker": "AAPL",
-        "date": "2026-10-15",
+        "date": today_str,
         "underlying_price": 235.50,
         "sentiment": "BULLISH_SWEEPS",
         "sentiment_label": "Bullish Sweeps (Calls Dominant)",
@@ -80,7 +81,7 @@ def test_record_and_get_history(temp_db):
     assert len(history) == 1
     rec = history[0]
     assert rec["ticker"] == "AAPL"
-    assert rec["date"] == "2026-10-15"
+    assert rec["date"] == today_str
     assert rec["spot_price"] == 235.50
     assert rec["sentiment"] == "BULLISH_SWEEPS"
     assert rec["iv_rank"] == 32.5
@@ -88,7 +89,7 @@ def test_record_and_get_history(temp_db):
     assert len(rec["anomalies"]) == 2
 
     # Check sweeps detail table
-    sweeps = mgr.get_sweeps_history("AAPL", date="2026-10-15")
+    sweeps = mgr.get_sweeps_history("AAPL", date=today_str)
     assert len(sweeps) == 2
     assert sweeps[0]["strike"] == 240.0
     assert sweeps[0]["vol_to_oi"] == 3.75
@@ -184,9 +185,10 @@ def test_30_day_rolling_pruning(temp_db):
 
 def test_robustness_with_none_and_malformed_values(temp_db):
     mgr = temp_db
+    today_str = datetime.now().strftime("%Y-%m-%d")
     sample_with_nones = {
         "ticker": "TSLA",
-        "date": "2026-10-15",
+        "date": today_str,
         "underlying_price": None,
         "sentiment": "NEUTRAL",
         "total_anomalies_count": None,

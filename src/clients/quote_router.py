@@ -37,12 +37,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from src import config
 from src.clients import net_health
 
 net_health.install_dns_cache()
 _YAHOO_SESSION = net_health.new_session()
 _ALPACA_SESSION = net_health.new_session()
-_CONNECT_S, _READ_S = 3.0, 6.0
+_CONNECT_S, _READ_S = 7.0, 10.0
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +156,8 @@ class QuoteRouter:
 
         # TTL configurations (seconds)
         self.ttl_execution = 3.0       # Intraday execution (tight 3s)
-        self.ttl_surveillance = 10.0    # Watchlist stalking (10s)
-        self.ttl_index = 15.0          # Broad indices like VIX/SPX (15s)
+        self.ttl_surveillance = 30.0   # Watchlist stalking (relaxed from 10s to 30s)
+        self.ttl_index = 30.0          # Broad indices like VIX/SPX (30s)
         self.ttl_offhours = 300.0      # When market closed (5m)
 
         # Circuit breakers (resilient thresholds against transient Wi-Fi drops)
@@ -181,6 +182,37 @@ class QuoteRouter:
         self.ttl_negative = 20.0       # Skip symbols that failed every provider
         self.stale_max = 180.0         # Serve last good surveillance quote this long when providers fail
         self.slow_timeout = 3.0
+
+    def is_market_hours(self) -> bool:
+        """Check if current Mountain Time is within configured market hours (Monday-Friday)."""
+        from zoneinfo import ZoneInfo
+        now_mt = datetime.now(ZoneInfo("America/Denver"))
+        if now_mt.weekday() >= 5:  # Weekend
+            return False
+        start = now_mt.replace(
+            hour=getattr(config, "MARKET_OPEN_HOUR", 7),
+            minute=getattr(config, "MARKET_OPEN_MINUTE", 15),
+            second=0, microsecond=0,
+        )
+        end = now_mt.replace(
+            hour=getattr(config, "MARKET_CLOSE_HOUR", 14),
+            minute=getattr(config, "MARKET_CLOSE_MINUTE", 30),
+            second=0, microsecond=0,
+        )
+        return start <= now_mt <= end
+
+    @property
+    def effective_surveillance_ttl(self) -> float:
+        """Dynamic surveillance TTL: 300s offhours, 90s when research active, 30s market hours."""
+        if not self.is_market_hours():
+            return self.ttl_offhours
+        try:
+            from src.tracking.research_gate import is_research_active
+            if is_research_active():
+                return 90.0
+        except Exception:
+            pass
+        return self.ttl_surveillance
 
     # -------------------------------------------------------------------------
     # Helper Utilities
@@ -390,6 +422,16 @@ class QuoteRouter:
                     self._cache_execution[clean_sym] = (now, backup_quote)
                 return backup_quote
 
+            # Safety net: return cached execution quote within stale_max or stale surveillance quote
+            with self._cache_lock:
+                cached_exec = self._cache_execution.get(clean_sym)
+            if cached_exec and (now - cached_exec[0] < self.stale_max):
+                qd = cached_exec[1]
+                if not str(qd.source).endswith("_STALE"):
+                    qd = QuoteData(**{**qd.to_dict(), "source": f"{qd.source}_STALE"})
+                return qd
+            return self._stale_surveillance(clean_sym)
+
         return None
 
     def get_live_execution_quotes_batch(self, symbols: List[str]) -> Dict[str, QuoteData]:
@@ -501,6 +543,29 @@ class QuoteRouter:
                     if q_yf:
                         q_yf.source = f"{q_yf.source}_EMERGENCY_FALLBACK"
                         results[s] = q_yf
+                still_missing = [s for s in still_missing if s not in results]
+
+            # 5. Safety net: fallback to surveillance batch and cached quotes within stale_max
+            if still_missing:
+                wl_quotes = self.get_watchlist_quotes_batch(still_missing)
+                for s, qd in wl_quotes.items():
+                    if qd and qd.last_price > 0:
+                        results[s] = qd
+                still_missing = [s for s in still_missing if s not in results]
+
+            if still_missing:
+                for s in still_missing:
+                    with self._cache_lock:
+                        cached_exec = self._cache_execution.get(s)
+                    if cached_exec and (now - cached_exec[0] < self.stale_max):
+                        qd = cached_exec[1]
+                        if not str(qd.source).endswith("_STALE"):
+                            qd = QuoteData(**{**qd.to_dict(), "source": f"{qd.source}_STALE"})
+                        results[s] = qd
+                    else:
+                        st = self._stale_surveillance(s)
+                        if st:
+                            results[s] = st
 
             with self._cache_lock:
                 for s in missing:
@@ -552,7 +617,7 @@ class QuoteRouter:
     # =========================================================================
     # 3. SURVEILLANCE & WATCHLIST CHANNEL (SPLIT ACROSS NON-SCHWAB)
     # =========================================================================
-    def get_watchlist_quote(self, symbol: str) -> Optional[QuoteData]:
+    def get_watchlist_quote(self, symbol: str, prefer_schwab: bool = False) -> Optional[QuoteData]:
         """Fetch quote for watchlist stalking with high-fidelity real-time broker pricing."""
         clean_sym = self._clean_symbol(symbol)
         if not clean_sym:
@@ -562,9 +627,10 @@ class QuoteRouter:
             return self.get_index_quote(clean_sym)
 
         now = time.time()
+        ttl = self.effective_surveillance_ttl
         with self._cache_lock:
             cached = self._cache_surveillance.get(clean_sym)
-            if cached and (now - cached[0] < self.ttl_surveillance):
+            if cached and (now - cached[0] < ttl):
                 return cached[1]
 
         with self._cache_lock:
@@ -572,41 +638,49 @@ class QuoteRouter:
         if neg_hit:
             return self._stale_surveillance(clean_sym)
 
-        # Primary Broker Real-Time Route (Schwab) for high precision and extended-hours accuracy
-        try:
-            from src.tracking.screener_gate import is_screener_busy
-            screener_busy = is_screener_busy()
-        except Exception:
-            screener_busy = False
+        # Outside market hours, prefer serving stale quote over WAN spam on static data
+        if not self.is_market_hours():
+            stale = self._stale_surveillance(clean_sym)
+            if stale:
+                return stale
 
-        if not screener_busy and self.schwab_breaker.is_available():
+        # Primary Broker Real-Time Route (Schwab) for high precision when prefer_schwab=True
+        if prefer_schwab:
             try:
-                from src.clients.schwab_client import get_realtime_quote as schwab_get_rt
-                schwab_sym = self._format_for_schwab(clean_sym)
-                sq = schwab_get_rt(schwab_sym)
-                if sq and sq.get("last_price") and float(sq["last_price"]) > 0:
-                    qd = QuoteData(
-                        symbol=clean_sym,
-                        last_price=float(sq["last_price"]),
-                        bid=float(sq.get("bid") or 0.0),
-                        ask=float(sq.get("ask") or 0.0),
-                        open=float(sq.get("open") or 0.0),
-                        high=float(sq.get("high") or 0.0),
-                        low=float(sq.get("low") or 0.0),
-                        close=float(sq.get("close") or 0.0),
-                        volume=int(sq.get("volume") or 0),
-                        net_change=float(sq.get("net_change") or 0.0),
-                        net_percent_change=float(sq.get("net_percent_change") or 0.0),
-                        source="SCHWAB",
-                        timestamp=now,
-                        is_extended_hours=bool(sq.get("is_extended_hours", False)),
-                    )
-                    with self._cache_lock:
-                        self._cache_surveillance[clean_sym] = (now, qd)
-                        self._neg_cache.pop(clean_sym, None)
-                    return qd
-            except Exception as e_schwab:
-                logger.debug(f"[WatchlistQuote:{clean_sym}] Schwab direct quote skipped/failed: {e_schwab}")
+                from src.tracking.screener_gate import is_screener_busy
+                from src.tracking.research_gate import is_research_active
+                screener_busy = is_screener_busy() or is_research_active()
+            except Exception:
+                screener_busy = False
+
+            if not screener_busy and self.schwab_breaker.is_available():
+                try:
+                    from src.clients.schwab_client import get_realtime_quote as schwab_get_rt
+                    schwab_sym = self._format_for_schwab(clean_sym)
+                    sq = schwab_get_rt(schwab_sym)
+                    if sq and sq.get("last_price") and float(sq["last_price"]) > 0:
+                        qd = QuoteData(
+                            symbol=clean_sym,
+                            last_price=float(sq["last_price"]),
+                            bid=float(sq.get("bid") or 0.0),
+                            ask=float(sq.get("ask") or 0.0),
+                            open=float(sq.get("open") or 0.0),
+                            high=float(sq.get("high") or 0.0),
+                            low=float(sq.get("low") or 0.0),
+                            close=float(sq.get("close") or 0.0),
+                            volume=int(sq.get("volume") or 0),
+                            net_change=float(sq.get("net_change") or 0.0),
+                            net_percent_change=float(sq.get("net_percent_change") or 0.0),
+                            source="SCHWAB",
+                            timestamp=now,
+                            is_extended_hours=bool(sq.get("is_extended_hours", False)),
+                        )
+                        with self._cache_lock:
+                            self._cache_surveillance[clean_sym] = (now, qd)
+                            self._neg_cache.pop(clean_sym, None)
+                        return qd
+                except Exception as e_schwab:
+                    logger.debug(f"[WatchlistQuote:{clean_sym}] Schwab direct quote skipped/failed: {e_schwab}")
 
         # Secondary / Surveillance hierarchy: Tastytrade -> Alpaca -> Yahoo -> yfinance; failures negative-cached.
         qd = (
@@ -623,11 +697,11 @@ class QuoteRouter:
                 self._neg_cache[clean_sym] = now
         return qd or self._stale_surveillance(clean_sym)
 
-    def get_watchlist_quotes_batch(self, symbols: List[str]) -> Dict[str, QuoteData]:
+    def get_watchlist_quotes_batch(self, symbols: List[str], prefer_schwab: bool = False) -> Dict[str, QuoteData]:
         """
         High-throughput batch quotes for watchlist stalking (10–100 tickers).
         Runs via concurrent Yahoo Direct REST workers, Alpaca snapshots, and Tastytrade.
-        ZERO impact on Schwab connection.
+        ZERO impact on Schwab connection unless prefer_schwab=True.
         """
         results: Dict[str, QuoteData] = {}
         if not symbols:
@@ -635,6 +709,7 @@ class QuoteRouter:
 
         clean_syms = list(dict.fromkeys(self._clean_symbol(s) for s in symbols if s))
         now = time.time()
+        ttl = self.effective_surveillance_ttl
         to_fetch: List[str] = []
 
         with self._cache_lock:
@@ -647,7 +722,7 @@ class QuoteRouter:
                         to_fetch.append(s)
                 else:
                     cached = self._cache_surveillance.get(s)
-                    if cached and (now - cached[0] < self.ttl_surveillance):
+                    if cached and (now - cached[0] < ttl):
                         results[s] = cached[1]
                     else:
                         to_fetch.append(s)
@@ -655,24 +730,40 @@ class QuoteRouter:
         if not to_fetch:
             return results
 
-        # 0. Schwab API batch for equities/ETFs (primary broker batch for true real-time)
-        try:
-            from src.tracking.screener_gate import is_screener_busy
-            screener_active = is_screener_busy()
-        except Exception:
-            screener_active = False
-
-        schwab_syms = [s for s in to_fetch if not self._is_index(s)]
-        if schwab_syms and not screener_active and self.schwab_breaker.is_available():
-            schwab_quotes = self._schwab_quotes(schwab_syms)
-            with self._cache_lock:
-                for s, qd in schwab_quotes.items():
-                    self._cache_surveillance[s] = (now, qd)
-                    results[s] = qd
-            to_fetch = [s for s in to_fetch if s not in results]
+        # Outside market hours, serve stale quotes where possible to avoid redundant WAN traffic
+        if not self.is_market_hours() and to_fetch:
+            still_needed = []
+            for s in to_fetch:
+                stale = self._stale_surveillance(s)
+                if stale:
+                    results[s] = stale
+                else:
+                    still_needed.append(s)
+            to_fetch = still_needed
 
         if not to_fetch:
             return results
+
+        # 0. Schwab API batch for equities/ETFs (only when prefer_schwab=True)
+        if prefer_schwab:
+            try:
+                from src.tracking.screener_gate import is_screener_busy
+                from src.tracking.research_gate import is_research_active
+                screener_active = is_screener_busy() or is_research_active()
+            except Exception:
+                screener_active = False
+
+            schwab_syms = [s for s in to_fetch if not self._is_index(s)]
+            if schwab_syms and not screener_active and self.schwab_breaker.is_available():
+                schwab_quotes = self._schwab_quotes(schwab_syms)
+                with self._cache_lock:
+                    for s, qd in schwab_quotes.items():
+                        self._cache_surveillance[s] = (now, qd)
+                        results[s] = qd
+                to_fetch = [s for s in to_fetch if s not in results]
+
+            if not to_fetch:
+                return results
 
         # 1. Tastytrade DXLink: secondary high-speed batch
         tt_syms = [x for x in to_fetch if not self._is_index(x)]
@@ -740,6 +831,25 @@ class QuoteRouter:
     # =========================================================================
     # 4. UNIFIED CONVENIENCE API (BACKWARD COMPATIBLE)
     # =========================================================================
+    def get_quote(self, symbol: str, context: str = "execution") -> Optional[QuoteData]:
+        """
+        Unified QuoteData lookup across execution, index, and surveillance channels.
+        Returns QuoteData with last_price, net_change, net_percent_change, volume, etc.
+        """
+        if not symbol:
+            return None
+
+        clean_sym = self._clean_symbol(symbol)
+        if self._is_index(clean_sym):
+            return self.get_index_quote(clean_sym)
+
+        if context.lower() in ("intraday", "execution", "live", "trade"):
+            q = self.get_live_execution_quote(clean_sym)
+            if q and q.last_price > 0:
+                return q
+
+        return self.get_watchlist_quote(clean_sym)
+
     def get_price(self, symbol: str, context: str = "surveillance") -> Optional[float]:
         """
         Fast float price lookup.
@@ -914,7 +1024,7 @@ class QuoteRouter:
             for sym in symbols
         }
         try:
-            for fut in concurrent.futures.as_completed(futures, timeout=6.0):
+            for fut in concurrent.futures.as_completed(futures, timeout=10.0):
                 sym = futures[fut]
                 try:
                     qd = fut.result()
@@ -923,9 +1033,17 @@ class QuoteRouter:
                 except Exception as e:
                     logger.debug(f"Yahoo concurrent worker error for {sym}: {e}")
         except concurrent.futures.TimeoutError:
+            for f, sym in futures.items():
+                if f.done() and not f.cancelled():
+                    try:
+                        qd = f.result()
+                        if qd and qd.last_price > 0:
+                            results[sym] = qd
+                    except Exception:
+                        pass
+                else:
+                    f.cancel()
             logger.warning(f"Yahoo batch deadline hit: {len(results)}/{len(symbols)} returned")
-            for f in futures:
-                f.cancel()
 
         return results
 

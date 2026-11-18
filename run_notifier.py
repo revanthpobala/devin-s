@@ -55,6 +55,7 @@ def held_tickers() -> "set | None":
 
 def check_positions() -> None:
     from src.clients.price_client import get_current_prices_batch
+    from src.clients.quote_router import quote_router
     from src.tracking.position_state import list_open
 
     positions = list_open()
@@ -72,12 +73,24 @@ def check_positions() -> None:
     except Exception as e:
         logger.warning("price batch failed: %s", e)
         prices = {}
+    market_open = quote_router.is_market_hours()
     for t, rec in positions.items():
-        for ev in position_events(t, rec, prices.get(t)):
+        px = prices.get(t)
+        if px is None:
+            px = quote_router.get_price(t, context="execution") or quote_router.get_price(t, context="surveillance")
+        if px is None and rec.get("last_price"):
+            try:
+                px = float(rec["last_price"])
+            except (ValueError, TypeError):
+                px = None
+        for ev in position_events(t, rec, px):
             _emit(ev)
-        miss = int(nc.get_meta(f"noprice:{t}") or 0) + 1 if prices.get(t) is None else 0
+        if px is not None or not market_open:
+            miss = 0
+        else:
+            miss = int(nc.get_meta(f"noprice:{t}") or 0) + 1
         nc.set_meta(f"noprice:{t}", str(miss))
-        if miss >= NO_PRICE_CYCLES:  # a single empty batch right after a Schwab token reload is routine
+        if market_open and miss >= NO_PRICE_CYCLES:  # a single empty batch right after a Schwab token reload is routine
             _emit({"kind": "NO_PRICE", "severity": "WARN", "ticker": t,
                    "key": f"NO_PRICE:{t}:{datetime.now():%Y-%m-%d %H}",
                    "title": f"{t}: no live price", "body": "Stop and target are not being checked right now."})
@@ -251,6 +264,11 @@ def check_digest(date: str) -> None:
                 px = float(q.last_price) if q and q.last_price else None
             except Exception:
                 px = None
+            if px is None and rec.get("last_price"):
+                try:
+                    px = float(rec["last_price"])
+                except (ValueError, TypeError):
+                    px = None
             positions.append(position_line(t, rec, px, _days_to_earnings(t)))
     except Exception as e:
         logger.warning("action sheet: positions failed: %s", e)
@@ -344,13 +362,9 @@ def check_portfolio(date: str) -> None:
     summary = get_portfolio_summary() or {}
     held = get_portfolio_positions() or []
     total = float(summary.get("total_value") or summary.get("total_liquidation_value") or 0.0)
-    live: dict = {}
-    for sym in sorted({(p.get("underlying_symbol") or p.get("symbol")) for p in held if p.get("asset_type") != "OPTION"} | set(list_open())):
-        try:
-            q = quote_router.get_watchlist_quote(sym)
-            live[sym] = q.net_percent_change if q else None
-        except Exception:
-            live[sym] = None
+    all_syms = sorted({(p.get("underlying_symbol") or p.get("symbol")) for p in held if p.get("asset_type") != "OPTION"} | set(list_open()))
+    batch_res = quote_router.get_watchlist_quotes_batch(all_syms) if all_syms else {}
+    live = {s: (batch_res[s].net_percent_change if s in batch_res and batch_res[s] else None) for s in all_syms}
     rows = []
     legs = {}
     for p in held:
@@ -395,10 +409,10 @@ def run_cycle() -> None:
         nc.heartbeat()
 
 
-def acquire_single_instance() -> "socket.socket | None":
+def acquire_single_instance(port: int = LOCK_PORT) -> "socket.socket | None":
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.bind(("127.0.0.1", LOCK_PORT))
+        s.bind(("127.0.0.1", port))
     except OSError:
         s.close()
         return None
@@ -425,4 +439,18 @@ if __name__ == "__main__":
         run_cycle()
         if args.once:
             break
-        time.sleep(args.interval)
+
+        # Dynamic pacing: sleep longer when market is closed or when research is active
+        try:
+            from src.clients.quote_router import quote_router
+            from src.tracking.research_gate import is_research_active
+
+            if not quote_router.is_market_hours():
+                sleep_s = max(args.interval, 300)  # 5m off-hours (markets closed)
+            elif is_research_active():
+                sleep_s = max(args.interval, 120)  # 2m while deep research is active
+            else:
+                sleep_s = max(args.interval, 60)   # 60s during regular market hours
+        except Exception:
+            sleep_s = args.interval
+        time.sleep(sleep_s)

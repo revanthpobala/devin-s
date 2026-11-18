@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -11,8 +14,8 @@ from src.clients.search_client import is_junk_url
 
 logger = logging.getLogger(__name__)
 
-# Configurable model (defaults to gemini-3.5-flash-lite, overridable via GEMINI_GROUNDING_MODEL)
-DEFAULT_GROUNDING_MODEL = os.getenv("GEMINI_GROUNDING_MODEL", "gemini-3.5-flash-lite")
+# Configurable model (defaults to gemini-flash-lite-latest, the cheapest tier overridable via GEMINI_GROUNDING_MODEL)
+DEFAULT_GROUNDING_MODEL = os.getenv("GEMINI_GROUNDING_MODEL", "gemini-flash-lite-latest")
 
 # Free tier: 5,000 grounded queries/month (Gemini 3 family) — generous relative to
 # our ~10-12 finalists/day * 1-2 questions/day usage. Track anyway so an unexpected
@@ -20,73 +23,153 @@ DEFAULT_GROUNDING_MODEL = os.getenv("GEMINI_GROUNDING_MODEL", "gemini-3.5-flash-
 USAGE_FILE = config.BASE_DIR / "data" / "gemini_grounding_usage.json"
 MONTHLY_FREE_CAP = int(os.getenv("GEMINI_GROUNDING_MONTHLY_CAP", "5000"))
 
+_SEMAPHORE = threading.BoundedSemaphore(value=2)
+_USAGE_LOCK = threading.Lock()
+_SPENDING_CAP_EXCEEDED = False
 
-def _check_and_increment_quota() -> bool:
-    now = datetime.now(timezone.utc)
-    month_key = now.strftime("%Y-%m")
-    usage: dict[str, Any] = {}
-    if USAGE_FILE.exists():
-        try:
-            usage = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            usage = {}
-    if usage.get("month") != month_key:
-        usage = {"month": month_key, "count": 0}
-    try:
-        count = int(usage.get("count", 0))
-    except (ValueError, TypeError):
-        count = 0
-    if count >= MONTHLY_FREE_CAP:
-        logger.warning(f"Gemini grounding monthly free cap ({MONTHLY_FREE_CAP}) reached.")
+
+def _has_quota() -> bool:
+    global _SPENDING_CAP_EXCEEDED
+    if _SPENDING_CAP_EXCEEDED:
         return False
-    usage["count"] = count + 1
-    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
-    return True
+    with _USAGE_LOCK:
+        now = datetime.now(timezone.utc)
+        month_key = now.strftime("%Y-%m")
+        usage: dict[str, Any] = {}
+        if USAGE_FILE.exists():
+            try:
+                usage = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                usage = {}
+        if usage.get("month") != month_key:
+            _SPENDING_CAP_EXCEEDED = False
+            return True
+        if usage.get("spending_cap_exceeded"):
+            _SPENDING_CAP_EXCEEDED = True
+            logger.debug(f"Gemini grounding monthly spending cap exceeded for {month_key}. Fast-failing API query.")
+            return False
+        try:
+            count = int(usage.get("count", 0))
+        except (ValueError, TypeError):
+            count = 0
+        if count >= MONTHLY_FREE_CAP:
+            logger.warning(f"Gemini grounding monthly free cap ({MONTHLY_FREE_CAP}) reached.")
+            return False
+        return True
+
+
+def _record_spending_cap_exceeded() -> None:
+    global _SPENDING_CAP_EXCEEDED
+    _SPENDING_CAP_EXCEEDED = True
+    with _USAGE_LOCK:
+        now = datetime.now(timezone.utc)
+        month_key = now.strftime("%Y-%m")
+        usage: dict[str, Any] = {}
+        if USAGE_FILE.exists():
+            try:
+                usage = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                usage = {}
+        usage["month"] = month_key
+        usage["spending_cap_exceeded"] = True
+        try:
+            USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+        except Exception as e_write:
+            logger.debug(f"Failed to record spending cap state: {e_write}")
+
+
+def _record_quota_usage() -> None:
+    with _USAGE_LOCK:
+        now = datetime.now(timezone.utc)
+        month_key = now.strftime("%Y-%m")
+        usage: dict[str, Any] = {}
+        if USAGE_FILE.exists():
+            try:
+                usage = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                usage = {}
+        if usage.get("month") != month_key:
+            usage = {"month": month_key, "count": 0}
+        try:
+            count = int(usage.get("count", 0))
+        except (ValueError, TypeError):
+            count = 0
+        usage["count"] = count + 1
+        USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
 
 
 def ask_grounded(question: str, model: str | None = None) -> dict[str, Any]:
     """Ask a single grounded research question. Returns {"text": str, "citations": [...]}.
 
     Uses GEMINI_GROUNDING_MODEL env var (defaults to 'gemini-3.5-flash-lite') if model is not provided.
+    Includes concurrency throttling via semaphore, exponential backoff on 429/rate limits, and
+    records quota usage only on successful non-empty text responses.
     """
-    if not _check_and_increment_quota():
+    if not _has_quota():
         return {"text": "", "citations": []}
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         logger.warning("GEMINI_API_KEY not set - skipping grounded search.")
         return {"text": "", "citations": []}
     target_model = model or os.getenv("GEMINI_GROUNDING_MODEL", DEFAULT_GROUNDING_MODEL)
-    try:
-        from google import genai
 
-        client = genai.Client(api_key=api_key)
-        interaction = client.interactions.create(
-            model=target_model,
-            input=question,
-            tools=[{"type": "google_search"}],
-        )
-        text, citations = "", []
-        seen_urls = set()
-        for step in getattr(interaction, "steps", []) or []:
-            if getattr(step, "type", None) == "model_output":
-                for block in getattr(step, "content", []) or []:
-                    if getattr(block, "type", None) == "text":
-                        text += getattr(block, "text", "") or ""
-                        for ann in getattr(block, "annotations", []) or []:
-                            ann_type = getattr(ann, "type", None)
-                            ann_url = getattr(ann, "url", "") or ""
-                            ann_title = getattr(ann, "title", "") or ann_url
-                            if ann_type == "url_citation" and not (
-                                is_junk_url(ann_url) or is_junk_url(ann_title)
-                            ):
-                                if ann_url not in seen_urls:
-                                    seen_urls.add(ann_url)
-                                    citations.append({"title": ann_title, "url": ann_url})
-        return {"text": text, "citations": citations}
-    except Exception as e:
-        logger.warning(f"Gemini grounded search failed for '{question}': {e}")
-        return {"text": "", "citations": []}
+    max_retries = 3
+    for attempt in range(max_retries):
+        with _SEMAPHORE:
+            try:
+                from google import genai
+
+                client = genai.Client(api_key=api_key)
+                interaction = client.interactions.create(
+                    model=target_model,
+                    input=question,
+                    tools=[{"type": "google_search"}],
+                )
+                text, citations = "", []
+                seen_urls = set()
+                for step in getattr(interaction, "steps", []) or []:
+                    if getattr(step, "type", None) == "model_output":
+                        for block in getattr(step, "content", []) or []:
+                            if getattr(block, "type", None) == "text":
+                                text += getattr(block, "text", "") or ""
+                                for ann in getattr(block, "annotations", []) or []:
+                                    ann_type = getattr(ann, "type", None)
+                                    ann_url = getattr(ann, "url", "") or ""
+                                    ann_title = getattr(ann, "title", "") or ann_url
+                                    if ann_type == "url_citation" and not (
+                                        is_junk_url(ann_url) or is_junk_url(ann_title)
+                                    ):
+                                        if ann_url not in seen_urls:
+                                            seen_urls.add(ann_url)
+                                            citations.append({"title": ann_title, "url": ann_url})
+                if text.strip():
+                    _record_quota_usage()
+                    return {"text": text, "citations": citations}
+                else:
+                    logger.debug(f"Gemini grounding returned empty text for question: {question[:60]}")
+                    return {"text": "", "citations": []}
+            except Exception as e:
+                err_str = str(e).lower()
+                if any(x in err_str for x in ("spending cap", "spend cap", "project has exceeded")):
+                    logger.warning(
+                        f"Gemini project monthly spending cap exceeded: {e}. "
+                        "Fast-failing future grounding calls. (Manage spend cap at https://ai.studio/spend)"
+                    )
+                    _record_spending_cap_exceeded()
+                    return {"text": "", "citations": []}
+                is_rate_limit = any(x in err_str for x in ("429", "rate", "resourceexhausted", "too_many_requests"))
+                if is_rate_limit and attempt < max_retries - 1:
+                    backoff = (2 ** attempt) * 1.5 + random.uniform(0.1, 0.5)
+                    logger.warning(
+                        f"Gemini grounding rate limit (attempt {attempt+1}/{max_retries}), retrying in {backoff:.1f}s: {e}"
+                    )
+                    time.sleep(backoff)
+                    continue
+                logger.warning(f"Gemini grounded search failed for '{question[:80]}': {e}")
+                return {"text": "", "citations": []}
+    return {"text": "", "citations": []}
 
 
 def format_grounded_block(ticker: str, question: str, model: str | None = None) -> str:

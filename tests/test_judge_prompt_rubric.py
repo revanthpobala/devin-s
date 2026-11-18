@@ -39,7 +39,7 @@ def test_verdicts_follow_deterministic_state(prompt):
 
 
 def test_watch_in_verdict_enum(prompt):
-    assert "ARMED|WATCH|CASH_SKIP" in prompt
+    assert "ARMED" in prompt and "WATCH" in prompt and "CASH_SKIP" in prompt
     assert "UNMEASURED MOMENTUM" in prompt and "RVOL >= 1.0" in prompt and "No measured edge" in prompt
 
 

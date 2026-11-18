@@ -139,12 +139,13 @@
 }
 
 .modal-header {
-  padding: 14px 20px;
+  padding: 11px 18px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
   background: var(--bg-surface);
+  gap: 12px;
 }
 
 .tab-bar {
@@ -992,5 +993,53 @@
   flex-direction: column;
   gap: 6px;
 }
+
+/* ==========================================================================
+   Options Flow Modal Scroll & Layout Hardening
+   ========================================================================== */
+#options-flow-modal {
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+#options-flow-modal .modal-content {
+  max-height: 92vh !important;
+  height: 92vh !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+
+#options-flow-modal-body {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  max-height: 100% !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  -webkit-overflow-scrolling: touch !important;
+  scroll-behavior: smooth !important;
+  scrollbar-width: thin !important;
+  scrollbar-color: rgba(56, 189, 248, 0.45) rgba(15, 23, 42, 0.75) !important;
+}
+
+#options-flow-modal-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+#options-flow-modal-body::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.75);
+  border-radius: 4px;
+}
+
+#options-flow-modal-body::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.45);
+  border-radius: 4px;
+}
+
+#options-flow-modal-body::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.75);
+}
+
 
 

@@ -68,8 +68,6 @@ def pull_fresh_news(ticker: str, date_str: str) -> str:
 
 def _load_or_fetch_quote(ticker: str, quote_path: Path, tdir: Path, date_str: str) -> str:
     """Return a live-quote string, loading from *quote_path* cache when fresh."""
-    from src.clients import options_client
-
     if quote_path.exists():
         import time as _time
         try:
@@ -81,8 +79,10 @@ def _load_or_fetch_quote(ticker: str, quote_path: Path, tdir: Path, date_str: st
             pass
 
     try:
-        result = options_client.get_realtime_quote(ticker) or ""
-        if result:
+        from src.logic.deep_research import feed
+
+        result = feed.quote_text(ticker)
+        if result and not result.startswith("[STALE"):
             safe_path = tdir / f"{ticker.replace(':', '_')}_quote.json"
             safe_path.write_text(
                 json.dumps({"ticker": ticker, "quote": result, "date": date_str}, indent=2),
@@ -106,6 +106,14 @@ def _load_or_fetch_gex(ticker: str, gex_path: Path, tdir: Path, date_str: str) -
 
     try:
         result = options_client.format_gex_block(ticker, intraday=False) or ""
+        try:
+            from src.data.etf_flow_engine import get_etf_regime_summary
+            etf_sum = get_etf_regime_summary()
+            if etf_sum:
+                result = f"{result}\n\n{etf_sum}".strip() if result else etf_sum
+        except Exception as e_etf:
+            logger.debug(f"ETF regime summary injection failed: {e_etf}")
+
         if result:
             safe_path = tdir / f"{ticker.replace(':', '_')}_gex.json"
             safe_path.write_text(

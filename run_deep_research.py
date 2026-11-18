@@ -113,6 +113,9 @@ def run_deep_research_pipeline(
     date_str = target_date or datetime.now().strftime("%Y-%m-%d")
     final_job_id = _ensure_job_registered(target_ticker, date_str, job_id=job_id)
 
+    from src.tracking.research_gate import set_research_active
+    set_research_active(True, duration_seconds=900.0, reason=f"Deep research: {target_ticker or 'batch'}")
+
     try:
         run_deep_research(
             date_str, target_ticker, force=force or bool(force_tickers),
@@ -135,6 +138,8 @@ def run_deep_research_pipeline(
         _mark_job_complete(final_job_id, success=False, error_msg=str(exc))
         logger.error(f"DEEP RESEARCH PIPELINE FAILED: {exc}", exc_info=True)
         raise
+    finally:
+        set_research_active(False)
 
 
 if __name__ == "__main__":

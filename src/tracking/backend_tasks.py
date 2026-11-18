@@ -226,6 +226,8 @@ def due_jobs(now_et: datetime, ctl: Dict[str, Any], session: Optional[str] = Non
     jobs = []
     if ctl.get("last_backup_date") != day:
         jobs.append("backup")
+    if ctl.get("last_log_prune_date") != day:
+        jobs.append("prune_logs")
     # Chain quotes are live: only valid for the session while the market is closed since it.
     quotes_current = day == session or now_et.weekday() >= 5 or (now_et.hour, now_et.minute) < MARKET_OPEN
     retry = lambda key: now_ts - float(ctl.get(key) or 0) > 3600
@@ -261,6 +263,14 @@ def run_job(job: str, day: str, session: str) -> Any:
     if job == "backup":
         res = backup_databases(day)
         bc.update(last_backup_date=day, last_backup=res)
+    elif job == "prune_logs":
+        import os
+        from src.tracking.log_pruner import prune_all_logs
+
+        action = os.getenv("LOG_PRUNE_ACTION", getattr(config, "LOG_PRUNE_ACTION", "archive")).lower()
+        days = int(os.getenv("LOG_RETENTION_DAYS", getattr(config, "LOG_RETENTION_DAYS", 10)))
+        res = prune_all_logs(retention_days=days, action=action, dry_run=False)
+        bc.update(last_log_prune_date=day, last_log_prune=res)
     elif job == "sweep":
         from src.tracking import universe_sweep
 

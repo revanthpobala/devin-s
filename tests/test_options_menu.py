@@ -82,6 +82,7 @@ def test_broker_grid_feeds_menu_and_beats_yfinance(monkeypatch):
 def test_no_broker_returns_none(monkeypatch):
     from src.clients import options_client as oc
 
+    oc._GRID_CACHE.clear()
     for n in ("_fetch_schwab_chain", "_fetch_tastytrade_chain", "_fetch_alpaca_chain"):
         monkeypatch.setattr(oc, n, lambda *a: None)
     assert oc.fetch_chain_grid("X") is None

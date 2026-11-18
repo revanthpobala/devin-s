@@ -216,6 +216,12 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
     if not to_fetch:
         return results
 
+    from src.clients import net_health
+
+    if not net_health.link_up():
+        logger.debug("Schwab batch quotes skipped: outbound link down")
+        return results
+
     try:
         client = get_schwab_client()
         # Chunk into slices of 50
@@ -226,13 +232,17 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
             try:
                 def _do_get_quotes(cl, c):
                     return cl.get_quotes(c)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(_do_get_quotes, client, chunk)
-                    resp = fut.result(timeout=6.0)
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                try:
+                    resp = pool.submit(_do_get_quotes, client, chunk).result(timeout=12.0)
+                finally:
+                    pool.shutdown(wait=False)
             except Exception as ex_call:
                 logger.warning(f"Schwab batch get_quotes attempt failed for {chunk}: {ex_call!r}")
                 if any(k in str(ex_call) for k in ("invalid_grant", "Refresh token is invalid", "unsupported_token_type")):
                     _SCHWAB_AUTH_COOLDOWN_UNTIL = time.time() + 300.0
+                    break
+                if isinstance(ex_call, concurrent.futures.TimeoutError):
                     break
                 resp = None
 
@@ -425,26 +435,81 @@ def calculate_intraday_atr(symbol: str, frequency: int = 5, period: int = 14) ->
 
 def get_unusual_options_flow(ticker: str) -> str:
     """
-    Fetches the option chain for the next 90 days and scans for unusual
-    options activity (Volume > OI * 1.5 and Volume > 500).
+    Fetches the option chain and returns full institutional options flow intelligence:
+    Put/Call volume ratio, session traded premium distribution, 4-pillar AI digest,
+    and the top whale orders & sweeps tape.
     """
-    data = get_unusual_options_flow_data(ticker)
+    sym = ticker.upper().strip()
+    data = get_unusual_options_flow_data(sym)
     if data.get("status") == "error":
         return f"Error: {data.get('error')}"
 
     anomalies = data.get("anomalies", [])
     if not anomalies:
-        return f"No unusual options flow detected for {ticker} in the next 90 days."
+        return f"No unusual options flow detected for {sym} in the next 90 days."
 
-    output = [f"### Unusual Options Flow for {ticker} (Next 90 Days)"]
-    output.append(f"**Flow Bias:** {data.get('sentiment_label')}")
-    output.append("| Type | Strike | Expiry | Volume | OI | Delta | Mid Price |")
-    output.append("|------|--------|--------|--------|----|-------|-----------|")
-    
-    for a in anomalies[:15]:
-        output.append(f"| {a['type']} | ${a['strike']} | {a['expiry']} | **{a['volume']}** | {a['open_interest']} | {a['delta']} | ${a['mid']} |")
-        
-    output.append("\n*Note: Volume > Open Interest * 1.5 indicates massive institutional positioning initiated today.*")
+    spot = float(data.get("underlying_price") or 0.0)
+    c_vol = int(data.get("total_call_volume") or 0)
+    p_vol = int(data.get("total_put_volume") or 0)
+    c_prem = float(data.get("total_call_premium") or 0.0)
+    p_prem = float(data.get("total_put_premium") or 0.0)
+    tot_prem = c_prem + p_prem
+    c_pct = round((c_prem / tot_prem) * 100) if tot_prem > 0 else 50
+    p_pct = 100 - c_pct
+    p_to_c = float(data.get("put_to_call") or 1.0)
+    bias_label = data.get("sentiment_label") or "Balanced Flow"
+
+    output = [
+        f"### 🔥 INSTITUTIONAL OPTIONS FLOW & WHALE DIGEST: ${sym} (Spot: ${spot:.2f})" if spot > 0 else f"### 🔥 INSTITUTIONAL OPTIONS FLOW & WHALE DIGEST: ${sym}",
+        f"• **Flow Sentiment & Bias:** {bias_label}",
+        f"• **Put / Call Volume Ratio:** **{p_to_c:.2f}** ({c_vol:,} Calls vs {p_vol:,} Puts)",
+        f"• **Traded Session Dollar Premium:** **${tot_prem/1e6:.1f}M Total** (Calls: {c_pct}% [${c_prem/1e6:.1f}M] · Puts: {p_pct}% [${p_prem/1e6:.1f}M])",
+    ]
+
+    # 4-Pillar AI Flow Intelligence
+    try:
+        from src.data.etf_flow_engine import generate_options_flow_ai_summary
+        ai_digest = generate_options_flow_ai_summary(sym, data)
+        bullets = ai_digest.get("bullets", [])
+        if bullets:
+            output.append("\n#### 🧠 AI Flow Intelligence:")
+            for b in bullets:
+                output.append(f"- **{b.get('title', 'Insight')}:** {b.get('text', '')}")
+
+        # 0DTE Tactical Decision Setup (gems/revanth-0dte)
+        zero_dte = ai_digest.get("zero_dte_setup")
+        if zero_dte and zero_dte.get("verdict_label"):
+            output.append(f"\n#### ⚡ 0DTE TACTICAL ACTION PLAY (gems/revanth-0dte.md):")
+            output.append(f"**{sym} — {zero_dte.get('verdict_label')}** | Conviction: **{zero_dte.get('conviction', 7)}/10** | Expiry: **{zero_dte.get('expiry', '0DTE')}**")
+            output.append(f"• **THE PLAY:** `{zero_dte.get('play', '')}`")
+            output.append(f"• **ENTRY:** `{zero_dte.get('entry', '--')}`  |  **STOP:** `{zero_dte.get('stop', '--')}`  |  **TARGET 1:** `{zero_dte.get('target1', '--')}`")
+            output.append(f"• **TIME-BOX:** {zero_dte.get('time_box', 'Flat before 3:45 PM ET EOD')}")
+            output.append(f"• **WHY (Card & Tape):** {zero_dte.get('why', '')}")
+            output.append(f"• **KILL IT IF:** {zero_dte.get('kill_it_if', '')}")
+    except Exception as e_ai:
+        logger.debug(f"AI summary generation failed in tool output: {e_ai}")
+
+    # Whale Tape Table
+    output.append(f"\n#### 🐋 Top Institutional Whale Blocks & Sweeps (Next 90 Days):")
+    output.append("| Time | Type | Strike | Expiry (DTE) | Side | Price | Flow | Class | Volume | OI | Vol/OI | Traded Prem |")
+    output.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+
+    for a in anomalies[:20]:
+        t_type = a.get("c_p") or a.get("type", "CALL")
+        strike = f"${float(a.get('strike', 0)):.1f}"
+        exp = f"{a.get('expiry', '')} ({a.get('dte', 0)}d)"
+        side = a.get("side", "Mid")
+        px = f"${float(a.get('price', 0)):.2f}"
+        bs = a.get("b_s", "BUY")
+        otype = a.get("order_type", "Sweep")
+        vol = f"{int(a.get('volume', 0)):,}"
+        oi = f"{int(a.get('open_interest', 0)):,}"
+        v_oi = f"{a.get('vol_to_oi', 1)}x"
+        prem = a.get("premium", 0)
+        prem_str = f"${prem/1e6:.2f}M" if prem >= 1e6 else f"${prem/1000:.0f}k"
+        output.append(f"| {a.get('time', '--')} | {t_type} | {strike} | {exp} | {side} | {px} | **{bs}** | {otype} | {vol} | {oi} | {v_oi} | **{prem_str}** |")
+
+    output.append(f"\n[⚡ Open Dedicated Options Flow Page in New Tab](/options-flow/{sym})")
     return "\n".join(output)
 
 
@@ -571,15 +636,16 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                     last_px = round(float(c.get("last", 0.0)), 2)
                     mid = round((bid + ask) / 2.0, 2) if (bid + ask) > 0 else last_px
                     eff_px = last_px if last_px > 0 else mid
-                    size = last_size if last_size > 0 else vol
 
-                    # Zero session volume with a last-trade print is a stale quote, not flow: nothing to compare to open interest.
-                    if vol == 0 or eff_px <= 0:
+                    # Filter out zero session volume or zero price
+                    if vol <= 0 or eff_px <= 0:
                         continue
 
-                    prem = int(size * eff_px * 100)
-                    # Cheddar Flow institutional filter: require non-trivial volume or premium
-                    if prem < 2500 and vol < 20 and size < 20 and not (oi > 0 and vol > oi):
+                    # True cumulative session notional volume traded on this strike
+                    prem = int(vol * eff_px * 100)
+
+                    # Institutional filter: exclude retail dust (<50 vol and <$25k premium) unless unusual (vol > oi)
+                    if prem < 25_000 and vol < 50 and not (oi > 0 and vol > oi):
                         continue
 
                     days = c.get("daysToExpiration", 0)
@@ -596,34 +662,29 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                     else:
                         time_str = "--"
 
-                    # 1. SIDE CLASSIFICATION (NBBO compare)
-                    if ask > 0 and eff_px > ask:
-                        side_tag = "Above"
-                        bs = "BUY"
-                    elif ask > 0 and abs(eff_px - ask) <= 0.02:
+                    # 1. SIDE & BUY/SELL CLASSIFICATION (Aggressive Lift vs Bid Hit)
+                    if ask > 0 and eff_px >= ask - 0.01:
                         side_tag = "Ask"
                         bs = "BUY"
-                    elif bid > 0 and eff_px < bid:
-                        side_tag = "Below"
-                        bs = "SELL"
-                    elif bid > 0 and abs(eff_px - bid) <= 0.02:
+                    elif bid > 0 and eff_px <= bid + 0.01:
                         side_tag = "Bid"
                         bs = "SELL"
                     else:
                         side_tag = "Mid"
                         bs = "BUY" if eff_px >= mid else "SELL"
 
-                    # 2. TYPE CLASSIFICATION (Sweep, Block, Split)
-                    if size >= 500 or prem >= 100_000:
-                        order_type = "Block"
-                    elif (oi > 0 and vol > oi) or size >= 100:
+                    # 2. TYPE CLASSIFICATION (Whale, Sweep, Block, Split)
+                    is_unusual_purple = bool(oi > 0 and vol > oi and vol >= 50)
+                    is_whale_orange = bool(prem >= 1_000_000)
+
+                    if is_whale_orange:
+                        order_type = "Whale"
+                    elif vol >= 1_000 or is_unusual_purple:
                         order_type = "Sweep"
+                    elif vol >= 200 or prem >= 100_000:
+                        order_type = "Block"
                     else:
                         order_type = "Split"
-
-                    # 3. CHEDDAR FLOW HIGHLIGHT RULES
-                    is_unusual_purple = bool(oi > 0 and vol > oi)
-                    is_whale_orange = bool(prem >= 1_000_000 and bs == "BUY")
 
                     anomalies.append({
                         "time": time_str,
@@ -638,7 +699,8 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                         "price": eff_px,
                         "b_s": bs,
                         "order_type": order_type,
-                        "size": size,
+                        "size": vol,
+                        "last_size": last_size,
                         "premium": prem,
                         "is_unusual_purple": is_unusual_purple,
                         "is_whale_orange": is_whale_orange,
@@ -655,48 +717,42 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                         "distance_from_spot_pct": round(((strike_val - spot_price) / spot_price) * 100, 1) if spot_price else 0.0
                     })
 
-    # Sort Cheddar Flow live tape: newest timestamps first, then highest premium
-    anomalies.sort(key=lambda x: (x.get("timestamp_epoch") or 0, x.get("premium") or 0), reverse=True)
+    # Sort tape: largest premium first, then newest
+    anomalies.sort(key=lambda x: (x.get("premium") or 0, x.get("timestamp_epoch") or 0), reverse=True)
 
-    # The list stays a tape of every qualifying print; counts and sentiment use only real sweeps and blocks.
-    unusual = [a for a in anomalies if a["order_type"] in ("Sweep", "Block")]
-    calls = [a for a in unusual if a["c_p"] == "Call"]
-    puts = [a for a in unusual if a["c_p"] == "Put"]
+    calls = [a for a in anomalies if a["c_p"] == "Call"]
+    puts = [a for a in anomalies if a["c_p"] == "Put"]
 
-    call_vol = sum(a["size"] for a in calls)
-    put_vol = sum(a["size"] for a in puts)
+    call_vol = sum(a["volume"] for a in calls)
+    put_vol = sum(a["volume"] for a in puts)
     call_prem = sum(a["premium"] for a in calls)
     put_prem = sum(a["premium"] for a in puts)
 
-    bullish_prem = sum(a["premium"] for a in unusual if (a["c_p"] == "Call" and a["b_s"] == "BUY") or (a["c_p"] == "Put" and a["b_s"] == "SELL"))
-    bearish_prem = sum(a["premium"] for a in unusual if (a["c_p"] == "Put" and a["b_s"] == "BUY") or (a["c_p"] == "Call" and a["b_s"] == "SELL"))
+    bullish_prem = sum(a["premium"] for a in anomalies if (a["c_p"] == "Call" and a["b_s"] == "BUY") or (a["c_p"] == "Put" and a["b_s"] == "SELL"))
+    bearish_prem = sum(a["premium"] for a in anomalies if (a["c_p"] == "Put" and a["b_s"] == "BUY") or (a["c_p"] == "Call" and a["b_s"] == "SELL"))
     total_prem_dir = bullish_prem + bearish_prem
     sentiment_ratio = round(bullish_prem / total_prem_dir, 3) if total_prem_dir > 0 else 0.50
 
-    if not unusual:
-        sentiment = "NEUTRAL"
-        flow_sentiment = "Neutral"
-        sentiment_label = "No Unusual Institutional Sweeps (Normal Baseline)"
-    elif sentiment_ratio >= 0.58:
-        sentiment = "BULLISH_SWEEPS"
-        flow_sentiment = "Bullish"
-        sentiment_label = "Bullish Institutional Call Accumulation"
-    elif sentiment_ratio <= 0.42:
+    put_to_call = round(put_vol / max(call_vol, 1), 3)
+
+    if put_to_call >= 1.25 or sentiment_ratio <= 0.42:
         sentiment = "BEARISH_SWEEPS"
         flow_sentiment = "Bearish"
-        sentiment_label = "Bearish Institutional Put Hedging"
+        sentiment_label = f"Heavy Bearish Put Flow (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M vs Calls ${call_prem/1e6:.1f}M)"
+    elif put_to_call <= 0.80 or sentiment_ratio >= 0.58:
+        sentiment = "BULLISH_SWEEPS"
+        flow_sentiment = "Bullish"
+        sentiment_label = f"Bullish Call Accumulation (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
     else:
         sentiment = "MIXED"
         flow_sentiment = "Neutral"
-        sentiment_label = "Balanced / Mixed Institutional Flow"
-
-    put_to_call = round(put_vol / max(call_vol, 1), 3)
+        sentiment_label = f"Balanced Flow (P/C {put_to_call:.2f})"
 
     result = {
         "ticker": sym,
         "status": "ok",
         "underlying_price": spot_price,
-        "total_anomalies_count": len(unusual),
+        "total_anomalies_count": len(anomalies),
         "tape_count": len(anomalies),
         "call_sweeps_count": len(calls),
         "put_sweeps_count": len(puts),
@@ -711,7 +767,7 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
         "sentiment_score": sentiment_ratio,
         "put_to_call": put_to_call,
         "sentiment_label": sentiment_label,
-        "anomalies": anomalies[:150],
+        "anomalies": anomalies[:200],
         "cached_at": datetime.now().strftime("%I:%M:%S %p")
     }
 

@@ -116,7 +116,7 @@ def _schwab_contracts(ticker: str) -> Optional[tuple]:
     from src.clients.schwab_client import get_schwab_client
     client = get_schwab_client()
     sym = ticker.upper().replace(".", "/")
-    etf = sym in {"SPY", "QQQ", "IWM", "DIA"}
+    etf = sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
     r = client.get_option_chain(
         sym,
         contract_type=client.Options.ContractType.ALL,

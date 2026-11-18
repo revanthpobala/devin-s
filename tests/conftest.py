@@ -130,6 +130,17 @@ def no_touch_confirm(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_rr_config(tmp_path, monkeypatch):
+    """Ensure tests run against a clean isolated rr_config with default thresholds (1.5 min_rr)."""
+    import src.tracking.rr_config as rc
+    path = tmp_path / "rr_config.json"
+    monkeypatch.setenv("RR_CONFIG_PATH", str(path))
+    monkeypatch.setattr(rc, "_cache", {})
+    monkeypatch.setattr(rc, "_cache_mtime", None)
+    yield path
+
+
+@pytest.fixture(autouse=True)
 def isolated_databases(request, tmp_path):
     """Give every test its own copy of each shared database.
 
@@ -174,6 +185,12 @@ def isolated_databases(request, tmp_path):
             setattr(importlib.import_module(mod_name), attr, alert_target)
         except Exception:
             pass
+
+    try:
+        from src.ui.routes.watchlist import _WATCH_TARGETS_CACHE
+        _WATCH_TARGETS_CACHE.clear()
+    except Exception:
+        pass
 
     yield
 

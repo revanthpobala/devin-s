@@ -9,6 +9,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from src import config
@@ -38,7 +39,10 @@ def create_app() -> FastAPI:
     """Create and configure the central FastAPI trading cockpit application."""
     app = FastAPI(title="Stock Trading Cockpit", version="2.5.0")
 
-    # 1. CORS Middleware (Explicit origins - no wildcard with credentials)
+    # 1. GZip Compression Middleware (Compress JSON/JS/CSS payloads > 1KB)
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    # 2. CORS Middleware (Explicit origins - no wildcard with credentials)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -77,13 +81,20 @@ def create_app() -> FastAPI:
                     )
         return await call_next(request)
 
-    # 3. Cache-Control Header Middleware
+    # 4. Cache-Control Header Middleware (API no-cache, Static assets cacheable)
     @app.middleware("http")
     async def add_no_cache_header(request, call_next):
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+        if request.url.path.startswith("/static"):
+            response.headers["Cache-Control"] = "public, max-age=86400"
+            if "Pragma" in response.headers:
+                del response.headers["Pragma"]
+            if "Expires" in response.headers:
+                del response.headers["Expires"]
+        else:
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
         return response
 
     # 3. Static Files Mounts (/data mount removed for security)

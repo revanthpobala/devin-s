@@ -14,6 +14,7 @@ Sources (all FREE):
 
 from __future__ import annotations
 
+import re
 import time
 import logging
 import os
@@ -41,7 +42,9 @@ def _cached_get(url: str, headers: dict | None = None, ttl: int = 60):
             _cache_ts[url] = now
             return data
     except Exception as e:
-        logger.warning(f"macro_client fetch [{url[:60]}]: {e}")
+        safe_msg = re.sub(r'apikey=[^&\s]+', 'apikey=[REDACTED]', str(e), flags=re.IGNORECASE)
+        safe_url = re.sub(r'apikey=[^&\s]+', 'apikey=[REDACTED]', url[:60], flags=re.IGNORECASE)
+        logger.warning(f"macro_client fetch [{safe_url}]: {safe_msg}")
     return None
     
 def get_cached_kalshi_summary() -> str:
@@ -344,30 +347,57 @@ def get_vix() -> str:
             v = data[0]
             price = float(v.get("price", 0))
             chg = float(v.get("changePercentage", 0))
+            _save_last_vix(price, chg)
             return f"VIX: {price:.2f} ({chg:+.2f}%) [{_format_vix_flag(price, chg)}]"
 
-    # 2. Resilient fallback via yfinance (bounded by 3.0s timeout to prevent UI/pipeline stalls)
+    # 2. Router index channel (shared Yahoo session, breaker, 15s cache), then the last good value
+    from src.clients import net_health
+
+    if net_health.link_up():
+        try:
+            from src.clients.quote_router import get_quote_router
+
+            q = get_quote_router().get_index_quote("VIX")
+            if q and q.last_price > 0:
+                prev = q.close if q.close > 0 and q.close != q.last_price else q.last_price - q.net_change
+                chg = q.net_percent_change or (((q.last_price - prev) / prev * 100) if prev > 0 else 0.0)
+                _save_last_vix(q.last_price, chg)
+                return f"VIX: {q.last_price:.2f} ({chg:+.2f}%) [{_format_vix_flag(q.last_price, chg)}]"
+        except Exception as e:
+            logger.debug(f"router VIX fetch failed: {e}")
+    last = _load_last_vix()
+    return last or "VIX: N/A"
+
+
+VIX_STALE_MAX_S = 6 * 3600.0
+
+
+def _vix_path():
+    from src import config
+
+    return config.BASE_DIR / "data" / "vix_last.json"
+
+
+def _save_last_vix(price: float, chg: float) -> None:
     try:
-        from concurrent.futures import ThreadPoolExecutor
-        import yfinance as yf
+        import json
 
-        def _fetch_yf():
-            vix = yf.Ticker("^VIX").history(period="2d")
-            if not vix.empty:
-                price = float(vix["Close"].iloc[-1])
-                prev = float(vix["Close"].iloc[-2]) if len(vix) > 1 else price
-                chg = ((price - prev) / prev * 100) if prev > 0 else 0.0
-                return f"VIX: {price:.2f} ({chg:+.2f}%) [{_format_vix_flag(price, chg)}]"
-            return None
+        _vix_path().write_text(json.dumps({"price": price, "chg": chg, "ts": time.time()}), encoding="utf-8")
+    except OSError:
+        pass
 
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            res = ex.submit(_fetch_yf).result(timeout=3.0)
-            if res:
-                return res
-    except Exception as e:
-        logger.debug(f"yfinance VIX fetch failed: {e}")
 
-    return "VIX: N/A"
+def _load_last_vix() -> str | None:
+    try:
+        import json
+
+        d = json.loads(_vix_path().read_text(encoding="utf-8"))
+        age = time.time() - float(d["ts"])
+        if age <= VIX_STALE_MAX_S:
+            return f"VIX: {d['price']:.2f} ({d['chg']:+.2f}%) [{_format_vix_flag(d['price'], d['chg'])}] (stale {age / 60:.0f}m)"
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
 
 
 _FG_CACHE: dict = {}

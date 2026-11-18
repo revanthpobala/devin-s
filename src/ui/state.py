@@ -86,14 +86,17 @@ def get_db():
     """Context manager for thread-safe SQLite connection with dictionary rows."""
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    p_str = str(path.resolve()) if path.exists() else str(path)
     conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    if p_str not in _INITIALIZED_DBS:
-        with _INIT_LOCK:
-            if p_str not in _INITIALIZED_DBS:
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_research_jobs' LIMIT 1"
+        ).fetchone()
+        if not has_table:
+            with _INIT_LOCK:
                 init_db(existing_conn=conn)
-                _INITIALIZED_DBS.add(p_str)
+    except Exception:
+        pass
     return conn
 
 

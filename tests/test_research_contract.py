@@ -40,11 +40,13 @@ def test_trace_requires_matching_citation():
                           SECTIONS, DW, reg)
     assert fails == [] and [r["number"] for r in rows] == ["1234.5", "12", "90.00", "120"]
     assert rows[0]["source"] == "Fundamentals"
-    assert c.trace("t", "reports 2026-11-05 [S0]", SECTIONS, DW, reg) == ([{"field": "t", "number": "2026-11-05", "cite": "S0", "source": "Code facts"}], [])
-    rows, fails = c.trace("t", "grew 12.4% [S0], reports 2026-11-05", SECTIONS, DW, reg)
+    assert c.trace("t", "reports 2026-11-05 [S0]", SECTIONS, DW, reg) == ([{"field": "t", "number": "2026-11-05", "cite": "S0", "fell_back": False, "source": "Code facts"}], [])
+    rows, fails = c.trace("t", "grew 12 [S0], reports 2026-11-05", SECTIONS, DW, reg)
     assert fails == [] and [r["cite"] for r in rows] == ["S1", "S0"]
+    assert any("not in cited S0" in f for f in c.trace("t", "grew 12.4% [S0], reports 2026-11-05", SECTIONS, DW, reg)[1])
     for text in ("grew 15% [S1]", "grew 15%", "grew 15% [S9]", "close 101 [L:CLOSE]", "reports 2026-11-06 [S0]"):
-        assert any("appears in no source" in f for f in c.trace("t", text, SECTIONS, DW, reg)[1]), text
+        fails = c.trace("t", text, SECTIONS, DW, reg)[1]
+        assert any("appears in no source" in f or "not in cited" in f for f in fails), text
 
 
 def test_registry_spans_non_pine_research():

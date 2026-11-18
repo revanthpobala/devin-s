@@ -110,7 +110,7 @@ def run_swing_pipeline(
     # stay on disk (never deleted), they are just never assigned.
     from src.data.tv_scraper import rank_profiles_signed_in_first, usable_profiles
 
-    existing_profiles = [p.name for p in config.BASE_DIR.glob("tv_chrome_profile_*") if p.is_dir()]
+    existing_profiles = [p.name for p in config.BASE_DIR.glob("tv_chrome_profile*") if p.is_dir()]
     usable = usable_profiles(existing_profiles)
     signed_out = [n for n in existing_profiles if n not in set(usable)]
     if signed_out:
@@ -235,29 +235,37 @@ def run_swing_pipeline(
     except Exception:
         job_offset = random.randrange(len(CHROME_PROFILES))
 
-    held_locks: list = []
+    def _scrape_worker(survivor_item, w_id, offset):
+        p, lock = _acquire_free_profile(offset)
+        if p is None:
+            raise RuntimeError(
+                f"All {len(CHROME_PROFILES)} Chrome profiles remained busy after 180s. "
+                f"Timed out waiting for an idle profile for {survivor_item.get('Ticker', 'UNKNOWN')}."
+            )
+        try:
+            logger.info(f"Assigning {p} to worker {w_id} for survivor {survivor_item.get('Ticker', 'UNKNOWN')}...")
+            return scrape_survivor_task(
+                survivor_item,
+                out_dir,
+                today_str,
+                w_id,
+                lookback_days=lookback_days,
+                chrome_profile=p,
+                force=is_force,
+                headless=headless,
+            )
+        finally:
+            lock.release()
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
         for index, survivor in enumerate(survivors):
             worker_id = (index % num_workers) + 1
-            profile, lock = _acquire_free_profile(job_offset + index)
-            if profile is None:
-                raise RuntimeError(
-                    f"All {len(CHROME_PROFILES)} Chrome profiles remained busy after 180s. "
-                    f"Timed out waiting for an idle profile for {survivor.get('Ticker', 'UNKNOWN')}."
-                )
-            held_locks.append(lock)  # keep locked for the whole scrape phase
-            logger.info(f"Assigning {profile} to worker {worker_id} for survivor {survivor.get('Ticker', 'UNKNOWN')}...")
             scrape_futures.append(
                 executor.submit(
-                    scrape_survivor_task,
+                    _scrape_worker,
                     survivor,
-                    out_dir,
-                    today_str,
                     worker_id,
-                    lookback_days=lookback_days,
-                    chrome_profile=profile,
-                    force=is_force,
-                    headless=headless,
+                    job_offset + index,
                 )
             )
 
@@ -272,10 +280,7 @@ def run_swing_pipeline(
             if has_error and target_ticker:
                 raise RuntimeError(f"Scrape failed for {target_ticker}")
         finally:
-            # Release every profile lock we held once all scrapes are done (or after a crash),
-            # so the next job can reuse those profiles. Process exit also auto-releases them.
-            for _lk in held_locks:
-                _lk.release()
+            pass
 
     logger.info("=" * 60)
     logger.info("SCRAPE PHASE COMPLETE.")
