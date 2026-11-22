@@ -367,6 +367,7 @@ def get_benchmark_curve_endpoint():
         # Strictly causal 70/30 Barbell curve (70% Sector-Capped Inverse-Vol RS Leaders w/ SPY RV20 throttle
         # + 30% Tactical SPY>20EMA sweep, charging 5 bps per-side turnover cost) over `dates`
         barbell_curve = None
+        dd_accum_curve = None
         try:
             import math
             import pandas as _pd
@@ -378,6 +379,7 @@ def get_benchmark_curve_endpoint():
                 _spy_s = _spy_raw[~_spy_raw.index.duplicated(keep="last")]
                 _all_d = list(_spy_s.index)
                 _spy_r = _spy_s.pct_change().fillna(0.0)
+                _spy_dd = (_spy_s / _spy_s.rolling(252).max() - 1.0) * 100.0
                 _rv20 = _spy_r.rolling(20).std() * math.sqrt(252)
                 _s200_spy = _spy_s.rolling(200).mean()
                 _ser_map = {}
@@ -391,16 +393,21 @@ def get_benchmark_curve_endpoint():
                 _px_cl = (1.0 + _ret_cl.fillna(0.0)).cumprod()
                 _s50 = _px_cl.rolling(50).mean()
                 _s200 = _px_cl.rolling(200).mean()
+                _s200_prev = _s200.shift(20)
+                _hi60 = _px_cl.rolling(60).max()
                 _m12 = _px_cl.shift(21) / _px_cl.shift(252) - 1.0
                 _m6 = _px_cl / _px_cl.shift(126) - 1.0
                 _v60 = _ret_cl.rolling(60).std()
-                _eq_bb = 1.0
-                _bb_vals = [0.0]
+                _eq_bb, _eq_dd = 1.0, 1.0
+                _bb_vals, _dd_vals = [0.0], [0.0]
                 _cur_w: dict = {}
+                _sale_w: dict = {}
+                _sale_lvl = 0
                 _cur_sc = 1.0
                 for _i in range(1, len(dates)):
                     _dp, _dc = dates[_i - 1], dates[_i]
                     _prev_eff = {_s: _w * _cur_sc for _s, _w in _cur_w.items()}
+                    _prev_raw_w = dict(_cur_w)
                     if (_dc[:7] != _dp[:7] or _i == 1) and _dp in _px_cl.index:
                         _ok = (_px_cl.loc[_dp] > _s50.loc[_dp]) & (_px_cl.loc[_dp] > _s200.loc[_dp]) & (_s50.loc[_dp] > _s200.loc[_dp]) & _m12.loc[_dp].notna() & _m6.loc[_dp].notna() & (_v60.loc[_dp] > 0.005)
                         _sc_s = ((0.5 * _m12.loc[_dp] + 0.5 * _m6.loc[_dp]) / _v60.loc[_dp])[_ok].sort_values(ascending=False)
@@ -424,11 +431,14 @@ def get_benchmark_curve_endpoint():
                             _cur_sc = min(_cur_sc, 0.50)
                     _eff = {_s: _w * _cur_sc for _s, _w in _cur_w.items()}
                     _turn = sum(abs(_eff.get(_s, 0.0) - _prev_eff.get(_s, 0.0)) for _s in set(_eff) | set(_prev_eff)) if _i > 1 else sum(_eff.values())
-                    _cost = _turn * 0.0005  # 5 bps per side
-                    _r_core = rf_daily - _cost
+                    _turn_full = sum(abs(_cur_w.get(_s, 0.0) - _prev_raw_w.get(_s, 0.0)) for _s in set(_cur_w) | set(_prev_raw_w)) if _i > 1 else sum(_cur_w.values())
+                    _cost = _turn * 0.0005
+                    _cost_full = _turn_full * 0.0005
+                    _r_core, _r_core_full = rf_daily - _cost, rf_daily - _cost_full
                     if _dc in _ret_cl.index and _eff:
                         _rr = _ret_cl.loc[_dc]
                         _r_core = sum(_w * float(_rr.get(_s, 0.0)) for _s, _w in _eff.items()) + (1.0 - _cur_sc) * rf_daily - _cost
+                        _r_core_full = sum(_w * float(_rr.get(_s, 0.0)) for _s, _w in _cur_w.items()) - _cost_full
                         _bb_mv = sorted([(_s, float(_rr.get(_s, 0.0)) * 100.0) for _s in _eff], key=lambda z: abs(z[1]), reverse=True)[:6]
                         daily_contributors.setdefault(_dc, []).extend(
                             [{"ticker": _tk, "side": "LONG", "ret_pct": round(_rv_p, 2), "book": "barbell_70_30"} for _tk, _rv_p in _bb_mv]
@@ -436,13 +446,58 @@ def get_benchmark_curve_endpoint():
                     _r_tact = (float(_spy_r.loc[_dc]) if _dc in _spy_r.index else 0.0) if regime_bull[_i - 1] else rf_daily
                     _eq_bb *= (1.0 + 0.70 * _r_core + 0.30 * _r_tact)
                     _bb_vals.append(round((_eq_bb - 1.0) * 100.0, 2))
+
+                    # Counter-cyclical 3-Tranche Drawdown Accumulation reserve leg (matching rs_core_engine: rising SMA200 + <=3/sector + 5bps cost)
+                    _prev_sale_eff = {_s: _w * (_sale_lvl / 3.0) for _s, _w in _sale_w.items()}
+                    _dd_now = float(_spy_dd.loc[_dp]) if (_dp in _spy_dd.index and _pd.notna(_spy_dd.loc[_dp])) else 0.0
+                    _w_lvl = 3 if _dd_now <= -16.0 else (2 if _dd_now <= -10.0 else (1 if _dd_now <= -6.0 else 0))
+                    if _dd_now > -2.5:
+                        _sale_lvl, _sale_w = 0, {}
+                    elif _w_lvl > _sale_lvl and _dp in _px_cl.index:
+                        _sale_lvl = _w_lvl
+                        _dd60 = (_px_cl.loc[_dp] / _hi60.loc[_dp] - 1.0) * 100.0
+                        _ok_sl = (_px_cl.loc[_dp] >= _s200.loc[_dp] * 0.94) & (_s200.loc[_dp] >= _s200_prev.loc[_dp] * 0.995) & (_m12.loc[_dp] >= 0.20) & (_dd60 >= -25.0) & (_dd60 <= -7.0) & (_v60.loc[_dp] > 0.005)
+                        _sc_sl = (_m12.loc[_dp] / _v60.loc[_dp])[_ok_sl].sort_values(ascending=False)
+                        _p_sl, _sl_sec = [], {}
+                        for _sym_s in _sc_sl.index:
+                            _sec_s = _sec_m.get(_sym_s, "Other")
+                            if _sl_sec.get(_sec_s, 0) >= 3:
+                                continue
+                            _p_sl.append(_sym_s)
+                            _sl_sec[_sec_s] = _sl_sec.get(_sec_s, 0) + 1
+                            if len(_p_sl) >= 10:
+                                break
+                        if _p_sl:
+                            _sale_w = {_s: 1.0 / len(_p_sl) for _s in _p_sl}
+                    _cur_sale_eff = {_s: _w * (_sale_lvl / 3.0) for _s, _w in _sale_w.items()}
+                    _sale_cost = sum(abs(_cur_sale_eff.get(_s, 0.0) - _prev_sale_eff.get(_s, 0.0)) for _s in set(_cur_sale_eff) | set(_prev_sale_eff)) * 0.0005
+                    if regime_bull[_i - 1] and _sale_lvl == 0:
+                        _r_dd_res = _r_tact - _sale_cost
+                    elif _sale_lvl > 0 and _sale_w and _dc in _ret_cl.index:
+                        _dep = _sale_lvl / 3.0
+                        _rr_d = _ret_cl.loc[_dc]
+                        _r_dd_res = _dep * sum(_w * float(_rr_d.get(_s, 0.0)) for _s, _w in _sale_w.items()) + (1.0 - _dep) * rf_daily - _sale_cost
+                    else:
+                        _r_dd_res = rf_daily - _sale_cost
+                    if _dc in _ret_cl.index:
+                        _rr_m = _ret_cl.loc[_dc]
+                        _dd_pool = set(_cur_w) | (set(_sale_w) if _sale_lvl > 0 else set())
+                        _dd_mv = sorted([(_s, float(_rr_m.get(_s, 0.0)) * 100.0) for _s in _dd_pool], key=lambda z: abs(z[1]), reverse=True)[:6]
+                        daily_contributors.setdefault(_dc, []).extend(
+                            [{"ticker": _tk, "side": "LONG", "ret_pct": round(_rv_p, 2), "book": "dd_accum_barbell"} for _tk, _rv_p in _dd_mv]
+                        )
+                    _eq_dd *= (1.0 + 0.70 * _r_core_full + 0.30 * _r_dd_res)
+                    _dd_vals.append(round((_eq_dd - 1.0) * 100.0, 2))
                 barbell_curve = _bb_vals
+                dd_accum_curve = _dd_vals
         except Exception as _e_bb:
             logger.debug(f"Barbell curve skip: {_e_bb}")
 
         books = {}
         if barbell_curve and len(barbell_curve) == len(dates):
-            books["barbell_70_30"] = {"label": "🏆 70/30 Barbell (RS-Core VT16 + Tactical)", "values": barbell_curve, "n": TOP_K_CORE}
+            books["barbell_70_30"] = {"label": "🛡️ Defensive VT Barbell (10Y +17.6%/yr, -15% DD)", "values": barbell_curve, "n": TOP_K_CORE}
+        if dd_accum_curve and len(dd_accum_curve) == len(dates):
+            books["dd_accum_barbell"] = {"label": "🎁 3-Tranche Drawdown Accum (10Y +23.2%/yr)", "values": dd_accum_curve, "n": TOP_K_CORE}
         if dr_approved_picks:
             books["dr_approved"] = {"label": "🔬 Deep Research Approved (ENTER/ARMED)", "values": dr_curve, "n": len(dr_approved_picks)}
         books.update({

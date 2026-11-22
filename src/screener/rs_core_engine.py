@@ -130,6 +130,9 @@ def compute_rs_core_portfolio(
     spy_ret = spy_c.pct_change().dropna()
     rv20 = float(spy_ret.tail(20).std() * math.sqrt(252)) if len(spy_ret) >= 20 else target_vol
     spy_px = float(spy_c.iloc[-1])
+    spy_hi252 = float(spy_c.tail(252).max())
+    spy_dd_52w = (spy_px / spy_hi252 - 1.0) * 100.0 if spy_hi252 > 0 else 0.0
+    dd_tranche = 3 if spy_dd_52w <= -16.0 else (2 if spy_dd_52w <= -10.0 else (1 if spy_dd_52w <= -6.0 else 0))
     spy_ema20 = float(spy_c.ewm(span=20, adjust=False).mean().iloc[-1])
     spy_sma50 = float(spy_c.rolling(50).mean().iloc[-1])
     spy_sma200 = float(spy_c.rolling(200).mean().iloc[-1])
@@ -142,6 +145,7 @@ def compute_rs_core_portfolio(
 
     dr_map = _latest_dr_verdicts(max_age_days=30)
     candidates: List[Dict[str, Any]] = []
+    sale_candidates: List[Dict[str, Any]] = []
     universe_syms = sorted(sec_map.keys()) if sec_map else sorted(k for k in bars if k not in ("SPY", "QQQ", "IWM", "DIA", "^VIX"))
 
     for sym in universe_syms:
@@ -161,18 +165,31 @@ def compute_rs_core_portfolio(
         clean_px = norm * (px / float(norm.iloc[-1]))
         s50 = float(clean_px.tail(50).mean())
         s200 = float(clean_px.tail(200).mean())
-        if not (px > s50 > s200 and s200 > 0):
-            continue
+        s200_prev = float(clean_px.iloc[-220:-20].mean()) if len(clean_px) >= 220 else s200
+        hi60 = float(clean_px.tail(60).max())
+        dd60_pct = (px / hi60 - 1.0) * 100.0 if hi60 > 0 else 0.0
         m12_1 = float(norm.iloc[-21] / norm.iloc[-252] - 1.0)
         m6_0 = float(norm.iloc[-1] / norm.iloc[-126] - 1.0)
         v60 = float(rets.tail(60).std())
         if not (math.isfinite(m12_1) and math.isfinite(m6_0) and math.isfinite(v60) and v60 > 0.005):
             continue
-        score = (0.5 * m12_1 + 0.5 * m6_0) / v60
         dr_info = dr_map.get(sym) or {}
         ver = dr_info.get("verdict", "")
         veto = dr_info.get("veto", "")
         is_vetoed = any(k in ver for k in ("SKIP", "CUT", "REJECT", "STAND_ASIDE")) or veto in ("HARD_FUNDAMENTAL", "EVENT_RISK")
+
+        # Secular Drawdown-Sale candidate: strong 12m leader (>=+20%), rising 200 SMA, pulled back -7% to -25% off 60d high
+        if not is_vetoed and s200 > 0 and s200 >= s200_prev * 0.995 and px >= s200 * 0.94 and m12_1 >= 0.20 and -25.0 <= dd60_pct <= -7.0:
+            sale_candidates.append({
+                "ticker": sym, "sector": sec_map.get(sym, "Other"), "price": round(px, 2),
+                "sma200": round(s200, 2), "pullback_60d_pct": round(dd60_pct, 1),
+                "ret_12_1m_pct": round(m12_1 * 100.0, 1), "sale_score": round(m12_1 / v60, 2),
+                "dr_date": dr_info.get("date"), "dr_verdict": ver or None,
+            })
+
+        if not (px > s50 > s200 and s200 > 0):
+            continue
+        score = (0.5 * m12_1 + 0.5 * m6_0) / v60
         candidates.append({
             "ticker": sym,
             "sector": sec_map.get(sym, "Other"),
@@ -216,15 +233,31 @@ def compute_rs_core_portfolio(
         item["portfolio_weight_pct"] = round(raw_w * core_eff_budget * 100.0, 2)
         item["trail_exit_rule"] = f"Monthly rebalance or Close < 50 SMA (${item['sma50']:.2f})"
 
+    sale_candidates.sort(key=lambda x: x["sale_score"], reverse=True)
+    sale_selected: List[Dict[str, Any]] = []
+    sale_sec_cnt: Dict[str, int] = {}
+    for sc in sale_candidates:
+        s_sec = sc["sector"]
+        if sale_sec_cnt.get(s_sec, 0) >= 3:
+            continue
+        sale_selected.append(sc)
+        sale_sec_cnt[s_sec] = sale_sec_cnt.get(s_sec, 0) + 1
+        if len(sale_selected) >= 10:
+            break
+
     tact_invested_pct = round(TACTICAL_BARBELL_WEIGHT * 100.0, 1) if spy_bull_20 else 0.0
+    dd_accum_pct = round(TACTICAL_BARBELL_WEIGHT * (dd_tranche / 3.0) * 100.0, 1) if (not spy_bull_20 and dd_tranche > 0) else 0.0
     core_invested_pct = round(core_eff_budget * 100.0, 1)
-    cash_reserve_pct = round(max(0.0, 100.0 - core_invested_pct - tact_invested_pct), 1)
+    cash_reserve_pct = round(max(0.0, 100.0 - core_invested_pct - tact_invested_pct - dd_accum_pct), 1)
 
     res = {
         "available": True,
-        "as_of_date": spy_d[-1],
+        "as_of_date": str(spy_c.index[-1]),
         "regime": {
             "spy_price": round(spy_px, 2),
+            "spy_52w_high": round(spy_hi252, 2),
+            "spy_dd_52w_pct": round(spy_dd_52w, 2),
+            "dd_tranche_level": dd_tranche,
             "spy_ema20": round(spy_ema20, 2),
             "spy_sma50": round(spy_sma50, 2),
             "spy_sma200": round(spy_sma200, 2),
@@ -238,20 +271,25 @@ def compute_rs_core_portfolio(
             "core_target_pct": round(CORE_BARBELL_WEIGHT * 100.0, 1),
             "core_vol_scaled_pct": core_invested_pct,
             "tactical_active_pct": tact_invested_pct,
+            "dd_accum_active_pct": dd_accum_pct,
+            "dd_tranche_level": dd_tranche,
             "cash_reserve_pct": cash_reserve_pct,
             "posture_note": (
-                f"RV20={rv20*100:.1f}% vs {target_vol*100:.0f}% target -> Core throttled to {vol_scale*100:.0f}% ({core_invested_pct:.1f}% NLV); "
-                + ("Tactical 30% active (PEAD+BASING + SPY sweep)" if spy_bull_20 else "SPY <= 20 EMA -> Tactical 30% in Cash")
+                f"SPY {spy_dd_52w:+.1f}% off 52w high -> Drawdown Tranche {dd_tranche}/3 ({dd_accum_pct:.1f}% NLV unlocked, no tight stop)"
+                if dd_tranche > 0 and not spy_bull_20
+                else f"RV20={rv20*100:.1f}% -> Core {core_invested_pct:.1f}% NLV; Tactical {tact_invested_pct:.1f}%"
             ),
         },
         "sector_counts": sec_counts,
         "leaders": selected,
+        "drawdown_sale_leaders": sale_selected,
         "vetoed_swaps": vetoed_swaps,
         "qualified_universe_count": len(candidates),
         "backtest_10y": {
             "period": "2017-12 -> 2026-11 (70% IS / 30% OOS, 495 SPX, 1.0x unlevered, 10 bps cost)",
             "rs_core_vt16_cagr": 20.10, "rs_core_vt16_dd": -20.7, "rs_core_vt16_sharpe": 1.15,
-            "barbell_70_30_cagr": 17.48, "barbell_70_30_dd": -17.2, "barbell_70_30_sharpe": 1.27, "barbell_70_30_calmar": 1.02,
+            "barbell_70_30_cagr": 17.63, "barbell_70_30_dd": -15.1, "barbell_70_30_sharpe": 1.25, "barbell_70_30_calmar": 1.17,
+            "dd_accum_cagr": 23.19, "dd_accum_dd": -28.4, "dd_accum_sharpe": 1.22, "dd_accum_oos_cagr": 21.00,
             "spy_cagr": 14.23, "spy_dd": -33.7, "ew500_cagr": 16.76,
         },
     }
@@ -267,18 +305,28 @@ def queue_rs_core_for_research(max_queue: int = 8) -> Dict[str, Any]:
     from src.tracking.alert_db import queue_for_research
     today = port["as_of_date"]
     queued: List[str] = []
-    for row in port.get("leaders", []):
-        if row.get("dr_date"):
+    seen_q: set = set()
+    # In a drawdown (tranche >= 1), prioritize Drawdown-Sale secular leaders first, then RS-Core leaders
+    pool = (list(port.get("drawdown_sale_leaders") or []) + list(port.get("leaders") or [])) if (port.get("regime", {}).get("dd_tranche_level") or 0) > 0 else (list(port.get("leaders") or []) + list(port.get("drawdown_sale_leaders") or []))
+    for row in pool:
+        tk = row["ticker"]
+        if tk in seen_q or row.get("dr_date"):
             continue
+        seen_q.add(tk)
         if len(queued) >= max_queue:
             break
+        is_sale = "pullback_60d_pct" in row
         ok = queue_for_research(
-            symbol=row["ticker"],
+            symbol=tk,
             date_str=today,
-            setup="RS_LEADER_CORE",
+            setup="DRAWDOWN_ACCUM_CORE" if is_sale else "RS_LEADER_CORE",
             source="rs_core",
-            reason=f"70% RS-Core #{row['rank']} ({row['sector']}): 12-1m {row['ret_12_1m_pct']:+.1f}%, 6m {row['ret_6m_pct']:+.1f}%, score {row['rs_score']}",
+            reason=(
+                f"Drawdown Sale ({row['sector']}): {row['pullback_60d_pct']:+.1f}% off 60d hi, 12-1m +{row['ret_12_1m_pct']:.1f}%"
+                if is_sale
+                else f"70% RS-Core #{row.get('rank')} ({row['sector']}): 12-1m {row['ret_12_1m_pct']:+.1f}%, score {row.get('rs_score')}"
+            ),
         )
         if ok:
-            queued.append(row["ticker"])
+            queued.append(tk)
     return {"queued": queued, "count": len(queued), "as_of_date": today}

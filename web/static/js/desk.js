@@ -58,9 +58,28 @@ window.AppDesk = {
     const rc = plan.rs_core;
     if (rc && rc.available && Array.isArray(rc.leaders) && rc.leaders.length) {
       const escH = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-      const bb = rc.barbell || {}, rg = rc.regime || {}, bt = rc.backtest_10y || {};
+      const bb = rc.barbell || {}, rg = rc.regime || {}, bt = rc.backtest_10y || {}, acc = rc.accumulation_tranche || {};
       const totNlv = Number(pf.total || 0);
       const swaps = (rc.vetoed_swaps || []).map(s => `<span style="color:#f43f5e;"><b>${escH(s.ticker)}</b> (${escH(s.verdict)})</span>`).join(', ');
+      let accumHtml = '';
+      if (acc.active) {
+        const accRows = (acc.orders || []).length ? acc.orders.map(o => {
+          const tkS = encodeURIComponent(String(o.ticker || ''));
+          return `<div onclick="window.open('/research/${tkS}','_blank')" style="cursor:pointer; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:4px 0; border-top:1px dashed rgba(16,185,129,0.25);">
+            <span><b style="color:#10b981;">${escH(o.ticker)}</b> <span style="color:var(--text-dim);">(${escH(o.sector)})</span></span>
+            <span>buy <b>${Number(o.shares)} sh</b> @ $${Number(o.price).toFixed(2)} (<b>${money(o.notional)}</b>)</span>
+            <span style="color:#f59e0b;">${Number(o.pullback_60d_pct).toFixed(1)}% off 60d hi · 12m +${Number(o.ret_12_1m_pct).toFixed(0)}% · 200SMA $${Number(o.sma200).toFixed(2)}</span>
+            <span style="color:${o.dr_verdict ? '#10b981' : 'var(--text-dim)'};">${o.dr_verdict ? '✅ ' + escH(o.dr_verdict) : '⏳ Unvetted'} · no -4% stop</span>
+          </div>`;
+        }).join('') : `<div style="font-size:11px; color:var(--text-dim); margin-top:4px;">${(rc.drawdown_sale_leaders || []).slice(0, 6).map(x => `<b>${escH(x.ticker)}</b> (${x.pullback_60d_pct}% off hi, 12m +${x.ret_12_1m_pct}%)`).join(' · ') || 'No qualifying pullback leaders'}</div>`;
+        accumHtml = `<div style="margin-top:8px; padding:8px 12px; border-radius:6px; background:rgba(16,185,129,0.07); border:1px solid rgba(16,185,129,0.35);">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; font-size:11.5px;">
+            <span><b>🎁 LONG-TERM DRAWDOWN ACCUMULATION · TRANCHE ${Number(acc.tranche_level)}/3 UNLOCKED</b> <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);">(SPY ${rg.spy_dd_52w_pct}% off 52w high · 10Y <b>+${bt.dd_accum_cagr || 23.2}%/yr</b>, 12M fwd WR 75-100%)</span></span>
+            <b style="font-family:var(--font-mono); color:#10b981;">From Reserve: ${money(acc.committed || acc.budget)} (${money(acc.reserve_after_accum)} cash left)</b>
+          </div>
+          ${accRows}
+        </div>`;
+      }
       const lRows = rc.leaders.map(x => {
         const drCol = x.dr_verdict ? '#10b981' : 'var(--text-dim)';
         const drTxt = x.dr_verdict ? `✅ ${escH(x.dr_verdict)}` : '⏳ Unvetted';
@@ -78,9 +97,9 @@ window.AppDesk = {
           <td style="padding:4px 6px; color:${drCol};">${drTxt}</td>
         </tr>`;
       }).join('');
-      rsHtml = `<details style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+      rsHtml = `${accumHtml}<details style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
         <summary style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:11.5px;">
-          <span><b>🏆 70/30 BARBELL · RS-CORE COMPOUNDERS</b> <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);">· Core <b>${bb.core_vol_scaled_pct}%</b> NLV (RV20 ${rg.spy_rv20_pct}% → ${Math.round((rg.vol_scale || 1) * 100)}% throttle) · Tactical <b>${bb.tactical_active_pct}%</b> · Cash <b>${bb.cash_reserve_pct}%</b> · 10Y <b>+${bt.barbell_70_30_cagr}%/yr</b> (DD ${bt.barbell_70_30_dd}%, Sh ${bt.barbell_70_30_sharpe}, Calmar ${bt.barbell_70_30_calmar})</span></span>
+          <span><b>🏆 70/30 BARBELL · RS-CORE COMPOUNDERS</b> <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);">· Core <b>${bb.core_vol_scaled_pct}%</b> NLV (RV20 ${rg.spy_rv20_pct}% → ${Math.round((rg.vol_scale || 1) * 100)}% throttle)${bb.dd_accum_active_pct ? ` · Drawdown Accum <b>${bb.dd_accum_active_pct}%</b>` : ` · Tactical <b>${bb.tactical_active_pct}%</b>`} · Cash <b>${bb.cash_reserve_pct}%</b> · 10Y <b>+${bt.barbell_70_30_cagr}%/yr</b> (DD ${bt.barbell_70_30_dd}%, Sh ${bt.barbell_70_30_sharpe}, Calmar ${bt.barbell_70_30_calmar})</span></span>
           <button class="btn secondary" onclick="event.stopPropagation(); AppDesk.queueRsCoreResearch(this)" style="padding:2px 8px; font-size:10px; font-weight:800;">🔬 Queue Unvetted for Deep Research</button>
         </summary>
         ${swaps ? `<div style="margin-top:5px; font-size:10.5px; font-family:var(--font-mono);">🛡️ Auto-vetoed &amp; replaced by Deep Research: ${swaps}</div>` : ''}

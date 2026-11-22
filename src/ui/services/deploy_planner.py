@@ -210,6 +210,44 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
         from src.screener.rs_core_engine import compute_rs_core_portfolio
         rc = compute_rs_core_portfolio()
         if rc.get("available"):
+            rc = dict(rc)
+            dd_lvl = int((rc.get("regime") or {}).get("dd_tranche_level") or 0)
+            sale_list = list(rc.get("drawdown_sale_leaders") or [])
+            accum_orders: List[Dict[str, Any]] = []
+            accum_committed = 0.0
+            dd_active = bool(spy_below_ema20 and dd_lvl > 0)
+            accum_budget = min(max(0.0, reserve), round(dp["total"] * 0.30 * (dd_lvl / 3.0), 2)) if (dd_active and reserve > 0) else 0.0
+            if accum_budget > 0 and sale_list:
+                eligible_sale = [x for x in sale_list if weights.get(_root(x["ticker"]), 0.0) < HELD_CAP_PCT][:6]
+                per_slot = accum_budget / len(eligible_sale) if eligible_sale else 0.0
+                for item in eligible_sale:
+                    px_s = float(item.get("price") or 0.0)
+                    cap_room = max(0.0, total * HELD_CAP_PCT - weights.get(_root(item["ticker"]), 0.0) * total) if total > 0 else per_slot
+                    slot_usd = min(per_slot, cap_room)
+                    sh_qty = int(slot_usd // px_s) if px_s > 0 else 0
+                    if sh_qty >= 1:
+                        not_usd = round(sh_qty * px_s, 2)
+                        accum_orders.append({
+                            "ticker": item["ticker"],
+                            "sector": item.get("sector"),
+                            "shares": sh_qty,
+                            "price": px_s,
+                            "notional": not_usd,
+                            "pullback_60d_pct": item.get("pullback_60d_pct"),
+                            "ret_12_1m_pct": item.get("ret_12_1m_pct"),
+                            "sma200": item.get("sma200"),
+                            "dr_verdict": item.get("dr_verdict"),
+                            "rule": "No tight -4% stop · exit only on HARD_FUNDAMENTAL thesis break",
+                        })
+                        accum_committed += not_usd
+            rc["accumulation_tranche"] = {
+                "active": dd_active,
+                "tranche_level": dd_lvl,
+                "budget": accum_budget,
+                "committed": round(accum_committed, 2),
+                "reserve_after_accum": max(0.0, round(reserve - accum_committed, 2)),
+                "orders": accum_orders,
+            }
             rs_core_payload = rc
     except Exception:
         rs_core_payload = None

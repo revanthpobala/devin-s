@@ -845,30 +845,46 @@ class ContinuousScreenerDaemon(threading.Thread):
 
             # Stored levels
             z = long_p.get("zone") or [None, None]
+            e_low = z[0] if isinstance(z, (list, tuple)) and len(z) > 0 else long_p.get("entry_low")
             e_high = z[1] if isinstance(z, (list, tuple)) and len(z) > 1 else long_p.get("entry_high")
             stop = long_p.get("stop")
             target_1 = long_p.get("target") or long_p.get("target_1")
             setup_lane = triage.get("setup_lane") or llm_d.get("setup_lane") or "MOMENTUM_BREAKOUT"
             lane_label = "MEASURED" if setup_lane in ("CODE20", "RR_SETUP", "RSI2") else "UNMEASURED"
 
-            # Check mover conditions (Plan task B):
-            # 1. Price moved >= 5.0% from dossier spot (5% placeholder until measurement run)
-            # 2. Or price broke above zone top
+            # Check mover / zone-arrival conditions:
+            # 1. Price moved >= 5.0% from dossier spot
+            # 2. Price broke above zone top
+            # 3. STALK Pullback Arrival: price pulled down into [e_low, e_high] above stop -> re-scrape fresh PB/DataWindow!
             is_mover = False
             mover_reason = ""
+            e_low_flt = None
             e_high_flt = None
-            if e_high is not None:
-                try:
-                    e_high_flt = float(e_high)
-                except (ValueError, TypeError):
-                    pass
+            stop_chk_flt = None
+            for _raw_v, _attr in ((e_low, "low"), (e_high, "high"), (stop, "stop")):
+                if _raw_v is not None:
+                    try:
+                        if _attr == "low": e_low_flt = float(_raw_v)
+                        elif _attr == "high": e_high_flt = float(_raw_v)
+                        else: stop_chk_flt = float(_raw_v)
+                    except (ValueError, TypeError):
+                        pass
 
+            is_arrival = False
             if move_pct >= 5.0:
                 is_mover = True
                 mover_reason = f"+{move_pct:.1f}% from dossier spot (${dossier_spot:.2f})"
             elif e_high_flt is not None and live_p > e_high_flt >= dossier_spot:
                 is_mover = True
                 mover_reason = f"broke zone top (${e_high_flt:.2f})"
+            elif (
+                e_low_flt is not None and e_high_flt is not None and e_low_flt <= live_p <= e_high_flt
+                and dossier_spot > e_high_flt * 1.005
+                and (stop_chk_flt is None or live_p > stop_chk_flt)
+            ):
+                is_mover = True
+                is_arrival = True
+                mover_reason = f"pulled into STALK entry zone (${e_low_flt:.2f}-${e_high_flt:.2f})"
             if is_mover and sym.upper() in held_now:
                 continue
 
@@ -899,7 +915,10 @@ class ContinuousScreenerDaemon(threading.Thread):
                     levels_str = f" | stop ${stop_flt:.2f} | T1 ${target_flt:.2f} | R:R at live price {rr_str}"
 
                 msg = (
-                    f"MOVING: {sym} +{move_pct:.1f}% since dossier, BUY 100 at market "
+                    f"ZONE ARRIVAL: {sym} pulled into STALK zone (${e_low_flt:.2f}-${e_high_flt:.2f}), refreshing Data Window "
+                    f"| now ${live_p:.2f}{levels_str} | lane {setup_lane} [{lane_label}]"
+                    if is_arrival else
+                    f"MOVING: {sym} {move_pct:+.1f}% since dossier, BUY 100 at market "
                     f"| now ${live_p:.2f}{levels_str} | lane {setup_lane} [{lane_label}]"
                 )
 
@@ -965,7 +984,7 @@ class ContinuousScreenerDaemon(threading.Thread):
         Evaluate high-priority coiled candidates and automatically dispatch into the
         Deep Research pipeline (strictly 1 in the slot) when slot is free.
         """
-        if not self.auto_deep_research or not candidates:
+        if not self.auto_deep_research:
             return []
 
         # Reset daily set on date rollover under lock
@@ -1042,6 +1061,39 @@ class ContinuousScreenerDaemon(threading.Thread):
                 )
             except Exception as e_q:
                 logger.debug(f"[ContinuousScreener] Failed to queue {sym} in research_queue: {e_q}")
+
+        # Step 2: When tactical swing candidates are absent OR SPY <= 20 EMA (swing entries paused),
+        # use idle GPU slots to vet unresearched RS-Core & Drawdown-Sale secular compounders!
+        tide_now = self.last_market_tide or {}
+        t_spy = float(tide_now.get("spy") or 0.0)
+        t_ema = float(tide_now.get("ema20") or 0.0)
+        bear_tide = (t_spy > 0 and t_ema > 0 and t_spy <= t_ema) or (bool(tide_now.get("available")) and not bool(tide_now.get("is_bullish")))
+        if (not eligible or bear_tide) and slots_left > 0:
+            try:
+                from src.screener.rs_core_engine import compute_rs_core_portfolio
+                from src.tracking.alert_db import queue_for_research as _q_rc
+                rc_port = compute_rs_core_portfolio()
+                if rc_port.get("available"):
+                    dd_lvl = int((rc_port.get("regime") or {}).get("dd_tranche_level") or 0)
+                    rc_pool = (list(rc_port.get("drawdown_sale_leaders") or []) + list(rc_port.get("leaders") or [])) if dd_lvl > 0 else (list(rc_port.get("leaders") or []) + list(rc_port.get("drawdown_sale_leaders") or []))
+                    for rc_row in rc_pool:
+                        rc_sym = str(rc_row.get("ticker") or "").upper()
+                        if not rc_sym or rc_row.get("dr_date") or rc_sym in already_completed_recent or rc_sym in dispatched_today_snap:
+                            continue
+                        if self._is_job_active_in_db(rc_sym):
+                            continue
+                        rc_setup = "DRAWDOWN_ACCUM_CORE" if "pullback_60d_pct" in rc_row else "RS_LEADER_CORE"
+                        _q_rc(symbol=rc_sym, date_str=target_date, setup=rc_setup, source="rs_core",
+                              reason=f"Idle-slot vetting for {rc_setup}")
+                        eligible.insert(0, {
+                            "symbol": rc_sym, "intake": "RS_CORE", "side": "LONG",
+                            "price": rc_row.get("price", 0.0), "priority_tier": "HIGH_PRIORITY",
+                            "priority_score": 95.0, "pb_funnel": True, "proxy_rr": 99.0,
+                            "setup": rc_setup,
+                        })
+                        break
+            except Exception as e_rc:
+                logger.debug(f"[ContinuousScreener] RS-Core idle-slot check notice: {e_rc}")
 
         if not eligible:
             return []

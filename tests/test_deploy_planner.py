@@ -127,3 +127,4 @@ def test_rs_core_sector_cap_vol_throttle_and_dr_veto_swap(monkeypatch):
     assert all(x["ticker"] != "TK5" for x in out["leaders"])
     assert any(s["ticker"] == "TK5" for s in out["vetoed_swaps"])
     assert 0.35 <= out["regime"]["vol_scale"] <= 1.0
+    assert "drawdown_sale_leaders" in out and "dd_tranche_level" in out["regime"]
