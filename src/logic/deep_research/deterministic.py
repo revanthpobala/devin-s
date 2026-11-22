@@ -594,7 +594,7 @@ def _research_tool(name: str, a: Dict[str, Any], ticker: str) -> str:
 
 
 def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]], max_rounds: int = 5,
-            reasoning: Optional[str] = None) -> str:
+            reasoning: Optional[str] = None, max_tokens_cap: Optional[int] = None) -> str:
     """Writer with get_candles plus research tools. Each tool result is appended to `sections` so its numbers are citable and traced."""
     from src.clients.llm_client import TOOLS, _build_client_and_model
     from src.tracking.candle_service import get_candles_tool
@@ -609,7 +609,7 @@ def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]]
         return ""
     extra = {"reasoning": {"effort": reasoning or os.getenv("JUDGE_REASONING", "high")}} if provider == "openrouter" else {}
     timeout = float(os.getenv("WRITER_TIMEOUT", "0") or 0)
-    max_out = int(os.getenv("WRITER_MAX_TOKENS", "24000"))
+    max_out = int(max_tokens_cap or os.getenv("WRITER_MAX_TOKENS", "24000"))
     msgs: List[Dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
     def _call(kw: Dict[str, Any]) -> Optional[Any]:
@@ -2234,7 +2234,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                   report_a: str = "", report_b: str = "", debate_md: str = "",
                   source_links: Optional[List[Dict[str, Any]]] = None,
                   market_tape: Optional[Dict[str, Any]] = None,
-                  position: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  position: Optional[Dict[str, Any]] = None,
+                  tier: str = "FULL") -> Dict[str, Any]:
     """Write the document for one side, assert it, adjudicate PASS/FAIL, persist. Returns watch_data."""
     from src import config
     from src.logic.deep_research.arbitration import _record_research_completed
@@ -2341,7 +2342,11 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                      f"EARNINGS: {e_date or 'unknown'} ({'unknown' if e_days is None else str(e_days) + ' trading days'})\n")
                   + f"POSITION MODE: {kind}\n\nSOURCES (citable)\n{sources_md}\n\n"
                   f"RESEARCH INPUTS (LLM-authored, not citable; never copy their numbers)\n{inputs_md}")
-        raw = _writer(sys_p, user_p, ticker, sections)
+        is_mid_t = str(tier or "FULL").upper() in ("MID", "LITE")
+        w_rounds = 1 if is_mid_t else int(os.getenv("FULL_WRITER_ROUNDS", "4"))
+        w_toks = int(os.getenv("MID_WRITER_MAX_TOKENS", "10000")) if is_mid_t else int(os.getenv("WRITER_MAX_TOKENS", "24000"))
+        w_reas = "medium" if is_mid_t else None
+        raw = _writer(sys_p, user_p, ticker, sections, max_rounds=w_rounds, reasoning=w_reas, max_tokens_cap=w_toks)
         obj = parse_json(raw)
         if not obj:
             _write([raw_dir / safe / f"{safe}_writer_raw.txt"], raw or "(empty)")

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.clients.llm_client import API_URL, query_local_llm
-from src.logic.deep_research.pass2 import _LOCAL_GPU_LOCK
+from src.logic.deep_research.pass2 import _gpu_guard
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def _run_agent(
             else user_prompt
         )
         local_max_toks = min(max_tokens, 1536)
-        with _LOCAL_GPU_LOCK:
+        with _gpu_guard():
             res = query_local_llm(
                 system_prompt=sys_prompt,
                 user_prompt=local_prompt,
@@ -93,6 +93,7 @@ def run_debate(
     tdir: Path,
     dw_str: str = "",
     force_local: bool = False,
+    max_tokens: int = 1536,
 ) -> DebateResult:
     """Run Bull/Bear debate + rebuttals (local LLM, 2 workers each round).
 
@@ -130,10 +131,12 @@ def run_debate(
             logger.warning(f"[{ticker}] Failed to read cached debate ({e}), recomputing...")
 
     local_up = _local_server_up()
-    logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2)...")
+    if os.getenv("_DR_ACTIVE_TIER") == "MID":
+        max_tokens = int(os.getenv("MID_DEBATE_MAX_TOKENS", "900"))
+    logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2, max_tokens={max_tokens})...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096, force_local, local_up)
-        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096, force_local, local_up)
+        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
+        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
         bull_case = f_bull.result()
         bear_case = f_bear.result()
 
@@ -146,7 +149,7 @@ def run_debate(
                 _run_agent,
                 _BULL_SYS + " You are now in the rebuttal phase. Read the Bear Case below and systematically destroy their arguments.",
                 f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BEAR CASE ---\n{bear_case}",
-                4096,
+                max_tokens,
                 force_local,
                 local_up,
             )
@@ -154,7 +157,7 @@ def run_debate(
                 _run_agent,
                 _BEAR_SYS + " You are now in the rebuttal phase. Read the Bull Case below and systematically destroy their arguments.",
                 f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BULL CASE ---\n{bull_case}",
-                4096,
+                max_tokens,
                 force_local,
                 local_up,
             )

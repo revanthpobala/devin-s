@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import logging
 import os
 import threading
@@ -13,9 +14,13 @@ from src.clients.llm_client import query_local_llm
 
 logger = logging.getLogger(__name__)
 
-# Mutex to ensure local GPU inference never runs concurrently across threads,
-# preventing VRAM thrashing and slot context collisions on llama-server.
+# Only serialize on single-slot servers; when LLM_LOCAL_CONCURRENCY >= 2, llm_client.py's
+# slot + KV-budget semaphores safely schedule across llama-server --parallel slots.
 _LOCAL_GPU_LOCK = threading.Lock()
+
+
+def _gpu_guard():
+    return contextlib.nullcontext() if int(getattr(config, "LLM_LOCAL_CONCURRENCY", 1)) >= 2 else _LOCAL_GPU_LOCK
 
 
 @dataclass
@@ -58,6 +63,7 @@ def _call_model(
     is_independent: bool = False,
     max_tool_batches: Optional[int] = None,
     stats_out: Optional[dict] = None,
+    max_tokens: int = 16384,
 ) -> str:
     """Run one LLM pass: remote first, local-GPU fallback."""
     resp = None
@@ -71,7 +77,7 @@ def _call_model(
                 use_openrouter=True,
                 image_paths=image_paths,
                 use_tools=True,
-                max_tokens=16384,
+                max_tokens=max_tokens,
                 summarize_tool_context=tool_ctx,
                 max_tool_batches=max_tool_batches,
                 stats_out=stats_out,
@@ -81,8 +87,8 @@ def _call_model(
             resp = None
 
     if not resp:
-        with _LOCAL_GPU_LOCK:
-            logger.info(f"[{ticker}] Executing {label} with Local GPU LLM Server...")
+        with _gpu_guard():
+            logger.info(f"[{ticker}] Executing {label} with Local GPU LLM Server (max_tokens={max_tokens})...")
             resp = query_local_llm(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
@@ -91,7 +97,7 @@ def _call_model(
                 image_paths=image_paths,
                 use_tools=True,
                 disable_thinking=True,
-                max_tokens=16384,
+                max_tokens=max_tokens,
                 summarize_tool_context=tool_ctx,
                 max_tool_batches=max_tool_batches,
                 stats_out=stats_out,
@@ -114,6 +120,7 @@ def run_pass2(
     max_tool_batches_b: int = 3,
     stats_a: Optional[dict] = None,
     stats_b: Optional[dict] = None,
+    max_tokens: int = 16384,
 ) -> Pass2Result:
     """Run Model A (and conditionally Model B), concurrent when remote key is present."""
     use_remote = not force_local
@@ -128,7 +135,7 @@ def run_pass2(
         response = _call_model(
             system_prompt, user_prompt, image_paths_model_a,
             date_str, will_use_remote, "Model A (Pine Gem)", ticker, False,
-            max_tool_batches=max_tool_batches_a, stats_out=stats_a,
+            max_tool_batches=max_tool_batches_a, stats_out=stats_a, max_tokens=max_tokens,
         )
         return Pass2Result(response=response, ind_response="")
 
@@ -144,12 +151,12 @@ def run_pass2(
             fut_a = executor.submit(
                 _call_model, system_prompt, user_prompt, image_paths_model_a,
                 date_str, will_use_remote, "Model A (Pine Gem)", ticker, False,
-                max_tool_batches_a, stats_a,
+                max_tool_batches_a, stats_a, max_tokens,
             )
             fut_b = executor.submit(
                 _call_model, system_prompt_independent, independent_user_prompt, image_paths_model_b,
                 date_str, will_use_remote, "Model B (Independent)", ticker, True,
-                max_tool_batches_b, stats_b,
+                max_tool_batches_b, stats_b, max_tokens,
             )
             response = fut_a.result()
             ind_response = fut_b.result()
@@ -158,13 +165,13 @@ def run_pass2(
         response = _call_model(
             system_prompt, user_prompt, image_paths_model_a,
             date_str, False, "Model A (Pine Gem)", ticker, False,
-            max_tool_batches=max_tool_batches_a, stats_out=stats_a,
+            max_tool_batches=max_tool_batches_a, stats_out=stats_a, max_tokens=max_tokens,
         )
         logger.info(f"[{ticker}] Pass 2 — launching Model B sequentially on Local GPU (max tool batches: {max_tool_batches_b})...")
         ind_response = _call_model(
             system_prompt_independent, independent_user_prompt, image_paths_model_b,
             date_str, False, "Model B (Independent)", ticker, True,
-            max_tool_batches=max_tool_batches_b, stats_out=stats_b,
+            max_tool_batches=max_tool_batches_b, stats_out=stats_b, max_tokens=max_tokens,
         )
 
     return Pass2Result(response=response, ind_response=ind_response)

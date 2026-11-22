@@ -743,6 +743,7 @@ def run_deep_research(
                     earnings_fact_block=ctx.earnings_fact_block, preloaded_block=preloaded_block,
                     active_pos_block=active_pos_block, darkpool_block=ctx.darkpool_block,
                 )
+                os.environ["_DR_ACTIVE_TIER"] = chosen_tier
                 debate_result = run_debate(
                     ticker, date_str, debate_payload, tdir, dw_str=data_window_str, force_local=force_local
                 )
@@ -862,10 +863,13 @@ def run_deep_research(
         # Stage 3 & 4: MODEL_A and MODEL_B
         # ------------------------------------------------------------------
         try:
-            mid_tool_limit = int(os.getenv("MID_MAX_TOOL_ROUNDS", "4"))
-            full_tool_limit = int(os.getenv("FULL_MAX_TOOL_ROUNDS", "4"))
+            # MID runs the EXACT SAME stages & vision charts as FULL — differing ONLY in tool-loop & token budgets:
+            # MID: 2 + 2 (+ 1 Judge) = ~5 total tool loops, 6144 Pass-2 tokens; FULL: 5 + 5 (+ 3 Judge) = ~10-13 loops, 16384 tokens.
+            mid_tool_limit = int(os.getenv("MID_MAX_TOOL_ROUNDS", "2"))
+            full_tool_limit = int(os.getenv("FULL_MAX_TOOL_ROUNDS", "5"))
             max_tools_a = 1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit)
             max_tools_b = 1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit)
+            pass2_max_toks = 4096 if chosen_tier == "LITE" else (int(os.getenv("MID_PASS2_MAX_TOKENS", "6144")) if chosen_tier == "MID" else int(os.getenv("FULL_PASS2_MAX_TOKENS", "16384")))
 
             stats_a = {}
             stats_b = {}
@@ -907,6 +911,7 @@ def run_deep_research(
                     max_tool_batches_b=max_tools_b,
                     stats_a=stats_a,
                     stats_b=stats_b,
+                    max_tokens=pass2_max_toks,
                 )
 
                 record_research_timing(
@@ -987,7 +992,8 @@ def run_deep_research(
                              lane_prior_ev=lane_prior_ev, report_a=clean_response, report_b=clean_ind_response,
                              debate_md=debate_md,
                              market_tape=ctx.market_tape,
-                             position=active_pos)
+                             position=active_pos,
+                             tier=chosen_tier)
             else:
                 run_arbitration(
                     ticker=ticker, date_str=date_str,

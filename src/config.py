@@ -114,7 +114,7 @@ LLM_TRIAGE_MAX_TOKENS = int(os.getenv("LLM_TRIAGE_MAX_TOKENS", "2048"))
 # the 3-8 daily BASING + CONTINUATION Stage-2 coils instead of diluting across 35+ names; set 0 for uncapped).
 DEEP_RESEARCH_CAP = int(os.getenv("DEEP_RESEARCH_CAP", "8"))
 DEEP_RESEARCH_FULL_CAP = int(os.getenv("DEEP_RESEARCH_FULL_CAP", "5"))
-MID_MAX_TOOL_ROUNDS = int(os.getenv("MID_MAX_TOOL_ROUNDS", "4"))
+MID_MAX_TOOL_ROUNDS = int(os.getenv("MID_MAX_TOOL_ROUNDS", "2"))
 ENRICH_TOP_N = int(os.getenv("ENRICH_TOP_N", "0"))
 
 # Exploration arm: small seeded daily control sample (2/day) of gate-blocked names so Veto Lift stays measurable

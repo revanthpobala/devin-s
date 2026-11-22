@@ -430,13 +430,15 @@ def run_arbitration(
                 4. If USER ACTIVE BROKER POSITION is present, issue an explicit 'Active Holding Playbook' covering profit scale-out at Target 1, advancing stop to breakeven, and covered call yield tactics.
                 """
 
+    use_or_judge = os.getenv("FORCE_LOCAL_JUDGE", "0").lower() not in ("1", "true", "yes")
     judge_response = query_local_llm(
         system_prompt=judge_sys_prompt,
         user_prompt=judge_user_prompt,
         json_mode=False,
-        use_openrouter=False,
+        use_openrouter=use_or_judge,
+        model=os.getenv("OPENROUTER_JUDGE_MODEL") or os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL") or None,
         use_tools=False,
-        disable_thinking=True,
+        disable_thinking=not use_or_judge,
         max_tokens=4096,
     )
 

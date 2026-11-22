@@ -1048,7 +1048,7 @@ window.AppStatus = {
         mode: 'full',
         icon: '🔬',
         title: 'Mid Deep (Dual Model)',
-        desc: 'Fast debate, skip vision chart',
+        desc: 'Debate + Vision + PM Arb (~5 loops, compact budget)',
         color: '#a855f7',
         hoverBg: 'rgba(168, 85, 247, 0.15)'
       },
@@ -1057,7 +1057,7 @@ window.AppStatus = {
         mode: 'full',
         icon: '⚡',
         title: 'Full Deep Research',
-        desc: 'Debate + Vision + PM Arb',
+        desc: 'Debate + Vision + PM Arb (~10+ loops, max budget)',
         color: '#60a5fa',
         hoverBg: 'rgba(96, 165, 250, 0.15)'
       }
