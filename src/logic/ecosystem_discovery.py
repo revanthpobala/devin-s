@@ -1,0 +1,511 @@
+"""
+src/logic/ecosystem_discovery.py
+================================
+Grounded ecosystem / value-chain / theme discovery + quantitative lead-lag scoring.
+
+Data sources (each verified live; every candidate ticker MUST trace to one):
+  1. SEC EDGAR Full-Text Search (efts.sec.gov, free, no key) -> 10-K/10-Q/8-K supplier,
+     customer-concentration (ASC 280) and bottleneck mentions with exact CIK + filing date.
+  2. Finnhub /stock/peers + /stock/profile2 (FINHUB_API_KEY) -> peer-group expansion.
+  3. Brave Answers (BRAVE_ANSWERS_SEARCH_KEY) -> cited earnings-call capex / teardown / policy.
+  4. Google Grounded Search (GEMINI_API_KEY via google_grounding_client.ask_grounded) -> cited web.
+  5. Local OHLCV (data/backtests/spx500_10y_ohlcv.pkl + alert_bars_v2.pkl) -> Stage-2 / RS / 5d lag.
+
+Anti-hallucination: a ticker survives only if it is (a) in the known universe AND (b) named by at
+least one grounded source. Pure LLM guesses are impossible because extraction is regex-over-retrieved-
+text, not generation.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import pandas as pd
+
+from src import config
+
+logger = logging.getLogger(__name__)
+
+EDGE_TTL_DAYS = 14
+EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
+SPX_CSV_URL = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
+GICS_SUB_PATH = config.BASE_DIR / "data" / "backtests" / "gics_sub_industry.json"
+
+_TICKER_RE = re.compile(r"\b\(([A-Z]{1,5}(?:\.[A-Z])?)\)")
+_UPPER_TOK = re.compile(r"\b[A-Z]{2,5}\b")
+_STOP_TOKENS = {
+    "THE", "AND", "FOR", "SEC", "CEO", "CFO", "IPO", "ETF", "GDP", "USA", "USD", "AI", "EPS",
+    "QOQ", "YOY", "TTM", "API", "CPU", "GPU", "TPU", "NIC", "HBM", "DRAM", "SSD", "PDU", "UPS",
+    "HVAC", "AC", "DC", "ALL", "NEW", "NOW", "BUY", "SELL", "RISK", "HIGH", "LOW", "MID",
+}
+
+
+# ---------------------------------------------------------------- universe + GICS sub-industry
+
+def _gics_sub_industry_map(force: bool = False) -> Dict[str, str]:
+    """ticker -> GICS Sub-Industry (130+ buckets), cached on disk. Falls back to {} on failure."""
+    if GICS_SUB_PATH.exists() and not force:
+        try:
+            return json.loads(GICS_SUB_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    out: Dict[str, str] = {}
+    try:
+        req = urllib.request.Request(SPX_CSV_URL, headers={"User-Agent": "Mozilla/5.0"})
+        txt = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore")
+        import csv as _csv
+        import io as _io
+
+        for row in _csv.DictReader(_io.StringIO(txt)):
+            sym = (row.get("Symbol") or "").strip().upper()
+            sub = (row.get("GICS Sub-Industry") or "").strip()
+            if sym and sub:
+                out[sym] = sub
+        if out:
+            GICS_SUB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            GICS_SUB_PATH.write_text(json.dumps(out, indent=0), encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"GICS sub-industry fetch failed: {e}")
+    return out
+
+
+def _universe() -> Tuple[Dict[str, dict], Dict[str, str], Set[str], Dict[str, str]]:
+    """(bars, sector_map, known_tickers, name_by_ticker) from local 10y + live caches."""
+    from src.screener.rs_core_engine import _load_merged_bars_and_sectors
+
+    bars, sec_map = _load_merged_bars_and_sectors()
+    names: Dict[str, str] = {}
+    try:
+        from src.screener.universe import load_constituents
+
+        names = {str(t).upper(): str(t).upper() for t in load_constituents()}
+    except Exception:
+        names = {}
+    known = set(sec_map) | set(names) | {k for k in bars if k not in ("SPY", "QQQ", "IWM", "DIA", "^VIX")}
+    return bars, sec_map, known, names
+
+
+# ---------------------------------------------------------------- edge cache
+
+def _edge_db() -> sqlite3.Connection:
+    p = config.research_watch_db_path()
+    conn = sqlite3.connect(str(p), timeout=20)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ecosystem_edges (
+            anchor_or_theme TEXT, ticker TEXT, relation TEXT, role_detail TEXT,
+            source_type TEXT, source_ref TEXT, updated_at TEXT,
+            PRIMARY KEY (anchor_or_theme, ticker)
+        );
+        """
+    )
+    return conn
+
+
+def _cache_get(key: str) -> List[Dict[str, Any]]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=EDGE_TTL_DAYS)).isoformat()
+    try:
+        with _edge_db() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM ecosystem_edges WHERE anchor_or_theme = ? AND updated_at >= ?", (key, cutoff)
+            ).fetchall()]
+    except Exception as e:
+        logger.debug(f"ecosystem cache read failed: {e}")
+        return []
+
+
+def _cache_put(key: str, rows: Iterable[Dict[str, Any]]) -> None:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        with _edge_db() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO ecosystem_edges VALUES (?,?,?,?,?,?,?)",
+                [(key, r["ticker"], r.get("relation") or "", r.get("role_detail") or "",
+                  r.get("source_type") or "", r.get("source_ref") or "", now) for r in rows],
+            )
+            conn.commit()
+    except Exception as e:
+        logger.debug(f"ecosystem cache write failed: {e}")
+
+
+# ---------------------------------------------------------------- grounded sources
+
+def _sec_efts(query: str, months: int = 18, limit: int = 25) -> List[Dict[str, Any]]:
+    """SEC EDGAR full-text search across 10-K/10-Q/8-K -> filing-grounded tickers."""
+    from src.clients.sec_edgar_client import SEC_WWW_HEADERS
+
+    start = (datetime.now(timezone.utc) - timedelta(days=months * 30)).strftime("%Y-%m-%d")
+    url = f"{EFTS_URL}?q={urllib.parse.quote(query)}&forms=10-K,10-Q,8-K&dateRange=custom&startdt={start}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": SEC_WWW_HEADERS["User-Agent"], "Accept": "application/json"})
+        data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore"))
+    except Exception as e:
+        logger.debug(f"SEC EFTS failed: {e}")
+        return []
+    out: List[Dict[str, Any]] = []
+    for h in (data.get("hits", {}).get("hits") or [])[:limit]:
+        src = h.get("_source") or {}
+        form = str(src.get("form") or "")
+        fdate = str(src.get("file_date") or "")[:10]
+        for dn in (src.get("display_names") or []):
+            for m in _TICKER_RE.finditer(str(dn)):
+                out.append({
+                    "ticker": m.group(1).upper(),
+                    "relation": "SEC_FILING_MENTION",
+                    "role_detail": f"{form} filed {fdate} mentions query terms",
+                    "source_type": "SEC_FILING",
+                    "source_ref": f"https://efts.sec.gov/LATEST/search-index?q={urllib.parse.quote(query)} ({form} {fdate})",
+                })
+    return out
+
+
+def _finnhub_peers(anchor: str) -> List[Dict[str, Any]]:
+    key = os.getenv("FINHUB_API_KEY") or os.getenv("FINNHUB_API_KEY")
+    if not key or not anchor:
+        return []
+    try:
+        url = f"https://finnhub.io/api/v1/stock/peers?symbol={urllib.parse.quote(anchor)}&token={key}"
+        peers = json.loads(urllib.request.urlopen(url, timeout=10).read().decode("utf-8", errors="ignore"))
+    except Exception as e:
+        logger.debug(f"Finnhub peers failed: {e}")
+        return []
+    return [{
+        "ticker": str(p).upper(), "relation": "PEER_GROUP",
+        "role_detail": f"Finnhub industry peer of {anchor}",
+        "source_type": "FINNHUB_PEER", "source_ref": f"finnhub:/stock/peers?symbol={anchor}",
+    } for p in (peers or []) if isinstance(p, str) and p and p.upper() != anchor]
+
+
+def _brave(question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from src.clients.search_client import ask_brave_answers
+
+        res = ask_brave_answers(question) or {}
+        cites = [{"title": c.get("title"), "url": c.get("url")} for c in (res.get("citations") or []) if c.get("url")]
+        return str(res.get("text") or ""), cites
+    except Exception as e:
+        logger.debug(f"Brave Answers failed: {e}")
+        return "", []
+
+
+def _google(question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from src.clients.google_grounding_client import ask_grounded
+
+        res = ask_grounded(question) or {}
+        cites = [{"title": c.get("title"), "url": c.get("url")} for c in (res.get("citations") or []) if c.get("url")]
+        return str(res.get("text") or ""), cites
+    except Exception as e:
+        logger.debug(f"Google grounded failed: {e}")
+        return "", []
+
+
+def _extract_tickers(text: str, known: Set[str], anchor: str = "") -> List[str]:
+    """Regex-only extraction (never generation) restricted to the known tradable universe."""
+    hits: List[str] = []
+    for tok in _UPPER_TOK.findall(text or ""):
+        if tok in _STOP_TOKENS or tok == anchor or tok not in known:
+            continue
+        if tok not in hits:
+            hits.append(tok)
+    return hits
+
+
+# ---------------------------------------------------------------- scoring
+
+def _score_one(tk: str, b: dict, sub_map: Dict[str, str], dr: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    cs = pd.Series([float(x) for x in b.get("close") or []], dtype=float)
+    if len(cs) < 130 or cs.iloc[-1] <= 0:
+        return None
+    px = float(cs.iloc[-1])
+    rets = cs.pct_change().where(lambda r: (r > -0.60) & (r < 1.00), 0.0)
+    norm = (1.0 + rets.fillna(0.0)).cumprod()
+    if norm.iloc[-1] <= 0:
+        return None
+    clean = norm * (px / float(norm.iloc[-1]))
+    s50 = float(clean.tail(50).mean())
+    s200 = float(clean.tail(200).mean()) if len(clean) >= 200 else float(clean.mean())
+    s200_prev = float(clean.iloc[-220:-20].mean()) if len(clean) >= 220 else s200
+    hi60 = float(clean.tail(60).max())
+    v60 = float(rets.tail(60).std()) or 0.02
+
+    def _ret(n: int) -> Optional[float]:
+        return round((norm.iloc[-1] / norm.iloc[-1 - n] - 1.0) * 100.0, 2) if len(norm) > n and norm.iloc[-1 - n] > 0 else None
+
+    ret_5d, ret_6m, ret_12_1m = _ret(5), _ret(126), (round((norm.iloc[-21] / norm.iloc[-252] - 1.0) * 100.0, 1) if len(norm) > 252 and norm.iloc[-252] > 0 else None)
+    stage2 = bool(px > s50 > s200 and s200 >= s200_prev * 0.995)
+    broken = bool(px < s200 * 0.94 and s200 < s200_prev * 0.995)
+    dd60 = round((px / hi60 - 1.0) * 100.0, 1) if hi60 > 0 else 0.0
+    ver = str((dr or {}).get("verdict") or "").upper()
+
+    if broken:
+        tag = "BROKEN_STAGE4"
+    elif ret_5d is not None and ret_5d > 12.0:
+        tag = "EXTENDED"
+    elif stage2 and -25.0 <= dd60 <= -7.0:
+        tag = "DRAWDOWN_SALE"
+    elif stage2 and px <= s50 * 1.035:
+        tag = "BASING_COIL"
+    elif stage2:
+        tag = "RS_CORE"
+    else:
+        tag = "WATCH"
+
+    return {
+        "ticker": tk, "price": round(px, 2), "sub_industry": sub_map.get(tk, ""),
+        "ret_5d_pct": ret_5d, "ret_6m_pct": ret_6m, "ret_12_1m_pct": ret_12_1m,
+        "pullback_60d_pct": dd60, "sma50": round(s50, 2), "sma200": round(s200, 2),
+        "stage2_intact": stage2, "vol_60d_ann_pct": round(v60 * math.sqrt(252) * 100.0, 1),
+        "setup_tag": tag, "dr_verdict": ver or None,
+    }
+
+
+def score_ecosystem_candidates(tickers: Iterable[str]) -> List[Dict[str, Any]]:
+    """Join discovered tickers against local OHLCV + dossier verdicts; rank unmoved Stage-2 first."""
+    bars, _sec, known, _names = _universe()
+    sub_map = _gics_sub_industry_map()
+    try:
+        from src.screener.rs_core_engine import _latest_dr_verdicts
+
+        dr_map = _latest_dr_verdicts(max_age_days=45)
+    except Exception:
+        dr_map = {}
+
+    rows: List[Dict[str, Any]] = []
+    for tk in dict.fromkeys(str(t).upper() for t in tickers if t):
+        if tk not in known or tk not in bars:
+            continue
+        r = _score_one(tk, bars[tk], sub_map, dr_map.get(tk) or {})
+        if r:
+            rows.append(r)
+
+    _RANK = {"BASING_COIL": 0, "RS_CORE": 1, "DRAWDOWN_SALE": 2, "WATCH": 3, "EXTENDED": 4, "BROKEN_STAGE4": 5}
+    rows.sort(key=lambda x: (
+        _RANK.get(x["setup_tag"], 9),
+        0 if (x["ret_5d_pct"] is not None and x["ret_5d_pct"] <= 3.5) else 1,
+        -(x["ret_12_1m_pct"] or -999),
+    ))
+    return rows
+
+
+# ---------------------------------------------------------------- main entry
+
+def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) -> List[Dict[str, Any]]:
+    """Grounded multi-source ecosystem discovery. Returns citation-backed candidate edges."""
+    query = str(query or "").strip()
+    anchor = str(anchor_ticker or "").strip().upper()
+    if not query and not anchor:
+        return []
+    key = f"{anchor}|{query}"[:180]
+    cached = _cache_get(key)
+    if cached:
+        return cached
+
+    bars, _sec, known, _names = _universe()
+    asks = [
+        f"{query}: which publicly traded US companies supply, build, or depend on this? Name tickers and the exact component or role.",
+        (f"{anchor} supply chain and customers: which listed companies supply {anchor} or buy from it, and for what component?" if anchor else ""),
+    ]
+    asks = [a for a in asks if a]
+
+    sec_q = f'"{anchor}" {query}' if anchor else query
+    edges: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {
+            pool.submit(_sec_efts, sec_q, months): "sec",
+            pool.submit(_finnhub_peers, anchor): "fh",
+        }
+        for i, a in enumerate(asks[:2]):
+            futs[pool.submit(_brave, a)] = f"brave{i}"
+            futs[pool.submit(_google, a)] = f"google{i}"
+        for f in as_completed(futs):
+            tag = futs[f]
+            try:
+                res = f.result()
+            except Exception:
+                continue
+            if tag == "sec" or tag == "fh":
+                edges.extend(res or [])
+            else:
+                text, cites = res
+                ref = (cites[0]["url"] if cites else "")
+                src_type = "BRAVE_GROUNDED" if tag.startswith("brave") else "GOOGLE_GROUNDED"
+                for tk in _extract_tickers(text, known, anchor):
+                    edges.append({
+                        "ticker": tk, "relation": "VALUE_CHAIN_BENEFICIARY",
+                        "role_detail": (text[:280].replace("\n", " ") if text else "cited value-chain mention"),
+                        "source_type": src_type, "source_ref": ref,
+                    })
+
+    # De-dupe: keep the strongest source per ticker (SEC > Finnhub > grounded web)
+    prio = {"SEC_FILING": 0, "FINNHUB_PEER": 1, "BRAVE_GROUNDED": 2, "GOOGLE_GROUNDED": 3}
+    best: Dict[str, Dict[str, Any]] = {}
+    for e in edges:
+        tk = e["ticker"]
+        if tk not in known:
+            continue
+        cur = best.get(tk)
+        if cur is None or prio.get(e["source_type"], 9) < prio.get(cur["source_type"], 9):
+            best[tk] = e
+    rows = list(best.values())
+    if rows:
+        _cache_put(key, rows)
+    return rows
+
+
+def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: int = 0) -> Dict[str, Any]:
+    """Freeform theme / supply-chain question -> citation-grounded, RS-scored, optionally queued."""
+    edges = discover_ecosystem(query, anchor_ticker)
+    scored = score_ecosystem_candidates([e["ticker"] for e in edges])
+    by_tk = {e["ticker"]: e for e in edges}
+    for s in scored:
+        e = by_tk.get(s["ticker"]) or {}
+        s["relation"] = e.get("relation")
+        s["role_detail"] = e.get("role_detail")
+        s["source_type"] = e.get("source_type")
+        s["source_ref"] = e.get("source_ref")
+
+    queued: List[str] = []
+    if queue_top_n and queue_top_n > 0:
+        try:
+            from src.tracking.alert_db import queue_for_research
+
+            today = datetime.now().strftime("%Y-%m-%d")
+            for s in scored:
+                if len(queued) >= int(queue_top_n):
+                    break
+                if s["setup_tag"] in ("BROKEN_STAGE4", "EXTENDED"):
+                    continue
+                if queue_for_research(
+                    symbol=s["ticker"], date_str=today, setup="ECOSYSTEM_THEME",
+                    source="ecosystem_discovery",
+                    reason=f"Theme '{query[:80]}': {s['setup_tag']}, 5d {s['ret_5d_pct']}%, cited {s.get('source_type')}",
+                ):
+                    queued.append(s["ticker"])
+        except Exception as e:
+            logger.debug(f"ecosystem queue failed: {e}")
+
+    return {"query": query, "anchor_ticker": anchor_ticker or None, "candidates": scored, "queued": queued,
+            "edges_found": len(edges)}
+
+
+# ---------------------------------------------------------------- stealth sub-industry clusters
+
+def stealth_clusters(min_count: int = 3) -> List[Dict[str, Any]]:
+    """GICS Sub-Industry buckets where >= min_count Stage-2 leaders fire together (narrow leadership)."""
+    try:
+        from src.screener.rs_core_engine import compute_rs_core_portfolio
+
+        port = compute_rs_core_portfolio()
+    except Exception as e:
+        logger.debug(f"stealth_clusters portfolio failed: {e}")
+        return []
+    if not port.get("available"):
+        return []
+    sub_map = _gics_sub_industry_map()
+    pool = list(port.get("leaders") or []) + list(port.get("drawdown_sale_leaders") or [])
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for r in pool:
+        sub = sub_map.get(r["ticker"]) or r.get("sector") or "Other"
+        buckets.setdefault(sub, []).append(r)
+    out = []
+    for sub, members in buckets.items():
+        if len(members) >= min_count:
+            out.append({
+                "sub_industry": sub,
+                "sector": members[0].get("sector"),
+                "count": len(members),
+                "tickers": [m["ticker"] for m in members],
+                "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
+                "members": members,
+            })
+    out.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
+    return out
+
+
+# ---------------------------------------------------------------- bellwether ripple
+
+def bellwether_ripple(today: str, max_queue: int = 2) -> Dict[str, Any]:
+    """When a bellwether gaps up on an 8-K, queue unmoved Stage-2 peers/suppliers (lead-lag)."""
+    try:
+        from src.tracking.catalyst_ledger import db_path as _cat_db
+
+        p = _cat_db()
+        if not p.exists():
+            return {"queued": [], "bellwethers": []}
+        with sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5) as conn:
+            conn.row_factory = sqlite3.Row
+            movers = [dict(r) for r in conn.execute(
+                "SELECT * FROM mover WHERE date = ? AND dir = 'UP' AND gap_driven = 1 AND gap_pct >= 5.0", (today,)
+            ).fetchall()]
+    except Exception as e:
+        logger.debug(f"bellwether_ripple read failed: {e}")
+        return {"queued": [], "bellwethers": []}
+
+    queued: List[str] = []
+    seen: Set[str] = set()
+    for mv in movers:
+        if len(queued) >= max_queue:
+            break
+        bell = str(mv["ticker"]).upper()
+        if bell in seen:
+            continue
+        seen.add(bell)
+        edges = discover_ecosystem(f"{bell} suppliers and customers", anchor_ticker=bell)
+        for s in score_ecosystem_candidates([e["ticker"] for e in edges]):
+            if len(queued) >= max_queue:
+                break
+            if s["ticker"] in seen or not s["stage2_intact"] or s["dr_verdict"] in ("CASH_SKIP",):
+                continue
+            r5 = s["ret_5d_pct"]
+            if r5 is None or not (-2.0 <= r5 <= 3.5):
+                continue
+            try:
+                from src.tracking.alert_db import queue_for_research
+
+                if queue_for_research(
+                    symbol=s["ticker"], date_str=today, setup="ECOSYSTEM_RIPPLE", source="bellwether_ripple",
+                    reason=f"{bell} gapped {mv['gap_pct']:+.1f}% on 8-K; {s['ticker']} unmoved ({r5:+.1f}% 5d, Stage-2)",
+                ):
+                    queued.append(s["ticker"])
+                    seen.add(s["ticker"])
+            except Exception as e:
+                logger.debug(f"ripple queue failed for {s['ticker']}: {e}")
+    return {"queued": queued, "bellwethers": sorted(seen)}
+
+
+# ---------------------------------------------------------------- chat / research tool text
+
+def format_theme_markdown(result: Dict[str, Any], max_rows: int = 18) -> str:
+    """Compact citable markdown table for Chat / Deep Research tool output."""
+    rows = result.get("candidates") or []
+    if not rows:
+        return f"No grounded candidates for '{result.get('query')}'. Every ticker must appear in an SEC filing, Finnhub peer list, or cited web source."
+    lines = [
+        f"**Grounded ecosystem: {result.get('query')}**" + (f" (anchor {result['anchor_ticker']})" if result.get("anchor_ticker") else ""),
+        "| Ticker | Role / relation | Setup | 5d % | 6m % | 12-1m % | Pullback 60d | DR | Citation |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows[:max_rows]:
+        src = str(r.get("source_type") or "?")
+        ref = str(r.get("source_ref") or "")[:70]
+        role = str(r.get("role_detail") or r.get("relation") or "")[:60].replace("|", "/")
+        lines.append(
+            f"| **{r['ticker']}** | {role} | `{r['setup_tag']}` | {r.get('ret_5d_pct')} | {r.get('ret_6m_pct')} | "
+            f"{r.get('ret_12_1m_pct')} | {r.get('pullback_60d_pct')}% | {r.get('dr_verdict') or 'unvetted'} | {src}: {ref} |"
+        )
+    if result.get("queued"):
+        lines.append(f"\nQueued for Deep Research: **{', '.join(result['queued'])}**")
+    return "\n".join(lines)

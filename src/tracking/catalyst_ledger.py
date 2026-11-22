@@ -292,6 +292,15 @@ def run_daily(today: str) -> Dict[str, int]:
     except Exception as e:
         logger.warning("earnings drift scan failed: %s", e)
         out["drift"] = -1
+    # Bellwether ripple: an 8-K gap in a leader -> queue unmoved Stage-2 suppliers/peers (lead-lag).
+    try:
+        from src.logic.ecosystem_discovery import bellwether_ripple
+
+        rip = bellwether_ripple(today, max_queue=2)
+        out["ripple"] = len(rip.get("queued") or [])
+    except Exception as e:
+        logger.debug("bellwether ripple skipped: %s", e)
+        out["ripple"] = 0
     return out
 
 

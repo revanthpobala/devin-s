@@ -106,6 +106,34 @@ def _latest_dr_verdicts(max_age_days: int = 30) -> Dict[str, Dict[str, str]]:
     return out
 
 
+def _sub_industry_clusters(leaders: List[Dict[str, Any]], sale: List[Dict[str, Any]], min_count: int = 3) -> List[Dict[str, Any]]:
+    """Narrow GICS Sub-Industry buckets where >= min_count Stage-2 leaders fire together (stealth leadership)."""
+    try:
+        from src.logic.ecosystem_discovery import _gics_sub_industry_map
+
+        sub_map = _gics_sub_industry_map()
+    except Exception:
+        sub_map = {}
+    if not sub_map:
+        return []
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for r in list(leaders or []) + list(sale or []):
+        sub = sub_map.get(r["ticker"]) or r.get("sector") or "Other"
+        buckets.setdefault(sub, []).append(r)
+    out = []
+    for sub, members in buckets.items():
+        if len(members) >= min_count:
+            out.append({
+                "sub_industry": sub,
+                "sector": members[0].get("sector"),
+                "count": len(members),
+                "tickers": [m["ticker"] for m in members],
+                "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
+            })
+    out.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
+    return out[:6]
+
+
 def compute_rs_core_portfolio(
     top_k: int = TOP_K_CORE,
     max_per_sector: int = MAX_PER_SECTOR,
@@ -284,6 +312,7 @@ def compute_rs_core_portfolio(
         "leaders": selected,
         "drawdown_sale_leaders": sale_selected,
         "vetoed_swaps": vetoed_swaps,
+        "stealth_clusters": _sub_industry_clusters(selected, sale_selected),
         "qualified_universe_count": len(candidates),
         "backtest_10y": {
             "period": "2017-12 -> 2026-11 (70% IS / 30% OOS, 495 SPX, 1.0x unlevered, 10 bps cost)",

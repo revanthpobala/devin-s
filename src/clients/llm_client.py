@@ -30,9 +30,11 @@ _local_llm_semaphore = threading.Semaphore(max(1, _LOCAL_LLM_CONCURRENCY - 1))
 
 
 def _wait_for_spare_slot(max_wait_s: float = 90.0) -> None:
-    """Research and triage leave one llama-server slot idle so a chat message never queues behind them.
+    """Research and triage leave a llama-server slot idle for chat only while a chat is actually waiting.
 
-    Reads the server's own /slots, so it works across the separate research processes.
+    Reads the server's own /slots, so it works across the separate research processes. With chat idle
+    every slot is fair game for research; the copilot route sets the `chat_priority` flag the moment a
+    chat message queues, which restores the one-slot reserve until that chat has a slot.
     ponytail: two callers can pass the check in the same instant (the chat then waits for one of them);
     upgrade path is a cross-process lock. Gives up after max_wait_s rather than starving research.
     """
@@ -52,7 +54,7 @@ def _wait_for_spare_slot(max_wait_s: float = 90.0) -> None:
                 slots = json.loads(r.read().decode("utf-8"))
         except Exception:
             return
-        if len(slots) < 2 or sum(1 for s in slots if s.get("is_processing")) < len(slots) - 1:
+        if len(slots) < 2 or sum(1 for s in slots if s.get("is_processing")) < len(slots):
             return
         time.sleep(1.0 + random.random())
 
@@ -420,6 +422,22 @@ TOOLS = [
                         "type": "string",
                         "description": "The search query. ALWAYS include the current date/year! (e.g., 'AAPL product AI announcement August 2026', 'site:finviz.com AAPL 2026')",
                     }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_and_score_theme",
+            "description": "Grounded ecosystem / value-chain / theme discovery. Every returned ticker MUST be cited by an SEC EDGAR 10-K/10-Q/8-K filing, a Finnhub peer list, or a cited Brave/Google grounded web source (LLM guesses are discarded). Returns live Stage-2 status, 5d lag, 6m/12-1m relative strength, pullback and dossier verdict. Use for freeform questions like 'NVDA optical fiber and liquid cooling suppliers', 'GOOGL capex beneficiaries', 'tariff reshoring industrials', 'GLP-1 injector supply chain'. Set queue_top_n>0 ONLY when the user explicitly asks to research/queue the best names.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The theme / supply-chain / value-chain question, e.g. 'optical fiber and liquid cooling suppliers for AI data centers'"},
+                    "anchor_ticker": {"type": "string", "description": "Optional anchor company ticker, e.g. 'NVDA' or 'GOOGL', to center the chain on"},
+                    "queue_top_n": {"type": "integer", "description": "0 (default) = return the table only. 1-5 = also queue the top N unmoved Stage-2 candidates into Deep Research."},
                 },
                 "required": ["query"],
             },
@@ -1892,6 +1910,19 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
             output += f"- [{r['title']}] {r['body']}\n"
         artifact_cache.save(date_str, ticker, cache_key, output)
         return output
+    if function_name == "discover_and_score_theme":
+        query = str(args.get("query") or "")
+        anchor = str(args.get("anchor_ticker") or "")
+        try:
+            top_n = int(args.get("queue_top_n") or 0)
+        except (TypeError, ValueError):
+            top_n = 0
+        logger.info(f"LLM executed tool: discover_and_score_theme(query='{query}', anchor='{anchor}', queue={top_n})")
+        from src.logic.ecosystem_discovery import discover_and_score_theme, format_theme_markdown
+
+        out = format_theme_markdown(discover_and_score_theme(query, anchor, queue_top_n=top_n))
+        artifact_cache.save(date_str, ticker, cache_key, out)
+        return out
     elif function_name == "fetch_earnings_calendar":
         from src.clients.earnings_client import format_earnings_fact_block
 
@@ -2573,8 +2604,14 @@ def query_local_llm(
         if provider == "local":
             extra_body = kwargs.setdefault("extra_body", {})
             extra_body["cache_prompt"] = True
+            template_kwargs = {}
             if disable_thinking:
-                extra_body["chat_template_kwargs"] = {"enable_thinking": False}
+                template_kwargs["enable_thinking"] = False
+                template_kwargs["reasoning_effort"] = "none"
+            elif reasoning_effort:
+                template_kwargs["reasoning_effort"] = reasoning_effort
+            if template_kwargs:
+                extra_body["chat_template_kwargs"] = template_kwargs
 
         # Only attach tool definitions when the caller explicitly wants tool-calling.
         # NVIDIA's free models change often; some don't support function calling and

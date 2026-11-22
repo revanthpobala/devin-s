@@ -97,7 +97,18 @@ window.AppDesk = {
           <td style="padding:4px 6px; color:${drCol};">${drTxt}</td>
         </tr>`;
       }).join('');
-      rsHtml = `${accumHtml}<details style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+      const sc = rc.stealth_clusters || [];
+      const stealthHtml = sc.length ? `<div style="margin-top:8px; padding:7px 11px; border-radius:6px; background:rgba(168,85,247,0.07); border:1px solid rgba(168,85,247,0.35);">
+        <div style="font-size:11px; font-weight:900; color:#a855f7; letter-spacing:0.3px;">🔥 STEALTH SUB-INDUSTRY CLUSTERS <span style="font-weight:400; color:var(--text-dim); font-size:10px;">(≥3 Stage-2 leaders firing in one narrow GICS bucket)</span></div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:5px;">
+          ${sc.map(c => `<button onclick="if(window.AppChat&&AppChat.send)AppChat.send('Why are ${escH(c.tickers.join(', '))} all leading in ${escH(c.sub_industry)} right now? What shared fundamental driver and is it already extended?');" title="Ask Chat why this narrow bucket is leading" style="cursor:pointer; text-align:left; padding:4px 9px; border-radius:6px; background:var(--bg-surface); border:1px solid rgba(168,85,247,0.4); font-size:10.5px;">
+            <b style="color:#a855f7;">${escH(c.sub_industry)}</b> <span style="font-family:var(--font-mono); color:var(--text-dim);">(${Number(c.count)})</span>
+            <span style="font-family:var(--font-mono); color:#10b981;"> +${Number(c.avg_ret_12_1m_pct).toFixed(0)}% 12m</span>
+            <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-main);">${escH(c.tickers.join(' · '))}</div>
+          </button>`).join('')}
+        </div>
+      </div>` : '';
+      rsHtml = `${accumHtml}${stealthHtml}<details style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
         <summary style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:11.5px;">
           <span><b>🏆 70/30 BARBELL · RS-CORE COMPOUNDERS</b> <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);">· Core <b>${bb.core_vol_scaled_pct}%</b> NLV (RV20 ${rg.spy_rv20_pct}% → ${Math.round((rg.vol_scale || 1) * 100)}% throttle)${bb.dd_accum_active_pct ? ` · Drawdown Accum <b>${bb.dd_accum_active_pct}%</b>` : ` · Tactical <b>${bb.tactical_active_pct}%</b>`} · Cash <b>${bb.cash_reserve_pct}%</b> · 10Y <b>+${bt.barbell_70_30_cagr}%/yr</b> (DD ${bt.barbell_70_30_dd}%, Sh ${bt.barbell_70_30_sharpe}, Calmar ${bt.barbell_70_30_calmar})</span></span>
           <button class="btn secondary" onclick="event.stopPropagation(); AppDesk.queueRsCoreResearch(this)" style="padding:2px 8px; font-size:10px; font-weight:800;">🔬 Queue Unvetted for Deep Research</button>
