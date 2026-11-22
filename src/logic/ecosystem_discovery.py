@@ -50,7 +50,7 @@ _STOP_TOKENS = {
     "THE", "AND", "FOR", "SEC", "CEO", "CFO", "IPO", "ETF", "GDP", "USA", "USD", "AI", "EPS",
     "QOQ", "YOY", "TTM", "API", "CPU", "GPU", "TPU", "NIC", "HBM", "DRAM", "SSD", "PDU", "UPS",
     "HVAC", "AC", "DC", "ALL", "NEW", "NOW", "BUY", "SELL", "RISK", "HIGH", "LOW", "MID",
-    "NYSE", "NASD", "US", "UK", "EU", "SERDES", "DSP", "AEC", "DAC", "AOC", "PCIE", "CXL",
+    "NYSE", "NASD", "US", "UK", "EU", "SERDES", "DSP", "AEC", "DAC", "AOC", "PCIE", "CXL", "ASC", "GAAP", "OSAT",
 }
 # Short / English-word / acronym tickers that collide with prose ("IP" = intellectual property,
 # "IT" = information technology, "ON" = preposition) — only accept in explicit ticker syntax!
