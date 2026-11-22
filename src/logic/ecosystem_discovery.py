@@ -41,17 +41,61 @@ EDGE_TTL_DAYS = 14
 EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 SPX_CSV_URL = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
 GICS_SUB_PATH = config.BASE_DIR / "data" / "backtests" / "gics_sub_industry.json"
+GICS_NAME_PATH = config.BASE_DIR / "data" / "backtests" / "gics_company_names.json"
 
-_TICKER_RE = re.compile(r"\b\(([A-Z]{1,5}(?:\.[A-Z])?)\)")
+_TICKER_RE = re.compile(r"\(([A-Z]{1,5}(?:\.[A-Z])?)\)")
 _UPPER_TOK = re.compile(r"\b[A-Z]{2,5}\b")
 _STOP_TOKENS = {
     "THE", "AND", "FOR", "SEC", "CEO", "CFO", "IPO", "ETF", "GDP", "USA", "USD", "AI", "EPS",
     "QOQ", "YOY", "TTM", "API", "CPU", "GPU", "TPU", "NIC", "HBM", "DRAM", "SSD", "PDU", "UPS",
     "HVAC", "AC", "DC", "ALL", "NEW", "NOW", "BUY", "SELL", "RISK", "HIGH", "LOW", "MID",
 }
+_KW_STOP = {
+    "which", "publicly", "traded", "companies", "company", "supply", "supplies", "supplier", "suppliers",
+    "build", "builds", "depend", "depends", "this", "that", "with", "from", "into", "their", "name",
+    "names", "exact", "component", "role", "listed", "buy", "buys", "what", "who", "and", "the", "for",
+    "are", "all", "data", "center", "centers", "stock", "stocks", "beneficiaries", "beneficiary",
+}
 
 
 # ---------------------------------------------------------------- universe + GICS sub-industry
+
+def _company_name_map() -> Dict[str, str]:
+    """ticker -> company legal/security name (for SEC full-text queries, which need names not tickers)."""
+    if GICS_NAME_PATH.exists():
+        try:
+            return json.loads(GICS_NAME_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    out: Dict[str, str] = {}
+    try:
+        req = urllib.request.Request(SPX_CSV_URL, headers={"User-Agent": "Mozilla/5.0"})
+        txt = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore")
+        import csv as _csv
+        import io as _io
+
+        for row in _csv.DictReader(_io.StringIO(txt)):
+            sym = (row.get("Symbol") or "").strip().upper()
+            sec_name = (row.get("Security") or "").strip()
+            if sym and sec_name:
+                out[sym] = sec_name
+        if out:
+            GICS_NAME_PATH.parent.mkdir(parents=True, exist_ok=True)
+            GICS_NAME_PATH.write_text(json.dumps(out, indent=0), encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"company name map fetch failed: {e}")
+    return out
+
+
+def _query_keywords(query: str, max_kw: int = 2) -> List[str]:
+    """Short, quotable keyword terms from a natural-language theme question (SEC phrase search needs them)."""
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z\-]{3,}", str(query or "")) if w.lower() not in _KW_STOP]
+    out: List[str] = []
+    for w in words:
+        if w.lower() not in {x.lower() for x in out}:
+            out.append(w)
+    return out[:max_kw]
+
 
 def _gics_sub_industry_map(force: bool = False) -> Dict[str, str]:
     """ticker -> GICS Sub-Industry (130+ buckets), cached on disk. Falls back to {} on failure."""
@@ -142,20 +186,20 @@ def _cache_put(key: str, rows: Iterable[Dict[str, Any]]) -> None:
 
 # ---------------------------------------------------------------- grounded sources
 
-def _sec_efts(query: str, months: int = 18, limit: int = 25) -> List[Dict[str, Any]]:
-    """SEC EDGAR full-text search across 10-K/10-Q/8-K -> filing-grounded tickers."""
-    from src.clients.sec_edgar_client import SEC_WWW_HEADERS
+def _sec_query(query: str, anchor_name: str = "") -> str:
+    """SEC phrase search only matches short quoted terms: `"<Company>" "kw1" "kw2"`."""
+    kws = _query_keywords(query, max_kw=2)
+    parts: List[str] = []
+    if anchor_name:
+        parts.append(f'"{anchor_name}"')
+    parts.extend(f'"{k}"' for k in kws)
+    return " ".join(parts)
 
-    start = (datetime.now(timezone.utc) - timedelta(days=months * 30)).strftime("%Y-%m-%d")
-    url = f"{EFTS_URL}?q={urllib.parse.quote(query)}&forms=10-K,10-Q,8-K&dateRange=custom&startdt={start}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": SEC_WWW_HEADERS["User-Agent"], "Accept": "application/json"})
-        data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore"))
-    except Exception as e:
-        logger.debug(f"SEC EFTS failed: {e}")
-        return []
+
+def _parse_efts(payload: Dict[str, Any], limit: int = 25, role_hint: str = "") -> List[Dict[str, Any]]:
+    """Extract filing-grounded tickers from an EDGAR full-text-search payload."""
     out: List[Dict[str, Any]] = []
-    for h in (data.get("hits", {}).get("hits") or [])[:limit]:
+    for h in (payload.get("hits", {}).get("hits") or [])[:limit]:
         src = h.get("_source") or {}
         form = str(src.get("form") or "")
         fdate = str(src.get("file_date") or "")[:10]
@@ -164,11 +208,33 @@ def _sec_efts(query: str, months: int = 18, limit: int = 25) -> List[Dict[str, A
                 out.append({
                     "ticker": m.group(1).upper(),
                     "relation": "SEC_FILING_MENTION",
-                    "role_detail": f"{form} filed {fdate} mentions query terms",
+                    "role_detail": f"{form} filed {fdate} mentions {role_hint}".strip(),
                     "source_type": "SEC_FILING",
-                    "source_ref": f"https://efts.sec.gov/LATEST/search-index?q={urllib.parse.quote(query)} ({form} {fdate})",
+                    "source_ref": f"efts.sec.gov {form} {fdate}",
                 })
     return out
+
+
+def _sec_efts(query: str, months: int = 18, limit: int = 25, anchor_name: str = "") -> List[Dict[str, Any]]:
+    """SEC EDGAR full-text search across 10-K/10-Q/8-K -> filing-grounded tickers.
+
+    SEC phrase search only matches short quoted terms, so the query is built as
+    "<Company Name>" "keyword1" "keyword2" — never the raw natural-language sentence.
+    """
+    from src.clients.sec_edgar_client import SEC_WWW_HEADERS
+
+    sec_q = _sec_query(query, anchor_name)
+    if not sec_q:
+        return []
+    start = (datetime.now(timezone.utc) - timedelta(days=months * 30)).strftime("%Y-%m-%d")
+    url = f"{EFTS_URL}?q={urllib.parse.quote(sec_q)}&forms=10-K,10-Q,8-K&dateRange=custom&startdt={start}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": SEC_WWW_HEADERS["User-Agent"], "Accept": "application/json"})
+        payload = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore"))
+    except Exception as e:
+        logger.debug(f"SEC EFTS failed: {e}")
+        return []
+    return _parse_efts(payload, limit=limit, role_hint=", ".join(_query_keywords(query, 2)) or anchor_name)
 
 
 def _finnhub_peers(anchor: str) -> List[Dict[str, Any]]:
@@ -314,17 +380,17 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
         return cached
 
     bars, _sec, known, _names = _universe()
+    anchor_name = _company_name_map().get(anchor, "") if anchor else ""
     asks = [
         f"{query}: which publicly traded US companies supply, build, or depend on this? Name tickers and the exact component or role.",
-        (f"{anchor} supply chain and customers: which listed companies supply {anchor} or buy from it, and for what component?" if anchor else ""),
+        (f"{anchor} ({anchor_name}) supply chain and customers: which listed companies supply {anchor} or buy from it, and for what component?" if anchor else ""),
     ]
     asks = [a for a in asks if a]
 
-    sec_q = f'"{anchor}" {query}' if anchor else query
     edges: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {
-            pool.submit(_sec_efts, sec_q, months): "sec",
+            pool.submit(_sec_efts, query, months, 25, anchor_name): "sec",
             pool.submit(_finnhub_peers, anchor): "fh",
         }
         for i, a in enumerate(asks[:2]):
@@ -404,7 +470,11 @@ def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: i
 # ---------------------------------------------------------------- stealth sub-industry clusters
 
 def stealth_clusters(min_count: int = 3) -> List[Dict[str, Any]]:
-    """GICS Sub-Industry buckets where >= min_count Stage-2 leaders fire together (narrow leadership)."""
+    """GICS buckets where >= min_count Stage-2 leaders fire together.
+
+    Tries the narrow GICS Sub-Industry first; when no bucket reaches min_count (e.g. TRV/AIZ/EG are
+    P&C vs Multi-line vs Reinsurance), falls back to the broader GICS Sector so real clusters surface.
+    """
     try:
         from src.screener.rs_core_engine import compute_rs_core_portfolio
 
@@ -416,23 +486,25 @@ def stealth_clusters(min_count: int = 3) -> List[Dict[str, Any]]:
         return []
     sub_map = _gics_sub_industry_map()
     pool = list(port.get("leaders") or []) + list(port.get("drawdown_sale_leaders") or [])
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
-    for r in pool:
-        sub = sub_map.get(r["ticker"]) or r.get("sector") or "Other"
-        buckets.setdefault(sub, []).append(r)
-    out = []
-    for sub, members in buckets.items():
-        if len(members) >= min_count:
-            out.append({
-                "sub_industry": sub,
-                "sector": members[0].get("sector"),
-                "count": len(members),
-                "tickers": [m["ticker"] for m in members],
-                "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
-                "members": members,
-            })
-    out.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
-    return out
+
+    def _bucket(level: str) -> List[Dict[str, Any]]:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for r in pool:
+            key = (sub_map.get(r["ticker"]) or r.get("sector") or "Other") if level == "SUB_INDUSTRY" else (r.get("sector") or "Other")
+            groups.setdefault(key, []).append(r)
+        found = []
+        for k, members in groups.items():
+            if len(members) >= min_count:
+                found.append({
+                    "level": level, "sub_industry": k, "sector": members[0].get("sector"),
+                    "count": len(members), "tickers": [m["ticker"] for m in members],
+                    "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
+                    "members": members,
+                })
+        found.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
+        return found
+
+    return _bucket("SUB_INDUSTRY") or _bucket("SECTOR")
 
 
 # ---------------------------------------------------------------- bellwether ripple

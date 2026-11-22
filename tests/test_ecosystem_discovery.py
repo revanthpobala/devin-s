@@ -10,7 +10,7 @@ def test_uncited_and_unknown_tickers_are_dropped(monkeypatch):
     monkeypatch.setattr(ed, "_universe", lambda: ({}, {}, known, {}))
     monkeypatch.setattr(ed, "_cache_get", lambda k: [])
     monkeypatch.setattr(ed, "_cache_put", lambda k, r: None)
-    monkeypatch.setattr(ed, "_sec_efts", lambda q, months=18: [
+    monkeypatch.setattr(ed, "_sec_efts", lambda q, months=18, limit=25, anchor_name="": [
         {"ticker": "GLW", "relation": "SEC_FILING_MENTION", "role_detail": "8-K", "source_type": "SEC_FILING", "source_ref": "u1"},
         {"ticker": "FAKE", "relation": "SEC_FILING_MENTION", "role_detail": "x", "source_type": "SEC_FILING", "source_ref": "u2"},
     ])
@@ -30,7 +30,7 @@ def test_sec_source_outranks_grounded_web(monkeypatch):
     monkeypatch.setattr(ed, "_universe", lambda: ({}, {}, {"GLW"}, {}))
     monkeypatch.setattr(ed, "_cache_get", lambda k: [])
     monkeypatch.setattr(ed, "_cache_put", lambda k, r: None)
-    monkeypatch.setattr(ed, "_sec_efts", lambda q, months=18: [
+    monkeypatch.setattr(ed, "_sec_efts", lambda q, months=18, limit=25, anchor_name="": [
         {"ticker": "GLW", "relation": "SEC_FILING_MENTION", "role_detail": "10-K", "source_type": "SEC_FILING", "source_ref": "sec"},
     ])
     monkeypatch.setattr(ed, "_finnhub_peers", lambda a: [])
@@ -55,7 +55,8 @@ def test_lead_lag_ranks_unmoved_stage2_coil_first(monkeypatch):
     assert any(r["setup_tag"] == "EXTENDED" for r in rows)
 
 
-def test_stealth_clusters_needs_three_in_same_bucket(monkeypatch):
+def test_stealth_clusters_falls_back_to_sector_when_sub_industry_is_thin(monkeypatch):
+    """TRV=P&C, AIZ=Multi-line, EG=Reinsurance are 3 different sub-industries but one Sector."""
     port = {
         "available": True,
         "leaders": [
@@ -68,9 +69,33 @@ def test_stealth_clusters_needs_three_in_same_bucket(monkeypatch):
     }
     monkeypatch.setattr("src.screener.rs_core_engine.compute_rs_core_portfolio", lambda force=False: port)
     monkeypatch.setattr(ed, "_gics_sub_industry_map", lambda force=False: {
-        "TRV": "Property & Casualty Insurance", "AIZ": "Property & Casualty Insurance",
-        "EG": "Property & Casualty Insurance", "TGT": "Consumer Staples Merchandise Retail",
+        "TRV": "Property & Casualty Insurance", "AIZ": "Multi-line Insurance",
+        "EG": "Reinsurance", "TGT": "Consumer Staples Merchandise Retail",
     })
     out = ed.stealth_clusters(min_count=3)
-    assert len(out) == 1 and out[0]["sub_industry"] == "Property & Casualty Insurance"
+    assert len(out) == 1
+    assert out[0]["level"] == "SECTOR" and out[0]["sub_industry"] == "Financials"
     assert sorted(out[0]["tickers"]) == ["AIZ", "EG", "TRV"]
+
+
+def test_sec_query_uses_company_name_and_short_keywords():
+    """SEC phrase search must never receive the raw sentence; it gets "<Company>" "kw1" "kw2"."""
+    q = ed._sec_query("optical fiber and liquid cooling suppliers", anchor_name="NVIDIA CORP")
+    assert q == '"NVIDIA CORP" "optical" "fiber"'
+
+
+def test_efts_payload_parses_filing_tickers():
+    payload = {"hits": {"hits": [
+        {"_source": {"form": "8-K", "file_date": "2026-05-06",
+                     "display_names": ["CORNING INC /NY  (GLW)  (CIK 0000024741)"]}},
+        {"_source": {"form": "10-K", "file_date": "2026-02-12",
+                     "display_names": ["COHERENT CORP.  (COHR)  (CIK 0000820318)"]}},
+    ]}}
+    rows = ed._parse_efts(payload, role_hint="optical")
+    assert [r["ticker"] for r in rows] == ["GLW", "COHR"]
+    assert rows[0]["source_type"] == "SEC_FILING" and "8-K" in rows[0]["role_detail"]
+
+
+def test_query_keywords_drops_filler_words():
+    kws = ed._query_keywords("which publicly traded companies supply optical fiber and liquid cooling suppliers", max_kw=2)
+    assert kws == ["optical", "fiber"]

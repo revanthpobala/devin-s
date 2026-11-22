@@ -107,31 +107,36 @@ def _latest_dr_verdicts(max_age_days: int = 30) -> Dict[str, Dict[str, str]]:
 
 
 def _sub_industry_clusters(leaders: List[Dict[str, Any]], sale: List[Dict[str, Any]], min_count: int = 3) -> List[Dict[str, Any]]:
-    """Narrow GICS Sub-Industry buckets where >= min_count Stage-2 leaders fire together (stealth leadership)."""
+    """Narrow GICS buckets where >= min_count Stage-2 leaders fire together.
+
+    Sub-Industry first (e.g. 3x P&C Insurance); falls back to Sector when no narrow bucket reaches
+    min_count (TRV=P&C, AIZ=Multi-line, EG=Reinsurance are all Financials but 3 different buckets).
+    """
     try:
         from src.logic.ecosystem_discovery import _gics_sub_industry_map
 
         sub_map = _gics_sub_industry_map()
     except Exception:
         sub_map = {}
-    if not sub_map:
-        return []
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
-    for r in list(leaders or []) + list(sale or []):
-        sub = sub_map.get(r["ticker"]) or r.get("sector") or "Other"
-        buckets.setdefault(sub, []).append(r)
-    out = []
-    for sub, members in buckets.items():
-        if len(members) >= min_count:
-            out.append({
-                "sub_industry": sub,
-                "sector": members[0].get("sector"),
-                "count": len(members),
-                "tickers": [m["ticker"] for m in members],
-                "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
-            })
-    out.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
-    return out[:6]
+    pool = list(leaders or []) + list(sale or [])
+
+    def _bucket(level: str) -> List[Dict[str, Any]]:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for r in pool:
+            key = (sub_map.get(r["ticker"]) or r.get("sector") or "Other") if level == "SUB_INDUSTRY" else (r.get("sector") or "Other")
+            groups.setdefault(key, []).append(r)
+        out = []
+        for k, members in groups.items():
+            if len(members) >= min_count:
+                out.append({
+                    "level": level, "sub_industry": k, "sector": members[0].get("sector"),
+                    "count": len(members), "tickers": [m["ticker"] for m in members],
+                    "avg_ret_12_1m_pct": round(sum(float(m.get("ret_12_1m_pct") or 0) for m in members) / len(members), 1),
+                })
+        out.sort(key=lambda x: (-x["count"], -x["avg_ret_12_1m_pct"]))
+        return out
+
+    return (_bucket("SUB_INDUSTRY") or _bucket("SECTOR"))[:6]
 
 
 def compute_rs_core_portfolio(
