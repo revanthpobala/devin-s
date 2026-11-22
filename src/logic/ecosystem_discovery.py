@@ -336,11 +336,15 @@ def _web_answer(question: str) -> Tuple[str, List[Dict[str, Any]], str]:
 
 
 def _snippet_for(text: str, ticker: str, width: int = 190) -> str:
-    """The sentence/line that actually names this ticker — never the document header shared by all rows."""
-    body = str(text or "").replace("\r", "")
-    for line in body.split("\n"):
+    """The sentence/line that actually names this ticker (plus following role sub-bullet if heading-only)."""
+    lines = str(text or "").replace("\r", "").split("\n")
+    for idx, line in enumerate(lines):
         if re.search(rf"(?<![A-Z]){re.escape(ticker)}(?![A-Z])", line):
             clean = re.sub(r"[*#>`|]+", "", line).strip()
+            if len(clean) < 75 and idx + 1 < len(lines):
+                nxt = re.sub(r"[*#>`|]+", "", lines[idx + 1]).strip()
+                if nxt:
+                    clean = f"{clean} — {nxt}"
             if len(clean) > 8:
                 return clean[:width]
     return ""
