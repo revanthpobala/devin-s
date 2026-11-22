@@ -326,6 +326,17 @@ def _web_answer(question: str) -> Tuple[str, List[Dict[str, Any]], str]:
     return "", [], ""
 
 
+def _snippet_for(text: str, ticker: str, width: int = 190) -> str:
+    """The sentence/line that actually names this ticker — never the document header shared by all rows."""
+    body = str(text or "").replace("\r", "")
+    for line in body.split("\n"):
+        if re.search(rf"(?<![A-Z]){re.escape(ticker)}(?![A-Z])", line):
+            clean = re.sub(r"[*#>`|]+", "", line).strip()
+            if len(clean) > 8:
+                return clean[:width]
+    return ""
+
+
 def _extract_tickers(text: str, known: Set[str], anchor: str = "") -> List[str]:
     """Regex-only extraction (never generation) restricted to the known tradable universe."""
     hits: List[str] = []
@@ -457,9 +468,11 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
                     continue
                 ref = (cites[0]["url"] if cites else "")
                 for tk in _extract_tickers(text, known, anchor):
+                    if tk == anchor:
+                        continue
                     edges.append({
                         "ticker": tk, "relation": "VALUE_CHAIN_BENEFICIARY",
-                        "role_detail": (text[:280].replace("\n", " ") if text else "cited value-chain mention"),
+                        "role_detail": _snippet_for(text, tk) or f"cited in {src_type.split('_')[0].lower()} value-chain answer",
                         "source_type": src_type, "source_ref": ref,
                     })
 
