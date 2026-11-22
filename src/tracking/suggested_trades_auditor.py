@@ -1267,20 +1267,32 @@ def backfill_missing_report_menus() -> int:
                 )
                 fixed += 1
 
-            # Ingest report dossiers that never reached SQLite (swing-gate CASH_SKIP dropped them).
+            known_dates = {(r["ticker"] or "").upper(): (r.get("date") or "")[:10] for r in rows}
+            # Ingest report dossiers that never reached SQLite or have a newer report date than watch_targets.
             for rep in sorted(rep_root.glob("*/*_report.json")):
                 tk = rep.name.replace("_report.json", "").upper()
-                if tk in known:
+                rep_d = rep.parent.name[:10]
+                if tk in known_dates and rep_d <= known_dates[tk]:
                     continue
                 try:
                     payload = json.loads(rep.read_text(encoding="utf-8"))
                 except Exception:
                     continue
+                wl_f = rep.parent / f"{tk}_watch_levels.json"
+                if wl_f.exists():
+                    try:
+                        wl_j = json.loads(wl_f.read_text(encoding="utf-8"))
+                        payload = {**payload, **{k: v for k, v in wl_j.items() if v is not None}}
+                    except Exception:
+                        pass
                 hz = payload.get("horizons") or {}
                 long_fav = any((hz.get(k) or {}).get("stance") == "FAVORABLE" for k in ("1Y", "MULTI_YEAR"))
                 plan = payload.get("shares_plan") or payload.get("plan") or {}
                 stop = float(plan.get("tactical_stop") or 0.0)
-                status = "LONG_TERM_WATCH" if (long_fav and stop > 0) else "SKIPPED_NO_PLAN"
+                ver_u = str(payload.get("verdict") or "CASH_SKIP").upper()
+                has_valid_plan = stop > 0 and bool(plan.get("target_1")) and not any(x in ver_u for x in ("SKIP", "CUT", "REJECT"))
+                status = "STALKING" if has_valid_plan else ("LONG_TERM_WATCH" if (long_fav and stop > 0) else "SKIPPED_NO_PLAN")
+                known_dates[tk] = rep_d
                 menu = payload.get("options_menu") or {}
                 opt = {}
                 try:
