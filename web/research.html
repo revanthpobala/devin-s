@@ -2750,12 +2750,12 @@
       const bodyEl = document.getElementById('dossier-content');
       if (!bodyEl) return;
 
-      if (tab === 'eco') { renderEcosystemTab(State.ticker, bodyEl); return; }
-
       // Ensure tab button reflects active state
       document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.classList.toggle('active', btn.id === `tab-${tab}-btn`);
       });
+
+      if (tab === 'eco') { renderEcosystemTab(State.ticker, bodyEl); return; }
 
       if (tab === 'trades') {
         renderTradesTab(bodyEl, State.ticker);

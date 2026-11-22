@@ -146,6 +146,15 @@ def _universe() -> Tuple[Dict[str, dict], Dict[str, str], Set[str], Dict[str, st
     except Exception:
         names = {}
     known = set(sec_map) | set(names) | {k for k in bars if k not in ("SPY", "QQQ", "IWM", "DIA", "^VIX")}
+    # Include all US-listed equities & ADRs (e.g. TSM, ASML, AMKR, FN, ALAB, VRT, CRDO) from local SEC CIK map
+    cik_p = config.BASE_DIR / "data" / "sec_cik_map.json"
+    if cik_p.exists():
+        try:
+            cik_d = json.loads(cik_p.read_text(encoding="utf-8"))
+            if isinstance(cik_d, dict):
+                known |= {str(k).upper() for k in cik_d.keys() if 1 <= len(str(k)) <= 5 and str(k).isalpha()}
+        except Exception:
+            pass
     return bars, sec_map, known, names
 
 
@@ -358,7 +367,7 @@ def _snippet_for(text: str, ticker: str, width: int = 190) -> str:
     for idx, line in enumerate(lines):
         if re.search(rf"(?<![A-Z]){re.escape(ticker)}(?![A-Z])", line):
             clean = re.sub(r"[*#>`|]+", "", line).strip()
-            if len(clean) < 75 and idx + 1 < len(lines):
+            if len(clean) < 75 and idx + 1 < len(lines) and not lines[idx + 1].lstrip().startswith("#"):
                 nxt = re.sub(r"[*#>`|]+", "", lines[idx + 1]).strip()
                 if nxt:
                     clean = f"{clean} — {nxt}"
@@ -450,11 +459,21 @@ def score_ecosystem_candidates(tickers: Iterable[str]) -> List[Dict[str, Any]]:
 
     rows: List[Dict[str, Any]] = []
     for tk in dict.fromkeys(str(t).upper() for t in tickers if t):
-        if tk not in known or tk not in bars:
+        if tk not in known:
             continue
-        r = _score_one(tk, bars[tk], sub_map, dr_map.get(tk) or {})
+        r = _score_one(tk, bars[tk], sub_map, dr_map.get(tk) or {}) if tk in bars else None
         if r:
             rows.append(r)
+        else:
+            # Keep cited non-SPX / ADR supply-chain nodes (e.g. TSM, ASML, AMKR, FN) visible on the graph!
+            ver = str((dr_map.get(tk) or {}).get("verdict") or "").upper() or None
+            rows.append({
+                "ticker": tk, "price": None, "sub_industry": sub_map.get(tk, ""),
+                "ret_5d_pct": None, "ret_6m_pct": None, "ret_12_1m_pct": None,
+                "pullback_60d_pct": None, "sma50": None, "sma200": None,
+                "stage2_intact": False, "vol_60d_ann_pct": None,
+                "setup_tag": "WATCH", "dr_verdict": ver,
+            })
 
     _RANK = {"BASING_COIL": 0, "RS_CORE": 1, "DRAWDOWN_SALE": 2, "WATCH": 3, "EXTENDED": 4, "BROKEN_STAGE4": 5}
     rows.sort(key=lambda x: (
