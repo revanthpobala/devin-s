@@ -89,8 +89,10 @@ def is_research_active() -> bool:
             data = json.load(f)
         if data.get("is_active") and now < float(data.get("active_until", 0.0)):
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        # Corrupt/unreadable gate file: stay fail-open but make it visible instead of
+        # silently reporting "inactive" and disabling cross-process throttling.
+        logger.warning("Research gate file unreadable (%s): %s", GATE_FILE, e)
 
     return False
 

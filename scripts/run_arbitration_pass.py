@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sqlite3
 import sys
 import time
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 # Set up project root
-BASE_DIR = Path(r"D:\My-Projects\Stock")
+BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
 
 from src import config
@@ -92,15 +93,26 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
         config.BASE_DIR / "data" / "artifacts" / date_str / ticker_u / f"{ticker_u}_datawindow.json",
     ]
     dw_dict = {}
+    dw_json_path = None
     for c in dw_candidates:
         if c.exists():
             try:
                 dw_dict = json.loads(c.read_text(encoding="utf-8"))
                 if dw_dict:
+                    dw_json_path = c
                     logger.info(f"[{ticker_u}] Loaded Data Window from {c}")
                     break
             except Exception as e:
                 logger.debug(f"Failed parsing {c}: {e}")
+
+    # Data Window CSV (required by the contract engine for bar math)
+    csv_candidates = [
+        tdir / "force" / ticker_u / f"{ticker_u}_datawindow.csv",
+        tdir / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_datawindow.csv",
+        raw_dir / ticker_u / f"{ticker_u}_datawindow.csv",
+        config.BASE_DIR / "data" / "artifacts" / date_str / ticker_u / f"{ticker_u}_datawindow.csv",
+    ]
+    dw_csv_path = next((c for c in csv_candidates if c.exists() and c.stat().st_size > 100), None)
 
     # 3. Locate thesis / triage record
     thesis_candidates = [
@@ -168,32 +180,64 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
         except Exception as e:
             logger.debug(f"SQLite tracking error: {e}")
 
-    logger.info(f"⚖️ [{ticker_u}] Running Senior PM Ponytail Arbitration...")
+    # Contract-first: when the Data Window + CSV exist, the deterministic
+    # contract engine owns levels and suggested structures (authoritative for
+    # the research ledger). Legacy LLM arbitration only runs when the raw
+    # artifacts the contract needs are absent.
+    use_contract = bool(dw_dict) and dw_csv_path is not None
+    logger.info(f"⚖️ [{ticker_u}] Running {'contract' if use_contract else 'legacy'} arbitration...")
     t0 = time.time()
-    res = run_arbitration(
-        ticker=ticker_u,
-        date_str=date_str,
-        clean_response=clean_response,
-        clean_ind_response=clean_ind_response,
-        f_parsed=f_parsed,
-        dw_dict=dw_dict,
-        live_quote_block=live_quote_block,
-        earnings_fact_block=earnings_fact_block,
-        alerts_list=alerts_list,
-        macro_news=macro_news,
-        macro_grounded_block=macro_grounded_block,
-        active_pos_block=active_pos_block,
-        tdir=tdir,
-        raw_dir=raw_dir,
-        reports_dir=reports_dir,
-        kind=kind,
-        setup_lane=resolved_lane,
-        triage_reason=triage_reason,
-        lane_prior_win=lane_prior_win,
-        lane_prior_ev=lane_prior_ev,
-    )
+    if use_contract:
+        from src.logic.deep_research.deterministic import choose_side, run_contract
+
+        doc_side = choose_side(dw_dict, resolved_lane, held=is_held)
+        captured_at = datetime.fromtimestamp(dw_json_path.stat().st_mtime) if dw_json_path else datetime.now()
+        sources = [
+            ("Live quote", live_quote_block),
+            ("Earnings packet", earnings_fact_block),
+            ("Macro", macro_news),
+            ("Macro grounded", macro_grounded_block),
+            ("Alert context", "\n".join(str(a) for a in alerts_list) if alerts_list else ""),
+        ]
+        inputs_text = f"REPORT A\n{clean_response}\n\nREPORT B\n{clean_ind_response}"
+        contract_res = run_contract(
+            ticker_u, date_str, dw_dict, side=doc_side, setup_lane=resolved_lane, kind=kind,
+            captured_at=captured_at, inputs_md=inputs_text, sources=sources,
+            position_block=active_pos_block, tdir=tdir, raw_dir=raw_dir,
+            reports_dir=reports_dir, csv_path=dw_csv_path,
+            lane_prior_win=lane_prior_win, lane_prior_ev=lane_prior_ev,
+            report_a=clean_response, report_b=clean_ind_response,
+        )
+        res = json.dumps(contract_res)
+    else:
+        if not dw_dict:
+            logger.warning(f"[{ticker_u}] No Data Window JSON — falling back to legacy LLM arbitration")
+        elif dw_csv_path is None:
+            logger.warning(f"[{ticker_u}] No Data Window CSV — falling back to legacy LLM arbitration")
+        res = run_arbitration(
+            ticker=ticker_u,
+            date_str=date_str,
+            clean_response=clean_response,
+            clean_ind_response=clean_ind_response,
+            f_parsed=f_parsed,
+            dw_dict=dw_dict,
+            live_quote_block=live_quote_block,
+            earnings_fact_block=earnings_fact_block,
+            alerts_list=alerts_list,
+            macro_news=macro_news,
+            macro_grounded_block=macro_grounded_block,
+            active_pos_block=active_pos_block,
+            tdir=tdir,
+            raw_dir=raw_dir,
+            reports_dir=reports_dir,
+            kind=kind,
+            setup_lane=resolved_lane,
+            triage_reason=triage_reason,
+            lane_prior_win=lane_prior_win,
+            lane_prior_ev=lane_prior_ev,
+        )
     elapsed = round(time.time() - t0, 2)
-    logger.info(f"✅ [{ticker_u}] Arbitration completed in {elapsed}s (length: {len(res)} chars)")
+    logger.info(f"✅ [{ticker_u}] Arbitration completed in {elapsed}s (length: {len(str(res))} chars)")
 
     # Sync watchlist
     try:

@@ -464,12 +464,18 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
     plan = (
         triage.get("long_plan") if triage.get("chosen_side") == "long" else triage.get("short_plan")
     )
+    is_short = str(triage.get("chosen_side") or "").lower() == "short"
     rr_chk = triage.get("rr_at_market") if triage.get("rr_at_market") is not None else triage.get("rr")
     try:
         z = (plan or {}).get("zone") or [None, None]
         z_hi, st, tg = z[1], (plan or {}).get("stop"), (plan or {}).get("target")
-        if z_hi and st and tg and float(st) < float(z_hi) < float(tg):
+        # The geometry that counts is the CHOSEN side's. A short-chosen row carrying a long-shaped
+        # plan must not borrow the long R:R and pass the long gate.
+        if not is_short and z_hi and st and tg and float(st) < float(z_hi) < float(tg):
             rr_chk = (float(tg) - float(z_hi)) / (float(z_hi) - float(st))
+        elif is_short and z_hi and st and tg and float(tg) < float(z_hi) < float(st):
+            # Short geometry: entry at the zone top, target below, stop above.
+            rr_chk = (float(z_hi) - float(tg)) / (float(st) - float(z_hi))
     except (TypeError, ValueError, IndexError):
         pass
     try:
@@ -498,7 +504,9 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
     # paid-cap together. triage already carries `flags` + `regime`.
     flags = triage.get("flags") or []
     regime_v = int(round(triage.get("regime") or 0))
-    blocked = regime_v == 2 or "exhaustion" in flags  # terminal climax / blow-off
+    # Terminal climax / blow-off blocks LONG research (the move is spent). On a short-chosen row
+    # that same exhaustion is the thesis for a defined-risk put, so it must not block.
+    blocked = (regime_v == 2 or "exhaustion" in flags) and not is_short
     if not det_pass:
         # A WATCH that already ran past its zone or has no R:R left fails the level gate after the paid
         # pass (LLY 0.03, META 0.25), so do not pay for it. A resting limit is judged at the zone top, the
@@ -540,10 +548,12 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
     # so an extended/faded name almost always failed TIER_A_MIN_EV_R. That is fragile -- it breaks
     # the moment ev_r changes -- so it is stated explicitly.
     income_only = bool(triage.get("no_fresh_long"))
-    is_short = str(triage.get("chosen_side") or "").lower() == "short"
 
     # Phase 6: PASS names are not blocked by ev_r or caution conviction floor
     ev_r_ok = quality_pass or (det_ev_r is None or det_ev_r >= min_ev_r)
+    # A short-chosen row is a SHADOW_SHORT defined-risk put candidate: it never arms a live
+    # equity ticket, but it does go through deep research to price the bear structure.
+    shadow_short_on = str(os.getenv("SHADOW_SHORT_RESEARCH", "1")).strip().lower() not in ("0", "false", "no")
     send = bool(
         quality_pass
         and triage.get("pursue", True) is True
@@ -552,7 +562,7 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
         and not blocked
         and not income_only
         and ev_r_ok
-        and not is_short
+        and (not is_short or shadow_short_on)
     )
     # Informational scalar (mirrors deep_research_sort_key's news penalty on the
     # ev axis so the logged number tracks the real ordering intent).
@@ -847,7 +857,11 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
                 ticker=ticker,
                 date_str=dw_bar_date,
             )
+            # WATCH_SHADOW is a counterfactual lane, never a measured suggestion: it stays
+            # in research_scorecard for learning but must not enter gated trade stats.
             rule_gate_status = "PASS" if gate_ok else "REJECTED_BY_GATE"
+            if s_lane == "WATCH_SHADOW":
+                rule_gate_status = "WATCH_SHADOW"
             from src.logic.actionable_gate import gate_inputs_from_datawindow
             _gin = gate_inputs_from_datawindow(data_window or {})
 
@@ -907,6 +921,66 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
             })
         except Exception as e_base:
             logger.debug(f"[Prefilter-{worker_id}] Failed to log rule baseline for {ticker}: {e_base}")
+
+    # SHADOW_SHORT: a short-chosen triage row is a real, measured put candidate. It never becomes
+    # a live equity ticket, but it is recorded in Book 1 (side=SHORT, gate=SHADOW_SHORT) so the
+    # short lane is scored vs SPY every day instead of being dropped silently.
+    if str(triage.get("chosen_side") or "").lower() == "short" and triage.get("triage") in ("PASS", "WATCH"):
+        try:
+            from src.tracking.suggestions_ledger import append_suggestion
+
+            short_p = triage.get("short_plan") or {}
+            z = short_p.get("zone") or [None, None]
+            s_low = z[0] if isinstance(z, (list, tuple)) and len(z) > 0 else short_p.get("entry_zone_low")
+            s_high = z[1] if isinstance(z, (list, tuple)) and len(z) > 1 else short_p.get("entry_zone_high")
+            s_stop = float(short_p.get("stop")) if short_p.get("stop") else None
+            s_t1 = float(short_p.get("target")) if short_p.get("target") else None
+            s_t2 = float(short_p.get("target_2")) if short_p.get("target_2") else None
+            # Guard against invalid short geometry (stop <= entry_high for SHORT).
+            if s_stop is not None and s_high is not None and float(s_stop) <= float(s_high):
+                s_stop = None
+            _dw_bar = (data_window.get("date") or data_window.get("time") or data_window.get("Date") or today_str) if data_window else today_str
+            if isinstance(_dw_bar, str) and len(_dw_bar) >= 10:
+                _dw_bar = _dw_bar[:10]
+            from src.logic.actionable_gate import gate_inputs_from_datawindow as _gi_dw
+
+            _gs_in = _gi_dw(data_window or {})
+            _atr = None
+            for k in ("RSI2 ATR14", "rsi2_atr14", "atr14", "ATR 14", "atr_14", "ATR"):
+                if (data_window or {}).get(k) is not None:
+                    try:
+                        _atr = float(data_window[k])
+                        break
+                    except Exception:
+                        pass
+            _spot = None
+            for k in ("close", "Close", "price", "spot"):
+                if (data_window or {}).get(k) is not None:
+                    try:
+                        _spot = float(data_window[k])
+                        break
+                    except Exception:
+                        pass
+            append_suggestion({
+                "ticker": ticker, "date": _dw_bar, "source": "rule", "side": "SHORT",
+                "entry_type": "LIMIT",
+                "entry_low": float(s_low) if s_low else None,
+                "entry_high": float(s_high) if s_high else None,
+                "stop": s_stop, "target_1": s_t1, "target_2": s_t2,
+                "planned_rr": float(triage.get("rr")) if triage.get("rr") else None,
+                "verdict": "STALK", "gate_status": "SHADOW_SHORT",
+                "setup_lane": "SHADOW_SHORT", "kind": "NEW",
+                "atr_at_signal": _atr, "spot_at_signal": _spot,
+                "live_spot": live_spot, "move_since_bar_pct": move_since_bar_pct,
+                "rr_at_market_at_signal": (float(triage["rr_at_market"]) if triage.get("rr_at_market") is not None else None),
+                "signal_pack": _gs_in.get("signal_pack"), "fade": _gs_in.get("fade_long"),
+                "ext_z": _gs_in.get("ext_z_self"),
+                "lane_prior_win": triage.get("lane_prior_win"), "lane_prior_ev": triage.get("lane_prior_ev"),
+                "pb_funnel": triage.get("pb_funnel"), "_datawindow": data_window,
+                "notes": f"SHADOW_SHORT triage: {triage.get('triage')} ({triage.get('reason')})",
+            })
+        except Exception as e_short:
+            logger.debug(f"[Prefilter-{worker_id}] Failed to log shadow-short baseline for {ticker}: {e_short}")
 
     if not survivor.get("_row_index"):
         logger.warning(

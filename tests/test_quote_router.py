@@ -23,7 +23,9 @@ from src.clients.price_client import (
 
 
 @pytest.fixture
-def mock_router():
+def mock_router(monkeypatch):
+    monkeypatch.setattr("src.tracking.screener_gate.is_screener_busy", lambda: False, raising=False)
+    monkeypatch.setattr("src.tracking.research_gate.is_research_active", lambda: False, raising=False)
     router = QuoteRouter()
     return router
 

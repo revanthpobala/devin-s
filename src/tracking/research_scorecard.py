@@ -22,6 +22,7 @@ plans into B1 (>= 3), not_B1, no_datawindow. Label only: B1 passed the T20 holdo
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import statistics as st
@@ -39,14 +40,15 @@ RAN, FELL = 0.05, -0.05
 MIN_READ = 30
 B1_MIN = 3  # src.logic.b1_label.MIN_COUNT; frozen 2026-10-29
 FEE = 0.0
-SCORER_V = 2  # 2: gap-through stops exit at the open; older mature rows re-score once
+SCORER_V = 3  # 3: contract/rsi2_scan/earnings_drift sources scored; SPY benchmark preserved
 
 _COLS = (
     "suggestion_id INTEGER PRIMARY KEY, ticker TEXT, date TEXT, source TEXT, lane TEXT, gate TEXT, verdict TEXT,"
     " spot REAL, rel10_pre REAL, run_bucket TEXT, h5 REAL, h10 REAL, h21 REAL, s5 REAL, s10 REAL, s21 REAL,"
     " r_market REAL, r_limit REAL, r_layer REAL, limit_filled INTEGER, layer_fills INTEGER, layer_mode TEXT,"
-    " bars INTEGER, mature INTEGER, scored_at TEXT, b1_n INTEGER, scorer_v INTEGER, rr_mkt REAL"
+    " bars INTEGER, mature INTEGER, scored_at TEXT, b1_n INTEGER, scorer_v INTEGER, rr_mkt REAL, side TEXT"
 )
+_LONG_HORIZONS = (63, 126, 252)
 
 
 def _init(conn: sqlite3.Connection) -> None:
@@ -54,9 +56,14 @@ def _init(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(research_scorecard)")}
     if "b1_n" not in cols:
         conn.execute("ALTER TABLE research_scorecard ADD COLUMN b1_n INTEGER")
-    for col, typ in (("scorer_v", "INTEGER"), ("rr_mkt", "REAL")):
+    for col, typ in (("scorer_v", "INTEGER"), ("rr_mkt", "REAL"), ("side", "TEXT"),
+                     ("stance_1y", "TEXT"), ("stance_my", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE research_scorecard ADD COLUMN {col} {typ}")
+    for k in _LONG_HORIZONS:
+        for p in ("h", "s"):
+            if f"{p}{k}" not in cols:
+                conn.execute(f"ALTER TABLE research_scorecard ADD COLUMN {p}{k} REAL")
 
 
 def _bars(ticker: str, start: str) -> List[Dict[str, Any]]:
@@ -87,27 +94,48 @@ def _net(fill: float, exit_px: float, stop: float) -> float:
     return (exit_px * (1 - FEE) - fill * (1 + FEE)) / (fill - stop)
 
 
-def _walk(after, i0: int, fill: float, stop: float, t1: float) -> float:
+def _net_short(fill: float, exit_px: float, stop: float) -> float:
+    """Short R: the mirror of _net, with the stop above the fill."""
+    return (fill * (1 - FEE) - exit_px * (1 + FEE)) / (stop - fill)
+
+
+def _walk(after, i0: int, fill: float, stop: float, t1: float, short: bool = False) -> float:
     """Net R of one entry from bar i0 (the fill bar) to the end of the 21-bar window; stop first on a shared bar."""
     end = min(len(after), HORIZON)
     for i, x in enumerate(after[i0:end]):
-        if x["low"] <= stop:
-            return _net(fill, stop if i == 0 else min(x["open"], stop), stop)
-        if x["high"] >= t1:
-            return _net(fill, t1, stop)
-    return _net(fill, after[end - 1]["close"], stop)
+        if short:
+            if x["high"] >= stop:
+                return _net_short(fill, stop if i == 0 else max(x["open"], stop), stop)
+            if x["low"] <= t1:
+                return _net_short(fill, t1, stop)
+        else:
+            if x["low"] <= stop:
+                return _net(fill, stop if i == 0 else min(x["open"], stop), stop)
+            if x["high"] >= t1:
+                return _net(fill, t1, stop)
+    last = after[end - 1]["close"]
+    return _net_short(fill, last, stop) if short else _net(fill, last, stop)
 
 
-def score_market(after, stop: float, t1: float) -> Optional[float]:
+def score_market(after, stop: float, t1: float, short: bool = False) -> Optional[float]:
     if not after:
         return None
     o = after[0]["open"]
+    if short:
+        return _walk(after, 0, o, stop, t1, short=True) if t1 < o < stop else None
     return _walk(after, 0, o, stop, t1) if stop < o < t1 else None
 
 
-def score_limit(after, zone_hi: float, stop: float, t1: float) -> Optional[float]:
+def score_limit(after, zone_hi: float, stop: float, t1: float, short: bool = False) -> Optional[float]:
     """None = never filled within LIMIT_GOOD_BARS (or the stop/T1 printed first)."""
     for i, x in enumerate(after[:min(LIMIT_GOOD_BARS, HORIZON)]):
+        if short:
+            if x["high"] >= zone_hi:
+                fill = max(zone_hi, x["open"])
+                return _walk(after, i, fill, stop, t1, short=True) if fill < stop else None
+            if x["low"] <= t1:
+                return None
+            continue
         if x["low"] <= zone_hi:
             fill = min(zone_hi, x["open"])
             return _walk(after, i, fill, stop, t1) if fill > stop else None
@@ -162,6 +190,7 @@ def _pct(a: Optional[float], b: Optional[float]) -> Optional[float]:
 def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, float], spy_dates: List[str]) -> Dict[str, Any]:
     from src.logic.layered_entry import build_layers
 
+    short = str(r.get("side") or "LONG").upper() == "SHORT"
     d = str(r["date"])[:10]
     before = [b for b in bars if b["date"] <= d]
     after = [b for b in bars if b["date"] > d]
@@ -174,12 +203,24 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
     # SPY on the signal date and on each horizon bar's date
     spy0_d = max((x for x in spy_dates if x <= d), default=None)
     spy0 = spy.get(spy0_d) if spy0_d else None
-    for k in (5, 10, 21):
+    for k in (5, 10, 21, *_LONG_HORIZONS):
         if spot and len(after) >= k:
             out[f"h{k}"] = _pct(after[k - 1]["close"], spot)
             out[f"s{k}"] = _pct(spy.get(after[k - 1]["date"]), spy0)
         else:
             out[f"h{k}"] = out[f"s{k}"] = None
+    # Long-horizon stances as stated by the dossier, so the 3M/6M/1Y call can be graded against SPY.
+    out["stance_1y"] = out["stance_my"] = None
+    try:
+        from src import config
+
+        rep = config.BASE_DIR / "reports" / d / f"{str(r['ticker']).upper()}_report.json"
+        if rep.exists():
+            hz = (json.loads(rep.read_text(encoding="utf-8")) or {}).get("horizons") or {}
+            out["stance_1y"] = (hz.get("1Y") or {}).get("stance")
+            out["stance_my"] = (hz.get("MULTI_YEAR") or {}).get("stance")
+    except Exception:
+        pass
 
     # what the stock did vs SPY in the 10 bars BEFORE the research
     rel = None
@@ -194,7 +235,16 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
 
     zl, zh = float(r.get("entry_low") or 0), float(r.get("entry_high") or 0)
     stop, t1 = float(r.get("stop") or 0), float(r.get("target_1") or 0)
-    out.update(r_market=None, r_limit=None, r_layer=None, limit_filled=None, layer_fills=None, layer_mode=None)
+    out.update(r_market=None, r_limit=None, r_layer=None, limit_filled=None, layer_fills=None, layer_mode=None,
+               side="SHORT" if short else "LONG")
+    if short:
+        # Short geometry mirrors the long: target below the zone, stop above it.
+        if not (0 < t1 < zl <= zh < stop) or not after:
+            return out
+        out["r_market"] = score_market(after, stop, t1, short=True)
+        lim = score_limit(after, zh, stop, t1, short=True)
+        out["r_limit"], out["limit_filled"] = lim, int(lim is not None)
+        return out
     if not (0 < stop < zl <= zh < t1) or not after:
         return out
     out["r_market"] = score_market(after, stop, t1)
@@ -208,23 +258,35 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
     return out
 
 
+# One scored row per (ticker, date): the adjudicated plan beats the rule baseline.
+_SOURCE_PRECEDENCE = {"contract": 0, "judge": 1, "rsi2_scan": 2, "earnings_drift": 3, "rule": 4}
+_SCORABLE_SOURCES = tuple(_SOURCE_PRECEDENCE)
+
+
 def _candidates() -> List[Dict[str, Any]]:
     with _db_lock, _get_connection() as conn:
         conn.row_factory = sqlite3.Row
         _init(conn)
         rows = [dict(x) for x in conn.execute(
             "SELECT s.* FROM suggestions s LEFT JOIN research_scorecard c ON c.suggestion_id = s.id "
-            "WHERE s.source IN ('judge', 'rule') AND (s.kind IS NULL OR s.kind = 'NEW') "
-            "AND COALESCE(s.side, 'LONG') = 'LONG' AND s.date >= ? AND COALESCE(s.gate_status, '') != 'BAD_PRICE' "
-            "AND (c.suggestion_id IS NULL OR c.mature = 0 OR COALESCE(c.scorer_v, 1) < ?) "
+            "WHERE s.source IN ('contract', 'judge', 'rsi2_scan', 'earnings_drift', 'rule') "
+            "AND (s.kind IS NULL OR s.kind = 'NEW') "
+            "AND s.date >= ? AND COALESCE(s.gate_status, '') != 'BAD_PRICE' "
+            "AND (c.suggestion_id IS NULL OR c.mature = 0 OR COALESCE(c.scorer_v, 1) < ?"
+            # Long-horizon re-score once the calendar has actually reached each window.
+            "    OR (julianday('now') - julianday(s.date) >= 90 AND c.h63 IS NULL)"
+            "    OR (julianday('now') - julianday(s.date) >= 180 AND c.h126 IS NULL)"
+            "    OR (julianday('now') - julianday(s.date) >= 365 AND c.h252 IS NULL))"
             "ORDER BY s.date", (START_DATE, SCORER_V))]
-        done = {(x[0], x[1]) for x in conn.execute("SELECT ticker, date FROM research_scorecard WHERE source = 'judge'")}
+        done = {(x[0], x[1]) for x in conn.execute(
+            "SELECT ticker, date FROM research_scorecard WHERE source IN ('contract', 'judge', 'rsi2_scan', 'earnings_drift')")}
     best: Dict[tuple, Dict[str, Any]] = {}
     for r in rows:
         key = (r["ticker"], str(r["date"])[:10])
         if r["source"] == "rule" and key in done:
-            continue  # a judge row for the same plan is already scored
-        if key not in best or (r["source"] == "judge" and best[key]["source"] != "judge"):
+            continue  # an adjudicated row for the same plan is already scored
+        cur = best.get(key)
+        if cur is None or _SOURCE_PRECEDENCE.get(r["source"], 9) < _SOURCE_PRECEDENCE.get(cur["source"], 9):
             best[key] = r
     return list(best.values())
 
@@ -236,19 +298,38 @@ def run() -> Dict[str, int]:
     first = min(str(r["date"])[:10] for r in rows)
     start = (datetime.strptime(first, "%Y-%m-%d") - timedelta(days=45)).strftime("%Y-%m-%d")
     spy_b = _bars("SPY", start)
+    if not spy_b:
+        # Without SPY every s5/s10/s21 and run_bucket would write NULL over previously
+        # valid benchmark values (the transient-fetch wipeout). Skip the run entirely.
+        logger.warning("[scorecard] no SPY bars fetched; skipping run to preserve benchmark columns")
+        return {"candidates": len(rows), "scored": 0, "mature": 0, "skipped": "no SPY bars"}
     spy = {b["date"]: b["close"] for b in spy_b}
     spy_dates = sorted(spy)
     by_tk: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
         by_tk.setdefault(r["ticker"], []).append(r)
-    scored = mature = 0
-    for tk, rs in by_tk.items():
+    # Prefetch every ticker's bars in parallel; the scoring loop below stays sequential so all
+    # SQLite writes remain ordered under _db_lock.
+    import concurrent.futures
+
+    def _load_bars(item: Tuple[str, List[Dict[str, Any]]]):
+        tk, rs = item
         t0 = min(str(r["date"])[:10] for r in rs)
+        start_tk = (datetime.strptime(t0, "%Y-%m-%d") - timedelta(days=45)).strftime("%Y-%m-%d")
         try:
-            bars = _bars(tk, (datetime.strptime(t0, "%Y-%m-%d") - timedelta(days=45)).strftime("%Y-%m-%d"))
+            return tk, _bars(tk, start_tk)
         except Exception as e:
             logger.debug(f"[scorecard] {tk} bars failed: {e}")
-            continue
+            return tk, []
+
+    bars_by_tk: Dict[str, List[Dict[str, Any]]] = {}
+    if by_tk:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for tk, bars_tk in pool.map(_load_bars, list(by_tk.items())):
+                bars_by_tk[tk] = bars_tk
+    scored = mature = 0
+    for tk, rs in by_tk.items():
+        bars = bars_by_tk.get(tk) or []
         if not bars:
             continue
         for r in rs:
@@ -259,15 +340,29 @@ def run() -> Dict[str, int]:
                 continue
             with _db_lock, _get_connection() as conn:
                 _init(conn)
+                # Benchmark fields a missing SPY date would null out are restored from the
+                # stored row before the replace -- a gap in the SPY series can never wipe
+                # a previously computed s5/s10/s21 or run_bucket.
+                prev_row = conn.execute(
+                    "SELECT s5, s10, s21, s63, s126, s252, rel10_pre, run_bucket FROM research_scorecard WHERE suggestion_id = ?",
+                    (r["id"],)).fetchone()
+                if prev_row:
+                    for ci, cname in enumerate(("s5", "s10", "s21", "s63", "s126", "s252", "rel10_pre", "run_bucket")):
+                        if res.get(cname) is None:
+                            res[cname] = prev_row[ci]
+                long_vals = [res.get(f"{p}{k}") for k in _LONG_HORIZONS for p in ("h", "s")]
                 conn.execute(
                     "INSERT OR REPLACE INTO research_scorecard (suggestion_id, ticker, date, source, lane, gate, verdict,"
                     " spot, rel10_pre, run_bucket, h5, h10, h21, s5, s10, s21, r_market, r_limit, r_layer, limit_filled,"
-                    " layer_fills, layer_mode, bars, mature, scored_at, b1_n, scorer_v, rr_mkt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-                    " (SELECT b1_n FROM research_scorecard WHERE suggestion_id = ?), ?, ?)",
+                    " layer_fills, layer_mode, bars, mature, scored_at, b1_n, scorer_v, rr_mkt, side,"
+                    " h63, h126, h252, s63, s126, s252, stance_1y, stance_my) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+                    " (SELECT b1_n FROM research_scorecard WHERE suggestion_id = ?), ?, ?, ?, ?,?,?,?,?,?, ?, ?)",
                     (r["id"], tk, str(r["date"])[:10], r["source"], r.get("setup_lane"), r.get("gate_status"), r.get("verdict"),
                      res["spot"], res["rel10_pre"], res["run_bucket"], res["h5"], res["h10"], res["h21"], res["s5"],
                      res["s10"], res["s21"], res["r_market"], res["r_limit"], res["r_layer"], res["limit_filled"],
-                     res["layer_fills"], res["layer_mode"], res["bars"], res["mature"], _now_iso(), r["id"], SCORER_V, r.get("rr_at_market_at_signal")))
+                     res["layer_fills"], res["layer_mode"], res["bars"], res["mature"], _now_iso(), r["id"], SCORER_V,
+                     r.get("rr_at_market_at_signal"), res.get("side"),
+                     *long_vals, res.get("stance_1y"), res.get("stance_my")))
                 conn.commit()
             scored += 1
             mature += res["mature"]
@@ -330,7 +425,15 @@ def _stats(vals: List[float]) -> Dict[str, Any]:
 
 
 def _group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    ex = lambda k: [r[f"h{k}"] - r[f"s{k}"] for r in rows if r[f"h{k}"] is not None and r[f"s{k}"] is not None]
+    def ex(k: int) -> List[float]:
+        out: List[float] = []
+        for r in rows:
+            h, s = r.get(f"h{k}"), r.get(f"s{k}")
+            if h is None or s is None:
+                continue
+            # Long alpha is stock minus SPY; short alpha is the mirror (SPY minus stock).
+            out.append((s - h) if str(r.get("side") or "LONG").upper() == "SHORT" else (h - s))
+        return out
     planned = [r for r in rows if r["r_market"] is not None or r["r_limit"] is not None or r["r_layer"] is not None]
     return {
         "n": len(rows),
@@ -356,7 +459,8 @@ def report(since: Optional[str] = None) -> Dict[str, Any]:
         conn.row_factory = sqlite3.Row
         _init(conn)
         rows = [dict(r) for r in conn.execute(
-            "SELECT c.* FROM research_scorecard c LEFT JOIN suggestions s ON s.id = c.suggestion_id "
+            "SELECT c.*, s.macro_regime AS macro_regime, s.options_flow_sentiment AS flow "
+            "FROM research_scorecard c LEFT JOIN suggestions s ON s.id = c.suggestion_id "
             "WHERE COALESCE(s.gate_status, '') != 'BAD_PRICE' AND c.date >= ?", (since,))]
     if not rows:
         return {"n": 0}
@@ -365,12 +469,171 @@ def report(since: Optional[str] = None) -> Dict[str, Any]:
         r["b1"] = "unlabeled" if b is None else ("no_datawindow" if b < 0 else ("B1" if b >= B1_MIN else "not_B1"))
         rr = r.get("rr_mkt")
         r["rr_band"] = "na" if rr is None else ("<1" if rr < 1 else ("1-2" if rr < 2 else ">=2"))
+        r["macro_regime"] = r.get("macro_regime") or "UNTAGGED"
+        r["flow"] = r.get("flow") or "UNTAGGED"
+        r["side"] = str(r.get("side") or "LONG").upper()
     out: Dict[str, Any] = {"all": _group(rows), "dates": [min(r["date"] for r in rows), max(r["date"] for r in rows)]}
-    for key in ("gate", "source", "run_bucket", "lane", "layer_mode", "b1", "rr_band"):
+    for key in ("gate", "source", "run_bucket", "lane", "layer_mode", "b1", "rr_band",
+                "macro_regime", "flow", "side"):
         out[f"by_{key}"] = {str(k): _group([r for r in rows if r[key] == k]) for k in sorted({r[key] for r in rows}, key=str)}
+    lt_fav = [r for r in rows if "FAVORABLE" in (r.get("stance_1y"), r.get("stance_my"))]
+    lt_oth = [r for r in rows if (r.get("stance_1y") or r.get("stance_my")) and r not in lt_fav]
+    out["by_long_term_stance"] = {
+        label: {"n": len(grp), **{f"h{k}_vs_spy": _stats([r[f"h{k}"] - r[f"s{k}"] for r in grp
+                                                          if r.get(f"h{k}") is not None and r.get(f"s{k}") is not None])
+                                  for k in (21, *_LONG_HORIZONS)}}
+        for label, grp in (("FAVORABLE", lt_fav), ("OTHER", lt_oth))
+    }
     out["note"] = ("Measurement only. hold = close-to-close % vs SPY from the research spot; r_market / r_limit / r_layer = "
                    "plan stop & T1, 21 bars, stop first, gaps through the stop exit at the open, no costs. "
                    "Read a cell only when read=true (n >= 30).")
+    return out
+
+
+_STOP_EXITS = {"STOP_BREACHED", "STOPPED", "GAP_STOP"}
+_ATR_SWEEP = (0.75, 1.0, 1.25, 1.5)
+
+
+def _atr_sweep_r(entry: float, atr: float, t1: float, bars: List[Dict[str, Any]],
+                 k: float) -> Optional[float]:
+    """Replay one filled limit entry with a k*ATR stop at constant dollar risk.
+
+    Same conventions as score_row: fill requires a bar low at/below the zone-mid
+    limit inside 10 sessions; stop first within a bar; gaps through the stop exit
+    at the open; 21-bar horizon; T1 exit at t1. R = gain / (entry - stop) so the
+    same k normalizes to the same planned dollar risk.
+    """
+    if entry <= 0 or atr <= 0:
+        return None
+    stop = entry - k * atr
+    filled = False
+    for b in bars[:21]:
+        lo, hi, op, cl = b.get("low"), b.get("high"), b.get("open"), b.get("close")
+        if None in (lo, hi, op, cl):
+            continue
+        if not filled:
+            if lo <= entry:
+                filled = True
+            else:
+                continue
+        if filled:
+            if lo <= stop:
+                out = op if op < stop else stop
+                return round((out - entry) / (entry - stop), 2)
+            if t1 > entry and hi >= t1:
+                return round((t1 - entry) / (entry - stop), 2)
+    if not filled:
+        return None
+    last = bars[min(len(bars), 21) - 1].get("close")
+    return round((last - entry) / (entry - stop), 2) if last else None
+
+
+def reanalyze(since: Optional[str] = None, include_sweep: bool = True) -> Dict[str, Any]:
+    """Research-only re-analysis: why plan R diverges from spot alpha.
+
+    Read-only. Sections:
+      spot_vs_plan   -- hold-vs-SPY vs r_market/r_limit/r_layer (from report())
+      stop_attribution -- Type A (noise stop-out, stock still beat SPY) vs
+                          Type B (genuine breakdown), on scorer exit_reason
+      mae            -- MAE distribution on stopped vs resolved rows
+      atr_sweep      -- mean R replayed with 0.75/1.0/1.25/1.5 ATR stops at
+                        constant dollar risk
+      vehicles       -- r_multiple by trade_structure from suggested_trades_audit
+    """
+    from src import config
+
+    since = since or config.RECORD_EPOCH
+    with _db_lock, _get_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        _init(conn)
+        all_rows = [dict(r) for r in conn.execute(
+            "SELECT c.*, s.exit_reason, s.exit_price, s.mae_r, s.atr_at_signal, COALESCE(s.side, 'LONG') AS s_side,"
+            " s.entry_low, s.entry_high, s.stop AS s_stop, s.target_1 AS s_t1"
+            " FROM research_scorecard c JOIN suggestions s ON s.id = c.suggestion_id"
+            " WHERE COALESCE(s.gate_status, '') != 'BAD_PRICE' AND c.date >= ?", (since,))]
+        rows = [r for r in all_rows if r["s_side"] != "SHORT"]
+        short_rows = [r for r in all_rows if r["s_side"] == "SHORT"]
+        opt_dr_rows = [r for r in all_rows if r.get("gate") == "OPTIONS_DEFINED_RISK"]
+        vehicles = [dict(r) for r in conn.execute(
+            "SELECT trade_type, trade_structure, COUNT(*) n,"
+            " AVG(r_multiple) mean_r, SUM(r_multiple) sum_r,"
+            " SUM(CASE WHEN r_multiple >= 0.1 THEN 1 ELSE 0 END) wins,"
+            " SUM(CASE WHEN r_multiple <= -0.1 THEN 1 ELSE 0 END) losses,"
+            " AVG(dollar_pnl) mean_pnl, SUM(dollar_pnl) sum_pnl"
+            " FROM suggested_trades_audit WHERE date >= ? AND r_multiple IS NOT NULL"
+            " GROUP BY trade_type, trade_structure ORDER BY n DESC", (since,))]
+
+    out: Dict[str, Any] = {"n": len(rows), "since": since}
+    out["spot_vs_plan"] = {
+        "hold10_vs_spy": _stats([r["h10"] - r["s10"] for r in rows if r["h10"] is not None and r["s10"] is not None]),
+        "r_market": _stats([r["r_market"] for r in rows]),
+        "r_limit": _stats([r["r_limit"] for r in rows]),
+        "r_layer": _stats([r["r_layer"] for r in rows]),
+    }
+    out["shadow_short"] = _group(short_rows) if short_rows else {"n": 0}
+    out["options_defined_risk"] = _group(opt_dr_rows) if opt_dr_rows else {"n": 0}
+    # Did the dossier's own 1Y / MULTI_YEAR FAVORABLE call actually beat SPY at 21d / 63d / 126d / 252d?
+    lt = [r for r in rows if (r.get("stance_1y") or r.get("stance_my")) == "FAVORABLE"]
+    out["by_long_term_stance"] = {
+        "FAVORABLE": {f"h{k}_vs_spy": _stats([r[f"h{k}"] - r[f"s{k}"] for r in lt
+                                              if r.get(f"h{k}") is not None and r.get(f"s{k}") is not None])
+                      for k in (21, *_LONG_HORIZONS)},
+        "n": len(lt),
+    }
+
+    # Stop-out attribution: did the stock beat SPY anyway (noise stop) or not (real break)?
+    stopped = [r for r in rows if (r.get("exit_reason") or "") in _STOP_EXITS]
+    type_a, type_b, unknown = [], [], []
+    for r in stopped:
+        if r["h10"] is not None and r["s10"] is not None:
+            (type_a if r["h10"] > r["s10"] else type_b).append(r)
+        else:
+            unknown.append(r)
+    out["stop_attribution"] = {
+        "stopped_n": len(stopped),
+        "type_a_noise": {"n": len(type_a),
+                         "mean_r": _stats([r["r_market"] for r in type_a]),
+                         "hold10_vs_spy": _stats([r["h10"] - r["s10"] for r in type_a
+                                                  if r["h10"] is not None and r["s10"] is not None])},
+        "type_b_breakdown": {"n": len(type_b),
+                             "mean_r": _stats([r["r_market"] for r in type_b]),
+                             "hold10_vs_spy": _stats([r["h10"] - r["s10"] for r in type_b
+                                                      if r["h10"] is not None and r["s10"] is not None])},
+        "unlabeled_n": len(unknown),
+        "note": "Type A = stopped out but the stock still beat SPY over 10 bars (stop too tight). "
+                "Type B = stopped and the stock lost to SPY (genuine breakdown; stop did its job).",
+    }
+
+    maes = [r["mae_r"] for r in rows if r.get("mae_r") is not None]
+    out["mae"] = {"all": _stats(maes),
+                  "stopped": _stats([r["mae_r"] for r in stopped if r.get("mae_r") is not None])}
+
+    # Constant-dollar-risk ATR stop sweep: replays the same entries with wider/
+    # tighter stops so each k risks the same dollars -> mean R is directly comparable.
+    sweep: Dict[str, List[float]] = {f"{k:g}": [] for k in _ATR_SWEEP}
+    if include_sweep:
+        for r in rows:
+            atr = r.get("atr_at_signal")
+            lo_e, hi_e = r.get("entry_low"), r.get("entry_high")
+            if not atr or not lo_e or not hi_e or hi_e <= 0:
+                continue
+            entry = round((lo_e + hi_e) / 2.0, 2)
+            t1 = r.get("s_t1") or r.get("target_1") or 0.0
+            bars = _bars(r["ticker"], (datetime.strptime(str(r["date"])[:10], "%Y-%m-%d")
+                                       - timedelta(days=45)).strftime("%Y-%m-%d"))
+            start_idx = next((i for i, b in enumerate(bars) if b["date"] >= str(r["date"])[:10]), len(bars))
+            fwd = bars[start_idx + 1:start_idx + 1 + 21 + 10]  # 10-session fill window + 21-bar hold
+            if not fwd:
+                continue
+            for k in _ATR_SWEEP:
+                v = _atr_sweep_r(entry, float(atr), float(t1 or 0.0), fwd, k)
+                if v is not None:
+                    sweep[f"{k:g}"].append(v)
+    out["atr_sweep"] = ({k: _stats(v) for k, v in sweep.items()} if include_sweep else {})
+    out["atr_sweep"]["note"] = ("Constant dollar risk: stop = entry - k*ATR, R = gain/(entry-stop). "
+                                "Same entries replayed at each k. Analysis only -- no live stop changed.")
+
+    out["vehicles"] = vehicles
     return out
 
 
@@ -390,9 +653,13 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--reanalyze", action="store_true", help="spot alpha vs plan R, stop attribution, ATR stop sweep (read-only)")
     ap.add_argument("--since", help="first signal date (default RECORD_EPOCH)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+    if a.reanalyze:
+        print(json.dumps(reanalyze(a.since), indent=1))
+        raise SystemExit(0)
     if not a.report:
         print(run())
     rep = report(a.since)
@@ -400,7 +667,8 @@ if __name__ == "__main__":
         print("no rows")
     else:
         print("ALL        ", _fmt(rep["all"]))
-        for key in ("gate", "run_bucket", "source", "layer_mode", "b1", "rr_band"):
+        for key in ("lane", "gate", "run_bucket", "source", "layer_mode", "b1", "rr_band",
+                    "macro_regime", "flow"):
             for k, g in rep[f"by_{key}"].items():
                 print(f"{key}={k:<14}", _fmt(g))
         if a.json:

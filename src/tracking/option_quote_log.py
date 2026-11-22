@@ -40,10 +40,10 @@ def _init(conn: sqlite3.Connection) -> None:
 
 def legs_for(struct: str, long_k: float, short_k: float) -> List[Tuple[str, str, float]]:
     """(leg, C/P, strike) for a suggested structure. Income structures are short-only; long call/put long-only."""
-    s = (struct or "").upper()
+    s = (struct or "").upper().split("__", 1)[0]
     cp = "C" if "CALL" in s else "P"
     out = []
-    if short_k > 0 and s not in ("LONG_CALL", "LONG_PUT"):
+    if short_k > 0 and s not in ("LONG_CALL", "LONG_PUT", "LEAPS_CALL", "LEAPS_PUT"):
         out.append(("SHORT", cp, short_k))
     if long_k > 0 and s not in ("COVERED_CALL", "CASH_SECURED_PUT"):
         out.append(("LONG", cp, long_k))
@@ -69,6 +69,8 @@ def _num(v: Any) -> Optional[float]:
 
 
 def build_rows(audit: Dict[str, Any], chain: Dict[str, Any], day: str, phase: str, rth: bool) -> List[Dict[str, Any]]:
+    # Sign convention here is CASHFLOW (SHORT +mid, LONG -mid), opposite of
+    # suggested_trades_auditor._option_structure_net (POSITION VALUE: LONG +mid, SHORT -mid).
     rows, net = [], 0.0
     for leg, cp, strike in legs_for(audit["trade_structure"], audit["long_strike"] or 0.0, audit["short_strike"] or 0.0):
         c = pick_contract(chain, cp, audit["options_expiration"], strike)
@@ -101,15 +103,11 @@ def live_suggestions(day: str) -> List[Dict[str, Any]]:
 
 
 def fetch_chain(ticker: str, expiry: str) -> Optional[Dict[str, Any]]:
-    from datetime import date as _d
+    """One expiry's chain via the 4-provider router
+    (Schwab -> Tastytrade -> Alpaca -> yfinance), Schwab response shape."""
+    from src.clients.options_client import get_schwab_shaped_chain
 
-    from src.clients.schwab_client import get_schwab_client
-
-    client = get_schwab_client()
-    e = _d.fromisoformat(expiry)
-    r = client.get_option_chain(ticker.replace(".", "/"), contract_type=client.Options.ContractType.ALL, from_date=e, to_date=e)
-    data = r.json() if r.status_code == 200 else {}
-    return data if data.get("status") == "SUCCESS" else None
+    return get_schwab_shaped_chain(ticker, expiry)
 
 
 def capture(now_et: datetime, suggestions: Optional[List[Dict[str, Any]]] = None, fetch=fetch_chain) -> int:

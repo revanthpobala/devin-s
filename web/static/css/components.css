@@ -1371,6 +1371,17 @@ table.data-table td {
   color: var(--text-main);
 }
 
+table.data-table th.sticky-right,
+table.data-table td.sticky-right {
+  position: sticky;
+  right: 0;
+  background: var(--bg-card);
+}
+table.data-table th.sticky-right { background: var(--bg-subtle); }
+table.data-table tbody tr:nth-child(even) td.sticky-right { background: color-mix(in srgb, #000 2%, var(--bg-card)); }
+[data-theme="dark"] table.data-table tbody tr:nth-child(even) td.sticky-right { background: color-mix(in srgb, #fff 1.8%, var(--bg-card)); }
+table.data-table tbody tr:hover td.sticky-right { background: var(--bg-card-hover); }
+
 /* Deep Research Quick Access Ribbon */
 .daily-dr-ribbon {
   display: flex;

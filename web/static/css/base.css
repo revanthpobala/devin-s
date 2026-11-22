@@ -6,6 +6,7 @@
 :root {
   /* Surface & Background Palette - Clean White / Slate */
   --bg-base: #f8fafc;
+  --bg-main: var(--bg-base);
   --bg-surface: #ffffff;
   --bg-card: #ffffff;
   --bg-card-hover: #f1f5f9;
@@ -58,6 +59,7 @@
 [data-theme="dark"] {
   /* Institutional Dark Terminal Palette (Deep Obsidian Slate) */
   --bg-base: #070a11;
+  --bg-main: var(--bg-base);
   --bg-surface: #0c1220;
   --bg-card: #10192b;
   --bg-card-hover: #17233c;

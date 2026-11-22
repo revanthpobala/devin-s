@@ -156,6 +156,93 @@ def _extract_pm_takeaways(arbitration_path: Path, max_bullets: int = 2) -> List[
         return []
 
 
+_REL10_MAP: Dict[str, Dict[str, float]] = {}
+_REL10_AT: float = 0.0
+_REL10_TTL: float = 1800.0
+
+
+def _rel10_closes() -> Dict[str, Dict[str, float]]:
+    """{symbol: {date: close}} from the on-disk daily bar cache. One unpickle per 30 min.
+
+    Reading bars per symbol through get_bars_since_date costs ~9s each on a network volume, which
+    would blow the desk's 20s payload budget for ~200 setups. The cache file already holds every
+    researched name, so this stays offline and bounded.
+    """
+    global _REL10_MAP, _REL10_AT
+    now = time.time()
+    if _REL10_MAP and (now - _REL10_AT) < _REL10_TTL:
+        return _REL10_MAP
+    out: Dict[str, Dict[str, float]] = {}
+    try:
+        from src.tracking.alert_setups import _tracking_dir, _unpickle_compat
+        import pandas as _pd
+
+        for name in ("alert_bars_v2.pkl", "alert_bars_cache.pkl"):
+            p = _tracking_dir() / name
+            if not p.exists():
+                continue
+            try:
+                c = _unpickle_compat(p.read_bytes())
+            except Exception:
+                continue
+            for sym, d in (c.get("bars") or {}).items():
+                try:
+                    df = d if hasattr(d, "sort_values") else _pd.DataFrame(d)
+                    if "date" in df.columns and "close" in df.columns:
+                        out[sym.upper()] = {str(x)[:10]: float(y) for x, y in zip(df["date"], df["close"]) if float(y or 0) > 0}
+                except Exception:
+                    continue
+            if out:
+                break
+    except Exception as e:
+        logger.debug(f"rel10 bar cache unavailable: {e}")
+    _REL10_MAP, _REL10_AT = out, now
+    return out
+
+
+def _rel10_vs_spy(sym: str, d_str: str) -> Optional[float]:
+    """10-session stock return minus SPY's over the same bars (None when the cache lacks the name)."""
+    try:
+        closes = _rel10_closes()
+        me, spy = closes.get((sym or "").upper()), closes.get("SPY")
+        if not me or not spy:
+            return None
+        cutoff = str(d_str)[:10]
+        mine = [c for d, c in sorted(me.items()) if d <= cutoff][-11:]
+        theirs = [c for d, c in sorted(spy.items()) if d <= cutoff][-11:]
+        if len(mine) < 11 or len(theirs) < 11 or mine[0] <= 0 or theirs[0] <= 0:
+            return None
+        return round((mine[-1] / mine[0] - 1.0) - (theirs[-1] / theirs[0] - 1.0), 4)
+    except Exception as e:
+        logger.debug(f"[{sym}] rel10_pre unavailable: {e}")
+        return None
+
+
+def _spy_above_ema20() -> Optional[bool]:
+    """Return True if SPY > 20d EMA, False if <= 20d EMA, or None when unavailable."""
+    tide = (_REGIME_CACHE or {}).get("tide") or {}
+    spy_px = float(tide.get("spy") or 0.0)
+    ema20 = float(tide.get("ema20") or 0.0)
+    if spy_px > 0 and ema20 > 0:
+        return spy_px > ema20
+    try:
+        from src.tracking.execution_validator import get_bars_since_date
+        start = (datetime.now(ZoneInfo("America/New_York")) - timedelta(days=50)).strftime("%Y-%m-%d")
+        df = get_bars_since_date("SPY", start)
+        if df is not None and len(df) >= 20:
+            col = next((c for c in df.columns if str(c).lower() == "close"), None)
+            if col is not None:
+                closes = [float(x) for x in df[col].dropna().tolist()]
+                if len(closes) >= 20:
+                    ema = closes[0]
+                    for c in closes[1:]:
+                        ema = (c - ema) * (2.0 / 21.0) + ema
+                    return closes[-1] > ema
+    except Exception as e:
+        logger.debug("SPY EMA20 check failed: %s", e)
+    return None
+
+
 def _report_age_days(report_date, now) -> int:
     try:
         return (now.date() - datetime.strptime(str(report_date)[:10], "%Y-%m-%d").date()).days
@@ -164,6 +251,36 @@ def _report_age_days(report_date, now) -> int:
 
 
 _OPPS_REFRESHING = threading.Lock()
+_REPORT_ARTIFACT_CACHE: Dict[Tuple[str, float], Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]] = {}
+
+
+def _load_report_artifact(arb_file: Path, d_path: Path, ticker: str, date_str: str) -> Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]:
+    """Memoize immutable report JSON + PM bullets keyed by arbitration file mtime."""
+    try:
+        mtime = arb_file.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    key = (str(arb_file), mtime)
+    hit = _REPORT_ARTIFACT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    sum_file = d_path / f"{ticker}_summary.md"
+    raw_watch = config.BASE_DIR / "data" / "raw" / date_str / ticker / f"{ticker}_watch_levels.json"
+    rep_watch = d_path / f"{ticker}_watch_levels.json"
+    watch_json_p = raw_watch if raw_watch.exists() else (rep_watch if rep_watch.exists() else None)
+    watch_data = None
+    if watch_json_p and watch_json_p.exists():
+        try:
+            watch_data = json.loads(watch_json_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if not watch_data:
+        watch_data = extract_watch_levels_from_report(ticker, date_str)
+    pm_bullets = _extract_pm_takeaways(arb_file, max_bullets=2) if watch_data else []
+    sum_path = str(sum_file) if sum_file.exists() else None
+    val = (watch_data, pm_bullets, sum_path)
+    _REPORT_ARTIFACT_CACHE[key] = val
+    return val
 
 
 def collect_active_deep_research_opportunities(lookback_days: int = 3) -> List[Dict[str, Any]]:
@@ -191,6 +308,7 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
         return []
 
     now_mt = datetime.now(ZoneInfo("America/Denver"))
+    spy_bull = _spy_above_ema20()
     date_dirs: List[Tuple[datetime, Path]] = []
     for d in reports_base.iterdir():
         if d.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", d.name):
@@ -214,20 +332,7 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                 continue
             seen_tickers.add(ticker)
 
-            sum_file = d_path / f"{ticker}_summary.md"
-            raw_watch = config.BASE_DIR / "data" / "raw" / date_str / ticker / f"{ticker}_watch_levels.json"
-            rep_watch = d_path / f"{ticker}_watch_levels.json"
-            watch_json_p = raw_watch if raw_watch.exists() else (rep_watch if rep_watch.exists() else None)
-
-            watch_data = None
-            if watch_json_p and watch_json_p.exists():
-                try:
-                    watch_data = json.loads(watch_json_p.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
-            if not watch_data:
-                watch_data = extract_watch_levels_from_report(ticker, date_str)
-
+            watch_data, pm_bullets, sum_path = _load_report_artifact(arb_file, d_path, ticker, date_str)
             if not watch_data:
                 continue
 
@@ -238,6 +343,16 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
             shares_p = watch_data.get("shares_plan") or {}
             options_p = watch_data.get("options_plan") or {}
             side = str(watch_data.get("side") or shares_p.get("side") or "LONG").upper()
+            if not options_p or str(options_p.get("structure") or "NONE").upper() in ("", "NONE"):
+                try:
+                    from src.logic.options_menu import promote_primary_option
+
+                    options_p = promote_primary_option(watch_data.get("options_menu") or {}, side=side, spy_above_ema20=spy_bull) or options_p
+                    if options_p and "actionable" not in (watch_data.get("options_plan") or {}):
+                        r_t1 = float(options_p.get("r_at_t1") or 0.0)
+                        options_p["actionable"] = bool(r_t1 >= 1.5 and float(options_p.get("max_loss") or 0.0) <= 750.0)
+                except Exception:
+                    pass
             entry_low = float(shares_p.get("entry_zone_low") or 0.0)
             entry_high = float(shares_p.get("entry_zone_high") or 0.0)
             stop = float(shares_p.get("tactical_stop") or 0.0)
@@ -248,17 +363,38 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
             if entry_low <= 0 and entry_high <= 0 and breakout_lvl <= 0 and not options_p.get("actionable"):
                 continue
 
-            # Determine execution vehicle
+            # Determine execution vehicle. A defined-risk vertical survives intraday wicks that stop
+            # shares out (56% of stopped equity longs bounced back); it is the vehicle of record when
+            # volatility is cheap or the share stop sits inside 1.0 ATR of noise.
             opt_actionable = bool(options_p.get("actionable", False))
-            opt_structure = options_p.get("structure") or "NONE"
+            opt_structure = str(options_p.get("structure") or "NONE")
+            if spy_bull is False and opt_structure.upper() in ("CASH_SECURED_PUT", "BULL_PUT_SPREAD",
+                                                               "PUT_CREDIT_SPREAD", "COVERED_CALL"):
+                # Selling bullish premium into a confirmed downtrend measured 0W/12L (-12.81R).
+                opt_actionable = False
             if opt_actionable and opt_structure != "NONE":
                 v_type = "OPTIONS"
                 v_label = f"{opt_structure} ({options_p.get('expiration', '')} Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)})"
+            elif opt_structure.upper() in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"):
+                # Measured +0.83R (bull call) / +1.11R (bear put) when IVR < 30, and a vertical is the
+                # only short expression a cash account can take. Promote it over the share stop.
+                ivr_v = watch_data.get("iv_rank")
+                atr_v = float(watch_data.get("atr14") or 0.0)
+                stop_dist = (stop - entry_low) if (side == "SHORT" and entry_low > 0) else (entry_high - stop)
+                tight_stop = bool(atr_v > 0 and stop > 0 and stop_dist > 0 and stop_dist < 1.0 * atr_v)
+                if (ivr_v is not None and float(ivr_v) < 35) or tight_stop:
+                    v_type = "OPTIONS"
+                    ivr_tag = f" · IVR {int(round(float(ivr_v)))}%" if ivr_v is not None else ""
+                    v_label = (f"{opt_structure} ({options_p.get('expiration', '')} "
+                               f"Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)}){ivr_tag}")
+                    options_p = {**options_p, "actionable": True, "promoted_by": "iv_route"}
+                else:
+                    v_type = "SHARES"
+                    v_label = f"EQUITY SHARES · Entry: ${entry_low:.2f}–${entry_high:.2f} · Stop: ${stop:.2f} · T1: ${target_1:.2f}"
             else:
                 v_type = "SHARES"
                 v_label = f"EQUITY SHARES · Entry: ${entry_low:.2f}–${entry_high:.2f} · Stop: ${stop:.2f} · T1: ${target_1:.2f}"
 
-            pm_bullets = _extract_pm_takeaways(arb_file, max_bullets=2)
             layers_line = None
             if isinstance(shares_p.get("layers"), dict):
                 try:
@@ -292,8 +428,11 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                 "pm_bullets": pm_bullets,
                 "layers_line": layers_line,
                 "invalidation": invalidation,
-                "summary_path": str(sum_file) if sum_file.exists() else None,
+                "summary_path": sum_path,
                 "arbitration_path": str(arb_file),
+                "setup_lane": str(watch_data.get("setup_lane") or ""),
+                "b1_n": watch_data.get("b1_n"),
+                "iv_rank": watch_data.get("iv_rank"),
                 "stage": "DEEP_RESEARCH",
                 "needs_deep_research": False,
             })
@@ -374,12 +513,133 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                         "arbitration_path": None,
                         "stage": "SCREENER_COIL",
                         "pb_funnel": c.get("pb_funnel"),
+                        "iv_rank": ivr,
                         "needs_deep_research": True,
                         "is_actionable": False,
                         "gate_reasons": ["Screener coil: awaiting Data Window measurement"],
                     })
             except Exception as e:
                 logger.debug(f"Error reading screener file {sf}: {e}")
+
+    # Prime SHORT setups (ceiling rejection at resistance). Measured on research_pattern_lab in
+    # SPY <= 20 EMA tape: +0.74R/trade on the short limit rally (74.1% win, n=27) vs -0.55R for
+    # long falling knives, so the bear side must actually reach the desk instead of being gated out.
+    for check_d in [today_mt_str, yesterday_mt_str]:
+        sf = config.BASE_DIR / "data" / "raw" / check_d / "short_survivors.json"
+        if not sf.exists():
+            continue
+        try:
+            short_data = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.debug(f"Error reading short screener file {sf}: {e}")
+            continue
+        if not isinstance(short_data, list):
+            continue
+        for c in short_data:
+            sym = (c.get("Ticker") or c.get("Symbol") or c.get("symbol") or "").upper()
+            if not sym or sym in seen_tickers:
+                continue
+            entry_lvl = float(c.get("ceiling_level") or 0.0)
+            stop_lvl = float(c.get("stop_level") or 0.0)
+            t1_lvl = float(c.get("target_level") or 0.0)
+            if not (t1_lvl > 0 and entry_lvl > 0 and stop_lvl > entry_lvl > t1_lvl):
+                logger.debug(f"[{sym}] short screener dropped: bad geometry entry={entry_lvl} stop={stop_lvl} t1={t1_lvl}")
+                continue
+            seen_tickers.add(sym)
+            tt = c.get("tastytrade") or {}
+            ivr = tt.get("iv_rank")
+            ivr_str = f"{int(round(float(ivr)))}%" if ivr is not None else "N/A"
+            # Daily vol from Tastytrade HV30 (annualized / sqrt(252)) so the gate's 0.7-ATR
+            # stop-width floor is measured rather than invented; absent HV leaves it unmeasured.
+            hv30 = float(tt.get("hv30") or 0.0)
+            atr_proxy = round(entry_lvl * (hv30 / 100.0) / (252 ** 0.5), 2) if hv30 > 0 else 0.0
+            setup_name = c.get("screener_setup") or "Prime Short (Ceiling Rejection)"
+            vintage_str = "⚡ TODAY (Screener)" if check_d == today_mt_str else "📅 Yesterday (Screener)"
+            raw_setups.append({
+                "ticker": sym,
+                "report_date": check_d,
+                "vintage": vintage_str,
+                "side": "SHORT",
+                "verdict": "CEILING_REJECTION",
+                "conviction": 0,
+                "score": int(c.get("priority_score") or 65),
+                "entry_low": round(entry_lvl, 2),
+                "entry_high": round(entry_lvl, 2),
+                "tactical_stop": round(stop_lvl, 2),
+                "target_1": round(t1_lvl, 2),
+                "target_2": None,
+                "breakout_level": None,
+                "atr": atr_proxy,
+                "iv_rank": ivr,
+                "vehicle_type": "SHARES",
+                "vehicle_label": (
+                    f"SHORT SHARES (BEAR PUT SPREAD in a cash account) · resistance ${entry_lvl:.2f} "
+                    f"· stop ${stop_lvl:.2f} · target ${t1_lvl:.2f} · IVR {ivr_str}"
+                ),
+                "options_plan": {},
+                "pm_bullets": [
+                    f"Screener: {setup_name} · Weinstein Stage {c.get('weinstein_stage')} · ceiling ${entry_lvl:.2f}",
+                    f"Tastytrade: IV Rank {ivr_str} · short R:R {c.get('short_rr')} · headroom {c.get('headroom_pct')}%",
+                ],
+                "invalidation": {
+                    "level": round(stop_lvl, 2),
+                    "rationale": f"Daily close above the ceiling ${stop_lvl:.2f}",
+                },
+                "summary_path": None,
+                "arbitration_path": None,
+                "stage": "SCREENER_SHORT",
+                "needs_deep_research": True,
+                "is_actionable": False,
+                "gate_reasons": ["Screener short: awaiting Data Window measurement"],
+            })
+
+    # Incorporate recent PEAD / Day-0 Catalyst setups from suggestions (source='earnings_drift')
+    try:
+        import sqlite3 as _sq3
+        _db_pead = config.research_watch_db_path()
+        if _db_pead.exists():
+            _pead_since = (now_mt - timedelta(days=5)).strftime("%Y-%m-%d")
+            for _u in ("mode=ro", "immutable=1"):
+                try:
+                    _pc = _sq3.connect(f"file:{_db_pead}?{_u}", uri=True, timeout=0.5)
+                    try:
+                        _pc_rows = _pc.execute(
+                            "SELECT ticker, date, side, setup_lane, entry_low, stop, target_1, notes "
+                            "FROM suggestions WHERE source = 'earnings_drift' AND date >= ? ORDER BY date DESC",
+                            (_pead_since,),
+                        ).fetchall()
+                    finally:
+                        _pc.close()
+                    for _tk, _dt, _sd, _ln, _el, _stp, _t1, _nt in _pc_rows:
+                        _sym = str(_tk or "").upper().strip()
+                        if not _sym or _sym in seen_tickers:
+                            continue
+                        _el_f, _stp_f = float(_el or 0.0), float(_stp or 0.0)
+                        if _el_f <= 0 or _stp_f <= 0 or _el_f == _stp_f:
+                            continue
+                        seen_tickers.add(_sym)
+                        _side_u = str(_sd or "LONG").upper()
+                        _rk = abs(_el_f - _stp_f)
+                        _t1_f = float(_t1) if (_t1 and float(_t1) > 0) else round(_el_f + (2.5 * _rk if _side_u == "LONG" else -2.5 * _rk), 2)
+                        raw_setups.append({
+                            "ticker": _sym, "report_date": str(_dt)[:10],
+                            "vintage": "⚡ TODAY (PEAD 8-K)" if str(_dt)[:10] == today_mt_str else f"📅 {str(_dt)[5:10]} (PEAD 8-K)",
+                            "side": _side_u, "verdict": "PEAD_STALK", "conviction": 0, "score": 80,
+                            "entry_low": round(_el_f, 2), "entry_high": round(_el_f, 2),
+                            "tactical_stop": round(_stp_f, 2), "target_1": _t1_f, "target_2": None, "breakout_level": None,
+                            "vehicle_type": "SHARES",
+                            "vehicle_label": f"PEAD ({_ln or 'EARNINGS_DRIFT'}) · Next-Open ~${_el_f:.2f} · Stop ${ _stp_f:.2f} · 21d Time Exit",
+                            "options_plan": {}, "pm_bullets": [str(_nt or "SEC 8-K Item 2.02 gap held")],
+                            "invalidation": {"level": round(_stp_f, 2), "rationale": f"Stop ${ _stp_f:.2f} (2 ATR below signal close)"},
+                            "summary_path": None, "arbitration_path": None, "setup_lane": str(_ln or "EARNINGS_DRIFT"),
+                            "stage": "PEAD_DRIFT", "needs_deep_research": True, "is_actionable": False,
+                            "gate_reasons": ["PEAD 8-K gap: awaiting Deep Research catalyst verification"],
+                        })
+                    break
+                except _sq3.OperationalError:
+                    continue
+    except Exception as _e_pead:
+        logger.debug(f"PEAD suggestions load skipped: {_e_pead}")
 
     if not raw_setups:
         return []
@@ -394,6 +654,8 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
     # Evaluate gate for each setup
     from src.logic.actionable_gate import (
+        MEAN_REVERSION_LANES,
+        clamp_mean_reversion_t1,
         is_actionable as check_is_actionable,
         gate_inputs_from_datawindow,
         dw_long_levels,
@@ -401,6 +663,15 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
         level_mismatch,
     )
     from src.data.datawindow_loader import load_datawindow
+    import concurrent.futures as _cf
+
+    # Prefetch Data Windows concurrently so SMB / cold disk latency does not stack sequentially.
+    dw_map: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
+    dw_keys = list({(s["ticker"], str(s.get("report_date") or today_mt_str)) for s in raw_setups})
+    if dw_keys:
+        with _cf.ThreadPoolExecutor(max_workers=8) as _dw_pool:
+            for k, val in zip(dw_keys, _dw_pool.map(lambda kv: load_datawindow(kv[0], kv[1]), dw_keys)):
+                dw_map[k] = val
     processed: List[Dict[str, Any]] = []
 
     for s in raw_setups:
@@ -413,10 +684,16 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
         stop = s["tactical_stop"]
         t1 = s["target_1"]
         side = s["side"]
+        s_lane = str(s.get("setup_lane") or "").upper().strip()
+        if s_lane in MEAN_REVERSION_LANES and t1 and stop:
+            ref_entry = e_high or e_low or spot
+            if ref_entry:
+                t1 = clamp_mean_reversion_t1(ref_entry, stop, t1, side)
+                s["target_1"] = t1
         d_str = s.get("report_date") or today_mt_str
 
         # 1. Authoritative Data Window Search across triage, raw, _DEEP_RESEARCH, and force dirs
-        dw = load_datawindow(sym, str(d_str))
+        dw = dw_map.get((sym, str(d_str)))
 
         # 2. Calculate distance and in-zone status
         in_zone = False
@@ -464,6 +741,9 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
         s["in_zone"] = in_zone
         s["dist_pct"] = dist_pct
+        # Only deep-research rows can clear the gate, and they are a handful per day -- so the
+        # relative-strength lookup (one memoized bar-cache load) never runs for 200 screener coils.
+        s["rel10_pre"] = _rel10_vs_spy(sym, d_str) if (side == "LONG" and s.get("stage") == "DEEP_RESEARCH") else None
 
         # 4. Dynamic Live R:R (Guard against stop hugging spot artifact R:R)
         live_rr = 0.0
@@ -491,13 +771,21 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
         s["wait_for"] = None
         
         # Only compute stalk limit for active, non-breached, geometrically valid stalking setups
-        is_terminal = is_target_hit or is_stop_breached or (spot > 0 and stop is not None and spot <= stop)
-        is_geo_valid = (
-            stop is not None and stop > 0 
-            and t1 is not None and t1 > stop 
-            and (e_high is None or e_high > stop)
-            and (e_low is None or e_low > stop)
-        )
+        is_terminal = is_target_hit or is_stop_breached
+        if side == "SHORT":
+            is_geo_valid = (
+                stop is not None and stop > 0
+                and t1 is not None and 0 < t1 < stop
+                and (e_high is None or e_high <= 0 or e_high < stop)
+                and (e_low is None or e_low <= 0 or e_low < stop)
+            )
+        else:
+            is_geo_valid = (
+                stop is not None and stop > 0 
+                and t1 is not None and t1 > stop 
+                and (e_high is None or e_high > stop)
+                and (e_low is None or e_low > stop)
+            )
         
         atr_val = 0.0
         if dw:
@@ -513,18 +801,52 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
         if not is_terminal and is_geo_valid and (live_rr < active_floor):
             calc_limit = round((t1 + active_floor * stop) / (1.0 + active_floor), 2)
-            # Limit buy must be below current spot price and above stop, and stop width >= 0.7 ATR
-            if calc_limit > stop and (spot <= 0 or calc_limit < spot):
-                if atr_val <= 0.0 or ((calc_limit - stop) / atr_val) >= 0.7:
-                    limit_price = calc_limit
-                    s["limit_price"] = limit_price
-                    s["wait_for"] = f"wait for ${limit_price:.2f}"
+            if side == "SHORT":
+                if calc_limit < stop and (spot <= 0 or calc_limit > spot):
+                    if atr_val <= 0.0 or ((stop - calc_limit) / atr_val) >= 0.7:
+                        limit_price = calc_limit
+                        s["limit_price"] = limit_price
+                        s["wait_for"] = f"wait for ${limit_price:.2f}"
+            else:
+                # Limit buy must be below current spot price and above stop, and stop width >= 0.7 ATR
+                if calc_limit > stop and (spot <= 0 or calc_limit < spot):
+                    if atr_val <= 0.0 or ((calc_limit - stop) / atr_val) >= 0.7:
+                        limit_price = calc_limit
+                        s["limit_price"] = limit_price
+                        s["wait_for"] = f"wait for ${limit_price:.2f}"
 
-        # 6. Evaluate Canonical Gate on Data Window levels only
+        # 6. Evaluate Canonical Gate on Data Window levels (or symmetric SHORT geometry)
         s["level_mismatch"] = None
-        if dw:
+        if side == "SHORT" and stop and t1:
+            ref_px = spot if spot > 0 else (e_low or e_high or 0.0)
+            is_act, fails = check_is_actionable(
+                dw or {},
+                {
+                    "side": "short",
+                    "entry": ref_px,
+                    "stop": stop,
+                    "t1": t1,
+                    "atr": atr_val if atr_val > 0 else None,
+                    "in_zone": 1.0 if in_zone else 0.0,
+                    "spy_above_ema20": spy_bull,
+                },
+            )
+            # Mechanical shorts are DISPLAY-ONLY. The 10-year verbatim run measured single-stock
+            # shorting at PF 0.74 (70% IS) / 0.79 (30% OOS) across 9,112 trades, 75% stopped out in
+            # 4-7 days. Shorts stay visible for inspection but never unlock a Take Trade button.
+            s["is_actionable"] = False
+            fails = list(fails)
+            if is_act:
+                fails.insert(0, "mechanical shorts are shadow-only (10y PF 0.74 IS / 0.79 OOS)")
+            s["gate_reasons"] = fails
+            s["wait_for"] = None
+        elif dw:
             dw_lv = dw_long_levels(dw)
             ref_px = spot if spot > 0 else dw_lv["price"]
+            eff_dw_target = dw_lv["target"]
+            if s_lane in MEAN_REVERSION_LANES and eff_dw_target and dw_lv["stop"] and ref_px:
+                eff_dw_target = clamp_mean_reversion_t1(dw_lv["entry"] or ref_px, dw_lv["stop"], eff_dw_target, "LONG")
+                dw_lv = {**dw_lv, "target": eff_dw_target}
             dw_rr = dw_rr_at_market(dw_lv, ref_px)
             if s.get("stage") == "SCREENER_COIL":
                 s["level_mismatch"] = level_mismatch(
@@ -551,6 +873,9 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                     "t1": dw_lv["target"],
                     "rr": dw_rr,
                     "in_zone": 1.0 if in_zone else 0.0,
+                    "spy_above_ema20": spy_bull,
+                    "setup_lane": s_lane,
+                    "rel10_pre": s.get("rel10_pre"),
                 }
             )
             fails = list(fails)
@@ -630,22 +955,57 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
         from src.logic.trade_state import trade_state
 
+        # Surface exact +1.5R partial-scale price on swing share setups (mean-reversion exits full at <=2R/5d).
+        s["scale_15r_price"] = None
+        s["scale_plan"] = None
+        if s.get("vehicle_type") != "OPTIONS" and s_lane not in MEAN_REVERSION_LANES and stop and stop > 0:
+            ref_e = (e_high if side == "LONG" else e_low) or spot
+            if ref_e and ref_e > 0:
+                rk = (ref_e - stop) if side == "LONG" else (stop - ref_e)
+                if rk > 0:
+                    sc_px = round((ref_e + 1.5 * rk) if side == "LONG" else (ref_e - 1.5 * rk), 2)
+                    if sc_px > 0 and (not t1 or (sc_px < t1 if side == "LONG" else sc_px > t1)):
+                        s["scale_15r_price"] = sc_px
+                        s["scale_plan"] = f"Scale 50% @ ${sc_px:.2f} (+1.5R) -> Move Stop to BE"
+
+        if s.get("b1_n") is None and dw:
+            try:
+                _gi = gate_inputs_from_datawindow(dw)
+                _cnt = 0
+                if (_gi.get("long_rr_at_market") or 0) >= 3.0:
+                    _cnt += 1
+                if _gi.get("ext_z_self") is not None and _gi["ext_z_self"] < 0:
+                    _cnt += 1
+                if _gi.get("signal_pack") is not None and (int(round(float(_gi["signal_pack"]))) & 32):
+                    _cnt += 1
+                if float(dw.get("Energy IV Rank Pct") or dw.get("energy_iv_rank_pct") or 0) > 80.0:
+                    _cnt += 1
+                s["b1_n"] = _cnt
+            except Exception:
+                pass
+
         s["trade_state"] = trade_state(spot, e_low, e_high, stop, t1, atr_val or None, side=s.get("side") or "LONG",
-                                       fade=(dw or {}).get("fade_long") if dw else None)
+                                       fade=(dw or {}).get("fade_long") if dw else None, in_zone_now=in_zone)
         processed.append(s)
 
     today_mt_str = now_mt.strftime("%Y-%m-%d")
     yesterday_mt_str = (now_mt - timedelta(days=1)).strftime("%Y-%m-%d")
 
     # Sort opportunities:
-    # 1. Date Freshness: TODAY's research ALWAYS first, then yesterday, etc.
-    # 2. Priority tier: In-Zone (Tier 1) first, then Coiled (Tier 2), terminal states last
-    # 3. Distance to entry
-    # 4. Score
-    # 5. Live R:R
+    # 1. Actionable first: an unlocked setup the gate actually passed must never sit below a locked
+    #    row (in SPY <= 20 EMA tape that is where the only positive-expectancy shorts live).
+    # 2. Date Freshness: TODAY's research ALWAYS first, then yesterday, etc.
+    # 3. Priority tier: In-Zone (Tier 1) first, then Coiled (Tier 2), terminal states last
+    # 4. RS Leader (rel10_pre >= +2%) + B1 >= 3 boost
+    # 5. Distance to entry
+    # 6. Score
+    # 7. Live R:R
     processed.sort(key=lambda x: (
+        0 if x.get("is_actionable") else 1,
         0 if x.get("report_date") == today_mt_str else (1 if x.get("report_date") == yesterday_mt_str else 2),
         x["priority_tier"],
+        0 if ((x.get("rel10_pre") or 0.0) >= 0.02 and (x.get("b1_n") or 0) >= 3)
+          else (1 if (x.get("rel10_pre") or 0.0) >= 0.02 or (x.get("b1_n") or 0) >= 3 else 2),
         abs(x["dist_pct"]),
         -x["score"],
         -(x.get("live_rr") or 0.0),
@@ -679,7 +1039,7 @@ def get_actionable_alerts_stream(limit: int = 40) -> List[Dict[str, Any]]:
             cur = conn.cursor()
             cur.execute("""
                 SELECT message_id, date, timestamp, symbol, action, strategy, alert_price, market_price,
-                       setup, llm_decision, llm_playbook, score
+                       setup, verdict, llm_decision, llm_playbook, score
                 FROM alerts
                 WHERE (llm_decision IS NOT NULL AND llm_decision != '' AND UPPER(llm_decision) NOT LIKE '%CUT%')
                    OR action IN ('CALLS', 'PUTS', 'LONG', 'SHORT', 'ENTRY', 'BUY', 'SELL')
@@ -754,13 +1114,23 @@ def get_actionable_alerts_stream(limit: int = 40) -> List[Dict[str, Any]]:
         in_zone = abs(dist) <= 0.6
         a["in_zone"] = in_zone
 
-        a["source"] = "tv_alert"
-        a["measured_actionable"] = False
-        a["gate_reasons"] = ["levels from alert text"]
+        if str(a.get("strategy") or "") == "Index Engine":
+            # Never surface an index plan whose levels did not parse (legacy corrupted rows)
+            if target_val <= 0 or stop_val <= 0 or entry_val <= 0:
+                continue
+            a["source"] = "index_engine"
+            a["measured_actionable"] = str(a.get("verdict") or "").upper() == "MEASURED"
+            a["gate_reasons"] = ["index engine levels"]
+            in_zone_lbl = "index engine trigger, measured" if a["measured_actionable"] else "index engine trigger, unmeasured"
+        else:
+            a["source"] = "tv_alert"
+            a["measured_actionable"] = False
+            a["gate_reasons"] = ["levels from alert text"]
+            in_zone_lbl = "alert-text levels, unmeasured"
 
         if in_zone:
             a["alert_state"] = "IN_ZONE"
-            a["state_label"] = "alert-text levels, unmeasured"
+            a["state_label"] = in_zone_lbl
             a["urgency_rank"] = 1
         elif abs(dist) <= 1.8:
             a["alert_state"] = "COILING"
@@ -787,7 +1157,7 @@ def get_actionable_alerts_stream(limit: int = 40) -> List[Dict[str, Any]]:
 
 _REGIME_CACHE: Dict[str, Any] = {}
 _REGIME_CACHE_TIME: float = 0.0
-_REGIME_TTL: float = 180.0  # 3 minutes (protects broker quotas)
+_REGIME_TTL: float = 45.0  # 45 seconds for timely intraday regime/VIX/breadth updates
 
 _REGIME_DROP_ALERT_PCT = 3.0
 _REGIME_DRASTIC_PCT = 5.0

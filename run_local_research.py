@@ -255,9 +255,15 @@ def _run_local_research_body(
     # Rank on the deterministic triage record (carries ev_r/rr/in_zone/regime/
     # dir_prob/conviction + news_negative). Contradiction isn't known pre-LLM, so
     # it's simply absent here; the paid cap re-ranks once it is.
+    _spy_bull_rank = None
+    try:
+        from src.ui.services.opportunity_service import _spy_above_ema20
+        _spy_bull_rank = _spy_above_ema20()
+    except Exception:
+        _spy_bull_rank = None
     ranked = sorted(
         send_results,
-        key=lambda r: deep_research_sort_key(r.get("triage") or {}),
+        key=lambda r: deep_research_sort_key(r.get("triage") or {}, spy_bull=_spy_bull_rank),
         reverse=True,
     )
     selected = ranked[:enrich_n] if enrich_n > 0 else ranked
@@ -274,7 +280,7 @@ def _run_local_research_body(
 
         def _planned(r):
             t = r.get("triage") or {}
-            p = t.get("long_plan") or {}
+            p = (t.get("short_plan") if str(t.get("chosen_side") or "").lower() == "short" else t.get("long_plan")) or {}
             return (t.get("triage") in ("PASS", "WATCH") and all(v is not None for v in (p.get("zone") or [None]))
                     and p.get("stop") is not None and p.get("target") is not None)
 

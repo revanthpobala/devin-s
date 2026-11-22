@@ -300,7 +300,7 @@ def _sector_etf(ticker: str, cache_dir: Path) -> Tuple[Optional[str], Optional[s
         from src.logic.prefetch_facts import SECTOR_ETF
 
         import yfinance as yf
-        sector = (yf.Ticker(ticker).info or {}).get("sector")
+        sector = (yf.Ticker(ticker.replace(".", "-")).info or {}).get("sector")
         etf = SECTOR_ETF.get(sector or "")
         try:
             meta_path.write_text(json.dumps({"date": date.today().isoformat(), "sector": sector, "etf": etf}),
@@ -369,7 +369,9 @@ def build_quant_facts(ticker: str, dw: Dict[str, Any], bars: List[Dict[str, Any]
                 out["touch"].setdefault(name, {})[str(h)] = r
     plan_lv = {k: v for k, v in (("PINE_TARGET", (reg.get("PINE_TARGET") or {}).get("price")),
                                  ("PINE_STOP", (reg.get("PINE_STOP") or {}).get("price")),
-                                 ("PINE_ZONE_HIGH", (reg.get("PINE_ZONE_HIGH") or {}).get("price"))) if v}
+                                 ("PINE_ZONE_HIGH", (reg.get("PINE_ZONE_HIGH") or {}).get("price")),
+                                 ("PINE_SHORT_TARGET", (reg.get("PINE_SHORT_TARGET") or {}).get("price")),
+                                 ("PINE_SHORT_STOP", (reg.get("PINE_SHORT_STOP") or {}).get("price"))) if v}
     out["touch_race"] = {str(h): first_touch_race(highs, lows, closes, plan_lv, h) for h in HORIZONS}
 
     # Volatility / drawdown

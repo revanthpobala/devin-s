@@ -18,6 +18,7 @@ width, and the scoreboard delta.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -203,6 +204,207 @@ class DigestSection:
     lines: List[str]
 
 
+# The one screen the user actually reads: what to act on, what to accumulate, what to wait for.
+_BRIEF_CACHE: List[Any] = [0.0, None]
+_BRIEF_TTL_SEC = 60.0
+
+
+def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
+    """Three buckets from the latest research dossiers + watch_targets. Read-only, cached 60s.
+
+    act_now      actionable in-zone shares (R:R >= 2) and actionable defined-risk spreads
+    compounders  3M+6M+1Y+MULTI_YEAR FAVORABLE, veto NONE, above stop, 1M not UNFAVORABLE
+    shopping     same long thesis but 1W/1M UNFAVORABLE (Stage-4 pullback): wait for the trend
+    """
+    now_ts = time.time()
+    if _BRIEF_CACHE[1] is not None and (now_ts - _BRIEF_CACHE[0]) < _BRIEF_TTL_SEC:
+        return _BRIEF_CACHE[1]
+    out: Dict[str, Any] = {"act_now": [], "compounders": [], "bottom_fish": [],
+                           "shopping_list": [], "quick_trades": [], "as_of": None}
+    try:
+        import glob
+        import json
+        import os
+        import sqlite3
+
+        from src import config
+
+        latest: Dict[str, tuple] = {}
+        for fp in glob.glob(os.path.join(str(config.BASE_DIR), "reports", "*", "*_report.json")):
+            d, fn = fp.replace("\\", "/").split("/")[-2:]
+            tk = fn.replace("_report.json", "").upper()
+            if tk not in latest or d > latest[tk][0]:
+                latest[tk] = (d, fp)
+
+        db = config.research_watch_db_path()
+        wt: Dict[str, Dict[str, Any]] = {}
+        if os.path.exists(str(db)):
+            # Read-only brief must never stall on a writer lock or fail the whole brief if WAL -shm cannot open ?mode=ro.
+            for uri_opts in ("mode=ro", "immutable=1"):
+                try:
+                    conn = sqlite3.connect(f"file:{db}?{uri_opts}", uri=True, timeout=0.2)
+                    try:
+                        conn.row_factory = sqlite3.Row
+                        wt = {r["ticker"]: dict(r) for r in conn.execute(
+                            "SELECT ticker, last_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,"
+                            " verdict, status, options_structure, options_summary, options_actionable FROM watch_targets")}
+                    finally:
+                        conn.close()
+                    break
+                except sqlite3.OperationalError:
+                    continue
+
+        for tk, (d, fp) in latest.items():
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    rep = json.loads(fh.read())
+            except Exception:
+                continue
+            hz = rep.get("horizons") or {}
+            st = {k: (hz.get(k) or {}).get("stance") for k in ("1W", "1M", "3M", "6M", "1Y", "MULTI_YEAR")}
+            veto = (rep.get("audit") or {}).get("veto") or rep.get("veto") or "NONE"
+            w = wt.get(tk) or {}
+            plan = rep.get("plan") or {}
+            spot = float(w.get("last_price") or (rep.get("as_of") or {}).get("live_price")
+                         or (rep.get("as_of") or {}).get("close") or 0)
+            lo = float(w.get("entry_zone_low") or plan.get("entry_zone_low") or 0)
+            hi = float(w.get("entry_zone_high") or plan.get("entry_zone_high") or 0)
+            stop = float(w.get("tactical_stop") or plan.get("tactical_stop") or 0)
+            t1 = float(w.get("target_1") or plan.get("target_1") or 0)
+            if not spot:
+                continue
+            q = rep.get("quant") or {}
+            hv20 = float(q.get("hv20") or 0)
+            dd52 = float(q.get("dd_from_52w") or 0)
+            if -1.0 < dd52 < 0.0:
+                dd52 = round(dd52 * 100.0, 1)
+            long_fav = st["1Y"] == "FAVORABLE" or st["MULTI_YEAR"] == "FAVORABLE"
+            in_zone = bool(lo > 0 and hi > 0 and lo <= spot <= hi * 1.005)
+            leaps = ((rep.get("options_menu") or {}).get("leaps") or {})
+            row = {"ticker": tk, "date": d, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
+                   "stop": round(stop, 2), "t1": round(t1, 2), "in_zone": in_zone, "dd_52w_pct": round(dd52, 1),
+                   "hv20": round(hv20, 1),
+                   "thesis": str((hz.get("MULTI_YEAR") or {}).get("why")
+                                 or (hz.get("1Y") or {}).get("why") or "")[:150],
+                   "leaps": leaps.get("summary"), "leaps_time_value_pct": leaps.get("time_value_pct")}
+
+            # High-velocity (HV20 >= 55%) names belong in 1-5d quick tactical trades, NEVER long-term bottom-fishing,
+            # even when an LLM likes the multi-year narrative (e.g. OKLO, IREN, NBIS, CRWV).
+            dvol = float(q.get("dollar_vol_20d") or 0)
+            if hv20 >= 62.0 and (dd52 <= -20.0 or st["1M"] == "UNFAVORABLE"):
+                mode_q = "Bear Put / Credit Call" if st["1M"] == "UNFAVORABLE" else "1-5d Oversold Bounce"
+                out["quick_trades"].append({**row, "vehicle": mode_q, "kind": "QUICK_TACTICAL"})
+                continue
+
+            if veto not in ("NONE", "EVENT_RISK") or not long_fav:
+                continue
+            # Deep-discount secular franchises (-20%+, controlled HV < 62%, liquid >= $150M/day) get a bottom-fishing plan.
+            is_franchise = (0 < hv20 < 62.0) and (dvol == 0 or dvol >= 150_000_000)
+            if is_franchise and st["1Y"] == "FAVORABLE" and st["MULTI_YEAR"] == "FAVORABLE" and dd52 <= -20.0 and (
+                    (stop > 0 and spot <= stop) or st["1W"] == "UNFAVORABLE" or st["1M"] == "UNFAVORABLE"):
+                out["bottom_fish"].append({**row, "playbook": "CSP at 20d low · add Shares/LEAPS > 20SMA"})
+            if stop > 0 and spot <= stop:
+                continue
+            if veto == "NONE" and all(st[k] == "FAVORABLE" for k in ("3M", "6M", "1Y", "MULTI_YEAR")) and st["1M"] != "UNFAVORABLE":
+                row["above_zone_pct"] = round(((spot - hi) / hi) * 100, 1) if hi > 0 else 0.0
+                out["compounders"].append(row)
+            elif veto == "NONE" and (st["1W"] == "UNFAVORABLE" or st["1M"] == "UNFAVORABLE"):
+                row["wait_why"] = "Stage-4 tape: wait for a daily close back above the 20 EMA"
+                out["shopping_list"].append(row)
+
+        for tk, w in wt.items():
+            if w.get("options_actionable") and str(w.get("options_structure") or "NONE").upper() != "NONE":
+                spot = float(w.get("last_price") or 0)
+                lo, hi = float(w.get("entry_zone_low") or 0), float(w.get("entry_zone_high") or 0)
+                stop, t1 = float(w.get("tactical_stop") or 0), float(w.get("target_1") or 0)
+                if spot > 0 and not (stop > 0 and ((t1 > stop and spot <= stop) or (t1 < stop and spot >= stop))):
+                    out["act_now"].append({"ticker": tk, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
+                                           "stop": round(stop, 2), "t1": round(t1, 2), "rr": 1.8,
+                                           "vehicle": w.get("options_structure"),
+                                           "vehicle_summary": w.get("options_summary"), "kind": "OPTIONS", "in_zone": True})
+                    continue
+            if any(x["ticker"] == tk for x in out["act_now"]):
+                continue
+            spot, lo, hi = (float(w.get("last_price") or 0), float(w.get("entry_zone_low") or 0),
+                            float(w.get("entry_zone_high") or 0))
+            stop, t1 = float(w.get("tactical_stop") or 0), float(w.get("target_1") or 0)
+            if not (spot > 0 and stop > 0 and t1 > spot and lo <= spot <= hi * 1.005):
+                continue
+            rr = (t1 - spot) / (spot - stop) if spot > stop else 0.0
+            if rr < 2.0 or not str(w.get("verdict") or "").upper().startswith(("ENTER", "STALK")):
+                continue
+            out["act_now"].append({"ticker": tk, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
+                                   "stop": round(stop, 2), "t1": round(t1, 2), "rr": round(rr, 2),
+                                   "vehicle": "SHARES", "kind": "SHARES", "in_zone": True})
+
+        # Read warm catalyst caches only (never block /api/desk/today on cold provider calls).
+        try:
+            from src.tracking import catalyst_ledger as _cl
+
+            hit_0 = _cl._0DTE_CACHE.get("v")
+            for s0 in (hit_0[2] if hit_0 else []):
+                if s0.get("status") != "CONFLUENCE_TRIGGERED":
+                    continue
+                q_row = {"ticker": s0["ticker"], "spot": round(float(s0.get("entry") or 0), 2),
+                         "zone": [None, None], "stop": s0.get("stop"), "t1": s0.get("target_1"),
+                         "rr": s0.get("rr"), "vehicle": f"0DTE {s0.get('research_side') or ''}".strip(),
+                         "kind": "CATALYST_0DTE", "in_zone": True}
+                out["act_now"].append(q_row)
+                out["quick_trades"].insert(0, q_row)
+            hit_w = _cl._WATCH_CACHE.get(datetime.now().strftime("%Y-%m-%d"))
+            for ev in ((hit_w[1].get("day0_reactions") if hit_w else None) or [])[:3]:
+                c_row = {"ticker": ev["ticker"], "spot": ev.get("close"),
+                         "zone": [None, None], "stop": None, "t1": None, "rr": None,
+                         "vehicle": f"1W {ev['side']} ({ev.get('gap_pct', 0):+.1f}%)", "kind": "CATALYST_1W", "in_zone": True}
+                out["act_now"].append(c_row)
+                out["quick_trades"].insert(0, c_row)
+        except Exception as e:
+            logger.debug(f"catalyst lanes skipped in brief: {e}")
+
+        out["compounders"].sort(key=lambda x: (not x["in_zone"], abs(x.get("above_zone_pct") or 0)))
+        out["bottom_fish"].sort(key=lambda x: float(x.get("dd_52w_pct") or 0))  # deepest franchise discount first
+        out["act_now"].sort(key=lambda x: -float(x.get("rr") or 0))
+        for k in ("act_now", "compounders", "bottom_fish", "shopping_list", "quick_trades"):
+            out[k] = out[k][:max(1, int(limit))]
+        out["as_of"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    except Exception as e:
+        logger.warning(f"executive brief build failed: {e}")
+        # A locked/absent DB must degrade to the last good brief, never to an empty desk.
+        if _BRIEF_CACHE[1] is not None:
+            return _BRIEF_CACHE[1]
+    _BRIEF_CACHE[0], _BRIEF_CACHE[1] = now_ts, out
+    return out
+
+
+def format_executive_brief_md(brief: Optional[Dict[str, Any]]) -> str:
+    """Terse Markdown for the phone/bell digest. Empty string when there is nothing to say."""
+    if not brief:
+        return ""
+    lines: List[str] = ["### 📋 Executive brief (act · accumulate · wait)"]
+    for key, title in (("act_now", "⚡ Act today"), ("compounders", "🏛️ Compounders in zone"),
+                       ("shopping_list", "⏳ Shopping list (wait for trend)")):
+        rows = brief.get(key) or []
+        if not rows:
+            continue
+        lines.append(f"**{title}**")
+        for r in rows:
+            bits = [f"${r['spot']:,.2f}"]
+            if r.get("zone") and r["zone"][1]:
+                bits.append(f"zone ${r['zone'][0]:,.2f}-${r['zone'][1]:,.2f}")
+            if r.get("stop"):
+                bits.append(f"stop ${r['stop']:,.2f}")
+            if r.get("t1"):
+                bits.append(f"T1 ${r['t1']:,.2f}")
+            if r.get("rr"):
+                bits.append(f"R:R {r['rr']}")
+            if r.get("vehicle") and r["vehicle"] != "SHARES":
+                bits.append(str(r["vehicle"]))
+            if r.get("wait_why"):
+                bits.append(r["wait_why"])
+            lines.append(f"- **{r['ticker']}** · " + " · ".join(bits))
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def build_digest(
     date: str,
     onsets: List[Onset],
@@ -210,6 +412,7 @@ def build_digest(
     code20_on_action: Optional[List[str]] = None,
     holdings: Optional[List[str]] = None,
     scoreboard_delta: Optional[str] = None,
+    executive_brief: Optional[Dict[str, Any]] = None,
 ) -> str:
     """The after-close summary. Everything here is a deliberate non-push."""
     holdings_set = {h.upper() for h in (holdings or [])}
@@ -266,6 +469,10 @@ def build_digest(
     sections.append(DigestSection("Scoreboard delta", [f"- {scoreboard_delta or 'no change'}"]))
 
     header = [f"**Daily digest · {date} MT**", ""]
+    brief_md = format_executive_brief_md(executive_brief) if executive_brief else ""
+    if brief_md:
+        header.append(brief_md)
+        header.append("")
     if not sections[:-1]:
         header.append("_No non-PB onsets, no in-zone held names, no code-20. Quiet session._")
         header.append("")
@@ -315,6 +522,7 @@ def run_digest(
         entry_digest_candidates=entry["digest_candidates"],
         holdings=holdings,
         scoreboard_delta=scoreboard_delta,
+        executive_brief=build_executive_brief(5),
     )
     digest_sent = notify("DIGEST", f"Daily digest {date}", body,
                          dedupe_key=f"DIGEST:{date}") if notify_enabled else False

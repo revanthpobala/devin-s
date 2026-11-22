@@ -123,6 +123,7 @@
 
       const entryPrice = entryHigh || entryLow || spotPrice;
       const side = (sp.side || wl.side || 'LONG').toUpperCase();
+      const entryType = (sp.entry_type || '').toUpperCase();
       const isLong = side !== 'SHORT';
 
       // Mathematical Risk & Reward Calculations
@@ -209,6 +210,7 @@
       return {
         ticker,
         side,
+        entryType,
         isLong,
         livePrice,
         spotPrice,
@@ -269,7 +271,7 @@
       };
 
       const yEntry = getY(plan.entryPrice);
-      const yStop = getY(plan.stop);
+      const yStop = plan.stop ? getY(plan.stop) : null;
       const yT1 = plan.t1 ? getY(plan.t1) : null;
       const yT2 = plan.t2 ? getY(plan.t2) : null;
       const yLive = plan.livePrice ? getY(plan.livePrice) : null;
@@ -335,15 +337,17 @@
           ` : ''}
 
           <!-- Risk / Loss Zone (Entry down to Stop) -->
-          <rect x="${padding.left}" y="${yEntry}" width="${chartW}" height="${Math.abs(yStop - yEntry)}" fill="url(#lossGrad)" />
-          <text x="${padding.left + 14}" y="${yEntry + (yStop - yEntry) / 2 + 4}" fill="#f43f5e" font-size="11" font-weight="800" opacity="0.85" letter-spacing="0.5">
+          ${yStop ? `
+          <rect x="${padding.left}" y="${Math.min(yEntry, yStop)}" width="${chartW}" height="${Math.abs(yStop - yEntry)}" fill="url(#lossGrad)" />
+          <text x="${padding.left + 14}" y="${Math.min(yEntry, yStop) + Math.abs(yStop - yEntry) / 2 + 4}" fill="#f43f5e" font-size="11" font-weight="800" opacity="0.85" letter-spacing="0.5">
             DEFINED RISK ZONE (-${plan.riskPct.toFixed(1)}% · -1.00R MAX LOSS)
           </text>
+          ` : ''}
 
           <!-- ================= LEVEL HORIZONTAL LINES ================= -->
 
           <!-- Tactical Stop Line -->
-          <line x1="${padding.left - 8}" y1="${yStop}" x2="${W - padding.right + 12}" y2="${yStop}" stroke="#f43f5e" stroke-width="2.5" />
+          ${yStop ? `<line x1="${padding.left - 8}" y1="${yStop}" x2="${W - padding.right + 12}" y2="${yStop}" stroke="#f43f5e" stroke-width="2.5" />` : ''}
 
           <!-- Entry Zone / Limit Line -->
           <line x1="${padding.left - 8}" y1="${yEntry}" x2="${W - padding.right + 12}" y2="${yEntry}" stroke="#06b6d4" stroke-width="2.5" filter="url(#glow-cyan)" />
@@ -371,9 +375,11 @@
             $${plan.entryPrice.toFixed(2)}
           </text>
 
+          ${yStop ? `
           <text x="${padding.left - 12}" y="${yStop + 4}" fill="#f43f5e" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
             $${plan.stop.toFixed(2)}
           </text>
+          ` : ''}
 
           <!-- ================= CALLOUT BADGES (RIGHT) ================= -->
 
@@ -415,6 +421,7 @@
           </g>
 
           <!-- Tactical Stop Badge -->
+          ${yStop ? `
           <g transform="translate(${W - padding.right + 16}, ${yStop - 14})">
             <rect width="254" height="28" rx="5" fill="rgba(244, 63, 94, 0.18)" stroke="#f43f5e" stroke-width="1.5" />
             <text x="8" y="18" fill="#f43f5e" font-size="11.5" font-weight="800">
@@ -424,6 +431,7 @@
               -${plan.riskPct.toFixed(1)}% · -1.00R
             </text>
           </g>
+          ` : ''}
 
           <!-- ================= LIVE SPOT MARKER ================= -->
           ${yLive ? `
@@ -496,7 +504,7 @@
                 📊 $${plan.ticker} SUGGESTED TRADE LEVELS &amp; P&amp;L MAP
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(6, 182, 212, 0.15); color:var(--cyan, #06b6d4); border:1px solid rgba(6, 182, 212, 0.35); padding:2px 8px;">
-                ${sp.entry_type === 'NO_ENTRY' ? 'PULLBACK ONLY (NO CHASE)' : (plan.side + ' ' + (sp.entry_type || 'LIMIT'))}
+                ${plan.entryType === 'NO_ENTRY' ? 'PULLBACK ONLY (NO CHASE)' : (plan.side + ' ' + (plan.entryType || 'LIMIT'))}
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(245, 158, 11, 0.15); color:${plan.liveStatusColor}; border:1px solid ${plan.liveStatusColor}55; padding:2px 8px;">
                 ${plan.liveStatusBadge}
@@ -505,7 +513,7 @@
                 <span class="pill" style="font-size:11px; font-weight:800; background:rgba(244, 63, 94, 0.15); color:var(--rose, #f43f5e); border:1px solid rgba(244, 63, 94, 0.4); padding:2px 8px;">
                   🛑 LEVEL GATE REJECTED
                 </span>
-              ` : (sp.entry_type === 'NO_ENTRY' ? `
+              ` : (plan.entryType === 'NO_ENTRY' ? `
                 <span class="pill" style="font-size:11px; font-weight:800; background:rgba(6, 182, 212, 0.15); color:var(--cyan, #06b6d4); border:1px solid rgba(6, 182, 212, 0.4); padding:2px 8px;">
                   🛡️ CAPITAL PRESERVED
                 </span>
@@ -575,7 +583,7 @@
                 -$${maxLossDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
               <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">
-                -${plan.riskPct.toFixed(1)}% at $${plan.stop.toFixed(2)} (-1.00R)
+                -${plan.riskPct.toFixed(1)}% at ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'} (-1.00R)
               </div>
             </div>
 
@@ -619,7 +627,7 @@
             <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px;">
               <div>
                 <span style="font-weight:800; color:var(--cyan, #06b6d4);">🎯 Equity (Shares):</span>
-                <span style="color:var(--text-main);">Resting GTC Limit @ $${plan.entryPrice.toFixed(2)}. Tactical Stop: Daily close below $${plan.stop.toFixed(2)}. Target 1: $${plan.t1 ? plan.t1.toFixed(2) : '--'}. Target 2: $${plan.t2 ? plan.t2.toFixed(2) : '--'}.</span>
+                <span style="color:var(--text-main);">Resting GTC Limit @ $${plan.entryPrice.toFixed(2)}. Tactical Stop: Daily close below ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'}. Target 1: $${plan.t1 ? plan.t1.toFixed(2) : '--'}. Target 2: $${plan.t2 ? plan.t2.toFixed(2) : '--'}.</span>
               </div>
               <div>
                 <span style="font-weight:800; color:var(--amber, #f59e0b);">⚖️ Allocation:</span>

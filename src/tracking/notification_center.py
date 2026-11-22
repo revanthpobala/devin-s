@@ -23,27 +23,32 @@ def db_path() -> Path:
     return config.BASE_DIR / "data" / "notifications.db"
 
 
+_SCHEMA_READY: set[str] = set()
+
+
 def _connect() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS notifications (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dedupe_key TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL,
-            severity TEXT NOT NULL,
-            ticker TEXT,
-            title TEXT NOT NULL,
-            body TEXT,
-            created_at TEXT NOT NULL,
-            read_at TEXT
-        )"""
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS ix_notif_created ON notifications(created_at)")
-    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    if str(path) not in _SCHEMA_READY:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                ticker TEXT,
+                title TEXT NOT NULL,
+                body TEXT,
+                created_at TEXT NOT NULL,
+                read_at TEXT
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_notif_created ON notifications(created_at)")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        _SCHEMA_READY.add(str(path))
     return conn
 
 

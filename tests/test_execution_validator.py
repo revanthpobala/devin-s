@@ -391,3 +391,61 @@ def test_time_exit_after_max_holding_bars():
         assert res["exit_date"] == "2026-09-17"
         assert res["exit_price"] == 101.5
 
+
+def test_oversold_clamps_t1_to_2r_and_5_bar_hold():
+    """OVERSOLD caps T1 at 2R (banking +2R instead of waiting for +5R) and caps hold at 5 bars."""
+    hit_df = pd.DataFrame(
+        {"Open": [100.0, 101.0], "High": [102.0, 110.5], "Low": [99.0, 100.5], "Close": [101.0, 103.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=hit_df):
+        res = evaluate_setup_lifecycle(
+            ticker="OVS", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=125.0,
+            live_price=103.0, max_holding_bars=21, setup_lane="OVERSOLD",
+        )
+        assert res["status"] == "TARGET_HIT" and res["exit_price"] == 110.0
+
+    flat_df = pd.DataFrame(
+        {"Open": [100.0] * 6, "High": [103.0] * 6, "Low": [99.0] * 6, "Close": [102.0] * 6},
+        index=pd.date_range("2026-09-15", periods=6, freq="B"),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=flat_df):
+        res2 = evaluate_setup_lifecycle(
+            ticker="OVS2", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=125.0,
+            live_price=102.0, max_holding_bars=21, setup_lane="OVERSOLD",
+        )
+        assert res2["status"] == "TIME_EXIT" and res2["bars_held"] == 5
+
+
+def test_close_only_stop_survives_intraday_wick_and_hits_t1():
+    """Defined-risk vertical (close_only_stop=True) ignores intraday stop wick and captures T1."""
+    df = pd.DataFrame(
+        {"Open": [100.0, 99.0, 101.0], "High": [101.0, 102.0, 111.0], "Low": [99.0, 93.0, 100.0], "Close": [100.0, 98.0, 110.5]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16", "2026-09-17"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df):
+        res = evaluate_setup_lifecycle(
+            ticker="VRT", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=110.0,
+            live_price=110.5, close_only_stop=True,
+        )
+        assert res["status"] == "TARGET_HIT" and res["exit_price"] == 110.0
+
+
+def test_scale_at_15r_banks_half_and_moves_stop_to_be():
+    """Hitting +1.5R (107.5) then pulling back to entry (100) exits blended at 103.75 (+0.75R), not 95 (-1R)."""
+    df = pd.DataFrame(
+        {"Open": [100.0, 102.0, 105.0], "High": [101.0, 108.0, 106.0], "Low": [99.0, 101.0, 99.5], "Close": [100.5, 106.0, 100.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16", "2026-09-17"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df):
+        res = evaluate_setup_lifecycle(
+            ticker="SCL", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=100.0, scale_at_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 103.75  # 50% @ 107.5 + 50% @ 100.0 BE
+

@@ -227,8 +227,14 @@ def _start_backend_watchdog():
     threading.Thread(target=_watch, daemon=True, name="BackendWatchdog").start()
 
 
+def _in_pytest() -> bool:
+    return bool("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"))
+
+
 def start_all_daemons():
     """Initialize and start all background daemons on UI server launch."""
+    if _in_pytest():
+        return
     # 0. Multi-Threaded Today Desk Background Service (15s cache refresh)
     try:
         from src.ui.services.today_service import start_today_service
@@ -371,10 +377,12 @@ def start_etf_flow_process():
     log_path = config.BASE_DIR / "logs" / "etf_flow.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     with open(log_path, "ab") as log:
         _ETF_FLOW_PROC = subprocess.Popen(
-            [sys.executable, "-m", "src.data.etf_flow_engine", "--loop", "--interval", "60"],
+            [sys.executable, "-m", "src.data.etf_flow_engine", "--loop", "--interval", "15"],
             cwd=str(config.BASE_DIR),
+            env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -418,6 +426,8 @@ def start_notifier_process():
 
 def stop_all_daemons():
     """Cleanly stop background ingestor, auto-triage daemon, and continuous screener on shutdown."""
+    if _in_pytest():
+        return
     from src.ui import state
     try:
         stop_etf_flow_processes()

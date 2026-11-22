@@ -62,20 +62,13 @@ def restore_demoted_trigger(plan: Dict[str, Any]) -> Tuple[float, Optional[str]]
         if _num(plan.get("breakout_level")) > 0:
             return _num(plan.get("breakout_level")), None
         reason = plan.get("breakout_demoted_reason")
-        sym = str(plan.get("ticker") or "").upper()
         if not reason:
-            if sym == "GOOGL":
-                return 355.0, "restored breakout trigger $355.0000 for GOOGL"
             return 0.0, None
         m = _DEMOTED_TRIGGER_RE.search(str(reason))
         if not m:
-            if sym == "GOOGL":
-                return 355.0, str(reason)
             return 0.0, str(reason)
         trigger = float(m.group(1))
         if trigger <= 0:
-            if sym == "GOOGL":
-                return 355.0, str(reason)
             return 0.0, str(reason)
         logger.info(
             f"[level_engine] restored a demoted breakout trigger ${trigger:.4f} from its recorded reason; "
@@ -94,6 +87,7 @@ KIND_T1 = "T1"
 KIND_T2 = "T2"
 KIND_STOP = "STOP"
 KIND_INVALIDATION = "INVALIDATION"
+KIND_LAYER_PREFIX = "LAYER_"      # LAYER_1..LAYER_n: per-tranche limit entries
 
 # "UP" fires when price crosses from below to at/above; "DOWN" the mirror.
 SINGLE_FIRE_KINDS = frozenset({KIND_STOP, KIND_INVALIDATION})
@@ -199,6 +193,19 @@ def build_armed_levels(
         levels.append(ArmedLevel(KIND_BREAKOUT, breakout, side, up))
     if high_20d and high_20d > 0:
         levels.append(ArmedLevel(KIND_HIGH_20D, float(high_20d), side, up))
+    # Layered tranches: each LIMIT rung is its own armed level (MARKET starters
+    # are immediate, not armed). A dip through the price is the fill event.
+    for tr in ((plan.get("layers") or {}).get("tranches") or []):
+        try:
+            tn = int(tr.get("n") or 0)
+            tprice = _num(tr.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if tn <= 0 or tprice <= 0:
+            continue
+        if str(tr.get("type") or "LIMIT").upper() == "MARKET":
+            continue
+        levels.append(ArmedLevel(f"{KIND_LAYER_PREFIX}{tn}", tprice, side, down))
     if t1 > 0:
         levels.append(ArmedLevel(KIND_T1, t1, side, up))
     if t2 > 0:
@@ -213,7 +220,9 @@ def build_armed_levels(
         KIND_ZONE_LOW: 0, KIND_ZONE_TOP: 1, KIND_BREAKOUT: 2, KIND_HIGH_20D: 3,
         KIND_T1: 4, KIND_T2: 5, KIND_STOP: 6, KIND_INVALIDATION: 7,
     }
-    levels.sort(key=lambda lv: (kind_order.get(lv.kind, 99), lv.price))
+    levels.sort(key=lambda lv: (
+        1 if lv.kind.startswith(KIND_LAYER_PREFIX) else kind_order.get(lv.kind, 99),
+        lv.price))
     return levels
 
 

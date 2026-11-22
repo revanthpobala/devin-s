@@ -83,7 +83,47 @@ def test_vix_pace_bands():
     from src.ui.services.deploy_planner import vix_pace
 
     assert vix_pace(12)["range"] == "Below 15"
-    assert vix_pace(16.87)["range"] == "15-25"
-    assert vix_pace(25)["range"] == "25-35"
-    assert vix_pace(40)["range"] == "Above 35"
+    assert vix_pace(16.87)["range"] == "15-20"
+    assert vix_pace(25)["range"] == "20-30"
+    assert vix_pace(35)["range"] == "30-40"
+    assert vix_pace(40)["range"] == "Above 40"
     assert vix_pace(None) is None
+
+
+def test_bearish_spy_ema20_holds_cash_and_never_deploys_mechanical_shorts():
+    """10-year IS/OOS: bear tape holds cash (no long tranche) and mechanical shorts are shadow-only."""
+    prod_bear = {"tide": {"spy": 689.81, "ema20": 706.50, "is_bullish": False, "trend": "DEFENSIVE"}}
+    long_opp = opp("LNG")
+    short_opp = opp("SHRT", side="SHORT", spot_price=100.0, entry_low=100.0, entry_high=100.0, tactical_stop=105.0, target_1=88.0)
+    bp_opp = opp("BPUT", side="SHORT", spot_price=100.0, entry_low=100.0, entry_high=100.0, tactical_stop=105.0, target_1=88.0,
+                 vehicle_type="OPTIONS", options_plan={"structure": "BEAR_PUT_SPREAD", "max_loss": 250.0, "r_at_t1": 2.2})
+    r = plan(prod_bear, [long_opp, short_opp, bp_opp], SUMMARY, POSITIONS, min_rr=1.5)
+    assert r["tranches"][0]["budget"] == 0.0 and r["tranches"][0]["orders"] == []
+    assert "SPY below its 20 EMA" in r["tranches"][0]["note"]
+    assert all(t["label"] != "Bearish / Short" for t in r["tranches"])
+    assert all(not t["orders"] for t in r["tranches"] if t["label"] != "Reserve")
+    assert {v["ticker"] for v in r["vetoes"]} == {"SHRT", "BPUT"}
+    assert all("shadow-only" in v["veto"] for v in r["vetoes"])
+
+
+def test_rs_core_sector_cap_vol_throttle_and_dr_veto_swap(monkeypatch):
+    from src.screener import rs_core_engine as rce
+
+    dates = [f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(280)]
+    spy_c = [500.0 + i * 0.2 + ((-6.0) ** (i % 2) if i >= 260 else 0.0) for i in range(280)]
+    bars = {"SPY": {"date": dates, "close": spy_c}}
+    sec_map = {}
+    for k in range(8):
+        sym = f"TK{k}"
+        bars[sym] = {"date": dates, "close": [100.0 * (1.0 + (0.0025 + k * 0.0002) * i) + (1.2 if i % 2 else -1.2) for i in range(280)]}
+        sec_map[sym] = "Information Technology" if k < 6 else "Industrials"
+
+    monkeypatch.setattr(rce, "_load_merged_bars_and_sectors", lambda: (bars, sec_map))
+    monkeypatch.setattr(rce, "_latest_dr_verdicts", lambda max_age_days=30: {"TK5": {"date": "2026-11-20", "verdict": "CASH_SKIP", "veto": ""}})
+    rce._CORE_CACHE = (0.0, {})
+    out = rce.compute_rs_core_portfolio(top_k=6, max_per_sector=4, target_vol=0.16, force=True)
+    assert out["available"] is True
+    assert out["sector_counts"]["Information Technology"] <= 4
+    assert all(x["ticker"] != "TK5" for x in out["leaders"])
+    assert any(s["ticker"] == "TK5" for s in out["vetoed_swaps"])
+    assert 0.35 <= out["regime"]["vol_scale"] <= 1.0

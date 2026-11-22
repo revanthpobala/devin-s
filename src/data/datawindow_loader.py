@@ -26,90 +26,90 @@ logger = logging.getLogger(__name__)
 
 
 from datetime import datetime
+import time
 
 FIXTURE_DATES = {"2029-01-01", "2099-12-31"}
 TEST_TICKERS = {"ACME", "SHORTY", "TEST", "FOO", "BAR", "SAMPLE"}
 
+_DATE_DIRS_CACHE: Dict[Tuple[str, str, bool], Tuple[float, List[Path]]] = {}
+_DATE_DIRS_TTL = 60.0
+_DW_CACHE: Dict[Tuple[str, str, str], Tuple[float, Optional[Path], float, Optional[Dict[str, Any]]]] = {}
+_DW_CACHE_TTL = 60.0
 
-def find_datawindow_paths(ticker: str, target_date: Optional[str] = None) -> List[Path]:
-    """Find all candidate Data Window paths for a ticker, prioritized from newest/most specific to oldest."""
+
+def _recent_date_dirs(root_name: str, today_str: str, include_fixtures: bool) -> List[Path]:
+    root_dir = config.BASE_DIR / "data" / root_name
+    key = (str(root_dir), today_str, include_fixtures)
+    now = time.time()
+    hit = _DATE_DIRS_CACHE.get(key)
+    if hit and (now - hit[0]) < _DATE_DIRS_TTL:
+        return hit[1]
+    if not root_dir.exists():
+        return []
+    try:
+        dirs = [
+            Path(e.path) for e in os.scandir(root_dir)
+            if e.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", e.name)
+        ]
+        if not include_fixtures:
+            dirs = [d for d in dirs if d.name not in FIXTURE_DATES and d.name <= today_str]
+        dirs.sort(key=lambda d: d.name, reverse=True)
+    except Exception as e:
+        logger.debug(f"Error scanning {root_dir}: {e}")
+        dirs = []
+    _DATE_DIRS_CACHE[key] = (now, dirs)
+    return dirs
+
+
+def _iter_datawindow_paths(ticker: str, target_date: Optional[str] = None):
+    """Yield candidate Data Window paths lazily, newest/most specific first.
+
+    Avoids recursive ** globs across hundreds of sibling ticker folders unless direct paths miss.
+    """
     ticker_u = ticker.upper()
-    candidates: List[Path] = []
     seen: set = set()
     today_str = datetime.now().strftime("%Y-%m-%d")
 
-    def _add(p: Path):
-        p_resolved = p.resolve() if p.exists() else p
-        p_str = str(p_resolved)
-        if p_str not in seen:
-            seen.add(p_str)
-            candidates.append(p)
+    def _emit(p: Path):
+        k = str(p)
+        if k not in seen:
+            seen.add(k)
+            return p
+        return None
 
-    # 1. If target_date is given, search that specific date first
+    # 1. Exact known paths for target_date first (O(1) stat checks, zero tree walks)
     if target_date and re.match(r"^\d{4}-\d{2}-\d{2}$", target_date.strip()):
         d_str = target_date.strip()
-        # If real ticker and date is a known fixture date not matching target_date, skip
-        specific_dirs = [
+        specific_dirs = (
             config.BASE_DIR / "data" / "triage" / d_str / "_DEEP_RESEARCH" / ticker_u,
             config.BASE_DIR / "data" / "triage" / d_str / "force" / ticker_u,
             config.BASE_DIR / "data" / "triage" / d_str / ticker_u,
             config.BASE_DIR / "data" / "raw" / d_str / ticker_u,
             config.BASE_DIR / "data" / "artifacts" / d_str / ticker_u,
             config.BASE_DIR / "data" / "raw" / d_str,
-        ]
+        )
         for s_dir in specific_dirs:
-            _add(s_dir / f"{ticker_u}_datawindow.json")
-            _add(s_dir / f"{ticker_u}_datawindow.csv")
-            _add(s_dir / f"{ticker_u}_data_window.csv")
+            for fn in (f"{ticker_u}_datawindow.json", f"{ticker_u}_datawindow.csv", f"{ticker_u}_data_window.csv"):
+                p = _emit(s_dir / fn)
+                if p is not None:
+                    yield p
 
-        # Glob in date subdirectories
-        triage_date_dir = config.BASE_DIR / "data" / "triage" / d_str
-        if triage_date_dir.exists():
-            for p in triage_date_dir.glob(f"**/{ticker_u}*data*window*.json"):
-                _add(p)
-            for p in triage_date_dir.glob(f"**/{ticker_u}*data*window*.csv"):
-                _add(p)
+    # 2. Exact known paths across recent historical date folders (newest first, memoized dir list)
+    inc_fix = ticker_u in TEST_TICKERS
+    for root_name in ("triage", "raw", "artifacts"):
+        for d in _recent_date_dirs(root_name, today_str, inc_fix):
+            if target_date and d.name == target_date.strip():
+                continue
+            for sub in (d / "_DEEP_RESEARCH" / ticker_u, d / "force" / ticker_u, d / ticker_u, d):
+                for fn in (f"{ticker_u}_datawindow.json", f"{ticker_u}_datawindow.csv"):
+                    p = _emit(sub / fn)
+                    if p is not None:
+                        yield p
 
-        raw_date_dir = config.BASE_DIR / "data" / "raw" / d_str
-        if raw_date_dir.exists():
-            for p in raw_date_dir.glob(f"**/{ticker_u}*data*window*.json"):
-                _add(p)
-            for p in raw_date_dir.glob(f"**/{ticker_u}*data*window*.csv"):
-                _add(p)
 
-    # 2. Search all recent dates (newest first, excluding future/fixture dates for production)
-    for root_name in ["triage", "raw", "artifacts"]:
-        root_dir = config.BASE_DIR / "data" / root_name
-        if not root_dir.exists():
-            continue
-        try:
-            date_dirs = [
-                d for d in root_dir.iterdir()
-                if d.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", d.name)
-            ]
-            # Exclude future dates & fixture dates if not explicitly requesting test ticker/date
-            if ticker_u not in TEST_TICKERS:
-                date_dirs = [
-                    d for d in date_dirs
-                    if d.name not in FIXTURE_DATES and d.name <= today_str
-                ]
-            date_dirs.sort(key=lambda d: d.name, reverse=True)
-            for d in date_dirs:
-                if target_date and d.name == target_date:
-                    continue  # already checked above
-                # Deep research & force subdirs
-                _add(d / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_datawindow.json")
-                _add(d / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_datawindow.csv")
-                _add(d / "force" / ticker_u / f"{ticker_u}_datawindow.json")
-                _add(d / "force" / ticker_u / f"{ticker_u}_datawindow.csv")
-                _add(d / ticker_u / f"{ticker_u}_datawindow.json")
-                _add(d / ticker_u / f"{ticker_u}_datawindow.csv")
-                _add(d / f"{ticker_u}_datawindow.json")
-                _add(d / f"{ticker_u}_datawindow.csv")
-        except Exception as e:
-            logger.debug(f"Error scanning {root_dir} for {ticker_u}: {e}")
-
-    return candidates
+def find_datawindow_paths(ticker: str, target_date: Optional[str] = None) -> List[Path]:
+    """Find all candidate Data Window paths for a ticker, prioritized from newest/most specific to oldest."""
+    return list(_iter_datawindow_paths(ticker, target_date))
 
 
 def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -118,10 +118,25 @@ def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[
     Searches JSON and CSV across triage (_DEEP_RESEARCH, force), raw, and artifacts.
     Enriches with computed live/market R:R if stop and target are present.
     """
-    candidates = find_datawindow_paths(ticker, target_date)
-    dw_dict = None
+    ticker_u = ticker.upper()
+    cache_key = (str(config.BASE_DIR), ticker_u, str(target_date or ""))
+    now = time.time()
+    cached = _DW_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _DW_CACHE_TTL:
+        _, c_path, c_mtime, c_dict = cached
+        if c_path is None:
+            return None
+        try:
+            if c_path.exists() and c_path.stat().st_mtime == c_mtime:
+                return dict(c_dict) if c_dict is not None else None
+        except OSError:
+            pass
 
-    for p in candidates:
+    dw_dict = None
+    found_path: Optional[Path] = None
+    found_mtime: float = 0.0
+
+    for p in _iter_datawindow_paths(ticker_u, target_date):
         if not p.exists():
             continue
         suffix = p.suffix.lower()
@@ -130,6 +145,8 @@ def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[
                 raw_json = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw_json, dict) and len(raw_json) > 0:
                     dw_dict = raw_json
+                    found_path = p
+                    found_mtime = p.stat().st_mtime
                     break
             except Exception as e:
                 logger.debug(f"Failed parsing Data Window JSON {p}: {e}")
@@ -139,11 +156,14 @@ def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[
                 snapshot, _, _, _ = csv_to_datawindow(str(p), ticker=ticker)
                 if isinstance(snapshot, dict) and len(snapshot) > 0:
                     dw_dict = snapshot
+                    found_path = p
+                    found_mtime = p.stat().st_mtime
                     break
             except Exception as e:
                 logger.debug(f"Failed parsing Data Window CSV {p}: {e}")
 
     if not dw_dict:
+        _DW_CACHE[cache_key] = (now, None, 0.0, None)
         return None
 
     # Normalization & field derivation
@@ -198,6 +218,7 @@ def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[
         except Exception:
             spot_age = 0
     dw_dict["spot_age"] = spot_age
+    _DW_CACHE[cache_key] = (now, found_path, found_mtime, dict(dw_dict))
 
     return dw_dict
 

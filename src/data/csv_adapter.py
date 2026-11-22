@@ -32,15 +32,10 @@ def is_young_stock(ticker: Optional[str], nrows: int) -> bool:
     yf_sym = t_clean.replace(".", "-")
     try:
         import yfinance as yf
-        hist = yf.Ticker(yf_sym).history(period="max")
+        # 2y (~500 bars) is decision-equivalent to period="max" for the MIN_ROWS=260 test,
+        # without downloading a decade of history to answer a yes/no question.
+        hist = yf.Ticker(yf_sym).history(period="2y")
         if 0 < len(hist) < MIN_ROWS:
-            return True
-    except Exception:
-        pass
-    try:
-        from src.data.alpaca_client import get_daily_bars
-        bars = get_daily_bars(t_clean, limit=MIN_ROWS)
-        if bars is not None and 0 < len(bars) < MIN_ROWS:
             return True
     except Exception:
         pass

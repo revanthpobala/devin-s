@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import pytest
 
+from src.tracking.alert_db import get_eastern_date_str
+
 import src.tracking.rr_config as rc
 from src.ui.routes import desk as desk_mod
 
@@ -128,7 +130,7 @@ def seeded_desk():
     conn = sqlite3.connect(str(wm.DB_PATH))
     # Seed TODAY. A hardcoded date silently produced zero rows after a date rollover, which is how
     # these tests came to depend on production data in the first place.
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = get_eastern_date_str()
 
     # The desk computes RR from last_price and the persisted stop/target, so the stops are derived
     # from the R:R each row is meant to have rather than hard-coded:

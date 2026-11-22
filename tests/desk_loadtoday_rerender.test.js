@@ -171,8 +171,9 @@ function test(name, fn) {
     assert.ok(h.container.innerHTML.includes('MARKET DYNAMICS'), 'the reload committed');
 
     // ...and the guard is released, so the next poll still works (and only polls what it needs).
+    const requestsAfterReload = h.requests.length;
     await h.AppDesk.loadToday(true);
-    assert.strictEqual(h.requests.length, requestsBefore + POLL_REQUESTS.length, 'the guard never released');
+    assert.strictEqual(h.requests.length, requestsAfterReload + POLL_REQUESTS.length, 'the guard never released');
   });
 
   await test('the movers/ledger subtrees render exactly once across two polls', async () => {

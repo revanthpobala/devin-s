@@ -66,10 +66,12 @@ def test_a_profile_with_no_cookies_db_is_not_signed_in(tmp_path):
     assert profile_has_tv_session(tmp_path / "tv_chrome_profile_9") is False
 
 
-def test_an_unreadable_cookies_db_is_unknown_never_signed_out(tmp_path):
+def test_an_unreadable_cookies_db_is_unknown_never_signed_out(tmp_path, monkeypatch):
     """A browser still running on the profile locks its Cookies DB (every killed
     scrape leaves one behind). Reading that as "signed out" would push the job
     onto a broken profile, so it must stay "unknown"."""
+    # usable_profiles resolves names under config.BASE_DIR, not tmp_path.
+    monkeypatch.setattr("src.config.BASE_DIR", tmp_path)
     locked = tmp_path / "tv_chrome_profile_2"
     cookies_dir = locked / "Default" / "Network"
     cookies_dir.mkdir(parents=True)

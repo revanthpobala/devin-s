@@ -75,7 +75,7 @@ Classify the news relative to the alert direction:
 1. **Technical Confluence (Stages & Patterns)**:
     - **Stage 1 (Ground-Floor Base) & Stage 2 (Advancing)**: When price forms a mature Darvas base (>50 bars) or breakout near 52w highs with MTF alignment (`M ✓ W ✓ D ✓`) and bullish candlesticks (Closing Marubozu, Hammer, Long Line), this is structure, not measured edge (a generic 20-day-high break lags the tape by about 0.09% at 21 bars): return **WATCH** with the level armed, UNMEASURED, conviction at most 6. **PASS** needs the measured gate.
     - **Never short basing or advancing stocks**: Do not issue short verdicts on stocks in accumulation or holding above rising 50/200 MAs.
-2. **Earnings Imminent**: If `expected_earnings` $\le 14$ days $\rightarrow$ flag `earnings_imminent`, cap at `WATCH`.
+2. **Earnings Imminent**: If `expected_earnings` $\le 14$ days $\rightarrow$ flag `earnings_imminent`, cap shares at `WATCH`, and recommend a defined-risk `BULL_CALL_SPREAD` or `BEAR_PUT_SPREAD` only if the directional catalyst + `R at T1 >= 1.8` justify the defined risk.
 3. **IV Regime**:
     - `iv_rank >= 50` $\rightarrow$ *Candidate* sellers' market — but a credit is primary ONLY if the short strike sits at ≥1.25× Expected Move AND outside the major GEX Put/Call wall. If either fails, treat as a debit/equity name by side (do not sell premium on IV Rank alone).
     - `iv_rank < 35` $\rightarrow$ Option buyers' market (buy debit/LEAPS).
@@ -83,8 +83,8 @@ Classify the news relative to the alert direction:
 5. **R:R Check**: For Base Breakouts and Floor Defense, calculate reward:risk against the structural stop (e.g. base support or 20 EMA). R:R $\ge 2.0$ is necessary, not sufficient: **PASS** also needs the measured gate (in zone, at-market R:R, PB funnel, fade off); otherwise **WATCH** (UNMEASURED). Also recognize `OVERSOLD` lane (`extZ <= -2.0`, Pine levels).
 
 ### STEP 3 — TACTICAL LEVELS & DEFINED-RISK VEHICLE
-- **Tactical Stop**: State the exact dollar kill level. If `CUT`, output 0.0 or the immediate invalidation level.
-- **Target 1**: State the exact dollar profit target. If `CUT`, output 0.0.
+- **Tactical Stop**: State the exact dollar kill level (below entry for longs; above ceiling resistance for bearish `BEAR_PUT_SPREAD` / `MOMENTUM_SHORT` / `MEAN_REVERSION_SHORT` setups). Output `0.0` only when no directional thesis exists (`STALK_CASH`).
+- **Target 1**: State the exact dollar profit target (above entry for longs; downside support target for bearish Put setups). Output `0.0` only when `STALK_CASH`.
 - **Recommended Vehicle**: `SHARES`, `BULL_PUT_SPREAD`, `BULL_CALL_SPREAD`, `BEAR_PUT_SPREAD`, `BEAR_CALL_SPREAD`, `DEEP_ITM_LEAPS`, or `STALK_CASH`.
 
 ---

@@ -62,11 +62,35 @@ UNMEASURED_RULES = {
         "status": "UNMEASURED",
         "min_observations": MIN_FORWARD_OBSERVATIONS,
     },
+    "INDEX_INTRADAY_STRUCT": {
+        "ship_date": SHIP_DATE,
+        "description": "Big 4 ETF intraday structure trigger (SPY/QQQ/IWM/SMH): ORH/ORL break or VWAP reclaim/reject on RVOL >= 1.2, defined stop, T1 inside the session expected move, R:R >= 1.5, execution_timing_gates windows enforced. No multi-year 5m corpus replay exists in this repo, so it ships UNMEASURED.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
+    "INDEX_SWING_UNMEASURED": {
+        "ship_date": SHIP_DATE,
+        "description": "Big 4 ETF daily-bar swing setup (RSI2 pullback / 20EMA trend / bear-rally short) that did not pass the 4-era 2006-2026 replay gate in data/research/index_rule_labels.json -> forward-logged UNMEASURED.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
+    "CATALYST_1W": {
+        "ship_date": "2026-11-20",
+        "description": "Day-0 symmetric catalyst swing: overnight/8-K gap >= 4% on 1.8x volume holding the top/bottom 40% of the reaction range; 5-bar expected-move target, 1.25 ATR stop, 14-21 DTE defined-risk spread. Day-1 entry beat the 3-day hold in pead_study (+0.90% vs +0.61%), but the live lane is UNMEASURED until 200 forward observations.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
+    "CATALYST_0DTE": {
+        "ship_date": "2026-11-20",
+        "description": "9:45 AM confluence 0DTE: Deep-Research 1W stance or macro surprise side must agree with the 15m Opening-Range break, VWAP alignment and RVOL >= 1.2x. No multi-year 5m corpus replay exists, so the lane ships UNMEASURED.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
 }
 
 
 def get_forward_log_path() -> Path:
-    log_dir = config.BASE_DIR / "data" / "tracking"
+    log_dir = config.tracking_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir / "forward_log_ledger.json"
 

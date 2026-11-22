@@ -33,6 +33,15 @@ def alerts_db_path() -> Path:
     return Path(override) if override else (BASE_DIR / "data" / "trading_alerts.db")
 
 
+def tracking_dir() -> Path:
+    """Directory for file-backed tracking caches (alert_setups.json, forward_log_ledger.json).
+
+    STOCK_TRACKING_DIR overrides it so pytest runs never overwrite production caches with empty-DB output.
+    """
+    override = os.getenv("STOCK_TRACKING_DIR")
+    return Path(override) if override else (BASE_DIR / "data" / "tracking")
+
+
 def get_python_exe() -> str:
     """Return absolute path to virtual environment python executable (macOS + Windows)."""
     import sys
@@ -101,27 +110,16 @@ LLM_LOCAL_CONCURRENCY = int(os.getenv("LLM_LOCAL_CONCURRENCY", "4"))
 LLM_TRIAGE_MAX_TOKENS = int(os.getenv("LLM_TRIAGE_MAX_TOKENS", "2048"))
 
 # Deep-research selection / enrichment tuning.
-# DEEP_RESEARCH_CAP: cap on candidate segregation and research ingestion (0 = UNCAPPED).
-# All eligible candidates are processed rather than deferred.
-# DEEP_RESEARCH_FULL_CAP: 0 = UNCAPPED. Full tier runs for every eligible candidate in rank order.
-# Dedicated slots (1 FULL slot, 1 MID slot) govern concurrency safely.
-DEEP_RESEARCH_CAP = int(os.getenv("DEEP_RESEARCH_CAP", "0"))
-DEEP_RESEARCH_FULL_CAP = int(os.getenv("DEEP_RESEARCH_FULL_CAP", "0"))
+# DEEP_RESEARCH_CAP: daily cap on Deep Research dossiers (8 = concentrate full verification on
+# the 3-8 daily BASING + CONTINUATION Stage-2 coils instead of diluting across 35+ names; set 0 for uncapped).
+DEEP_RESEARCH_CAP = int(os.getenv("DEEP_RESEARCH_CAP", "8"))
+DEEP_RESEARCH_FULL_CAP = int(os.getenv("DEEP_RESEARCH_FULL_CAP", "5"))
 MID_MAX_TOOL_ROUNDS = int(os.getenv("MID_MAX_TOOL_ROUNDS", "4"))
-# ENRICH_TOP_N: optional cap on how many send-eligible tickers receive the local
-# Qwen enrichment. 0 (the default) = NO CAP, enrich every eligible name.
-# Uncapped is the right default because nothing in that pass costs money or burns a
-# hard quota: Qwen is local, Finnhub news is 60/min, earnings is yfinance. The two
-# quota-bound clients (Alpha Vantage 25/day, Adanos monthly) were already moved to
-# the paid pass in deep_research.py. The only cost of enriching all ~127 survivors
-# is wall-clock at LLM_LOCAL_CONCURRENCY, and a local read on a name the
-# deterministic rank would have buried is exactly where an unexpected candidate
-# surfaces. Set a positive value to restore a cap if the GPU box is the bottleneck.
 ENRICH_TOP_N = int(os.getenv("ENRICH_TOP_N", "0"))
 
-# Exploration arm: gate-blocked names with a complete plan, sampled at random (seeded by date) and sent through
-# paid deep research with the pre-gates bypassed, so we can measure what the gates and the judge are worth.
-EXPLORE_SAMPLE_N = int(os.getenv("EXPLORE_SAMPLE_N", "10"))
+# Exploration arm: small seeded daily control sample (2/day) of gate-blocked names so Veto Lift stays measurable
+# without burning 10 paid/GPU slots a day.
+EXPLORE_SAMPLE_N = int(os.getenv("EXPLORE_SAMPLE_N", "2"))
 # TIER_A_MIN_EV_R: minimum expected-value ratio (ev_r) a ticker must clear to be
 # eligible for deep research, even if it is a deterministic PASS. Prevents
 # thin-EV names (e.g. ev_r < 0.05) from crowding out high-EV names.

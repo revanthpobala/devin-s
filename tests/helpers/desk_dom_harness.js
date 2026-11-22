@@ -33,6 +33,7 @@ const ENDPOINTS = {
   '/api/desk/missed-moves': 'missed-moves',
   '/api/desk/morning-briefing': 'briefing',
   '/api/desk/feedback-loop': 'feedback',
+  '/api/desk/tickets': 'tickets',
 };
 
 /** What a single NON-SILENT loadToday fires on the default sub-tab, in order. Briefing and
@@ -41,10 +42,11 @@ const FULL_REQUESTS = [
   '/api/desk/today',
   '/api/desk/coverage',
   '/api/desk/missed-moves',
+  '/api/desk/tickets',
 ];
 
 /** What a single SILENT (6s poll) loadToday fires: no briefing, no feedback-loop. */
-const POLL_REQUESTS = ['/api/desk/today', '/api/desk/coverage', '/api/desk/missed-moves'];
+const POLL_REQUESTS = ['/api/desk/today', '/api/desk/coverage', '/api/desk/missed-moves', '/api/desk/tickets'];
 
 const ID_ATTR = /id="([\w-]+)"/g;
 

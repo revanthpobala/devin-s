@@ -174,10 +174,6 @@ def detect_candlestick_pattern_talib(
 
 
 logger = logging.getLogger("schwab_screener")
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] (SchwabScreener) %(message)s",
-)
 
 SCHWAB_1000_CSV = config.BASE_DIR / "All_tickrs" / "Schwab_1000_Index®_Index_Constituents.csv"
 SP500_CSV = config.BASE_DIR / "data" / "SP500.csv"
@@ -190,9 +186,6 @@ def load_schwab_1000_tickers() -> List[str]:
     tickers = load_tickers()
     logger.info(f"Loaded {len(tickers)} tickers (Schwab 1000 + S&P 400/600 holdings).")
     return tickers
-
-
-EXCLUDE_BIOTECH = False
 
 
 def load_biotech_exclusion_set() -> set[str]:
@@ -248,7 +241,6 @@ def check_market_tide(client) -> Dict[str, Any]:
                         "available": True,
                         "trend_str": trend_str,
                         "spy_20d_return": spy_20d_return,
-                        "candles": candles,
                     }
             elif r.status_code != 200 and attempt == 0:
                 time.sleep(1.0)
@@ -272,7 +264,6 @@ def check_market_tide(client) -> Dict[str, Any]:
         "available": False,
         "trend_str": "UNKNOWN",
         "spy_20d_return": 0.0,
-        "candles": [],
     }
 
 
@@ -321,17 +312,6 @@ def stage1_fast_filter(
 
     for sym, val in raw_quotes.items():
         clean_sym = sym.replace("/", ".")
-        if EXCLUDE_BIOTECH and clean_sym in biotech_set:
-            if funnel_tracker:
-                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
-            continue
-
-        ref = val.get("reference") or {}
-        desc = str(ref.get("description", "")).lower()
-        if EXCLUDE_BIOTECH and any(k in desc for k in ("biotech", "therapeutics", "pharma", "biosciences", "oncology")):
-            if funnel_tracker:
-                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
-            continue
 
         quote = val.get("quote") or {}
         fund = val.get("fundamental") or {}
@@ -445,17 +425,6 @@ def stage1_short_filter(
 
     for sym, val in raw_quotes.items():
         clean_sym = sym.replace("/", ".")
-        if EXCLUDE_BIOTECH and clean_sym in biotech_set:
-            if funnel_tracker:
-                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
-            continue
-
-        ref = val.get("reference") or {}
-        desc = str(ref.get("description", "")).lower()
-        if EXCLUDE_BIOTECH and any(k in desc for k in ("biotech", "therapeutics", "pharma", "biosciences", "oncology")):
-            if funnel_tracker:
-                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
-            continue
 
         quote = val.get("quote") or {}
         fund = val.get("fundamental") or {}
@@ -480,22 +449,17 @@ def stage1_short_filter(
             continue
 
         headroom_52w = (high_52 - last_px) / last_px * 100
-        if headroom_52w > 4.5:
-            if funnel_tracker:
-                funnel_tracker["rejections"]["short_headroom_too_wide"] = funnel_tracker["rejections"].get("short_headroom_too_wide", 0) + 1
-            continue  # Must be bumping against ceiling (< 4.5% headroom)
-
         range_span_52w = high_52 - low_52
         pos_52w = ((last_px - low_52) / range_span_52w) * 100
-        if pos_52w < 88.0:
-            if funnel_tracker:
-                funnel_tracker["rejections"]["short_pos_52w_too_low"] = funnel_tracker["rejections"].get("short_pos_52w_too_low", 0) + 1
-            continue  # Must be in the top 12% of 52w range
-
         downside_air_52w = (last_px - low_52) / last_px * 100
-        if downside_air_52w < 25.0:
+
+        # Mode A ONLY. Mode B (Stage-4 bear-flag) was removed after the 10-year verbatim run:
+        # 9,112 trades at PF 0.74 (IS) / 0.79 (OOS) with 75% stopped out in 4-7 days.
+        is_exhaustion = (headroom_52w <= 4.5 and pos_52w >= 88.0 and downside_air_52w >= 25.0)
+
+        if not is_exhaustion:
             if funnel_tracker:
-                funnel_tracker["rejections"]["short_insufficient_downside_air"] = funnel_tracker["rejections"].get("short_insufficient_downside_air", 0) + 1
+                funnel_tracker["rejections"]["short_band_miss"] = funnel_tracker["rejections"].get("short_band_miss", 0) + 1
             continue
 
         avg_10d_vol = fund.get("avg10DaysVolume") or fund.get("avg1YearVolume") or 0.0
@@ -690,6 +654,15 @@ def evaluate_technical_coiling(
     if long_rr < 1.5:
         return None
 
+    # CONTINUATION exit target capped at 2.5R. 10-year verbatim IS/OOS: high_60d*1.12 was only reached
+    # on 2.5-2.8% of trades (54% expired at the 21-bar timeout); capping the EXIT at 2.5R raised target-hit
+    # rate to 12.5-18.5% and portfolio CAGR +14.18% -> +17.29% (IS) / +10.87% -> +22.01% (OOS),
+    # Sharpe 0.81 -> 0.98 (IS) / 0.66 -> 1.10 (OOS). The R:R gate above keeps the uncapped target, exactly
+    # as measured (only the exit target moves).
+    exit_target_hi = target_hi
+    if lane == "CONTINUATION":
+        exit_target_hi = round(min(target_hi, last_close + 2.5 * long_risk), 2)
+
     if lane == "UNMEASURED":
         setup_posture = "Unmeasured Mover Breakout"
     elif lane == "REVERSAL":
@@ -750,7 +723,7 @@ def evaluate_technical_coiling(
         "headroom_pct": round(float(headroom_pct), 1),
         "ceiling_level": round(float(high_60d), 2),
         "stop_level": stop_calc,
-        "target_level": round(float(target_hi), 2),
+        "target_level": round(float(exit_target_hi), 2),
         "long_rr": long_rr,
         "atrs_up": atrs_up,
         "range_pos_pct": round(float(range_pos_pct), 1),
@@ -861,11 +834,13 @@ def run_stage2_technical_scan(
     if funnel_tracker:
         funnel_tracker["stage2_passed"] = len(survivors)
 
-    # Sort deterministically: PB funnel > Extreme reversal / Reversal lane > proxy R:R > Squeeze active > Long R:R.
+    # Sort deterministically: Core lane tier (BASING 10y OOS PF 1.45 > CONTINUATION PF 1.21 > shadow)
+    # > PB funnel > proxy R:R > Squeeze active > Long R:R > headroom.
+    _lane_rank = {"BASING": 2, "CONTINUATION": 1}
     survivors.sort(
         key=lambda x: (
+            _lane_rank.get(str(x.get("lane") or "").upper(), 0),
             bool(x.get("pb_funnel")),
-            bool(x.get("is_extreme_reversal", False)) or x.get("lane") == "REVERSAL",
             float(x.get("proxy_rr", x.get("long_rr", 0.0)) or 0.0),
             bool(x.get("squeeze_on", False)),
             float(x.get("long_rr", 0.0)),
@@ -951,8 +926,18 @@ def save_survivors_manifest(top_picks: List[Dict[str, Any]], date_str: str) -> P
     return surv_file
 
 
-def evaluate_short_setup(candles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Evaluates candidates for Prime Short Exhaustion, 200 SMA extension, and ceiling rejection."""
+def evaluate_short_setup(
+    candles: List[Dict[str, Any]],
+    spy_ret_20d: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Evaluates Mode A (Ceiling Exhaustion) short candidates.
+
+    Mode A catches parabolic blow-off tops (>= 15% above 200 SMA, within 5% of 60d high).
+    Mode B (Stage-4 bear-flag) was removed after the 10-year verbatim run measured PF 0.74 (IS) /
+    0.79 (OOS) across 9,112 trades with 75% stopped out in 4-7 days — mechanical single-stock
+    shorting has no measured edge in any regime.
+    `spy_ret_20d` is retained for signature compatibility (informational only).
+    """
     if len(candles) < 50:
         return None
 
@@ -970,6 +955,8 @@ def evaluate_short_setup(candles: List[Dict[str, Any]]) -> Optional[Dict[str, An
     last_high = float(highs.iloc[-1])
     last_low = float(lows.iloc[-1])
     last_vol = float(vols.iloc[-1])
+    if last_close <= 0:
+        return None
 
     ema20 = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
     sma50 = float(closes.rolling(50).mean().iloc[-1])
@@ -979,61 +966,56 @@ def evaluate_short_setup(candles: List[Dict[str, Any]]) -> Optional[Dict[str, An
         else float(closes.rolling(len(closes)).mean().iloc[-1])
     )
 
-    # 1. 200 SMA Over-Extension: Must be at least 15% above 200 SMA
-    ext_200_pct = (last_close - sma200) / sma200 * 100
-    if ext_200_pct < 15.0:
-        return None
-
-    # 2. 60-Day Overhead Ceiling Proximity: Within 5.0% of 60d high
+    ext_200_pct = (last_close - sma200) / sma200 * 100 if sma200 > 0 else 0.0
     high_60d = float(highs.iloc[-60:].max()) if len(highs) >= 60 else float(highs.max())
     headroom_60d = (high_60d - last_close) / last_close * 100
-    if headroom_60d > 5.0:
-        return None
-
-    # 3. Downside Air Pocket to 50 SMA
     downside_to_50sma = (last_close - sma50) / last_close * 100
 
-    # 4. Volatility Squeeze at the Highs (Bollinger Bands inside Keltner Channels)
+    # Volatility Squeeze & ATR20
     tr1 = highs - lows
     tr2 = (highs - closes.shift(1)).abs()
     tr3 = (lows - closes.shift(1)).abs()
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     atr20 = float(tr.rolling(20).mean().iloc[-1])
+    if not (atr20 > 0):
+        return None
 
     bb_mid = closes.rolling(20).mean().iloc[-1]
     bb_std = closes.rolling(20).std().iloc[-1]
     bb_upper = bb_mid + (2.0 * bb_std)
     bb_lower = bb_mid - (2.0 * bb_std)
-
     kc_upper = bb_mid + (1.5 * atr20)
     kc_lower = bb_mid - (1.5 * atr20)
-
     squeeze_on = bool((bb_lower > kc_lower) and (bb_upper < kc_upper))
 
-    # 5. NR7 Range Contraction at Ceiling (narrowest daily range of 7 days)
     recent_ranges = (highs - lows).iloc[-7:]
     nr7 = bool((last_high - last_low) <= recent_ranges.min())
-
-    # 6. Volume Exhaustion / Dry-Up
     avg_vol_20 = float(vols.rolling(20).mean().iloc[-1])
     vol_dry = bool((last_vol / avg_vol_20) <= 0.80 if avg_vol_20 > 0 else False)
 
-    # 7. Candlestick Exhaustion & Patterns via TA-Lib
     opens_arr = df["open"].values.astype(np.float64)
     highs_arr = df["high"].values.astype(np.float64)
     lows_arr = df["low"].values.astype(np.float64)
     closes_arr = df["close"].values.astype(np.float64)
     pattern = detect_candlestick_pattern_talib(opens_arr, highs_arr, lows_arr, closes_arr, side="SHORT")
 
+    mode_a = (ext_200_pct >= 15.0 and headroom_60d <= 5.0)
+    stock_ret_20d = ((last_close / float(closes.iloc[-21])) - 1.0) * 100.0 if len(closes) >= 21 and float(closes.iloc[-21]) > 0 else 0.0
+    rel_20d = (stock_ret_20d - float(spy_ret_20d)) if spy_ret_20d is not None else stock_ret_20d
+
+    if not mode_a:
+        return None
+
+    ceiling_level = round(high_60d, 2)
     stop_level = round(high_60d * 1.015, 2)
     target_level = round(sma50, 2)
     risk = stop_level - last_close
     reward = last_close - target_level
     rr_ratio = round(reward / risk, 1) if risk > 0 and reward > 0 else 1.0
-
-    # Short R:R Gate: Must have at least 1.5 R:R down to 50 SMA target
     if rr_ratio < 1.5:
         return None
+    posture_prefix = "Ceiling Rejection"
+    headroom_out = round(headroom_60d, 1)
 
     # Pine Screener Engine Integration (rev-screener.pine) — SHORT side mirrors scoring
     try:
@@ -1043,23 +1025,21 @@ def evaluate_short_setup(candles: List[Dict[str, Any]]) -> Optional[Dict[str, An
         logger.debug(f"Pine screener calculation warning: {e_pine}")
         pine_metrics = {}
 
-    # Strict Quality Gate for Prime Short Setups:
-    # 1. Weinstein Stage: Disqualify Stage 2 (Advancing) unless in extreme reversal exhaustion
     stage = pine_metrics.get("weinstein_stage")
     is_extreme = pine_metrics.get("is_extreme_reversal", False)
     if stage == 2 and not is_extreme:
-        return None  # Do not short advancing momentum runners without extreme blow-off exhaustion.
+        return None
 
-    # 2. Priority Score: Disqualify low-score uncoiled noise (< 50.0)
     score = pine_metrics.get("priority_score")
     if score is not None and score < 50.0:
-        return None  # Disqualify: Setup below mathematical conviction threshold.
+        return None
 
     res = {
-        "ceiling_level": round(high_60d, 2),
-        "headroom_pct": round(headroom_60d, 1),
+        "ceiling_level": ceiling_level,
+        "headroom_pct": headroom_out,
         "ext_200_pct": round(ext_200_pct, 1),
         "downside_to_50sma": round(downside_to_50sma, 1),
+        "rel_20d_vs_spy": round(rel_20d, 1),
         "sma50": round(sma50, 2),
         "sma200": round(sma200, 2),
         "ema20": round(ema20, 2),
@@ -1070,18 +1050,20 @@ def evaluate_short_setup(candles: List[Dict[str, Any]]) -> Optional[Dict[str, An
         "stop_level": stop_level,
         "target_level": target_level,
         "short_rr": rr_ratio,
-        "setup_posture": f"Ceiling Rejection ({pattern})",
+        "short_mode": "CEILING_EXHAUSTION",
+        "setup_posture": f"{posture_prefix} ({pattern})",
     }
     res.update(pine_metrics)
     return res
 
 
 def run_stage2_short_scan(
-    client, candidates: List[Dict[str, Any]], max_workers: int = 4
+    client, candidates: List[Dict[str, Any]], max_workers: int = 4,
+    spy_ret_20d: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Pulls historical daily candles for Stage 1 short candidates and scores ceiling rejection."""
+    """Pulls historical daily candles for Stage 1 short candidates and scores Mode A ceiling exhaustion."""
     survivors = []
-    logger.info(f"Running Stage 2 Short Exhaustion scan across {len(candidates)} candidates...")
+    logger.info(f"Running Stage 2 Short scan (Ceiling Exhaustion) across {len(candidates)} candidates...")
 
     def _eval_ticker(cand):
         schwab_sym = cand["schwab_symbol"]
@@ -1095,7 +1077,7 @@ def run_stage2_short_scan(
                 if r.status_code == 200:
                     data = r.json()
                     candles = data.get("candles") or []
-                    metrics = evaluate_short_setup(candles)
+                    metrics = evaluate_short_setup(candles, spy_ret_20d=spy_ret_20d)
                     if metrics:
                         cand_copy = dict(cand)
                         cand_copy.update(metrics)
@@ -1335,15 +1317,19 @@ def _dispatch_eligible(cand: Dict[str, Any], require_pb: bool = False) -> Tuple[
         return True, f"{intake}_INGEST_SCORE"
     side = str(cand.get("side") or "LONG").upper()
     if side == "SHORT":
-        from src.config import SCREENER_MIN_CONVICTION
+        # Read the env override at call time: the CLI sets CONTINUOUS_MIN_CONVICTION after config.py loaded.
+        min_conviction = float(os.getenv("CONTINUOUS_MIN_CONVICTION") or config.SCREENER_MIN_CONVICTION)
         tier = str(cand.get("priority_tier") or "MONITOR")
         score = float(cand.get("priority_score") or 0.0)
-        is_qual = (tier == "HIGH_PRIORITY" or score >= SCREENER_MIN_CONVICTION)
+        is_qual = (tier == "HIGH_PRIORITY" or score >= min_conviction)
         return is_qual, f"SCREENER_SHORT_{tier}"
     if side == "LONG":
         lane = str(cand.get("lane") or "").upper()
+        # UNMEASURED (αEW -0.38% OOS) and REVERSAL (αEW -0.31% OOS) are SHADOW/MONITOR only after the
+        # 10-year verbatim run: mixing them into autonomous dispatch collapsed OOS CAGR from +29.05%
+        # (BASING+CONTINUATION) to +5.04% by crowding out the core lanes' slots.
         if lane in ("UNMEASURED", "REVERSAL") or cand.get("screener_setup") in ("Unmeasured Mover Breakout", "V-Bottom Reversal / Recovery"):
-            return True, f"SCREENER_{lane}"
+            return False, f"SCREENER_{lane}_SHADOW"
         if bool(cand.get("pb_funnel")):
             return True, "SCREENER_PB"
         if require_pb:
@@ -1363,6 +1349,7 @@ def run_autonomous_screener_pipeline(
     run_deep: bool = True,
     date_str: Optional[str] = None,
     headless: bool = True,
+    allow_shadow_shorts: bool = False,
 ) -> Dict[str, Any]:
     """
     Autonomous Execution Engine for High-Priority Screener Candidates.
@@ -1427,15 +1414,39 @@ def run_autonomous_screener_pipeline(
             for f in d.glob("*_summary.md"):
                 already_researched.add(f.name.replace("_summary.md", "").upper())
 
-    fresh_picks = [
+    # SHADOW_SHORT: a top bearish candidate (Stage 3/4 distribution/decline, ceiling exhaustion,
+    # negative catalyst) goes to deep research to price a defined-risk put spread. It never arms a
+    # live equity ticket. One slot at most, and only when no long candidate is waiting for it.
+    _shadow_env = str(os.getenv("SHADOW_SHORT_RESEARCH", "1")).strip().lower() not in ("0", "false", "no")
+    shadow_on = allow_shadow_shorts or _shadow_env
+    short_dropped = [p for p in sorted_picks if (p.get("side") or "LONG").upper() == "SHORT"]
+    long_fresh = [
         p for p in sorted_picks
         if (p.get("symbol") or p.get("Ticker") or "").upper().strip() not in already_researched
         and (p.get("side") or "LONG").upper() != "SHORT"
     ]
+    short_fresh = [
+        p for p in short_dropped
+        if (p.get("symbol") or p.get("Ticker") or "").upper().strip() not in already_researched
+    ]
+    fresh_picks = list(long_fresh)
+    if shadow_on and short_fresh and not long_fresh:
+        # No long is waiting for the slot: spend it on the single best bearish candidate.
+        fresh_picks = short_fresh[:1]
+        logger.info(f"🐻 [AUTONOMOUS ENGINE] SHADOW_SHORT dispatch: {fresh_picks[0].get('symbol') or fresh_picks[0].get('Ticker')} "
+                    "(defined-risk put research, no live equity ticket).")
+    elif short_dropped:
+        logger.info(
+            f"🚫 [AUTONOMOUS ENGINE] {len(short_dropped)} SHORT candidate(s) held back: "
+            f"{'long slots are full' if long_fresh else 'shadow shorts disabled (SHADOW_SHORT_RESEARCH=0)'}."
+        )
     if not fresh_picks:
+        if short_dropped and len(short_dropped) == len(sorted_picks):
+            logger.info("🤖 [AUTONOMOUS ENGINE] Only SHORT candidates supplied — shadow shorts disabled or already researched.")
+            return {"count": 0, "researched": [], "reason": "SHORT_UNSUPPORTED"}
         logger.info(f"🤖 [AUTONOMOUS ENGINE] All {len(sorted_picks)} candidates already have recent deep research reports in the last 5 sessions.")
         logger.info("🛡️ Preserving system resources & GPU bandwidth — 0 duplicate runs dispatched.")
-        return {"count": 0, "researched": []}
+        return {"count": 0, "researched": [], "reason": "ALREADY_RESEARCHED"}
 
     selected = fresh_picks[:auto_max]
     if not selected:
@@ -1586,9 +1597,12 @@ def run_autonomous_screener_pipeline(
                     # Screener priority override: If screener flagged as HIGH_PRIORITY / score >= 60 / REVERSAL,
                     # don't drop on raw_send=False unless local triage explicitly issued a CUT.
                     if not send_to_deep and triage_verdict != "CUT":
-                        p_tier = getattr(p, "priority_tier", "")
-                        p_score = getattr(p, "score", 0)
-                        p_lane = getattr(p, "cand_lane", "")
+                        p_tier = str(p.get("priority_tier") or "")
+                        try:
+                            p_score = float(p.get("priority_score") or p.get("score") or 0.0)
+                        except (TypeError, ValueError):
+                            p_score = 0.0
+                        p_lane = str(p.get("lane") or p.get("cand_lane") or "").upper()
                         if p_tier == "HIGH_PRIORITY" or p_score >= 60 or p_lane == "REVERSAL":
                             logger.info(f"[{sym}] Screener priority override: qualifying {p_tier} (score={p_score}, lane={p_lane}) for deep research.")
                             send_to_deep = True
@@ -1756,6 +1770,7 @@ def run_schwab_pre_move_scan(
     target_date: Optional[str] = None,
     side: str = "long",
     headless: bool = True,
+    allow_shadow_shorts: bool = False,
 ) -> Any:
     """Main entry point for the Schwab 1000 Screener (supports Long Basing, Prime Short, or Both)."""
     date_str = target_date or datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
@@ -1767,15 +1782,30 @@ def run_schwab_pre_move_scan(
     from src.tracking.screener_gate import set_screener_busy
     set_screener_busy(True, duration_seconds=180.0, reason=f"Schwab 1000 scan ({scan_mode})")
 
+    try:
+        return _run_schwab_pre_move_scan_inner(
+            date_str=date_str, scan_mode=scan_mode, top_n=top_n, autonomous=autonomous,
+            auto_max=auto_max, auto_scrape=auto_scrape, headless=headless,
+            allow_shadow_shorts=allow_shadow_shorts,
+        )
+    finally:
+        set_screener_busy(False)
+
+
+def _run_schwab_pre_move_scan_inner(
+    date_str: str, scan_mode: str, top_n: int, autonomous: bool,
+    auto_max: int, auto_scrape: bool, headless: bool, allow_shadow_shorts: bool = False,
+):
+    """Scan body — the caller owns the busy-gate lifecycle."""
     client = get_schwab_client()
 
     # 1. Gate 1: Market Tide (SPY)
     market_tide = check_market_tide(client)
     spy_20d_return = market_tide.get("spy_20d_return", 0.0)
 
-    # 2. Gate 3: Biotech exclusion map
-    biotech_set = load_biotech_exclusion_set()
-    logger.info(f"Biotech exclusion filter active: {len(biotech_set)} tickers excluded.")
+    # Biotech exclusion gate removed (EXCLUDE_BIOTECH was never enabled);
+    # param kept as empty set for filter signature/test compat.
+    biotech_set: set[str] = set()
 
     # 3. Load universe
     tickers = load_schwab_1000_tickers()
@@ -1861,7 +1891,9 @@ def run_schwab_pre_move_scan(
     # =========================================================================
     if scan_mode in ("short", "both"):
         short_stage1 = stage1_short_filter(raw_quotes, biotech_set, funnel_tracker=funnel_tracker)
-        short_survivors = run_stage2_short_scan(client, short_stage1)
+        short_survivors = run_stage2_short_scan(
+            client, short_stage1, spy_ret_20d=tide.get("spy_20d_return") if isinstance(tide, dict) else None
+        )
         
         # Quality Gate: Never pad with junk or advancing momentum runners
         qualified_shorts = [
@@ -1910,19 +1942,20 @@ def run_schwab_pre_move_scan(
 
     # Autonomous Execution Pathway
     if autonomous:
-        if scan_mode == "short":
-            logger.info("Autonomous pipeline: Shorts are never auto-dispatched into deep research.")
-        else:
-            run_autonomous_screener_pipeline(long_top_picks, auto_max=auto_max, run_deep=True, date_str=date_str, headless=headless)
+        picks = short_top_picks if scan_mode == "short" else long_top_picks
+        if scan_mode == "both":
+            picks = long_top_picks + short_top_picks
+        run_autonomous_screener_pipeline(picks, auto_max=auto_max, run_deep=True, date_str=date_str,
+                                         headless=headless, allow_shadow_shorts=allow_shadow_shorts)
 
     # Legacy Auto-scrape flag (if passed explicitly)
     elif auto_scrape:
-        if scan_mode == "short":
-            logger.info("Auto-scrape pipeline: Shorts are never auto-dispatched into deep research.")
-        else:
-            run_autonomous_screener_pipeline(long_top_picks, auto_max=top_n, run_deep=True, date_str=date_str, headless=headless)
+        picks = short_top_picks if scan_mode == "short" else long_top_picks
+        if scan_mode == "both":
+            picks = long_top_picks + short_top_picks
+        run_autonomous_screener_pipeline(picks, auto_max=top_n, run_deep=True, date_str=date_str,
+                                         headless=headless, allow_shadow_shorts=allow_shadow_shorts)
 
-    set_screener_busy(False)
     if scan_mode == "short":
         return short_top_picks
     if scan_mode == "both":
@@ -1931,6 +1964,10 @@ def run_schwab_pre_move_scan(
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] (SchwabScreener) %(message)s",
+    )
     parser = argparse.ArgumentParser(description="Schwab 1000 Pre-Move Compression & Prime Short Screener")
     parser.add_argument("--top", type=int, default=10, help="Number of top candidates to display")
     parser.add_argument("--side", type=str, choices=["long", "short", "both"], default="long", help="Scan side: long, short, or both")
@@ -1938,6 +1975,8 @@ if __name__ == "__main__":
     parser.add_argument("--auto-max", type=int, default=3, help="Max number of high-priority candidates to automatically research")
     parser.add_argument("--auto-scrape", action="store_true", help="Legacy flag: Automatically trigger deep research on top picks")
     parser.add_argument("--headless", action="store_true", help="Run chart scraper in headless mode (no browser window)")
+    parser.add_argument("--allow-shadow-shorts", action="store_true",
+                        help="Let a top bearish candidate use a free research slot (defined-risk put research, no live equity ticket)")
     parser.add_argument("--date", type=str, default=None, help="Target date YYYY-MM-DD")
     args = parser.parse_args()
 
@@ -1949,4 +1988,5 @@ if __name__ == "__main__":
         target_date=args.date,
         side=args.side,
         headless=args.headless,
+        allow_shadow_shorts=args.allow_shadow_shorts,
     )

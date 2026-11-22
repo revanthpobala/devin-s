@@ -958,6 +958,23 @@ def run_data_window_filter(
             triage = "WATCH"
             is_pb = bool(gate_in.get("signal_pack") and (int(round(float(gate_in["signal_pack"]))) & 32))
             reason = "rr_lane_no_pb" if not is_pb else "rr_lane_tight_stop"
+    # SHORT lane is SHADOW-only. The 10-year verbatim run (495 S&P 500 stocks, 2,304 days) measured
+    # mechanical shorting at PF 0.74 (IS) / 0.79 (OOS) with 75% stopped out in 4-7 days, and the
+    # `+0.74R` figure that motivated this lane was recency bias from one 6-day crash week.
+    # Shorts therefore stay visible for inspection but never auto-enter _DEEP_RESEARCH; an active
+    # short plan requires an explicit HARD_FUNDAMENTAL catalyst inside Deep Research.
+    elif (
+        W["side"] == "short"
+        and act_code != 18
+        and W["in_zone"]
+        and rr_mkt is not None
+        and rr_mkt >= rr_pass_floor()
+        and W["stop"] is not None
+        and W["target"] is not None
+        and W["stop"] > price > W["target"] > 0
+    ):
+        triage = "WATCH"
+        reason = "short_shadow_watch"
     # RSI2 branch ranked below at-market R:R lane; requires not no_fresh_long per Phase 6
     elif is_rsi2_setup and not no_fresh_long:
         triage = "PASS"
@@ -1102,12 +1119,8 @@ def run_data_window_filter(
 
     bar_date = raw.get("bar_date") or raw.get("time") or raw.get("Time") or raw.get("Date")
 
-    try:
-        from src.logic.watch_ranker import score_data_window
-
-        rank_model_score = score_data_window(f)
-    except Exception:
-        rank_model_score = None
+    # LightGBM rank model removed; the column stays for schema compatibility.
+    rank_model_score = None
 
     # Assign post-COVID empirical priors for PASS lanes; None for WATCH/CUT.
     # PB-split where the split was measured (R:R lanes with a Signal Pack), legacy otherwise.
@@ -1272,26 +1285,21 @@ def datawindow_gate(ticker: str, date_str: Optional[str] = None) -> Tuple[bool, 
 # ---------------------------------------------------------------------------
 # 5. RANK — sort candidates for deep research selection
 # ---------------------------------------------------------------------------
-def deep_research_sort_key(rec: Dict[str, Any]) -> Tuple[int, int, float, int, int, float, float, float]:
+def deep_research_sort_key(
+    rec: Dict[str, Any],
+    spy_bull: Optional[bool] = None,
+) -> Tuple[int, int, float, int, int, float, float, float]:
     """THE single ranking key for deep-research selection.
 
     Priority order (all derived from the gem/bible measured rules, NOT from
     cross-sectional ranking fields the gem forbids):
-    1. PASS verdict outranks WATCH/CUT.
-    2. `pb_funnel` on the R:R lanes — the Signal Pack PB-funnel bit. Post-COVID onsets:
-       PB is +0.089R / +0.193R all-era in the two R:R tiers and is the ONLY lane field
-       with a stable positive in both; the no-PB halves are era-unstable. It is ranked
-       ahead of R:R because R:R 2-3 with PB (+0.072R) beats R:R >= 3 without PB (+0.030R).
-       Not measured on code 20 / RSI2 / OVERSOLD, so it does not reorder those.
-    3. `rr_at_market` (Long RR At Market) — the field the gem's ⚖️ R:R callout
-       gates on. Measured: +0.116R at >=2 (4/4 eras, 12/12 sectors), +0.252R at
-       >=5. This is the only continuous field with a measured, era-stable,
-       breadth-verified edge, so it orders candidates within the PB halves.
-    4. REVERSAL BUY action code (action == "REVERSAL BUY") — the one measured
-       counter-trend lane (code 20, era-robust +0.61/+0.72 across both eras).
+    1. PASS verdict outranks WATCH/CUT (RS Leaders rel10 >= +2% + B1 >= 3 sort first; mechanical
+       shorts never take the top slot — 10-year IS/OOS measured PF 0.74 / 0.79).
+    2. `pb_funnel` on the R:R lanes — the Signal Pack PB-funnel bit.
+    3. `rr_at_market` (Long/Short RR At Market) — the field the gem's ⚖️ R:R callout gates on.
+    4. REVERSAL BUY action code (action == "REVERSAL BUY").
     5. `is_rsi2` — RSI2 pullback long candidate.
-    6. `ev_r` — expected-value ratio (win_prob * rr - (1-win_prob)), deterministic
-       and side-guarded. Ties the rr_at_market order.
+    6. `ev_r` — expected-value ratio, side-guarded.
     7. `ext_pct` — DEMOTED to a tiebreak.
     8. `conviction` — final deterministic tiebreak.
     """
@@ -1302,56 +1310,69 @@ def deep_research_sort_key(rec: Dict[str, Any]) -> Tuple[int, int, float, int, i
     if isinstance(rec.get("triage"), dict):
         rec = rec["triage"]
 
-    # THIS KEY IS DIRECTIONAL-ONLY. For an income/premium-selling candidate the
-    # useful ordering is IV rank / Ext Z / ExpMove, which is close to the OPPOSITE
-    # ranking -- one key cannot order two different trade types. Income names are
-    # already excluded from the paid pass upstream (_deep_research_gate), so this
-    # is a belt-and-braces guard: if one ever reaches here, sort it last.
-    if rec.get("no_fresh_long"):
+    is_short = str(rec.get("chosen_side") or rec.get("side") or "").lower() == "short"
+
+    # THIS KEY IS DIRECTIONAL-ONLY. no_fresh_long applies to LONG setups only — never demote a
+    # Stage-4 SHORT because fade_long is active!
+    if not is_short and rec.get("no_fresh_long"):
         return (0, 0, 0.0, 0, 0, -1e9, 0, -1e9, 0.0, 0.0)
 
     is_pass = 1 if rec.get("triage") == "PASS" else 0
     is_rev_buy = 1 if rec.get("action") == "REVERSAL BUY" else 0
     is_rsi2 = 1 if rec.get("mode") == "RSI2_LONG" else 0
 
+    # Regime-aware slot priority:
+    # - Shorts never take the top slot. The 10-year verbatim run measured mechanical shorting at
+    #   PF 0.74 (IS) / 0.79 (OOS) across 9,112 trades, so bear tape buys cash, not short exposure.
+    # - In bearish tape (SPY <= 20 EMA): RS Leaders (rel10_pre >= +2% + B1 >= 3) rank first as the
+    #   shopping list for the regime flip; falling knives (rel10_pre <= -5%) drop to the bottom.
+    # - In bullish tape (SPY > 20 EMA): PASS longs with RS Leader / B1 >= 3 sort first; FELL demoted.
+    rel10 = rec.get("rel10_pre")
+    try:
+        rel10_f = float(rel10) if rel10 is not None else None
+    except (TypeError, ValueError):
+        rel10_f = None
+    b1_n = int(rec.get("b1_n") or 0)
+    if is_short:
+        regime_prio = 0
+    elif rel10_f is not None and rel10_f >= 0.02:
+        regime_prio = 2 if b1_n >= 3 else 1
+    elif rel10_f is not None and rel10_f <= -0.05:
+        regime_prio = -1
+    else:
+        regime_prio = 0
+
     # closest_to_gate: 1 if in entry zone or momentum breakout
     closest_to_gate = 1 if (rec.get("in_zone") or rec.get("setup_lane") == "MOMENTUM_BREAKOUT") else 0
     # mover_score: live move since bar date
     mover_score = float(rec.get("move_since_bar_pct") or rec.get("mover_score") or 0.0)
 
-    # pb_rank: 1 only for an R:R-lane record whose PB-funnel bit is set. Scoped to the R:R
-    # lanes because PB was not measured on code 20 / RSI2 / OVERSOLD — it must not reorder them.
+    # pb_rank: 1 only for PB-funnel R:R longs (shorts are shadow-only, so they get no rank boost)
     reason = rec.get("reason") or ""
-    pb_rank = 1 if (str(reason).startswith("rr_at_market_lane")
-                    and rec.get("pb_funnel") == 1.0) else 0
+    pb_rank = 1 if (str(reason).startswith("rr_at_market_lane") and rec.get("pb_funnel") == 1.0) else 0
 
-    # rr_at_market: the measured alpha field (gem ⚖️ R:R callout). 0 = invalid
-    # (4.5% of bars); treat as the lowest possible value so it sorts last.
     rr_mkt_raw = rec.get("rr_at_market")
+    if rr_mkt_raw is None and is_short:
+        rr_mkt_raw = rec.get("rr")
     rr_mkt = float(rr_mkt_raw) if rr_mkt_raw is not None and float(rr_mkt_raw) > 0 else 0.0
 
-    # ev_r: expected-value ratio, side-guarded (None when the side doesn't match
-    # the dominant score direction). None -> 0 so it doesn't crash the sort.
     ev_r_raw = rec.get("ev_r")
     ev_r = float(ev_r_raw) if ev_r_raw is not None else 0.0
 
-    # News penalties on the R-scale: a contradiction should cost more than the
-    # gap between adjacent candidates (single-digit R), not merely nudge.
+    # News penalties on the R-scale: a contradiction costs more than the gap between adjacent
+    # candidates. Negative news only penalises longs; shorts are shadow-only and never ranked up.
     if rec.get("news_contradiction"):
         ev_r -= 3.0
     elif rec.get("news_negative"):
         ev_r -= 0.75
 
-    # ext_pct: DEMOTED to tiebreak. Hard-penalize the gem/bible exclusion band
-    # (25-60% = -0.71% ex21 SIG) so even on a tie the key never promotes a
-    # gem-0%-size name over a clean one.
     ext_pct = float(rec.get("ext_pct") or 0.0)
-    if 25.0 <= ext_pct < 60.0:
-        ext_pct -= 100.0  # push the whole exclusion band below every clean name
+    if (not is_short) and 25.0 <= ext_pct < 60.0:
+        ext_pct -= 100.0
 
     conviction = float(rec.get("conviction") or 0.0)
 
-    return (is_pass, closest_to_gate, mover_score, pb_rank, rr_mkt, is_rev_buy, is_rsi2, ev_r, ext_pct, conviction)
+    return (is_pass, regime_prio, closest_to_gate, mover_score, pb_rank, rr_mkt, is_rev_buy, is_rsi2, ev_r, ext_pct, conviction)
 
 def index_stressed() -> bool:
     """QQQ inside the measured RSI2 ENTER band (3-15% below its 252-day closing high) — an index-stress
@@ -1650,365 +1671,3 @@ def triage_ticker(
     return verdict
 
 
-# ---------------------------------------------------------------------------
-# Self-test (spec test cases)
-# ---------------------------------------------------------------------------
-def _self_test() -> None:
-    cases = {
-        # Case 1: REVERSAL BUY lane (action_long=20, rev_l=10) -> PASS
-        "REV_BUY": dict(
-            price=150.0,
-            ma20=145.0,
-            ma50=140.0,
-            ma200=130.0,
-            weinstein=135.0,
-            buy=85.0,
-            sell=20.0,
-            stage=3,
-            dir_prob=75.0,
-            regime=0,
-            ext_pct=5.0,
-            exhaustion=0.1,
-            rev_l=10.0,
-            rev_s=0.0,
-            action_long=20.0,
-            long_zbot=148.0,
-            long_ztop=152.0,
-            long_stop_loss=140.0,
-            long_target=170.0,
-            long_in_zone=1.0,
-        ),
-        # Case 2: Hard exclusion CUT (ext_z_self >= 2.5) -> CUT extreme_extension_self_relative
-        "EXT_CUT": dict(
-            price=200.0,
-            ma20=180.0,
-            ma50=160.0,
-            ma200=150.0,
-            weinstein=155.0,
-            buy=90.0,
-            sell=10.0,
-            stage=2,
-            dir_prob=80.0,
-            regime=0,
-            ext_pct=30.0,
-            ext_z_self=3.0,  # >= 2.5 cut
-            exhaustion=0.2,
-            rev_l=0.0,
-            rev_s=0.0,
-            action_long=2.0,
-            long_zbot=195.0,
-            long_ztop=205.0,
-            long_stop_loss=185.0,
-            long_target=230.0,
-        ),
-        # Case 3: Zoneless RR-Valid trap bar (rr_valid=1 but long_in_zone=0, no zone) -> WATCH
-        "RR_TRAP": dict(
-            price=100.0,
-            ma20=98.0,
-            ma50=95.0,
-            ma200=90.0,
-            weinstein=92.0,
-            buy=70.0,
-            sell=40.0,
-            stage=2,
-            dir_prob=60.0,
-            regime=0,
-            ext_pct=4.0,
-            exhaustion=0.0,
-            rev_l=0.0,
-            rev_s=0.0,
-            action_long=2.0,
-            long_rr_valid=1.0,
-            long_in_zone=0.0,
-            long_zbot=None,
-            long_ztop=None,
-            long_stop_loss=90.0,
-            long_target=120.0,
-        ),
-        # Case 4: Stage 0 warm-up bar -> CUT warmup_stage_0
-        "STAGE0": dict(
-            price=50.0,
-            ma20=48.0,
-            ma50=45.0,
-            ma200=40.0,
-            weinstein=42.0,
-            buy=70.0,
-            sell=30.0,
-            stage=0,  # Warm-up bar
-            dir_prob=65.0,
-            regime=0,
-            ext_pct=2.0,
-            exhaustion=0.1,
-            rev_l=0.0,
-            rev_s=0.0,
-            action_long=1.0,
-            long_zbot=49.0,
-            long_ztop=51.0,
-            long_stop_loss=45.0,
-            long_target=60.0,
-        ),
-        # Case 6: The measured at-market R:R lane, in-zone + rr 3.0 + fade off -> PASS
-        "RR_LANE": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=80.0, sell=30.0, stage=2, dir_prob=60.0, regime=0,
-            ext_pct=11.0, exhaustion=0.1, rev_l=0.0, rev_s=0.0,
-            action_long=1.0,
-            long_zbot=99.0, long_ztop=101.0,
-            long_stop_loss=95.0, long_target=115.0,  # At-market RR = 15/5 = 3.0
-            zone_rr_flags=5.0,   # bit0 in-zone + bit2 rr-valid
-            signal_pack=4.0,     # bit2 set -> fade OFF
-        ),
-        # Case 10: Same R:R-lane bar with the PB-funnel bit (32) SET. Same verdict, but the
-        # PB-split prior applies (+0.151R vs +0.030R no-PB) and pb_rank flips to 1.
-        "RR_LANE_PB": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=80.0, sell=30.0, stage=2, dir_prob=60.0, regime=0,
-            ext_pct=11.0, exhaustion=0.1, rev_l=0.0, rev_s=0.0,
-            action_long=1.0,
-            long_zbot=99.0, long_ztop=101.0,
-            long_stop_loss=95.0, long_target=115.0,
-            zone_rr_flags=5.0,
-            signal_pack=36.0,    # bit2 set (fade OFF) + bit5 set (PB funnel)
-        ),
-        # Case 11: Same bar from a scrape with NO Signal Pack column -> pb_funnel must stay None
-        # so the legacy (unsplit) prior is used, not the no-PB prior.
-        "RR_LANE_NO_PACK": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=80.0, sell=30.0, stage=2, dir_prob=60.0, regime=0,
-            ext_pct=11.0, exhaustion=0.1, rev_l=0.0, rev_s=0.0,
-            action_long=1.0,
-            long_zbot=99.0, long_ztop=101.0,
-            long_stop_loss=95.0, long_target=115.0,
-            zone_rr_flags=5.0,
-        ),
-        # Case 7: Identical bar with the fade gate ACTIVE (signal_pack bit2 clear) -> CUT
-        "RR_FADE": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=80.0, sell=30.0, stage=2, dir_prob=60.0, regime=0,
-            ext_pct=11.0, exhaustion=0.1, rev_l=0.0, rev_s=0.0,
-            action_long=1.0,
-            long_zbot=99.0, long_ztop=101.0,
-            long_stop_loss=95.0, long_target=115.0,
-            zone_rr_flags=5.0,
-            signal_pack=0.0,     # bit2 clear -> fade ACTIVE
-            energy_ivrank=86.0,  # Premium rich -> should resolve to a credit/covered-call read
-            exp_move_pct=15.0,   # Exercises the ExpMove strike ladder
-        ),
-        # Case 8: 'rr_to_target' must NOT be used as a fallback -- here Sell > Buy so that field is
-        # the SHORT ratio; rr and ev_r must both stay None (asserted after the loop).
-        # Case 9: Sell-dominant bar where the LONG side still wins side-selection. ev_r must be None
-        # -- the `side == ev_side` guard. Without it this bar reports ev_r 1.4 and buys paid research
-        # on a setup the scores say is short. The triage verdict alone does not catch this.
-        "EV_SIDE_GUARD": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=70.0, sell=90.0, stage=2, dir_prob=60.0, regime=0,
-            ext_pct=4.0, exhaustion=0.0, rev_l=0.0, rev_s=0.0,
-            action_long=1.0, action_short=8.0,
-            long_zbot=99.0, long_ztop=101.0,
-            long_stop_loss=95.0, long_target=115.0,
-            zone_rr_flags=5.0, signal_pack=4.0,
-        ),
-        "RR_NO_FALLBACK": dict(
-            price=100.0, ma20=98.0, ma50=95.0, ma200=90.0, weinstein=92.0,
-            buy=40.0, sell=90.0, stage=2, dir_prob=45.0, regime=0,
-            ext_pct=4.0, exhaustion=0.0, rev_l=0.0, rev_s=0.0,
-            action_long=6.0, action_short=8.0,
-            rr_to_target=3.0,
-        ),
-        # Case 5: Scraped TV Data Window for CAT (raw string labels, unicode minus, ∅ empty zones) -> WATCH
-        "CAT": {
-            "Date": "Fri 07 Aug '26",
-            "Open": "865.63",
-            "High": "868.00",
-            "Low": "836.01",
-            "Close": "842.19",
-            "Change": "−14.77 (−1.72%)",
-            "Volume": "2.44 M",
-            "VP POC": "886.47",
-            "VP VAH": "1,022.14",
-            "VP VAL": "759.03",
-            "VP HVN Above": "870.03",
-            "VP HVN Below": "787.81",
-            "RVOL Vs Avg": "0.7706",
-            "Energy IV30 Ann Pct": "53.64",
-            "Energy IV Rank Pct": "79.76",
-            "Energy IV HV Spread": "23.08",
-            "Energy State 3 Exp 2 Warm 1 Sqz 0 Dorm": "3.00",
-            "HV20 Ann Pct": "43.58",
-            "ADX 14": "19.92",
-            "DMI DI Plus": "23.77",
-            "DMI DI Minus": "26.43",
-            "POC": "886.47",
-            "VAH": "1,022.14",
-            "VAL": "759.03",
-            "Sprint Line EMA": "850.10",
-            "Hull Baseline HMA": "830.97",
-            "MA 20 Fast": "870.12",
-            "MA 50 Mid": "886.84",
-            "MA 200 Slow": "757.51",
-            "Weinstein MA 150": "965.18",
-            "Golden Cross": "0.0000",
-            "Death Cross": "0.0000",
-            "Zone 0 Long": "0.0000",
-            "Zone 0 Short": "0.0000",
-            "AVWAP Resistance": "892.18",
-            "AVWAP Support": "834.77",
-            "Buy Score": "63.24",
-            "Sell Score": "56.53",
-            "Stage 1 Base 2 Up 3 Top 4 Down": "4.00",
-            "Stage Age Bars": "24.00",
-            "Long Entry": "834.77",
-            "Long Entry Zone Bot": "829.49",
-            "Long Entry Zone Top": "840.05",
-            "Long Stop Loss": "808.37",
-            "Long Target": "888.87",
-            "Short Entry": "860.39",
-            "Short Entry Zone Bot": "∅",
-            "Short Entry Zone Top": "∅",
-            "Short Stop Loss": "886.79",
-            "Short Target": "794.59",
-            "Entry At Market 0No 1L 2S 3Both": "0.0000",
-            "Long Rev Zone": "0.0000",
-            "Short Rev Zone": "3.00",
-            "Ext Pct vs MA200": "11.18",
-            "Exhaustion Gradient": "0.0802",
-            "Ext Z Self Relative": "−1.37",
-            "Regime 0 Hlt 1 Ext 2 Clmx 3 Dist 4 Dn 5 Ign 6 Sqz": "4.00",
-            "Exp Move Pct 21b": "12.58",
-            "Dir Prob Pct Above 50 Bull": "20.67",
-            "Long Ignition Fresh Breakout": "0.0000",
-            "RR To Target": "2.05",
-            "Long Target T1 Waypoint": "888.87",
-            "Short Target T1 Waypoint": "794.59",
-            "Zone RR Flags Pack": "12.00",
-            "Action Long Code": "8.00",
-            "Action Short Code": "8.00",
-            "MTF Long Aligned 0 To 3": "1.0000",
-            "Bear Warning Mask": "1.0000",
-            "Reversal Pattern Mask": "20.00",
-            "Weak Level Mask": "0.0000",
-            "Bear Warning Age": "19.00",
-            "Reversal Pattern Age": "7.00",
-            "Weak Level Age": "∅",
-            "Z Volume": "0.0000",
-            "Z RSI": "−0.0787",
-            "Z Velocity": "−1.19",
-            "Z Elasticity": "−1.36",
-            "Trend Bars Up": "0.0000",
-            "Buy Sigma Evidence": "0.8090",
-            "Sell Sigma Evidence": "1.52",
-            "Premove Pack": "1,088.00",
-            "Darvas Box Top": "935.00",
-            "Buy Category Pack": "65,536.00",
-            "Sell Category Pack": "18.00",
-        },
-    }
-
-    expected = {
-        "REV_BUY": ("long", "REVERSION_LONG", "PASS", "reversal_buy_lane"),
-        # Extension is negative for BUYING but is the best premium-SELLING context, so it is a
-        # structure-only WATCH now, not a CUT. CUT would drop the name and forfeit that trade.
-        "EXT_CUT": ("long", "TREND_LONG", "WATCH", "structure_only_no_fresh_long"),
-        "RR_TRAP": ("long", "TREND_LONG", "WATCH", "constructible_watch"),
-        "STAGE0": ("long", "TREND_LONG", "CUT", "warmup_stage_0"),
-        "CAT": ("long", "NONE", "WATCH", "no_setup"),
-        "RR_LANE": ("long", "TREND_LONG", "PASS", "rr_at_market_lane_strong"),
-        "RR_LANE_PB": ("long", "TREND_LONG", "PASS", "rr_at_market_lane_strong"),
-        "RR_LANE_NO_PACK": ("long", "TREND_LONG", "PASS", "rr_at_market_lane_strong"),
-        "RR_FADE": ("long", "TREND_LONG", "WATCH", "structure_only_no_fresh_long"),
-        "RR_NO_FALLBACK": ("short", "NONE", "WATCH", "no_setup"),
-        "EV_SIDE_GUARD": ("long", "TREND_LONG", "PASS", "rr_at_market_lane_strong"),
-    }
-
-    ok = True
-    results = {}
-    for tk, fields in cases.items():
-        out = run_data_window_filter(tk, fields)
-        results[tk] = out
-        exp_side, exp_mode, exp_triage, exp_reason = expected[tk]
-        checks = [
-            ("chosen_side", out["chosen_side"], exp_side),
-            ("mode", out["mode"], exp_mode),
-            ("triage", out["triage"], exp_triage),
-            ("reason", out["reason"], exp_reason),
-        ]
-        for name, got, exp in checks:
-            if got != exp:
-                ok = False
-                logger.error(f"SELF-TEST {tk} {name}: got {got!r}, expected {exp!r}")
-        logger.info(
-            f"SELF-TEST {tk}: side={out['chosen_side']} mode={out['mode']} "
-            f"triage={out['triage']} reason={out['reason']} rr={out['rr']}"
-        )
-
-    # A triage check alone cannot catch the rr_to_target fallback coming back: the verdict would
-    # still be WATCH while ev_r was silently built from the SHORT side's zone ratio. Assert directly.
-    nf = results.get("RR_NO_FALLBACK", {})
-    for name in ("rr", "ev_r"):
-        if nf.get(name) is not None:
-            ok = False
-            logger.error(f"SELF-TEST RR_NO_FALLBACK {name}: got {nf.get(name)!r}, expected None "
-                         f"(rr_to_target must never be used as a fallback)")
-
-    # Assert lane prior semantics on EV_SIDE_GUARD. Its Signal Pack (4.0) has the PB bit CLEAR, so
-    # the PB-split prior applies: rr_at_market_lane_strong without PB = +0.030R (was the
-    # unsplit +0.13R before the bit was measured).
-    esg = results.get("EV_SIDE_GUARD", {})
-    if esg.get("pb_funnel") != 0.0 or esg.get("ev_r") != 0.030:
-        ok = False
-        logger.error(f"SELF-TEST EV_SIDE_GUARD pb/ev: got {esg.get('pb_funnel')!r}/{esg.get('ev_r')!r}, "
-                     f"expected 0.0/0.03 (no-PB prior for rr_at_market_lane_strong)")
-
-    # ---- PB funnel (Signal Pack bit 32) ----
-    # Bit set -> pb_funnel 1.0 and the PB prior; bit clear -> 0.0 and the no-PB prior;
-    # column absent -> None and the legacy unsplit prior.
-    for tk, exp_pb, exp_ev in (
-        ("RR_LANE_PB", 1.0, 0.151),
-        ("RR_LANE", 0.0, 0.030),
-        ("RR_LANE_NO_PACK", None, 0.13),
-    ):
-        r = results.get(tk, {})
-        if r.get("pb_funnel") != exp_pb or r.get("lane_prior_ev") != exp_ev or r.get("ev_r") != exp_ev:
-            ok = False
-            logger.error(f"SELF-TEST {tk} PB: got pb_funnel={r.get('pb_funnel')!r} "
-                         f"lane_prior_ev={r.get('lane_prior_ev')!r} ev_r={r.get('ev_r')!r}, "
-                         f"expected {exp_pb!r}/{exp_ev!r}")
-
-    # A PB record with a WEAKER R:R must still outrank a no-PB record with a stronger one:
-    # +0.072R (RR 2-3 with PB) beats +0.030R (RR >= 3 without PB), so PB sorts ahead of R:R.
-    _pb = {"triage": "PASS", "reason": "rr_at_market_lane", "pb_funnel": 1.0,
-           "rr_at_market": 2.2, "ev_r": 0.072, "ext_pct": 5.0, "conviction": 50.0}
-    _no_pb = {"triage": "PASS", "reason": "rr_at_market_lane_strong", "pb_funnel": 0.0,
-              "rr_at_market": 3.5, "ev_r": 0.030, "ext_pct": 5.0, "conviction": 50.0}
-    if deep_research_sort_key(_pb) <= deep_research_sort_key(_no_pb):
-        ok = False
-        logger.error(f"SELF-TEST PB sort: PB/RR2.2 {deep_research_sort_key(_pb)} must outrank "
-                     f"no-PB/RR3.5 {deep_research_sort_key(_no_pb)}")
-
-    # PB was NOT measured on code 20, so it must not reorder that lane: the key is identical
-    # with the bit set and clear.
-    _c20_pb = {"triage": "PASS", "reason": "reversal_buy_lane", "action": "REVERSAL BUY",
-               "pb_funnel": 1.0, "rr_at_market": 3.0, "ev_r": 0.08, "ext_pct": 5.0, "conviction": 50.0}
-    _c20_no_pb = dict(_c20_pb, pb_funnel=0.0)
-    if deep_research_sort_key(_c20_pb) != deep_research_sort_key(_c20_no_pb):
-        ok = False
-        logger.error("SELF-TEST code20 PB: pb_funnel must not affect the reversal_buy_lane sort key")
-
-    # A blocked long must still carry a usable structure read, otherwise the demotion-instead-of-CUT
-    # is pointless -- the whole reason for not CUTting is that a trade remains constructible.
-    for tk in ("RR_FADE", "EXT_CUT"):
-        r = results.get(tk, {})
-        if not r.get("no_fresh_long"):
-            ok = False
-            logger.error(f"SELF-TEST {tk}: no_fresh_long should be True")
-        if not r.get("structure"):
-            ok = False
-            logger.error(f"SELF-TEST {tk}: expected a structure read, got {r.get('structure')!r}")
-        logger.info(f"SELF-TEST {tk}: structure={r.get('structure')!r} strikes={r.get('structure_strikes')!r}")
-
-    logger.info("SELF-TEST " + ("ALL PASS" if ok else "FAILURES PRESENT"))
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    _self_test()

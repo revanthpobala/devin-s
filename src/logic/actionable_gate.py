@@ -28,6 +28,25 @@ logger = logging.getLogger(__name__)
 # Re-export for callers that want the constant without importing rr_config.
 STOP_ATR_MIN: float = rr_config.STOP_ATR_MIN
 
+MEAN_REVERSION_LANES = frozenset({"RSI2", "RSI2_PULLBACK", "OVERSOLD"})
+MEAN_REVERSION_MAX_RR: float = 2.0
+MEAN_REVERSION_MAX_BARS: int = 5
+
+
+def clamp_mean_reversion_t1(
+    entry: float,
+    stop: float,
+    t1: float,
+    side: str = "LONG",
+    max_rr: float = MEAN_REVERSION_MAX_RR,
+) -> float:
+    """Cap mean-reversion T1 to <= max_rr * risk so 3–5d bounces don't wait for +14% swing targets."""
+    if not (entry and stop and t1 and max_rr > 0):
+        return t1
+    if str(side).upper() == "SHORT":
+        return round(max(t1, entry - max_rr * (stop - entry)), 2) if stop > entry > t1 else t1
+    return round(min(t1, entry + max_rr * (entry - stop)), 2) if t1 > entry > stop else t1
+
 
 def gate_inputs_from_datawindow(dw: Dict[str, Any]) -> Dict[str, Any]:
     """Map parsed or raw Data Window fields to canonical gate input keys.
@@ -165,6 +184,63 @@ def gate_inputs_from_datawindow(dw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_short_actionable(
+    g: Dict[str, Any],
+    dw: Dict[str, Any],
+    plan_dict: Dict[str, Any],
+    spy_above_ema20: Optional[bool],
+) -> Tuple[bool, List[str]]:
+    """Symmetric gate for SHORT plans when explicit short levels (stop > entry > t1) are provided."""
+    fails: List[str] = []
+    in_zone = plan_dict.get("in_zone")
+    if in_zone is None and isinstance(dw, dict):
+        in_zone = dw.get("short_in_zone")
+    try:
+        in_zone_f = float(in_zone) if in_zone is not None else None
+    except (TypeError, ValueError):
+        in_zone_f = None
+    if in_zone_f != 1.0:
+        fails.append("not in the short zone")
+
+    entry = plan_dict.get("entry") if plan_dict.get("entry") is not None else g.get("price")
+    stop = plan_dict.get("stop") if plan_dict.get("stop") is not None else (
+        plan_dict.get("tactical_stop") if plan_dict.get("tactical_stop") is not None else _dw_float(dw, "short_stop_loss", "Short Stop Loss")
+    )
+    t1 = plan_dict.get("t1") if plan_dict.get("t1") is not None else (
+        plan_dict.get("target_1") if plan_dict.get("target_1") is not None else _dw_float(dw, "short_target", "Short Target")
+    )
+    atr = plan_dict.get("atr") if plan_dict.get("atr") is not None else (
+        plan_dict.get("atr14") if plan_dict.get("atr14") is not None else g.get("atr14")
+    )
+
+    try:
+        e_f = float(entry) if entry is not None else None
+        s_f = float(stop) if stop is not None else None
+        t_f = float(t1) if t1 is not None else None
+        a_f = float(atr) if atr is not None else None
+    except (TypeError, ValueError):
+        e_f = s_f = t_f = a_f = None
+
+    if not (e_f and s_f and t_f and s_f > e_f > t_f > 0):
+        fails.append("invalid short geometry (need stop > entry > T1)")
+    else:
+        rr = (e_f - t_f) / (s_f - e_f)
+        floor = rr_config.min_rr()
+        if rr < floor:
+            fails.append(f"RR@mkt {round(rr, 2)} < {floor} floor")
+        if a_f is None or a_f <= 0:
+            fails.append("atr14 missing for stop-width check")
+        else:
+            width = (s_f - e_f) / a_f
+            if width < STOP_ATR_MIN:
+                fails.append(f"stop width {width:.3f} ATR < {STOP_ATR_MIN} floor (inside noise)")
+
+    if spy_above_ema20 is True:
+        fails.append("SPY above 20 EMA (bullish tide — shorts gated)")
+
+    return (not fails), fails
+
+
 def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> Tuple[bool, List[str]]:
     """Return (passes, reasons_for_failure).
 
@@ -175,11 +251,22 @@ def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> 
     g = gate_inputs_from_datawindow(dw)
     fails: List[str] = []
     plan_dict = plan if isinstance(plan, dict) else {}
+    spy_above_ema20 = plan_dict.get("spy_above_ema20")
+    if spy_above_ema20 is None and isinstance(dw, dict):
+        spy_above_ema20 = dw.get("spy_above_ema20")
 
-    # Long side only.
-    side = plan_dict.get("side") or dw.get("side")
+    side = plan_dict.get("side") or (dw.get("side") if isinstance(dw, dict) else None)
     if not side:
         fails.append("missing side")
+    elif str(side).lower() == "short":
+        has_short_levels = (
+            plan_dict.get("stop") is not None
+            or plan_dict.get("tactical_stop") is not None
+            or (isinstance(dw, dict) and _dw_float(dw, "short_stop_loss", "Short Stop Loss") is not None)
+        )
+        if has_short_levels:
+            return _is_short_actionable(g, dw if isinstance(dw, dict) else {}, plan_dict, spy_above_ema20)
+        fails.append(f"not a long plan (side={side!r})")
     elif str(side).lower() != "long":
         fails.append(f"not a long plan (side={side!r})")
 
@@ -284,6 +371,24 @@ def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> 
         fails.append("ext_z_self missing")
     elif ext_z >= 2.5:
         fails.append(f"ext_z_self {ext_z} >= 2.5")
+
+    if spy_above_ema20 is False:
+        fails.append("SPY below 20 EMA (bearish tide — long dip-buys gated)")
+
+    # Relative-strength floor: buying a pullback in a name already losing to SPY is a falling knife.
+    # research_scorecard: run_bucket FELL (10d rel <= -5%) = -0.547R on limits (n=279) vs +0.006R for
+    # RAN; research_pattern_lab rel10_pre >= +2% cut 87% of net R drawdown. Mean-reversion lanes
+    # (OVERSOLD / RSI2) are exempt -- they buy oversold by design.
+    lane = str(plan_dict.get("setup_lane") or (dw.get("setup_lane") if isinstance(dw, dict) else "") or "").upper()
+    rel10 = plan_dict.get("rel10_pre")
+    if rel10 is None and isinstance(dw, dict):
+        rel10 = dw.get("rel10_pre")
+    try:
+        rel10_f = float(rel10) if rel10 is not None else None
+    except (TypeError, ValueError):
+        rel10_f = None
+    if rel10_f is not None and rel10_f <= -0.05 and lane not in MEAN_REVERSION_LANES:
+        fails.append(f"falling knife: 10d rel strength {rel10_f*100:.1f}% <= -5% vs SPY")
 
     return (not fails), fails
 

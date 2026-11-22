@@ -3,7 +3,7 @@ src/clients/options_client.py
 
 Live options data for the deep-research tool-calling flow.
 
-The PAID deep-research model (Minimax) drives these tools directly via tool calls:
+The PAID deep-research model drives these tools directly via tool calls:
   1. get_realtime_quote   — live price / day range / 52-week range
   2. fetch_options_chain_tool — live option chain (strikes, bids/asks, greeks,
      volume) for a given direction / strike band / DTE window.
@@ -22,7 +22,7 @@ import logging
 import os
 import time
 from datetime import date, datetime, timedelta
-from typing import Optional, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import requests
@@ -229,6 +229,8 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
     filtered to near-the-money liquid strikes and standard monthly expiries."""
     from src.clients import net_health
 
+    if _provider_down("alpaca"):
+        return None
     if not net_health.link_up():
         return None
     key, secret = _alpaca_creds()
@@ -312,6 +314,7 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
         spot = _alpaca_underlying_last(ticker)
         return _render_chain(ticker, grid, all_expiries, direction, explicit_exp, spot, "Alpaca")
     except Exception as e:
+        _note_provider_failure("alpaca", e)
         logger.error(f"[{ticker}] _fetch_alpaca_chain failed: {e}")
         return None
 
@@ -335,7 +338,7 @@ def _fetch_yfinance_chain(ticker: str, intent: dict) -> Optional[str]:
         min_dte = int(intent.get("min_dte", 14))
         max_dte = int(intent.get("max_dte", 120))
 
-        yf_ticker = yf.Ticker(ticker)
+        yf_ticker = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
         all_expiries = yf_ticker.options  # tuple of YYYY-MM-DD strings
 
         if not all_expiries:
@@ -440,6 +443,8 @@ def _fetch_yfinance_chain(ticker: str, intent: dict) -> Optional[str]:
 
 def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
     """Live chain from Schwab, rendered as the same compact table as the Alpaca path."""
+    if _provider_down("schwab"):
+        return None
     try:
         from src.clients.schwab_client import get_schwab_client
 
@@ -457,8 +462,11 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
                 from_date=today + timedelta(days=max(int(intent.get("min_dte", 14)), 1)),
                 to_date=today + timedelta(days=int(intent.get("max_dte", 120))),
             )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
             r = ex.submit(_call_schwab_chain).result(timeout=2.5)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
         if r.status_code != 200:
             logger.warning(f"[{ticker}] Schwab options chain HTTP {r.status_code}")
             return None
@@ -485,12 +493,15 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
                                   "vol": _safe_int(c.get("totalVolume")) or 0, "oi": _safe_int(c.get("openInterest")) or 0}
         return _render_chain(ticker, grid, all_expiries, direction, intent.get("expiration"), _safe_float(data.get("underlyingPrice")), "Schwab")
     except Exception as e:
+        _note_provider_failure("schwab", e)
         logger.warning(f"[{ticker}] _fetch_schwab_chain failed: {e}")
         return None
 
 
 def _fetch_tastytrade_chain(ticker: str, intent: dict) -> Optional[str]:
     """Live chain from Tastytrade (REST structure + DXLink quotes), same table as the other sources."""
+    if _provider_down("tastytrade"):
+        return None
     try:
         from src.clients.tastytrade_client import get_tastytrade_client
 
@@ -506,12 +517,17 @@ def _fetch_tastytrade_chain(ticker: str, intent: dict) -> Optional[str]:
             all_expiries.add(r["exp"])
             for side in ("calls", "puts"):
                 if r[side]:
-                    r[side].update({"bid": round(r[side]["bid"], 2) if r[side]["bid"] is not None else None,
-                                    "ask": round(r[side]["ask"], 2) if r[side]["ask"] is not None else None,
-                                    "mid": round(r[side]["mid"], 2), "delta": None, "oi": 0})
+                    b_v, a_v = _safe_float(r[side].get("bid")), _safe_float(r[side].get("ask"))
+                    m_v = _safe_float(r[side].get("mid"))
+                    if m_v is None and b_v is not None and a_v is not None:
+                        m_v = (b_v + a_v) / 2.0
+                    r[side].update({"bid": round(b_v, 2) if b_v is not None else None,
+                                    "ask": round(a_v, 2) if a_v is not None else None,
+                                    "mid": round(m_v, 2) if m_v is not None else None, "delta": None, "oi": 0})
             grid[(r["exp"], r["strike"])] = r
         return _render_chain(ticker, grid, all_expiries, direction, intent.get("expiration"), res["spot"], "Tastytrade")
     except Exception as e:
+        _note_provider_failure("tastytrade", e)
         logger.warning(f"[{ticker}] _fetch_tastytrade_chain failed: {e}")
         return None
 
@@ -660,7 +676,7 @@ def _yfinance_quote(ticker: str) -> Optional[str]:
     try:
         import yfinance as yf
 
-        t = yf.Ticker(ticker)
+        t = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
         info = t.fast_info
         last = info.get("lastPrice")
         day_high = info.get("dayHigh")
@@ -766,7 +782,7 @@ def fetch_options_chain_tool(
         if not spot:
             try:
                 import yfinance as yf
-                t = yf.Ticker(ticker)
+                t = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
                 spot = t.fast_info.get("lastPrice")
             except Exception:
                 spot = None
@@ -822,7 +838,7 @@ def format_gex_block(ticker: str, intraday: bool = True) -> str:
         import yfinance as yf
         import pandas as pd
 
-        t = yf.Ticker(ticker)
+        t = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
         expiries = t.options
         if not expiries:
             return ""
@@ -874,60 +890,314 @@ def format_gex_block(ticker: str, intraday: bool = True) -> str:
         return ""
 
 
-def get_live_option_quote(
-    ticker: str,
-    structure: str,
-    long_strike: float,
-    short_strike: Optional[float] = None,
-    expiration: Optional[str] = None,
-) -> Optional[float]:
-    """Fetch live option premium quote (mid or ask when buying) from Alpaca / yfinance."""
-    if not ticker or not long_strike or long_strike <= 0:
-        return None
-    ticker_u = ticker.strip().upper()
-    struct_u = str(structure or "").upper()
+# ---------------------------------------------------------------------------
+# Unified 4-provider quote router (Schwab -> Tastytrade -> Alpaca -> yfinance)
+# ---------------------------------------------------------------------------
+# Normalized leg/chain interface used by order tickets, the option quote log,
+# backend tasks, and the suggested-trades auditor. Every caller that priced
+# options used to hardcode exactly one provider; these helpers route across all
+# four and tag the result with the provider that answered.
 
-    # Try yfinance for reliable single-strike chain retrieval
+_LEG_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
+_LEG_CACHE_TTL = 60.0
+# A provider that times out is dead for the whole pass: without this, every ticker pays the
+# Tastytrade 12s + Alpaca 15s connect timeout again (measured: 330s for 489 audit rows).
+_PROVIDER_COOLDOWN_UNTIL: Dict[str, float] = {}
+_PROVIDER_COOLDOWN_SEC = 300.0
+
+
+def _provider_down(name: str) -> bool:
+    return time.time() < _PROVIDER_COOLDOWN_UNTIL.get(name, 0.0)
+
+
+def _note_provider_failure(name: str, exc: BaseException) -> None:
+    """Trip the cooldown only on connection-level failures, not on a normal empty chain."""
+    txt = f"{type(exc).__name__} {exc}".lower()
+    if any(k in txt for k in ("timed out", "timeout", "connection", "max retries", "unreachable", "ratelimit", "429")):
+        _PROVIDER_COOLDOWN_UNTIL[name] = time.time() + _PROVIDER_COOLDOWN_SEC
+        logger.info(f"[options_client] {name} cooling down for {_PROVIDER_COOLDOWN_SEC:.0f}s ({type(exc).__name__})")
+
+
+def _underlying_spot(ticker: str) -> Optional[float]:
+    """Last-resort spot for consumers that need underlyingPrice when the options
+    provider's own spot field is missing."""
+    try:
+        from src.clients.quote_router import get_quote_router
+
+        px = get_quote_router().get_price(ticker)
+        return float(px) if px and px > 0 else None
+    except Exception:
+        return None
+
+
+def _grid_to_legs(grid: Optional[Dict[str, Any]], expiry: str,
+                  ticker: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Normalize a provider grid into per-expiry leg quotes.
+
+    Returns {'provider', 'spot', 'expiry', 'dte', 'legs': {(cp, strike): {...}}}.
+    """
+    if not grid or not grid.get("grid"):
+        return None
+    legs: Dict[Tuple[str, float], Dict[str, Any]] = {}
+    dte = None
+    for (exp, strike), row in grid["grid"].items():
+        if exp != expiry:
+            continue
+        dte = row.get("dte")
+        for side, cp in (("calls", "C"), ("puts", "P")):
+            q = row.get(side)
+            if not q:
+                continue
+            legs[(cp, float(strike))] = {
+                "bid": q.get("bid"), "ask": q.get("ask"), "mid": q.get("mid"),
+                "iv": q.get("iv"), "delta": q.get("delta"),
+                "oi": q.get("oi") or 0, "vol": q.get("vol") or 0,
+            }
+    if not legs:
+        return None
+    if dte is None:
+        try:
+            dte = max(0, (date.fromisoformat(expiry) - date.today()).days)
+        except Exception:
+            dte = 0
+    spot = grid.get("spot") or (_underlying_spot(ticker) if ticker else None)
+    return {"provider": grid.get("source") or "broker", "spot": spot,
+            "expiry": expiry, "dte": dte, "legs": legs}
+
+
+def _yf_legs(ticker: str, expiry: str) -> Optional[Dict[str, Any]]:
+    """yfinance last-resort leg quotes for one expiry."""
+    from src.clients import net_health
+
+    if _provider_down("yfinance") or not net_health.link_up():
+        return None
+    try:
+        import concurrent.futures
+        import yfinance as yf
+
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            ch = ex.submit(lambda: yf.Ticker(ticker.replace(".", "-")).option_chain(expiry)).result(timeout=3.0)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        legs: Dict[Tuple[str, float], Dict[str, Any]] = {}
+        for df, cp in ((ch.calls, "C"), (ch.puts, "P")):
+            for _, r in df.iterrows():
+                bid, ask = _safe_float(r.get("bid")), _safe_float(r.get("ask"))
+                if bid is None and ask is None:
+                    continue
+                mid = round((bid + ask) / 2, 2) if bid is not None and ask is not None else (bid or ask)
+                iv = _safe_float(r.get("impliedVolatility"))
+                legs[(cp, float(r["strike"]))] = {
+                    "bid": bid, "ask": ask, "mid": mid,
+                    "iv": round(iv * 100, 1) if iv is not None else None,
+                    "delta": None,
+                    "oi": _safe_int(r.get("openInterest")),
+                    "vol": _safe_int(r.get("volume")),
+                }
+        if not legs:
+            return None
+        return {"provider": "yfinance", "spot": None, "expiry": expiry,
+                "dte": max(0, (date.fromisoformat(expiry) - date.today()).days), "legs": legs}
+    except Exception as e:
+        _note_provider_failure("yfinance", e)
+        logger.debug(f"[{ticker}] yfinance legs failed for {expiry}: {e}")
+        return None
+
+
+def get_option_legs(ticker: str, expiry: str, ttl: float = _LEG_CACHE_TTL) -> Optional[Dict[str, Any]]:
+    """Leg quotes for ONE expiry across Schwab -> Tastytrade -> Alpaca -> yfinance.
+
+    Returns {'provider', 'spot', 'expiry', 'dte', 'legs': {(cp, strike):
+    {'bid','ask','mid','iv','delta','oi','vol'}}} or None when no provider
+    quotes the expiry. Short-TTL cached per (ticker, expiry).
+    """
+    ticker = str(ticker).upper().strip()
+    key = (ticker, expiry)
+    hit = _LEG_CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    try:
+        dte = (date.fromisoformat(expiry) - date.today()).days
+    except Exception:
+        return None
+    if dte < 0:
+        # An expired contract has no live quote: skip all four providers instead of paying their
+        # connect timeouts for a chain that can never price it.
+        _LEG_CACHE[key] = (time.time(), None)
+        return None
+    out = None
+    sink: dict = {}
+    tok = _GRID_SINK.set(sink)
+    try:
+        intent = {"direction": "BOTH", "strike_low": 0.0, "strike_high": 1e9,
+                  "min_dte": max(dte, 0), "max_dte": max(dte, 1), "expiration": expiry}
+        for fetch in (_fetch_schwab_chain, _fetch_tastytrade_chain, _fetch_alpaca_chain):
+            if fetch(ticker, intent) and sink.get("grid"):
+                out = _grid_to_legs(sink, expiry, ticker=ticker)
+                if out:
+                    break
+            sink.clear()
+    finally:
+        _GRID_SINK.reset(tok)
+    if out is None:
+        out = _yf_legs(ticker, expiry)
+    _LEG_CACHE[key] = (time.time(), out)
+    return out
+
+
+def _yf_chain_grid(ticker: str, min_dte: int = 0, max_dte: int = 800) -> Optional[Dict[str, Any]]:
+    """yfinance grid in the same normalized shape as the broker sinks."""
+    from src.clients import net_health
+
+    if not net_health.link_up():
+        return None
     try:
         import yfinance as yf
-        yf_t = yf.Ticker(ticker_u)
-        all_exp = yf_t.options
-        if not all_exp:
+
+        t = yf.Ticker(ticker.replace(".", "-"))
+        today = date.today()
+        exps = [e for e in (t.options or ()) if min_dte <= (date.fromisoformat(e) - today).days <= max_dte]
+        if not exps:
             return None
-        target_exp = expiration if (expiration and expiration in all_exp) else all_exp[0]
-        chain = yf_t.option_chain(target_exp)
-
-        is_call = any(tok in struct_u for tok in ("CALL", "BULL_CALL", "COVERED_CALL")) or ("PUT" not in struct_u)
-        df_long = chain.calls if is_call else chain.puts
-        row_long = df_long[abs(df_long["strike"] - long_strike) < 0.05]
-        if row_long.empty:
+        grid: Dict[Tuple[str, float], Dict[str, Any]] = {}
+        spot = None
+        try:
+            spot = _safe_float(getattr(getattr(t, "fast_info", None), "last_price", None))
+        except Exception:
+            spot = None
+        for e in exps[:8]:
+            try:
+                ch = t.option_chain(e)
+            except Exception:
+                continue
+            dte = (date.fromisoformat(e) - today).days
+            for df, side in ((ch.calls, "calls"), (ch.puts, "puts")):
+                for _, r in df.iterrows():
+                    bid, ask = _safe_float(r.get("bid")), _safe_float(r.get("ask"))
+                    if bid is None and ask is None:
+                        continue
+                    row = grid.setdefault((e, float(r["strike"])), {
+                        "exp": e, "dte": dte, "strike": float(r["strike"]), "calls": None, "puts": None})
+                    iv = _safe_float(r.get("impliedVolatility"))
+                    row[side] = {
+                        "bid": bid, "ask": ask,
+                        "mid": round((bid + ask) / 2, 2) if bid is not None and ask is not None else (bid or ask),
+                        "delta": None, "vol": _safe_int(r.get("volume")),
+                        "oi": _safe_int(r.get("openInterest")),
+                        "iv": round(iv * 100, 1) if iv is not None else None}
+            if spot is None:
+                try:
+                    spot = _safe_float((getattr(ch, "underlying", None) or {}).get("regularMarketPrice"))
+                except Exception:
+                    pass
+        if not grid:
             return None
-
-        ask_long = float(row_long.iloc[0].get("ask") or 0.0)
-        bid_long = float(row_long.iloc[0].get("bid") or 0.0)
-        mid_long = round((bid_long + ask_long) / 2.0, 2) if (bid_long > 0 and ask_long > 0) else (ask_long or bid_long)
-
-        # Single leg
-        if not short_strike or short_strike <= 0:
-            return ask_long if ask_long > 0 else (mid_long if mid_long > 0 else None)
-
-        # Spread leg
-        df_short = chain.calls if is_call else chain.puts
-        row_short = df_short[abs(df_short["strike"] - short_strike) < 0.05]
-        if row_short.empty:
-            return ask_long if ask_long > 0 else (mid_long if mid_long > 0 else None)
-
-        ask_short = float(row_short.iloc[0].get("ask") or 0.0)
-        bid_short = float(row_short.iloc[0].get("bid") or 0.0)
-        mid_short = round((bid_short + ask_short) / 2.0, 2) if (bid_short > 0 and ask_short > 0) else (bid_short or ask_short)
-
-        if "SPREAD" in struct_u:
-            net_prem = round(mid_long - mid_short, 2)
-            return net_prem if net_prem > 0 else None
-
-        return ask_long if ask_long > 0 else (mid_long if mid_long > 0 else None)
+        return {"grid": grid, "spot": spot, "source": "yfinance"}
     except Exception as e:
-        logger.debug(f"[{ticker_u}] get_live_option_quote error: {e}")
+        logger.debug(f"[{ticker}] yfinance grid failed: {e}")
         return None
 
 
+def get_option_chain_grid(ticker: str, min_dte: int = 0, max_dte: int = 800) -> Optional[Dict[str, Any]]:
+    """Full normalized chain grid from the first provider that answers:
+    Schwab -> Tastytrade -> Alpaca -> yfinance.
+
+    {'grid': {(exp, strike): {'exp','dte','strike','calls'|None,'puts'|None}},
+     'spot': float|None, 'source': str}
+    """
+    res = fetch_chain_grid(ticker, min_dte=int(min_dte), max_dte=int(max_dte))
+    if res and res.get("grid"):
+        return res
+    return _yf_chain_grid(ticker, int(min_dte), int(max_dte))
+
+
+def grid_to_schwab_chain(grid: Optional[Dict[str, Any]], ticker: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Convert a normalized provider grid into the Schwab get_option_chain()
+    response shape (callExpDateMap/putExpDateMap) so legacy consumers
+    (option_quote_log, backend_tasks) keep working unchanged."""
+    if not grid or not grid.get("grid"):
+        return None
+    calls_map: Dict[str, Dict[str, list]] = {}
+    puts_map: Dict[str, Dict[str, list]] = {}
+    for (exp, k), row in grid["grid"].items():
+        exp_key = f"{exp}:{row.get('dte') or 0}"
+        for side, m in (("calls", calls_map), ("puts", puts_map)):
+            q = row.get(side)
+            if not q:
+                continue
+            contract = {
+                "bid": q.get("bid"), "ask": q.get("ask"), "mark": q.get("mid"),
+                "volatility": q.get("iv"), "delta": q.get("delta"),
+                "openInterest": q.get("oi") or 0, "totalVolume": q.get("vol") or 0,
+                "daysToExpiration": int(row.get("dte") or 0),
+            }
+            m.setdefault(exp_key, {}).setdefault(f"{k:.1f}", []).append(contract)
+    if not calls_map and not puts_map:
+        return None
+    spot = grid.get("spot") or (_underlying_spot(ticker) if ticker else None)
+    return {"status": "SUCCESS",
+            "underlyingPrice": spot or 0.0,
+            "callExpDateMap": calls_map, "putExpDateMap": puts_map}
+
+
+def get_schwab_shaped_chain(ticker: str, expiry: str) -> Optional[Dict[str, Any]]:
+    """One expiry's chain in the Schwab response shape from whichever provider answers."""
+    res = get_option_legs(ticker, expiry)
+    if not res:
+        return None
+    exp_key = f"{expiry}:{res.get('dte') or 0}"
+    calls_map: Dict[str, list] = {}
+    puts_map: Dict[str, list] = {}
+    for (cp, k), q in res["legs"].items():
+        contract = {
+            "bid": q.get("bid"), "ask": q.get("ask"), "mark": q.get("mid"),
+            "volatility": q.get("iv"), "delta": q.get("delta"),
+            "openInterest": q.get("oi") or 0, "totalVolume": q.get("vol") or 0,
+            "daysToExpiration": int(res.get("dte") or 0),
+        }
+        (calls_map if cp == "C" else puts_map).setdefault(f"{k:.1f}", []).append(contract)
+    return {"status": "SUCCESS",
+            "underlyingPrice": res.get("spot") or _underlying_spot(ticker) or 0.0,
+            "callExpDateMap": {exp_key: calls_map}, "putExpDateMap": {exp_key: puts_map}}
+
+
+def get_chain_frames(ticker: str, expiry: str) -> Optional[Tuple[Any, Any, str]]:
+    """(calls_df, puts_df, provider) with strike/bid/ask[/delta] columns for one
+    expiry -- the pandas-shaped adapter for order_ticket-style consumers."""
+    res = get_option_legs(ticker, expiry)
+    if not res:
+        return None
+    import pandas as pd
+
+    calls = [{"strike": k, **q} for (cp, k), q in res["legs"].items() if cp == "C"]
+    puts = [{"strike": k, **q} for (cp, k), q in res["legs"].items() if cp == "P"]
+    return pd.DataFrame(calls), pd.DataFrame(puts), str(res["provider"])
+
+
+def get_option_expiries(ticker: str, min_dte: int = 0, max_dte: int = 800) -> List[str]:
+    """All expiries in the DTE window from the first provider that answers."""
+    grid = get_option_chain_grid(ticker, min_dte, max_dte)
+    if grid and grid.get("grid"):
+        return sorted({e for (e, _) in grid["grid"]})
+    return []
+
+
+def quote_option_legs(ticker: str, expiry: str, legs: List[Tuple[str, float]],
+                      ttl: float = _LEG_CACHE_TTL) -> Dict[str, Any]:
+    """Quote specific legs ('C'/'P', strike) for one expiry across the 4 providers.
+
+    Returns {'provider', 'spot', 'dte', 'quotes': {(cp, strike): q|None},
+     'priced': bool}. Priced is True only when every requested leg has a
+    positive bid/ask-derived mid -- callers must not treat missing legs as
+    real prices."""
+    res = get_option_legs(ticker, expiry, ttl=ttl)
+    quotes: Dict[Tuple[str, float], Optional[Dict[str, Any]]] = {}
+    provider = res["provider"] if res else None
+    for cp, k in legs:
+        q = (res["legs"].get((cp, float(k))) or (res["legs"].get((cp, round(float(k), 1)))) ) if res else None
+        quotes[(cp, float(k))] = q
+    priced = bool(res) and all(
+        q is not None and (q.get("mid") or 0) > 0 for q in quotes.values())
+    return {"provider": provider, "spot": (res or {}).get("spot"),
+            "dte": (res or {}).get("dte"), "quotes": quotes, "priced": priced}

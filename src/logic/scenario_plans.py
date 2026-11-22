@@ -242,6 +242,30 @@ def _arm(sp: Dict[str, Any], scenarios: List[Dict[str, Any]]) -> Optional[str]:
     return armed
 
 
+SCENARIO_QUARANTINE_MIN_N = 10
+
+
+def quarantined_kinds(min_n: int = SCENARIO_QUARANTINE_MIN_N) -> set:
+    """Scenario kinds whose paper replay is measurably negative.
+
+    A quarantined kind stays in the paper ledger (still measurable) but stops
+    arming live plan levels, so it no longer surfaces as an actionable desk
+    item until its replay turns non-negative. Read failure quarantines nothing.
+    """
+    try:
+        from src.tracking.ticket_paper import lane_summary
+
+        out = set()
+        for lane, s in (lane_summary() or {}).items():
+            if not str(lane).startswith("SCENARIO_"):
+                continue
+            if (s.get("n_scored") or 0) >= min_n and (s.get("mean_r") or 0) < 0:
+                out.add(str(lane)[len("SCENARIO_"):])
+        return out
+    except Exception:
+        return set()
+
+
 def cancel_unfilled(ticker: str, today: str) -> None:
     from src.tracking import ticket_paper
 
@@ -311,7 +335,18 @@ def attach_scenarios(watch_data: Dict[str, Any], ticker: str, spot: float, atr: 
     skipped = "CASH_SKIP" in str(watch_data.get("verdict") or "").upper()
     if skipped and not allow_unskip:
         return kept
-    armed = _arm(sp, kept)
+    # Negative-EV quarantine: a scenario kind with enough scored paper history
+    # and a negative mean R stops writing live levels (paper_only) until the
+    # replay improves. The paper ledger rows still record, so it stays measured.
+    quarantined = quarantined_kinds()
+    if quarantined:
+        watch_data["scenarios_quarantined"] = sorted(quarantined)
+        for s in kept:
+            if s["kind"] in quarantined:
+                s["paper_only"] = True
+                s.setdefault("notes", []).append(
+                    f"{s['kind']} quarantined: negative paper replay (UNMEASURED, not actionable)")
+    armed = _arm(sp, [s for s in kept if s["kind"] not in quarantined])
     if armed:
         watch_data["armed_from_scenario"] = armed
         from src.tracking.trade_rules import normalize_stance
@@ -334,10 +369,11 @@ def scenario_markdown(scenarios: List[Dict[str, Any]], spot: float) -> str:
     lines = [f"## 🧭 CONDITIONAL SCENARIOS (spot {spot:.2f}; paper, no measured edge)"]
     for s in scenarios:
         odds = f"{s['p_touch_pct']}% touch odds, median {s['median_sessions_to_touch']} sessions" if s.get("p_touch_pct") is not None else "touch odds n/a"
+        q_tag = " · ⛔ QUARANTINED (paper only, negative replay)" if s.get("paper_only") else ""
         lines.append(
             f"- **{s['kind']}** {'buy limit' if s['entry'] == 'LIMIT' else 'buy stop'} {s['trigger']} "
             f"(zone {s['zone_low']}-{s['trigger']}) · stop {s['stop']} · target {s['target']} · R:R {s['rr_at_trigger']} · "
-            f"window to {s['window_end']}{' from ' + s['not_before'] if s.get('not_before') else ''} · {odds}")
+            f"window to {s['window_end']}{' from ' + s['not_before'] if s.get('not_before') else ''} · {odds}{q_tag}")
         if s.get("thesis"):
             lines.append(f"  - Thesis: {s['thesis']}")
         lines.append(f"  - On arrival re-research must confirm: {'; '.join(s['confirm'])}")

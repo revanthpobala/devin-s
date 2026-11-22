@@ -180,6 +180,92 @@ class TestGateFails:
         assert ok is False
         assert any("not a long plan" in f for f in fails), fails
 
+    def test_long_gated_when_spy_below_ema20(self):
+        ok, fails = is_actionable(_dw(), {**_plan(entry=100.0), "spy_above_ema20": False})
+        assert ok is False
+        assert any("SPY below 20 EMA" in f for f in fails), fails
+
+    def test_short_passes_in_bearish_tide_and_fails_in_bullish_tide(self):
+        from src.logic.actionable_gate import clamp_mean_reversion_t1
+        short_plan = {"side": "short", "entry": 100.0, "stop": 105.0, "t1": 88.0, "atr": 5.0, "in_zone": 1.0}
+        ok_bear, fails_bear = is_actionable({}, {**short_plan, "spy_above_ema20": False})
+        assert ok_bear is True and fails_bear == []
+        ok_bull, fails_bull = is_actionable({}, {**short_plan, "spy_above_ema20": True})
+        assert ok_bull is False and any("SPY above 20 EMA" in f for f in fails_bull)
+        assert clamp_mean_reversion_t1(100.0, 95.0, 120.0, "LONG") == 110.0
+        assert clamp_mean_reversion_t1(100.0, 105.0, 80.0, "SHORT") == 90.0
+
+    def test_falling_knife_blocked_except_mean_reversion(self):
+        ok_fk, fails_fk = is_actionable(_dw(), {**_plan(entry=100.0), "rel10_pre": -0.06, "setup_lane": "RR_SETUP"})
+        assert ok_fk is False and any("falling knife" in f for f in fails_fk)
+        ok_ov, fails_ov = is_actionable(_dw(), {**_plan(entry=100.0), "rel10_pre": -0.08, "setup_lane": "OVERSOLD"})
+        assert ok_ov is True and fails_ov == []
+        ok_rs, fails_rs = is_actionable(_dw(), {**_plan(entry=100.0), "rel10_pre": 0.03, "setup_lane": "RR_SETUP"})
+        assert ok_rs is True and fails_rs == []
+
+    def test_10y_validated_rules_short_shadow_and_continuation_t1_cap(self, monkeypatch):
+        import sys, types
+        if "src.clients.schwab_client" not in sys.modules:
+            stub = types.ModuleType("src.clients.schwab_client")
+            stub.get_schwab_client = lambda *a, **k: None
+            monkeypatch.setitem(sys.modules, "src.clients.schwab_client", stub)
+        from src.screener.schwab_pre_move_scan import stage1_short_filter, evaluate_short_setup, evaluate_technical_coiling
+        from src.logic.data_window_filter import deep_research_sort_key
+
+        # 1. Stage 1 no longer accepts Stage-4 bear-flag candidates (Mode B removed: 10y PF 0.74/0.79)
+        quotes = {
+            "BEAR": {
+                "quote": {"lastPrice": 60.0, "52WeekHigh": 100.0, "52WeekLow": 40.0, "totalVolume": 1_500_000, "netPercentChange": -1.5},
+                "fundamental": {"avg10DaysVolume": 2_000_000, "peRatio": 18.0},
+            }
+        }
+        assert stage1_short_filter(quotes, set()) == []
+
+        # 2. Stage 2 rejects the same downtrend rally that Mode B used to accept
+        candles = []
+        px = 110.0
+        for i in range(60):
+            if i < 54:
+                px = max(55.0, px - 0.9)
+            else:
+                px += 1.05
+            candles.append({"open": px - 0.3, "high": px + 0.9, "low": px - 0.9, "close": px, "volume": 1_500_000})
+        monkeypatch.setattr("src.screener.schwab_pre_move_scan.detect_candlestick_pattern_talib", lambda *a, **k: "Bearish Engulfing")
+        monkeypatch.setattr(
+            "src.screener.pine_screener_engine.evaluate_pine_screener_model",
+            lambda df, side="SHORT": {"weinstein_stage": 4, "priority_score": 72.0, "priority_tier": "MEDIUM_PRIORITY", "is_extreme_reversal": False},
+        )
+        assert evaluate_short_setup(candles, spy_ret_20d=0.0) is None
+
+        # 3. deep_research_sort_key: a long RS leader must outrank a short in EVERY tape
+        sh_rec = {"triage": "PASS", "chosen_side": "short", "reason": "short_rr_lane", "in_zone": True, "rr": 2.4, "ev_r": 0.4}
+        lg_rec = {"triage": "PASS", "chosen_side": "long", "reason": "rr_at_market_lane", "in_zone": True,
+                  "pb_funnel": 1.0, "rr_at_market": 2.4, "ev_r": 0.4, "rel10_pre": 0.05, "b1_n": 3}
+        for spy_bull in (True, False):
+            assert deep_research_sort_key(lg_rec, spy_bull=spy_bull) > deep_research_sort_key(sh_rec, spy_bull=spy_bull)
+
+        # 4. CONTINUATION exit target is capped at 2.5R while the R:R gate keeps the uncapped target
+        up = []
+        p0 = 100.0
+        for i in range(205):
+            p0 += 0.22 if i < 200 else 0.05
+            up.append({"open": p0 - 0.1, "high": p0 + 0.35, "low": p0 - 0.35, "close": p0, "volume": 2_000_000})
+        monkeypatch.setattr(
+            "src.screener.pine_screener_engine.evaluate_pine_screener_model",
+            lambda df, side="LONG": {"weinstein_stage": 2, "priority_score": 70.0, "priority_tier": "MEDIUM_PRIORITY", "is_extreme_reversal": False},
+        )
+        mc = evaluate_technical_coiling(up, 0.0, lane="CONTINUATION")
+        if mc is not None:
+            entry = up[-1]["close"]
+            risk = max(0.50, entry - mc["stop_level"])
+            assert mc["target_level"] <= round(entry + 2.5 * risk, 2) + 0.01
+
+        # 5. 0DTE regime gate blocks LONG calls in SPY <= 20 EMA + below VWAP, allows SHORT puts
+        from src.tracking.position_monitor import intraday_regime_blocks_entry
+        monkeypatch.setattr("src.ui.services.opportunity_service._spy_above_ema20", lambda: False)
+        assert intraday_regime_blocks_entry("LONG", {"context": "bear · below vwap"}) is not None
+        assert intraday_regime_blocks_entry("SHORT", {"context": "bear · below vwap"}) is None
+
     def test_missing_signal_pack(self):
         dw = _dw()
         del dw["signal_pack"]

@@ -98,9 +98,8 @@ def run_deep_research(
     Automates the Deep Research validation phase using OpenAI-compatible tool calling.
 
     Tiers:
-      - LITE: Model A only (tool rounds capped at 1), no debate, no Model B.
-      - MID (default): Model A only (tool rounds capped at MID_MAX_TOOL_ROUNDS=4), no debate.
-                       Model B runs as a veto only if Model A says GO/BUY and setup is near gate.
+      - LITE: Bull/Bear Debate + Dual Models (tool rounds capped at 1) + PM Arbitration.
+      - MID (default): Bull/Bear Debate + Dual Models (tool rounds capped at MID_MAX_TOOL_ROUNDS=4) + PM Arbitration.
       - FULL: Full multi-pass flow (Bull/Bear Debate, Model A, Model B, PM Arbitration).
     """
     tier = str(tier or os.getenv("DEEP_RESEARCH_TIER", "MID")).upper().strip()
@@ -131,7 +130,7 @@ def run_deep_research(
         format_unmasked_recency_block,
         sanitize_dw_for_independent,
     )
-    from src.logic.deep_research.debate import format_debate_block, run_debate
+    from src.logic.deep_research.debate import format_debate_block, format_debate_markdown, run_debate
     from src.logic.deep_research.live_fetcher import (
         fetch_live_context,
         pull_macro_news,
@@ -161,25 +160,26 @@ def run_deep_research(
             return raw_dir / safe
         return None
 
+    _held_cache: Optional[set[str]] = None
+
     def _is_held_in_portfolio(sym: str) -> bool:
-        sym = sym.upper().strip()
-        try:
-            from src.tracking.position_state import list_open
-            positions = list_open()
-            pos_list = positions.values() if isinstance(positions, dict) else positions
-            for p in pos_list:
-                if str(p.get("ticker", "")).upper() == sym:
-                    return True
-        except Exception:
-            pass
-        try:
-            from src.clients.schwab_client import get_all_active_positions
-            for p in get_all_active_positions():
-                if str(p.get("ticker", "")).upper() == sym:
-                    return True
-        except Exception:
-            pass
-        return False
+        nonlocal _held_cache
+        if _held_cache is None:
+            held: set[str] = set()
+            try:
+                from src.tracking.position_state import list_open
+                positions = list_open()
+                pos_list = positions.values() if isinstance(positions, dict) else positions
+                held.update(str(p.get("ticker", "")).upper() for p in pos_list)
+            except Exception:
+                pass
+            try:
+                from src.clients.schwab_client import get_all_active_positions
+                held.update(str(p.get("ticker", "")).upper() for p in get_all_active_positions())
+            except Exception:
+                pass
+            _held_cache = held
+        return sym.upper().strip() in _held_cache
 
     def _has_recent_unchanged_research(sym: str, target_date: str, dw: dict) -> bool:
         if force or sym.upper() in _explore:
@@ -560,6 +560,23 @@ def run_deep_research(
 
         is_far_from_gate = False
         far_gate_reason = ""
+        # A bearish candidate is not a failed long: Pine short levels, a short-chosen triage row,
+        # an exhaustion/extended action code, or a Stage 3/4 name is a defined-risk put candidate.
+        from src.logic.pine_levels import pine_short_plan as _pine_short
+        _chosen = str((triage_record or {}).get("chosen_side") or "").lower() if isinstance(triage_record, dict) else ""
+        _stage = 0
+        try:
+            _stage = int(round(float((triage_record or {}).get("stage") or 0))) if isinstance(triage_record, dict) else 0
+        except (TypeError, ValueError):
+            _stage = 0
+        short_candidate = bool(
+            not is_held and (
+                _pine_short(dw_dict)
+                or _chosen == "short"
+                or f_parsed.get("action_long") in (17, 18)
+                or _stage in (3, 4)
+            )
+        )
         if not force_t and not is_held:
             if rr_val is not None and rr_val < (active_floor * 0.5):
                 is_far_from_gate = True
@@ -568,7 +585,7 @@ def run_deep_research(
                 is_far_from_gate = True
                 far_gate_reason = f"Hard-blocked action code {f_parsed.get('action_long')} (EXHAUSTION / EXTENDED)"
 
-        if is_far_from_gate and not force_t:
+        if is_far_from_gate and not force_t and not short_candidate:
             logger.info(f"[{ticker}] Pre-gate: Far from gate ({far_gate_reason}). Writing GATE_ONLY report (no LLM GPU time burned).")
             reports_dir = config.BASE_DIR / "reports" / date_str
             reports_dir.mkdir(parents=True, exist_ok=True)
@@ -595,11 +612,15 @@ def run_deep_research(
         from datetime import datetime as _dt
         from src.logic.deep_research.deterministic import choose_side, run_contract
 
-        doc_side = choose_side(dw_dict, resolved_lane, held=(kind == "MANAGE"))
+        doc_side = choose_side(dw_dict, resolved_lane, held=(kind == "MANAGE"),
+                               allow_shadow_short=short_candidate)
+        if doc_side == "SHORT":
+            resolved_lane = "SHADOW_SHORT"
+            logger.info(f"[{ticker}] SHADOW_SHORT: defined-risk put research (no live equity ticket)")
         captured_at = _dt.fromtimestamp(paths["dw_json"].stat().st_mtime) if paths["dw_json"].exists() else _dt.now()
         flags = (triage_record.get("flags") if isinstance(triage_record, dict) else None) or []
 
-        # No long plan and nothing held: the contract can only write the NO TRADE stub,
+        # No plan and nothing held: the contract can only write the NO TRADE stub,
         # so skip the live fetch, debate and Models A/B entirely.
         if contract_mode and doc_side is None:
             logger.info(f"[{ticker}] no long plan and not held: skipping Models A/B (NO TRADE)")
@@ -704,27 +725,42 @@ def run_deep_research(
         record_research_timing(ticker=ticker, target_date=date_str, stage="PREFETCH", seconds=prefetch_sec, tier=chosen_tier, job_id=job_id)
 
         # ------------------------------------------------------------------
-        # Stage 2: DEBATE (FULL tier only)
+        # Stage 2: DEBATE
         # ------------------------------------------------------------------
-        if chosen_tier == "FULL":
+        skip_debate = os.getenv("SKIP_DEBATE", "0").lower() in ("1", "true", "yes")
+        debate_md = ""
+        debate_block = ""
+        if not skip_debate:
             t_debate_start = time.time()
-            debate_payload = build_debate_payload(
-                ticker=ticker, date_str=date_str,
-                data_window_str=data_window_str, live_quote_block=ctx.live_quote_block,
-                unmasked_recency_block=unmasked_recency_block, news_dossier=news_dossier,
-                fresh_news=ctx.fresh_news, macro_news=macro_news, av_block=ctx.av_block,
-                grounded_block=ctx.grounded_block, macro_grounded_block=ctx.macro_grounded_block,
-                gex_block=ctx.gex_block, flags_block=flags_block, engine_math_block=engine_math_block,
-                earnings_fact_block=ctx.earnings_fact_block, preloaded_block=preloaded_block,
-                active_pos_block=active_pos_block,
-            )
-            debate_result = run_debate(ticker, date_str, debate_payload, tdir, dw_str=data_window_str)
-            debate_block = format_debate_block(debate_result)
-            debate_sec = round(time.time() - t_debate_start, 3)
-            record_research_timing(ticker=ticker, target_date=date_str, stage="DEBATE", seconds=debate_sec, tier=chosen_tier, job_id=job_id)
+            try:
+                debate_payload = build_debate_payload(
+                    ticker=ticker, date_str=date_str,
+                    data_window_str=data_window_str, live_quote_block=ctx.live_quote_block,
+                    unmasked_recency_block=unmasked_recency_block, news_dossier=news_dossier,
+                    fresh_news=ctx.fresh_news, macro_news=macro_news, av_block=ctx.av_block,
+                    grounded_block=ctx.grounded_block, macro_grounded_block=ctx.macro_grounded_block,
+                    gex_block=ctx.gex_block, flags_block=flags_block, engine_math_block=engine_math_block,
+                    earnings_fact_block=ctx.earnings_fact_block, preloaded_block=preloaded_block,
+                    active_pos_block=active_pos_block, darkpool_block=ctx.darkpool_block,
+                )
+                debate_result = run_debate(
+                    ticker, date_str, debate_payload, tdir, dw_str=data_window_str, force_local=force_local
+                )
+                debate_block = format_debate_block(debate_result)
+                debate_md = format_debate_markdown(ticker, date_str, debate_result)
+                if debate_md:
+                    reports_dir_init = config.BASE_DIR / "reports" / date_str
+                    reports_dir_init.mkdir(parents=True, exist_ok=True)
+                    (reports_dir_init / f"{ticker.replace(':', '_')}_debate.md").write_text(debate_md, encoding="utf-8")
+                debate_sec = round(time.time() - t_debate_start, 3)
+                record_research_timing(ticker=ticker, target_date=date_str, stage="DEBATE", seconds=debate_sec, tier=chosen_tier, job_id=job_id)
+            except Exception as e_deb:
+                logger.warning(f"[{ticker}] Bull/Bear debate failed ({e_deb}); continuing to Pass 2.")
+                debate_sec = round(time.time() - t_debate_start, 3)
+                record_research_timing(ticker=ticker, target_date=date_str, stage="DEBATE", seconds=debate_sec, tier=chosen_tier, job_id=job_id, details=f"Failed: {e_deb}")
         else:
-            debate_block = "(Debate skipped for MID/LITE tier to optimize throughput)"
-            record_research_timing(ticker=ticker, target_date=date_str, stage="DEBATE", seconds=0.0, tier=chosen_tier, job_id=job_id, details=f"Skipped in {chosen_tier}")
+            debate_block = "(Debate skipped via SKIP_DEBATE)"
+            record_research_timing(ticker=ticker, target_date=date_str, stage="DEBATE", seconds=0.0, tier=chosen_tier, job_id=job_id, details="Skipped via SKIP_DEBATE")
 
         # 9. Daily alerts + Pine benchmark
         daily_alerts_block, alerts_list = build_daily_alerts_block(ticker, raw_dir)
@@ -764,7 +800,7 @@ def run_deep_research(
             pine_setup_benchmark_block=pine_benchmark_block,
             options_block=options_block, active_pos_block=active_pos_block,
             prior_plan_outcome_block=prior_plan_outcome_block,
-            sec_block=sec_block,
+            sec_block=sec_block, darkpool_block=ctx.darkpool_block,
         )
         user_prompt = build_user_prompt(
             ticker=ticker, date_str=date_str, csv_path=paths["dw_csv"], dw_path=paths["dw_json"],
@@ -939,12 +975,17 @@ def run_deep_research(
                     *(ctx.market_events_sections or []),
                     ("Market tape (code)", ctx.market_tape_block),
                 ]
-                inputs_text = f"REPORT A\n{clean_response}" + (f"\n\nREPORT B\n{clean_ind_response}" if clean_ind_response else "")
+                inputs_text = (
+                    f"REPORT A\n{clean_response}"
+                    + (f"\n\nREPORT B\n{clean_ind_response}" if clean_ind_response else "")
+                    + (f"\n\nBULL / BEAR DEBATE\n{debate_block}" if debate_md else "")
+                )
                 run_contract(ticker, date_str, dw_dict, side=doc_side, setup_lane=resolved_lane, kind=kind,
                              captured_at=captured_at, inputs_md=inputs_text,
                              sources=sources, position_block=active_pos_block, tdir=tdir, raw_dir=raw_dir,
                              reports_dir=reports_dir, csv_path=paths["dw_csv"], lane_prior_win=lane_prior_win,
                              lane_prior_ev=lane_prior_ev, report_a=clean_response, report_b=clean_ind_response,
+                             debate_md=debate_md,
                              market_tape=ctx.market_tape,
                              position=active_pos)
             else:
@@ -964,6 +1005,7 @@ def run_deep_research(
                     lane_prior_win=lane_prior_win,
                     lane_prior_ev=lane_prior_ev,
                     prior_plan_outcome_block=prior_plan_outcome_block,
+                    debate_block=debate_block if debate_md else "",
                 )
             arb_sec = round(time.time() - t_arb_start, 3)
             record_research_timing(

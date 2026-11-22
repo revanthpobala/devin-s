@@ -141,11 +141,12 @@ def evaluate_target_on_zone_arrival(
     live_rr = round(reward_dollars / max(0.01, risk_dollars), 2)
 
     # 4. Proximity to Entry Zone
+    # No zone (either bound missing) means there is nothing to arrive at. Comparing spot to
+    # entry_mid here would be spot-vs-spot (0%), which reads as in_zone=True for every
+    # zone-less plan and reports a false "you can enter here".
     in_zone = False
     if entry_low > 0 and entry_high > 0:
         in_zone = (entry_low <= spot_price <= entry_high)
-    else:
-        in_zone = (abs(spot_price - entry_mid) / max(1.0, entry_mid)) <= 0.015
 
     # Near zone threshold (within 1.5% of zone boundary)
     near_zone = False
@@ -195,6 +196,18 @@ def evaluate_target_on_zone_arrival(
         playbook = (
             f"🏁 COMPLETED / TRIM — Price reached ${spot_price:.2f}, crossing Target 1 (${target_1:.2f}). "
             f"Do not chase new share entries here; lock gains on runners."
+        )
+    elif not (entry_low > 0 and entry_high > 0):
+        verdict = "NO_TRADE"
+        verdict_label = "⚠️ NO ENTRY ZONE"
+        is_actionable = False
+        reasons.append(
+            "Plan carries no entry zone (entry_low/entry_high missing) — there is no arrival to evaluate."
+        )
+        playbook = (
+            f"⚠️ NO ENTRY ZONE: plan has no entry zone, so arrival cannot be scored. "
+            f"Spot ${spot_price:.2f}, stop ${stop:.2f}, Target 1 ${target_1:.2f}. "
+            f"Re-derive levels before acting."
         )
     elif in_zone:
         if live_rr >= 2.0 and side == "LONG":
@@ -248,7 +261,7 @@ def evaluate_target_on_zone_arrival(
                     f"🟢 ACTIONABLE EXECUTION PERMISSION ({side}):\n"
                     f"• Level Defense: Confirmed structural floor shelf at ${stop:.2f} is holding intact.\n"
                     f"• Share Order: Enter {side} shares around ${limit_price:.2f} (Zone: ${entry_low:.2f}–${entry_high:.2f}).\n"
-                    f"• Risk & Target: Tactical Stop = ${stop:.2f} (Risk: -{risk_pct}%) | Tactical Stop = ${stop:.2f} | Target 1 = ${target_1:.2f} (+{reward_pct}%) | R:R = {live_rr:.2f}:1."
+                    f"• Risk & Target: Tactical Stop = ${stop:.2f} (Risk: -{risk_pct}%) | Target 1 = ${target_1:.2f} (+{reward_pct}%) | R:R = {live_rr:.2f}:1."
                 )
             else:
                 verdict = "NO_TRADE"

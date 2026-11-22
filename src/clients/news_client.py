@@ -199,18 +199,8 @@ def get_ticker_news(symbol: str, days: int = 2) -> Dict[str, Any]:
     if symbol in ["SPX", "VIX", "COMP"]:
         return default_result
 
-    if not ALPACA_KEY or not ALPACA_SECRET:
-        logger.warning("Alpaca keys are not configured. Bypassing news fetch.")
-        return default_result
-
-    headers = {"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
-    url = f"{DATA_HOST}/v1beta1/news"
-
-    # Calculate date range
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=days)
-
     # 0. Try Finnhub company-news first (free tier, already a project dependency)
+    #    — it needs no Alpaca keys, so it must run before the Alpaca-creds guard.
     finnhub_ctx = _fetch_finnhub_news(symbol, days)
     if finnhub_ctx:
         logger.info(f"Using Finnhub news for {symbol}.")
@@ -223,6 +213,17 @@ def get_ticker_news(symbol: str, days: int = 2) -> Dict[str, Any]:
         default_result["catalyst"] = catalyst
         default_result["raw_news"] = finnhub_ctx
         return default_result
+
+    if not ALPACA_KEY or not ALPACA_SECRET:
+        logger.warning("Alpaca keys are not configured. Bypassing news fetch.")
+        return default_result
+
+    headers = {"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
+    url = f"{DATA_HOST}/v1beta1/news"
+
+    # Calculate date range
+    end_date = datetime.now()
+    start_date = end_date - timedelta(days=days)
 
     try:
         logger.info(f"Fetching recent {days} days of news for {symbol} from Alpaca News API...")

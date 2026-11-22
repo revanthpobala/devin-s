@@ -177,6 +177,6 @@ def backfill_news_for_date(date_str: str):
 
 
 if __name__ == "__main__":
-    # If a date is passed as argument, use it; otherwise default to today
-    date_arg = sys.argv[1] if len(sys.argv) > 1 else "2026-07-08"
+    # If a date is passed as argument (bare or via --date), use it; otherwise default
+    date_arg = sys.argv[-1] if len(sys.argv) > 1 else "2026-07-08"
     backfill_news_for_date(date_arg)

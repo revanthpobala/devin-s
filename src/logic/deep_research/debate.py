@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.clients.llm_client import query_local_llm
+from src.clients.llm_client import API_URL, query_local_llm
+from src.logic.deep_research.pass2 import _LOCAL_GPU_LOCK
 
 logger = logging.getLogger(__name__)
+
+_MAX_LOCAL_DEBATE_CHARS = int(os.getenv("MAX_LOCAL_DEBATE_CHARS", "70000"))
 
 _BULL_SYS = (
     "You are a rigorous, evidence-based Bullish Technical & Fundamental Analyst operating under Ponytail Finance rules (Occam's Razor, minimal bloat, hard math). "
@@ -35,15 +40,50 @@ class DebateResult:
     bear_rebuttal: str = ""
 
 
-def _run_agent(sys_prompt: str, user_prompt: str, max_tokens: int = 1024) -> str:
-    return query_local_llm(
-        system_prompt=sys_prompt,
-        user_prompt=user_prompt,
-        use_openrouter=False,
-        use_tools=False,
-        disable_thinking=True,
-        max_tokens=max_tokens,
-    )
+def _local_server_up() -> bool:
+    try:
+        with urllib.request.urlopen(f"{API_URL}/models", timeout=1.0) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _run_agent(
+    sys_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 1024,
+    force_local: bool = False,
+    local_up: bool = True,
+) -> str:
+    res = ""
+    if local_up or force_local:
+        local_prompt = (
+            user_prompt[:_MAX_LOCAL_DEBATE_CHARS]
+            if len(user_prompt) > _MAX_LOCAL_DEBATE_CHARS
+            else user_prompt
+        )
+        local_max_toks = min(max_tokens, 1536)
+        with _LOCAL_GPU_LOCK:
+            res = query_local_llm(
+                system_prompt=sys_prompt,
+                user_prompt=local_prompt,
+                use_openrouter=False,
+                use_tools=False,
+                disable_thinking=True,
+                max_tokens=local_max_toks,
+            )
+    if (not res or not res.strip()) and not force_local:
+        res = query_local_llm(
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            use_openrouter=True,
+            use_tools=False,
+            disable_thinking=True,
+            reasoning_effort="low",
+            model=os.getenv("DEBATE_MODEL") or os.getenv("FAST_LLM") or None,
+            max_tokens=max_tokens,
+        )
+    return res
 
 
 def run_debate(
@@ -52,6 +92,7 @@ def run_debate(
     debate_payload: str,
     tdir: Path,
     dw_str: str = "",
+    force_local: bool = False,
 ) -> DebateResult:
     """Run Bull/Bear debate + rebuttals (local LLM, 2 workers each round).
 
@@ -75,7 +116,7 @@ def run_debate(
     if cache_file.exists():
         try:
             d = json.loads(cache_file.read_text(encoding="utf-8"))
-            if d.get("payload_hash") == payload_hash:
+            if d.get("payload_hash") == payload_hash and str(d.get("bull_case") or "").strip() and str(d.get("bear_case") or "").strip():
                 logger.info(f"[{ticker}] Found cached Multi-Agent Debate with matching DW hash — skipping to Pass 2...")
                 return DebateResult(
                     bull_case=d.get("bull_case", ""),
@@ -88,44 +129,54 @@ def run_debate(
         except Exception as e:
             logger.warning(f"[{ticker}] Failed to read cached debate ({e}), recomputing...")
 
+    local_up = _local_server_up()
     logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2)...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096)
-        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096)
+        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096, force_local, local_up)
+        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", 4096, force_local, local_up)
         bull_case = f_bull.result()
         bear_case = f_bear.result()
 
-    logger.info(f"[{ticker}] Running Rebuttal Agents (workers=2)...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        f_bull_reb = executor.submit(
-            _run_agent,
-            _BULL_SYS + " You are now in the rebuttal phase. Read the Bear Case below and systematically destroy their arguments.",
-            f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BEAR CASE ---\n{bear_case}",
-            4096,
-        )
-        f_bear_reb = executor.submit(
-            _run_agent,
-            _BEAR_SYS + " You are now in the rebuttal phase. Read the Bull Case below and systematically destroy their arguments.",
-            f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BULL CASE ---\n{bull_case}",
-            4096,
-        )
-        bull_rebuttal = f_bull_reb.result()
-        bear_rebuttal = f_bear_reb.result()
+    bull_rebuttal = ""
+    bear_rebuttal = ""
+    if str(bull_case or "").strip() and str(bear_case or "").strip():
+        logger.info(f"[{ticker}] Running Rebuttal Agents (workers=2)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            f_bull_reb = executor.submit(
+                _run_agent,
+                _BULL_SYS + " You are now in the rebuttal phase. Read the Bear Case below and systematically destroy their arguments.",
+                f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BEAR CASE ---\n{bear_case}",
+                4096,
+                force_local,
+                local_up,
+            )
+            f_bear_reb = executor.submit(
+                _run_agent,
+                _BEAR_SYS + " You are now in the rebuttal phase. Read the Bull Case below and systematically destroy their arguments.",
+                f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BULL CASE ---\n{bull_case}",
+                4096,
+                force_local,
+                local_up,
+            )
+            bull_rebuttal = f_bull_reb.result()
+            bear_rebuttal = f_bear_reb.result()
 
     # Cache to disk
-    try:
-        cache_file.write_text(
-            json.dumps({
-                "payload_hash": payload_hash,
-                "bull_case": bull_case,
-                "bear_case": bear_case,
-                "bull_rebuttal": bull_rebuttal,
-                "bear_rebuttal": bear_rebuttal,
-            }, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning(f"[{ticker}] Failed to cache debate: {e}")
+    if str(bull_case or "").strip() and str(bear_case or "").strip():
+        try:
+            tdir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(
+                json.dumps({
+                    "payload_hash": payload_hash,
+                    "bull_case": bull_case,
+                    "bear_case": bear_case,
+                    "bull_rebuttal": bull_rebuttal,
+                    "bear_rebuttal": bear_rebuttal,
+                }, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning(f"[{ticker}] Failed to cache debate: {e}")
 
     return DebateResult(
         bull_case=bull_case,
@@ -135,7 +186,21 @@ def run_debate(
     )
 
 
+def format_debate_markdown(ticker: str, date_str: str, result: DebateResult) -> str:
+    if not result or not (str(result.bull_case or "").strip() or str(result.bear_case or "").strip()):
+        return ""
+    return (
+        f"# {ticker} | BULL VS BEAR MULTI-AGENT DEBATE ({date_str})\n\n"
+        f"## Bull Case (Opening)\n{result.bull_case.strip()}\n\n"
+        f"## Bear Case (Opening)\n{result.bear_case.strip()}\n\n"
+        f"## Bull Rebuttal\n{result.bull_rebuttal.strip()}\n\n"
+        f"## Bear Rebuttal\n{result.bear_rebuttal.strip()}\n"
+    )
+
+
 def format_debate_block(result: DebateResult) -> str:
+    if not result or not (str(result.bull_case or "").strip() or str(result.bear_case or "").strip()):
+        return ""
     return (
         "--- 2f. LOCAL RESEARCHER DEBATE (MULTI-AGENT) ---\n"
         "Local analysts conducted a debate on this ticker citing Data Window ground truth:\n\n"

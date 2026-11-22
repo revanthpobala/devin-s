@@ -51,7 +51,6 @@ def create_app() -> FastAPI:
             "http://127.0.0.1:8000",
             "http://localhost:8000",
         ],
-        allow_origin_regex=r"^https?://.*",
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["*"],
@@ -85,12 +84,14 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def add_no_cache_header(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/static"):
+        if request.url.path.startswith("/static/vendor"):
             response.headers["Cache-Control"] = "public, max-age=86400"
             if "Pragma" in response.headers:
                 del response.headers["Pragma"]
             if "Expires" in response.headers:
                 del response.headers["Expires"]
+        elif request.url.path.startswith("/static"):
+            response.headers["Cache-Control"] = "no-cache"
         else:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
@@ -118,16 +119,24 @@ def create_app() -> FastAPI:
     app.include_router(desk.router)
     app.include_router(notifications.router)
 
-    # 5. Lifecycle Event Handlers
+    # 5. Lifecycle Event Handlers — never touch live daemons or research subprocesses inside pytest.
     @app.on_event("startup")
     def on_startup():
+        import os as _os
+        import sys as _sys
         init_db()
+        if "pytest" in _sys.modules or _os.environ.get("PYTEST_CURRENT_TEST"):
+            return
         rehydrate_active_jobs()
         dispatch_next_queued_job()
         start_all_daemons()
 
     @app.on_event("shutdown")
     def on_shutdown():
+        import os as _os
+        import sys as _sys
+        if "pytest" in _sys.modules or _os.environ.get("PYTEST_CURRENT_TEST"):
+            return
         stop_all_daemons()
 
     return app

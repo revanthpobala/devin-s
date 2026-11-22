@@ -205,6 +205,57 @@ def get_desk_etf_flow(force: bool = False):
     }
 
 
+@router.get("/executive-brief")
+def get_executive_brief(limit: int = 5):
+    """Act-now / compounders-in-zone / shopping-list brief (read-only, 60s cached)."""
+    from src.tracking.income_digest import build_executive_brief
+    return build_executive_brief(limit)
+
+
+@router.get("/exhaustion-playbook")
+def get_exhaustion_playbook(ticker: str = "QQQ", target_profit: Optional[float] = None):
+    """3-pillar selling exhaustion + OpEx/Put-Wall floors + 20y crash analogs + option 1R target-profit matrix."""
+    from src.tracking.catalyst_ledger import analyze_exhaustion_playbook
+    return analyze_exhaustion_playbook(ticker=ticker, target_profit_usd=target_profit)
+
+
+@router.get("/pre-trade-check")
+def get_pre_trade_check(ticker: str, side: str = "LONG", vehicle: str = "OPTION_SPREAD"):
+    """Pre-trade permission check: exact reason + next trigger instead of a dip-buy prompt."""
+    from src.logic.index_trade_engine import pre_trade_check
+    from src.tracking.schwab_portfolio_manager import get_portfolio_positions, get_portfolio_summary
+    from src.ui.services.deploy_planner import dry_powder
+    from src.ui.services.opportunity_service import get_market_regime
+
+    summary = get_portfolio_summary() or {}
+    positions = get_portfolio_positions() or []
+    equity = float(summary.get("total_liquidation_value") or 0.0) or None
+    dp = dry_powder(summary, positions).get("total")
+    vix = ((get_market_regime() or {}).get("vix") or {}).get("price")
+    return pre_trade_check(ticker, side=side, vehicle=vehicle, vix=vix, equity=equity, dry_powder=dp)
+
+
+@router.post("/executive-brief/push")
+def push_executive_brief(limit: int = 5):
+    """Send the same brief to the phone/bell channels on demand."""
+    from src.tracking.income_digest import build_executive_brief, format_executive_brief_md
+    from src.tracking.notify import notify
+
+    brief = build_executive_brief(limit)
+    body = format_executive_brief_md(brief)
+    if not body:
+        return {"pushed": False, "reason": "brief is empty"}
+    day = datetime.now().strftime("%Y-%m-%d")
+    ok = notify("DIGEST", f"Executive brief {day}", body, dedupe_key=f"BRIEF:{day}")
+    try:
+        from src.tracking import notification_center
+        notification_center.add("DIGEST", "INFO", f"Executive brief {day}", body,
+                                dedupe_key=f"BRIEF:{day}")
+    except Exception:
+        pass
+    return {"pushed": bool(ok), "body": body}
+
+
 @router.get("/books")
 def get_books():
     from src.tracking.book_scorecard import book_stats
@@ -760,9 +811,13 @@ def get_record(
                         ORDER BY setup_lane ASC
                     """).fetchall()
                 else:
-                    # Gated scorecard: scorer_version=2, kind='NEW', judge source, lane in set, date >= from_date
+                    # Gated scorecard: adjudicated deep-research sources + the measured RSI2 scan,
+                    # scorer_version=2, kind='NEW', actionable verdicts, measured lanes only.
+                    # No silent fallback -- an empty gated record is reported honestly.
                     gated_filter = (
-                        "scorer_version = 2 AND kind = 'NEW' AND r_net IS NOT NULL AND exit_date IS NOT NULL AND source = 'judge'"
+                        "scorer_version = 2 AND kind = 'NEW' AND r_net IS NOT NULL AND exit_date IS NOT NULL"
+                        " AND source IN ('contract', 'judge', 'rsi2_scan')"
+                        " AND (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')"
                         " AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2')"
                     )
                     scored_rows = cursor.execute(
@@ -773,32 +828,15 @@ def get_record(
                         """,
                         (from_date,),
                     ).fetchall()
-
-                    # Graceful fallback: If strict gated filter has 0 closed trades, show all scored closed trades
-                    # so the user never sees a blank screen!
-                    if not scored_rows:
-                        scored_rows = cursor.execute("""
-                            SELECT * FROM suggestions
-                            WHERE exit_date IS NOT NULL AND r_net IS NOT NULL
-                            ORDER BY exit_date ASC
-                        """).fetchall()
-
-                        lane_rows = cursor.execute(f"""
-                            SELECT COALESCE(NULLIF(setup_lane, ''), 'RR_SETUP') as lane, r_net, lane_prior_win, lane_prior_ev, {_pb_sql}
-                            FROM suggestions
-                            WHERE exit_date IS NOT NULL AND r_net IS NOT NULL
-                            ORDER BY setup_lane ASC
-                        """).fetchall()
-                    else:
-                        lane_rows = cursor.execute(
-                            f"""
-                            SELECT setup_lane as lane, r_net, lane_prior_win, lane_prior_ev, {_pb_sql}
-                            FROM suggestions
-                            WHERE {gated_filter} AND date >= ?
-                            ORDER BY setup_lane ASC
-                            """,
-                            (from_date,),
-                        ).fetchall()
+                    lane_rows = cursor.execute(
+                        f"""
+                        SELECT setup_lane as lane, r_net, lane_prior_win, lane_prior_ev, {_pb_sql}
+                        FROM suggestions
+                        WHERE {gated_filter} AND date >= ?
+                        ORDER BY setup_lane ASC
+                        """,
+                        (from_date,),
+                    ).fetchall()
 
                 r_vals = []
                 for row in scored_rows:

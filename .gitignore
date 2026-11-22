@@ -66,3 +66,9 @@ edge_scanner_tmp/
 *.webp
 *.svg
 _test_script_0.js
+# --- llama.cpp server builds (any variant) ---
+/llama-cpp-server*/
+
+# --- Ad-hoc output dumps ---
+pytest_run.txt
+/'2026-*'

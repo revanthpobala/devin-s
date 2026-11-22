@@ -3403,12 +3403,14 @@ window.AppSwing = {
       'tv': 'chart',
       'sum': 'arb',
       'ind': 'arb',
+      'debate': 'arb',
       'dp': 'flow',
       'pnl': 'flow',
     };
     if (tab === 'tv') subTab = 'tv';
     if (tab === 'sum') subTab = 'model_a';
     if (tab === 'ind') subTab = 'model_b';
+    if (tab === 'debate') subTab = 'debate';
     if (tab === 'dp') subTab = 'darkpool';
     if (tab === 'pnl') subTab = 'pnl';
     if (tabAliases[tab]) tab = tabAliases[tab];
@@ -3488,6 +3490,7 @@ window.AppSwing = {
       const arbContent = data.arbitration_md || '';
       const sumContent = data.summary_md || '';
       const indContent = data.independent_md || '';
+      const debateMd = data.debate_md || '';
       const debateContent = data.debate_json || '';
 
       const subNavHtml = `
@@ -3507,7 +3510,9 @@ window.AppSwing = {
       } else if (sub === 'model_b') {
         inner = indContent ? window.AppUtils.renderMarkdown(indContent) : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Model B Independent Research Pending</h3></div>';
       } else if (sub === 'debate') {
-        inner = debateContent ? `<pre style="background:var(--bg-subtle); padding:16px; border-radius:6px; overflow-x:auto; font-size:11.5px; font-family:'JetBrains Mono',monospace;">${typeof debateContent === 'object' ? JSON.stringify(debateContent, null, 2) : window.AppUtils.escapeHtml(debateContent)}</pre>` : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Debate Transcript Pending</h3></div>';
+        inner = debateMd
+          ? window.AppUtils.renderMarkdown(debateMd)
+          : (debateContent ? `<pre style="background:var(--bg-subtle); padding:16px; border-radius:6px; overflow-x:auto; font-size:11.5px; font-family:'JetBrains Mono',monospace;">${typeof debateContent === 'object' ? JSON.stringify(debateContent, null, 2) : window.AppUtils.escapeHtml(debateContent)}</pre>` : '<div style="padding:40px; text-align:center; color:var(--text-muted);"><h3>Debate Transcript Pending</h3></div>');
       }
 
       bodyEl.innerHTML = subNavHtml + inner;

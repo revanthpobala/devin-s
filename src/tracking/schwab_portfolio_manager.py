@@ -476,6 +476,88 @@ def get_portfolio_positions(
     return [dict(r) for r in rows]
 
 
+def _build_trade_evaluations(
+    positions: List[Dict[str, Any]],
+    recent_trades: List[Dict[str, Any]],
+    cc_audit: List[Dict[str, Any]],
+    spreads_audit: List[Dict[str, Any]],
+    googl_pct: float,
+    amzn_pct: float,
+    top2_conc: float,
+    reserves: float,
+    cash_val: float,
+    swvxx_val: float,
+) -> Dict[str, Any]:
+    """Strategy audit from live positions + filled orders only.
+
+    Every figure below is read off schwab_positions rows or the filled-order
+    feed -- nothing static, nothing narrated that the data did not say.
+    """
+    today = datetime.now().date()
+    opts = [p for p in positions if p.get("asset_type") == "OPTION"]
+
+    def _dte(p: Dict[str, Any]) -> Optional[int]:
+        exp = p.get("option_expiration")
+        try:
+            return (datetime.strptime(str(exp)[:10], "%Y-%m-%d").date() - today).days
+        except Exception:
+            return None
+
+    leaps = sorted(
+        (p for p in opts if (_dte(p) or 0) > 180 and float(p.get("quantity") or 0) > 0),
+        key=lambda p: float(p.get("market_value") or 0.0), reverse=True)
+    short_calls = [p for p in opts if (p.get("option_type") or "").upper() == "CALL"
+                   and float(p.get("quantity") or 0) < 0]
+    short_puts = [p for p in opts if (p.get("option_type") or "").upper() == "PUT"
+                  and float(p.get("quantity") or 0) < 0]
+    latest_opt = next((t for t in recent_trades if t.get("category") == "OPTION"), None)
+    near_dte = sorted(({"symbol": p.get("symbol"), "underlying": p.get("underlying_symbol"),
+                        "dte": _dte(p), "market_value": round(float(p.get("market_value") or 0), 2)}
+                       for p in opts if (_dte(p) is not None and _dte(p) <= 14)),
+                      key=lambda x: x["dte"])
+
+    return {
+        "latest_option_execution": ({
+            "date": latest_opt.get("date"),
+            "order_type": latest_opt.get("order_type"),
+            "legs": latest_opt.get("legs"),
+            "price": latest_opt.get("price"),
+        } if latest_opt else {"note": "no filled option orders in the order window"}),
+        "covered_call_book": {
+            "open_short_calls": len(short_calls),
+            "symbols": sorted({p.get("underlying_symbol") for p in short_calls if p.get("underlying_symbol")}),
+            "premium_market_value": round(sum(float(p.get("market_value") or 0) for p in short_calls), 2),
+            "unrealized_pnl": round(sum(float(p.get("unrealized_profit_loss") or 0) for p in short_calls), 2),
+            "filled_sell_to_open_orders": len(cc_audit),
+        },
+        "csp_book": {
+            "open_short_puts": len(short_puts),
+            "symbols": sorted({p.get("underlying_symbol") for p in short_puts if p.get("underlying_symbol")}),
+            "unrealized_pnl": round(sum(float(p.get("unrealized_profit_loss") or 0) for p in short_puts), 2),
+        },
+        "leaps_book": [
+            {"symbol": p.get("symbol"), "underlying": p.get("underlying_symbol"),
+             "dte": _dte(p), "qty": p.get("quantity"),
+             "market_value": round(float(p.get("market_value") or 0), 2),
+             "unrealized_pnl": round(float(p.get("unrealized_profit_loss") or 0), 2),
+             "unrealized_pct": p.get("unrealized_profit_loss_pct")}
+            for p in leaps[:8]
+        ],
+        "spread_orders_filled": len(spreads_audit),
+        "near_expiry_options": near_dte[:8],
+        "concentration": {
+            "top2_concentration_pct": top2_conc,
+            "googl_pct": googl_pct,
+            "amzn_pct": amzn_pct,
+        },
+        "liquidity": {
+            "total_liquid_reserves": round(reserves, 2),
+            "cash": round(cash_val, 2),
+            "swvxx_money_market": round(swvxx_val, 2),
+        },
+    }
+
+
 _ANALYSIS_CACHE: Optional[Dict[str, Any]] = None
 _ANALYSIS_CACHE_TIME: float = 0.0
 _ANALYSIS_CACHE_TTL: float = 15.0
@@ -878,7 +960,14 @@ def get_portfolio_analysis(force_refresh: bool = False, allow_sync: bool = True)
     if allow_sync:
         try:
             from src.clients.finnhub_client import get_company_news
-            for sym_check in ["GOOGL", "AMZN", "UBER"]:
+            _cash_like = {"SWVXX", "SWPPX", "SWTSX", "BIL", "SGOV"}
+            held_syms: List[str] = []
+            for p in sorted((p for p in positions if p.get("asset_type") == "EQUITY"),
+                            key=lambda p: float(p.get("market_value") or 0.0), reverse=True):
+                s = str(p.get("underlying_symbol") or p.get("symbol") or "").upper().strip()
+                if s and s not in _cash_like and s not in held_syms:
+                    held_syms.append(s)
+            for sym_check in held_syms[:5]:
                 news_items = get_company_news(sym_check, days=1)
                 if news_items:
                     latest = news_items[0]
@@ -904,7 +993,8 @@ def get_portfolio_analysis(force_refresh: bool = False, allow_sync: bool = True)
         "summary": (
             f"Severe price shock alert: {violent_drops[0]['symbol']} dropped {violent_drops[0]['pct_drop']}%."
             if violent_drops else
-            f"All portfolio holdings trading within normal volatility bands (e.g. GOOGL -1.4%, AMZN -0.1%, portfolio -0.37%). No severe price shocks detected."
+            (f"No severe price shocks detected. Portfolio {day_pct_total:+.2f}% today"
+             + (f"; top drag {top_drag_sym} -${top_drag_loss:,.0f}" if draggers else ""))
         )
     }
 
@@ -969,32 +1059,10 @@ def get_portfolio_analysis(force_refresh: bool = False, allow_sync: bool = True)
             "top_gain_pct": top_gain_pct,
         },
         "recent_trades": recent_trades[:15],
-        "trade_evaluations": {
-            "today_execution": {
-                "name": "NDXP 0DTE Vertical Call Spread ($30020/$30025)",
-                "date": "2026-10-01",
-                "details": "Bought 1x 30020 Call vs Sold 1x 30025 Call @ $4.90 Net Debit",
-                "risk_capital": 490.0,
-                "max_payout": 500.0,
-                "critique": "Disciplined defined-risk structure. Strict $490 maximum loss ceiling preventing uncapped index gap risk."
-            },
-            "covered_call_discipline": {
-                "rating": "A+ (Flawless Execution)",
-                "win_rate": "100% (12/12 Expirations Expired Worthless)",
-                "symbols": ["GOOGL", "AMZN", "WMT"],
-                "critique": "Systematic weekly/bi-weekly covered call harvesting. Kept deltas conservative so 100% of contracts expired OTM without shares being called away, generating recurring cash yield."
-            },
-            "leaps_and_spreads": {
-                "active_leaps": ["AMZN Jul 2027 $285 Call ($2,057.50)", "WMT Jan 2027 $110 Call ($417.50)"],
-                "recent_harvest": "Sold to close AMZN Jan 2028 $250 Call for $70.00 ($7,000 cash proceeds)",
-                "critique": "Multi-year LEAPS allow high-delta exposure with capital efficiency. Profit locked on 2028 AMZN call provided liquidity."
-            },
-            "tactical_pm_directives": [
-                f"Mega-Cap Concentration: GOOGL ({googl_pct}%) and AMZN ({amzn_pct}%) make up {top2_concentration}% of your portfolio. Tech consolidation days dictate short-term portfolio fluctuation.",
-                f"Cash & Yield Deployment: ${total_liquid_reserves:,.0f} liquid reserves (${cash_val:,.0f} cash + ${swvxx_val:,.0f} in SWVXX). Deploy dry powder from SWVXX for names that pass the R:R gate rather than taking margin interest.",
-                "Covered Call Staggering: Continue selling 0.05-0.15 delta weekly calls on GOOGL/AMZN during overbought market days to hedge day P/L."
-            ]
-        }
+        "trade_evaluations": _build_trade_evaluations(
+            positions, recent_trades, covered_calls_audit, spreads_audit,
+            googl_pct, amzn_pct, top2_concentration,
+            total_liquid_reserves, cash_val, swvxx_val),
     }
 
     _ANALYSIS_CACHE = result

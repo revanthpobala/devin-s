@@ -88,6 +88,37 @@ def test_summary_never_blocks_and_serves_cache(tmp_path, monkeypatch):
     assert a.summary() == {"setups": {}}
 
 
+def test_refresh_never_clobbers_populated_cache_with_empty_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "_tracking_dir", lambda: tmp_path)
+    good = {"setups": {"Coiled VCP": {"n": 125}}, "as_of": "2026-11-20", "note": "real"}
+    (tmp_path / "alert_setups.json").write_text(json.dumps(good))
+    monkeypatch.setattr(a, "build_scoreboard", lambda: {"setups": {}, "as_of": None, "note": "no long email alerts"})
+    a._refresh()
+    assert json.loads((tmp_path / "alert_setups.json").read_text()) == good
+
+
+def test_fetch_bars_negative_cache_skips_delisted_symbols(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "_tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr("src.tracking.execution_validator._get_last_closed_session_date", lambda: "2026-11-20")
+    calls = []
+    df = pd.DataFrame({"open": [10.0], "high": [11.0], "low": [9.0], "close": [10.5], "date": ["2026-11-20"]})
+    monkeypatch.setattr(a, "_fetch_bars_http", lambda syms, s, lc: (calls.append(list(syms)) or {"AAA": df}))
+    monkeypatch.setitem(__import__("sys").modules, "yfinance", None)
+    got1 = a.fetch_bars(["AAA", "DELISTED"], "2026-10-01")
+    got2 = a.fetch_bars(["AAA", "DELISTED"], "2026-10-01")
+    assert list(got1) == ["AAA"] and list(got2) == ["AAA"]
+    assert calls == [["AAA", "DELISTED"]], "second call must not re-fetch delisted symbols"
+
+
+def test_shadow_only_setup_refused_by_research_queue_and_bearish_csp_blocked():
+    from src.tracking.alert_db import queue_for_research
+    from src.logic.options_menu import promote_primary_option
+    assert queue_for_research("AAPL", setup="Research Reversal (Any Stage)") is False
+    csp_menu = {"income_or_csp": {"structure": "CASH_SECURED_PUT", "short_strike": 95.0, "max_loss": 9500.0}}
+    assert promote_primary_option(csp_menu, side="LONG", spy_above_ema20=False) == {}
+    assert promote_primary_option(csp_menu, side="LONG", spy_above_ema20=True)["structure"] == "CASH_SECURED_PUT"
+
+
 def test_trust_payload_exposes_alert_setups(monkeypatch):
     from src.ui.routes import notifications
 

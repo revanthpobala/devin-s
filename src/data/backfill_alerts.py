@@ -144,7 +144,9 @@ def run_backfill(
                 for a in keep:
                     report["by_strategy"][a.get("strategy", "?")] += 1
                     report["by_date"][_alert_date(a)] += 1
-                continue
+                # fetch_new_alerts returns the same batch each cycle in dry-run
+                # (nothing is persisted), so one cycle is the whole report.
+                break
 
             for a in keep:
                 day = _alert_date(a)

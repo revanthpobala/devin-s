@@ -6,6 +6,7 @@ import logging
 import re
 from datetime import date
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 from src.clients.llm_client import query_local_llm
 
@@ -35,16 +36,26 @@ def _record_research_completed(ticker: str, date_str: str, dw_dict: Dict[str, An
                 iz = 1 if (dw_dict.get("Long In Zone") or dw_dict.get("in_zone")) else 0
         except (ValueError, TypeError):
             iz = 0
+        is_short_plan = str((sp or {}).get("side") or "LONG").upper() == "SHORT"
         try:
-            rr_mkt = float(dw_dict.get("Long RR At Market") or dw_dict.get("rr_at_market") or 0.0)
+            rr_mkt = float(
+                (dw_dict.get("Short RR At Market") if is_short_plan else dw_dict.get("Long RR At Market"))
+                or dw_dict.get("rr_at_market") or 0.0
+            )
         except (ValueError, TypeError):
             rr_mkt = 0.0
         try:
-            st_val = float(dw_dict.get("Long Stop Loss") or sp.get("tactical_stop") or sp.get("stop") or 0.0)
+            st_val = float(
+                (dw_dict.get("Short Stop Loss") if is_short_plan else dw_dict.get("Long Stop Loss"))
+                or sp.get("tactical_stop") or sp.get("stop") or 0.0
+            )
         except (ValueError, TypeError):
             st_val = 0.0
         try:
-            tgt_val = float(dw_dict.get("Long Target") or sp.get("target_1") or 0.0)
+            tgt_val = float(
+                (dw_dict.get("Short Target") if is_short_plan else dw_dict.get("Long Target"))
+                or sp.get("target_1") or 0.0
+            )
         except (ValueError, TypeError):
             tgt_val = 0.0
         record_last_researched(
@@ -109,11 +120,15 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         "concrete forward-looking reason against the trade, you must answer that fact, not restate the Pine state.\n\n"
         "PINE LEVELS BIND. When the ground truth shows a valid Pine plan, its entry zone, stop and target_1 "
         "are the binding geometry and the code overwrites whatever you write with them. Copy them into shares_plan. "
-        "You may add target_2 only above the Pine target. Never tighten the stop: a stop inside one normal day's range is the "
+        "You may add target_2 only beyond the Pine target. Never tighten the stop: a stop inside one normal day's range is the "
         "measured reason most of these trades stop out. When there is no valid Pine plan, draw the levels yourself from the "
         "reports' structure (setup_lane LLM_DISCRETIONARY): stop beyond structure and at least 0.7 ATR from entry, target_1 "
-        "at a real level within 1.5x the 21-bar expected move, R:R at the entry at or above the floor. These plans are "
-        "scored separately and carry no measured edge; say so in the summary.\n\n"
+        "at a real nearby structural shelf (1.5R-2.5R; cap <= 2.0R on RSI2/OVERSOLD bounce lanes), R:R at entry >= floor, "
+        "and state the explicit 'Scale 50% @ +1.5R -> Move Stop to BE' milestone.\n\n"
+        "SHORT PARITY (Stage 3/4 breakdowns & HARD_FUNDAMENTAL bear catalysts). When the engine's chosen side is SHORT "
+        "or a bearish catalyst (guidance cut / margin compression / Stage 4 bear-flag rejection) dominates in SPY <= 20 EMA tape, "
+        "emit a binding `\"side\": \"SHORT\"` plan (target_1 < entry_zone_low <= entry_zone_high < tactical_stop) and prefer the "
+        "Tier-1 30-45 DTE Bear Put Spread when IVR < 35 or stop width < 1.0 ATR. Never force a bullish dip-buy onto a Stage-4 chart.\n\n"
         "SCENARIOS (mandatory unless veto is HARD_FUNDAMENTAL). Price is at A today. Where it is not a trade today, "
         "say where it becomes one: 2-3 conditional plans in `scenarios`. PULLBACK: a technical pullback into real "
         "support (Pine zone, MA50/MA200, VAL/POC, AVWAP support) with the trend and fundamentals intact. BREAKOUT: a "
@@ -291,6 +306,7 @@ def run_arbitration(
     lane_prior_win: float | None = None,
     lane_prior_ev: float | None = None,
     prior_plan_outcome_block: str = "",
+    debate_block: str = "",
 ) -> str:
     """Run Pass 2-JUDGE locally, write ``{ticker}_arbitration.md``, extract watch_levels.
 
@@ -395,6 +411,7 @@ def run_arbitration(
         f"  * HARD CONSTRAINT: If engine triage is 'no_setup' or actionable gate fails, you CANNOT output ENTER."
     )
 
+    debate_section = f"\n\n                {debate_block}\n" if debate_block else ""
     judge_user_prompt = f"""
                 TICKER: {ticker} | DATE: {date_str}
 
@@ -404,7 +421,7 @@ def run_arbitration(
                 {clean_response}
 
                 --- REPORT B: INDEPENDENT MACRO & VOLUME PROFILE STUDY ---
-                {clean_ind_response}
+                {clean_ind_response}{debate_section}
 
                 MANDATE FOR THE SENIOR PM JUDGE:
                 1. Cross-examine Report A and Report B directly against the GROUND TRUTH MARKET FACTS.
@@ -772,15 +789,8 @@ def run_arbitration(
             _record_research_completed(ticker, date_str, dw_dict, watch_data.get("shares_plan") or plan)
             return clean_judge
 
-        watch_path = tdir / f"{safe}_watch_levels.json"
-        watch_path.write_text(json.dumps(watch_data, indent=2), encoding="utf-8")
-
-        raw_watch_path = raw_dir / safe / f"{safe}_watch_levels.json"
-        if raw_watch_path != watch_path:
-            raw_watch_path.parent.mkdir(parents=True, exist_ok=True)
-            raw_watch_path.write_text(json.dumps(watch_data, indent=2), encoding="utf-8")
-
-        logger.info(f"[{ticker}] Extracted structured watch levels -> {watch_path}")
+        # watch_levels.json is persisted after full enrichment (ticket, gate fields,
+        # suggestion_id are added below) — written just before the SQLite upsert.
 
         sp = watch_data.get("shares_plan", {})
         try:
@@ -929,13 +939,23 @@ def run_arbitration(
                 except Exception as e_fl:
                     logger.debug(f"[{ticker}] LAYERED_ENTRY forward log skipped: {e_fl}")
 
+        watch_path = tdir / f"{safe}_watch_levels.json"
+        watch_path.write_text(json.dumps(watch_data, indent=2), encoding="utf-8")
+
+        raw_watch_path = raw_dir / safe / f"{safe}_watch_levels.json"
+        if raw_watch_path != watch_path:
+            raw_watch_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_watch_path.write_text(json.dumps(watch_data, indent=2), encoding="utf-8")
+
+        logger.info(f"[{ticker}] Persisted structured watch levels -> {watch_path}")
+
         upsert_watch_target(watch_data)
         logger.info(f"[{ticker}] Watch levels upserted to SQLite watch DB (suggestion_id={watch_data.get('suggestion_id')}).")
 
         # Immediately sync into suggested_trades_audit so the trade vehicles (Shares & Options) are tracked
         try:
             from src.tracking.suggested_trades_auditor import sync_suggested_trades_from_watch_targets
-            sync_suggested_trades_from_watch_targets()
+            sync_suggested_trades_from_watch_targets(ticker=ticker)
         except Exception as e_sync:
             logger.debug(f"[{ticker}] Note syncing suggested_trades_audit: {e_sync}")
 

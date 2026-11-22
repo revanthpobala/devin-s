@@ -89,21 +89,15 @@ def store_rows(rows: Iterable[Dict[str, Any]]) -> int:
 
 
 def fetch_chain(ticker: str) -> Optional[Dict[str, Any]]:
-    from src.clients.schwab_client import get_schwab_client
+    """DTE-window chain via the 4-provider router, normalized back to the
+    Schwab response shape for parse_chain."""
+    try:
+        from src.clients.options_client import get_option_chain_grid, grid_to_schwab_chain
 
-    client = get_schwab_client()
-    today = date.today()
-    r = client.get_option_chain(
-        ticker.replace(".", "/"),
-        contract_type=client.Options.ContractType.ALL,
-        from_date=today + timedelta(days=DTE_MIN),
-        to_date=today + timedelta(days=DTE_MAX),
-    )
-    if r.status_code != 200:
-        logger.warning("chain %s HTTP %s", ticker, r.status_code)
+        return grid_to_schwab_chain(get_option_chain_grid(ticker, DTE_MIN, DTE_MAX), ticker=ticker)
+    except Exception as e:
+        logger.warning("chain %s failed: %s", ticker, e)
         return None
-    data = r.json()
-    return data if data.get("status") == "SUCCESS" else None
 
 
 def chain_universe() -> List[str]:
@@ -123,6 +117,44 @@ def chain_universe() -> List[str]:
         if n and n not in out:
             out.append(n)
     return out[:MAX_TICKERS]
+
+
+def run_suggested_audit() -> Dict[str, Any]:
+    """Daily multi-vehicle pass for the research ledger: sync every suggested
+    vehicle (shares, layered tranches, option tiers) from watch_targets, take the
+    RTH option-quote snapshot, then evaluate outcomes. Runs whether or not the
+    /trades page is ever opened."""
+    from src.tracking.suggested_trades_auditor import (
+        backfill_missing_report_menus, evaluate_all_suggested_trades,
+        sync_suggested_trades_from_watch_targets)
+
+    try:
+        out: Dict[str, Any] = {"menus_backfilled": backfill_missing_report_menus()}
+    except Exception as e:
+        logger.warning("report-menu backfill failed: %s", e)
+        out = {"menus_backfilled": 0}
+    out["synced"] = sync_suggested_trades_from_watch_targets()
+    try:
+        from src.tracking.regime_snapshot import log_daily_regime
+
+        out["etf_regime_daily"] = log_daily_regime()
+    except Exception as e:
+        logger.warning("etf_regime_daily log failed: %s", e)
+        out["etf_regime_daily"] = 0
+    try:
+        from src.tracking import option_quote_log
+
+        out["option_marks"] = option_quote_log.capture(_et_now())
+    except Exception as e:
+        logger.warning("option quote capture failed: %s", e)
+        out["option_marks"] = 0
+    try:
+        res = evaluate_all_suggested_trades()
+        out["evaluated"] = (res or {}).get("summary", res)
+    except Exception as e:
+        logger.warning("suggested-trades evaluation failed: %s", e)
+        out["evaluated"] = {"error": str(e)}
+    return out
 
 
 def run_chain_log(day: str, tickers: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -252,6 +284,12 @@ def due_jobs(now_et: datetime, ctl: Dict[str, Any], session: Optional[str] = Non
     if (not sweeping and "score" not in jobs and "counterfactual" not in jobs
             and ctl.get("last_scorecard_date") != session and retry("last_scorecard_attempt_ts")):
         jobs.append("scorecard")
+    # Multi-vehicle audit runs dead last: it evaluates what the day's scoring
+    # and scorecard passes just wrote, so it waits for all of them.
+    if (not sweeping and "score" not in jobs and "counterfactual" not in jobs
+            and "scorecard" not in jobs and ctl.get("last_audit_date") != session
+            and retry("last_audit_attempt_ts")):
+        jobs.append("audit")
     return jobs
 
 
@@ -296,6 +334,10 @@ def run_job(job: str, day: str, session: str) -> Any:
         bc.update(last_scorecard_attempt_ts=time.time())
         res = research_scorecard.run()
         bc.update(last_scorecard_date=session, last_scorecard=res)
+    elif job == "audit":
+        bc.update(last_audit_attempt_ts=time.time())
+        res = run_suggested_audit()
+        bc.update(last_audit_date=session, last_audit=res)
     elif job == "thesis":
         from src.tracking import thesis_ledger
 

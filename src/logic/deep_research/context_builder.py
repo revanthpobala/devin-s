@@ -455,6 +455,9 @@ Data Window below; never conclude a level was untriggered from the spot price al
         --- 2c-ii. MACRO GROUNDING (Google Search) ---
         {macro_grounded_block}
 
+        --- 2c-iv. OPTIONS MARKET & GEX (live chain + TV strategies) ---
+        {options_block}
+
         {darkpool_block}
 
         --- 2d. ENGINE FLAGS (deterministic) ---

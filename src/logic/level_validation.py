@@ -471,6 +471,14 @@ def validate_levels(
 
     Returns (ok, reasons). ok=True means all checks pass. Failures are logged
     as source=judge, verdict=REJECTED_BY_GATE.
+
+    NOTE — mutates ``plan`` in place. A demoted breakout is re-armed from its recorded reason and
+    its targets are rebuilt above it (``target_1``/``target_2``/``breakout_target_*``, tagged
+    ``targets_rebuilt``); R:R fields (``rr_at_trigger``/``rr_at_zone``/``rr_at_market``),
+    ``deferred``, ``setup_lane`` and ``earnings_*`` are annotated too. A caller that persists the
+    plan must persist THIS dict, not the pre-validation copy — otherwise the repair is silently
+    dropped. (``restore_demoted_trigger`` re-derives it on read, so a dropped repair is not
+    permanent, just invisible.)
     """
     reasons: List[str] = []
     side = (side or "LONG").upper()

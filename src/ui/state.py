@@ -88,15 +88,18 @@ def get_db():
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    try:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_research_jobs' LIMIT 1"
-        ).fetchone()
-        if not has_table:
-            with _INIT_LOCK:
-                init_db(existing_conn=conn)
-    except Exception:
-        pass
+    if str(path) not in _INITIALIZED_DBS:
+        with _INIT_LOCK:
+            if str(path) not in _INITIALIZED_DBS:
+                try:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='active_research_jobs' LIMIT 1"
+                    ).fetchone()
+                    if not has_table:
+                        init_db(existing_conn=conn)
+                    _INITIALIZED_DBS.add(str(path))
+                except Exception:
+                    pass
     return conn
 
 

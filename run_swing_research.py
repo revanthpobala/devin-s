@@ -164,31 +164,52 @@ def run_swing_pipeline(
     scrape_futures = []
 
     # Cross-process exclusive lock on a Chrome profile's user-data-dir. Each research job runs
-    # in its OWN OS process, so an msvcrt byte-range lock is the only mechanism that reliably
-    # prevents two CONCURRENT jobs from grabbing the same profile (a plain MD5 slot can collide;
-    # a psutil name-scan misses a browser that hasn't spawned yet). The lock file lives inside
-    # the profile dir and is released on process exit, so a killed job auto-frees its profile.
+    # in its OWN OS process, so an OS file lock (msvcrt on Windows, flock on POSIX) is the only
+    # mechanism that reliably prevents two CONCURRENT jobs from grabbing the same profile (a
+    # plain MD5 slot can collide; a psutil name-scan misses a browser that hasn't spawned yet).
+    # The lock file lives inside the profile dir and is released on process exit, so a killed
+    # job auto-frees its profile.
     class _ProfileLock:
         def __init__(self, profile_name: str):
             self.path = config.BASE_DIR / profile_name / "_kilo_job.lock"
             self._fh = None
 
-        def acquire(self) -> bool:
-            try:
+        @staticmethod
+        def _lock(fh):
+            if os.name == "nt":
                 import msvcrt
-                fh = open(self.path, "a+b")
-                fh.seek(0)
-                if fh.tell() == 0:
-                    fh.write(b"\0")
-                    fh.flush()
                 fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        @staticmethod
+        def _unlock(fh):
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        def acquire(self) -> bool:
+            fh = None
+            try:
+                fh = open(self.path, "a+b")
+                if os.name == "nt":
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"\0")
+                        fh.flush()
+                self._lock(fh)
                 self._fh = fh  # hold the handle for the lifetime of the scrape
                 return True
             except Exception:
                 try:
-                    if self._fh:
-                        self._fh.close()
+                    if fh is not None:
+                        fh.close()
                 except Exception:
                     pass
                 self._fh = None
@@ -196,10 +217,8 @@ def run_swing_pipeline(
 
         def release(self):
             try:
-                import msvcrt
                 if self._fh:
-                    self._fh.seek(0)
-                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    self._unlock(self._fh)
                     self._fh.close()
             except Exception:
                 pass

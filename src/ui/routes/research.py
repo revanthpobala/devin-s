@@ -206,6 +206,18 @@ def extract_report_card(date: str, ticker: str) -> Dict[str, Any]:
         or (db_target.get("options_summary") if db_target else "")
         or ""
     )
+    if not options_summary:
+        # Contract reports carry the three-tier menu; promote the best defined-risk tier.
+        try:
+            from src.logic.options_menu import promote_primary_option
+
+            _om = levels_data.get("options_menu") or {}
+            if not _om and db_target and db_target.get("raw_json"):
+                _om = (json.loads(db_target["raw_json"]) or {}).get("options_menu") or {}
+            options_summary = (promote_primary_option(_om, side=str(levels_data.get("side") or "LONG"))
+                               .get("summary") or "")
+        except Exception:
+            options_summary = ""
     if not options_summary and options_plan.get("structure"):
         options_summary = f"{options_plan.get('structure')} (Exp: {options_plan.get('expiration', 'N/A')})"
 
@@ -1038,7 +1050,10 @@ def get_report_bundle(date: str, ticker: str):
                     md_dates_set.add(d.name)
                 else:
                     for f in d.iterdir():
-                        if f.is_file() and f.suffix.lower() == ".md" and f.name.upper().startswith(ticker_u):
+                        if f.is_file() and f.suffix.lower() == ".md" and (
+                            f.name.upper().startswith(f"{ticker_u}_")
+                            or f.name.upper().startswith(f"{ticker_u.replace(':', '_')}_")
+                        ):
                             md_dates_set.add(d.name)
                             break
 
@@ -1143,8 +1158,9 @@ def get_report_bundle(date: str, ticker: str):
 
     def _read_dossier_files(d_str: str):
         r_d = rep_root / d_str
+        safe = ticker_u.replace(":", "_")
         w_d = raw_root / d_str / ticker_u
-        s_md, i_md, a_md = None, None, None
+        s_md, i_md, a_md, deb_md, deb_json = None, None, None, None, None
 
         # 1. Senior-PM Arbitration
         a_cand = r_d / f"{ticker_u}_arbitration.md"
@@ -1186,7 +1202,7 @@ def get_report_bundle(date: str, ticker: str):
                     break
             if not s_cand.exists():
                 for c_p in w_d.glob(f"{ticker_u}*.md"):
-                    if c_p.is_file() and not c_p.name.endswith("_arbitration.md") and not c_p.name.endswith("_independent.md"):
+                    if c_p.is_file() and not c_p.name.endswith(("_arbitration.md", "_independent.md", "_debate.md")):
                         s_cand = c_p
                         break
         if s_cand and s_cand.exists():
@@ -1226,28 +1242,67 @@ def get_report_bundle(date: str, ticker: str):
                 t_sub = triage_root / d_str
                 if t_sub.exists():
                     for tc in t_sub.glob(f"**/{ticker_u}*.md"):
-                        if tc.is_file():
+                        if tc.is_file() and not tc.name.endswith("_debate.md"):
                             try:
                                 s_md = tc.read_text(encoding="utf-8")
                                 break
                             except Exception:
                                 pass
 
-        return s_md, i_md, a_md
+        deb_cand = r_d / f"{safe}_debate.md"
+        if deb_cand.exists():
+            try:
+                deb_md = deb_cand.read_text(encoding="utf-8")
+            except Exception:
+                pass
+        for dj in (
+            w_d / f"{safe}_debate_v2.json",
+            raw_root / d_str / safe / f"{safe}_debate_v2.json",
+            triage_root / d_str / "_DEEP_RESEARCH" / safe / f"{safe}_debate_v2.json",
+            triage_root / d_str / "_DEEP_RESEARCH" / f"{safe}_debate_v2.json",
+            triage_root / d_str / "force" / safe / f"{safe}_debate_v2.json",
+            triage_root / d_str / "force" / f"{safe}_debate_v2.json",
+        ):
+            if dj.exists():
+                try:
+                    deb_json = json.loads(dj.read_text(encoding="utf-8"))
+                    break
+                except Exception:
+                    pass
+        if deb_json and not deb_md:
+            try:
+                from src.logic.deep_research.debate import DebateResult, format_debate_markdown
 
-    summary_md, independent_md, arbitration_md = _read_dossier_files(target_date)
+                deb_md = format_debate_markdown(
+                    ticker_u,
+                    d_str,
+                    DebateResult(
+                        bull_case=str(deb_json.get("bull_case") or ""),
+                        bear_case=str(deb_json.get("bear_case") or ""),
+                        bull_rebuttal=str(deb_json.get("bull_rebuttal") or ""),
+                        bear_rebuttal=str(deb_json.get("bear_rebuttal") or ""),
+                    ),
+                ) or None
+            except Exception:
+                pass
+
+        return s_md, i_md, a_md, deb_md, deb_json
+
+    summary_md, independent_md, arbitration_md, debate_md, debate_json = _read_dossier_files(target_date)
 
     # Check local research dossier for target date (fast non-blocking, no WAN price fetch)
     local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
 
     # Fallback to an older date if target_date has no deep research reports
-    if not summary_md and not independent_md and not arbitration_md:
+    is_pinned_date = bool(req_date and req_date not in ("latest", "today", "now", "undefined", "null"))
+    if not summary_md and not independent_md and not arbitration_md and not (is_pinned_date and debate_md):
         for alt_d in available_dates:
             if alt_d == target_date:
                 continue
-            alt_s, alt_i, alt_a = _read_dossier_files(alt_d)
+            alt_s, alt_i, alt_a, alt_deb_md, alt_deb_json = _read_dossier_files(alt_d)
             if alt_s or alt_i or alt_a:
                 summary_md, independent_md, arbitration_md = alt_s, alt_i, alt_a
+                debate_md, debate_json = alt_deb_md, alt_deb_json
                 target_date = alt_d
                 local_dossier_md, local_wl = _build_local_research_dossier(target_date, ticker_u, fetch_live_price=False)
                 break
@@ -1684,6 +1739,8 @@ def get_report_bundle(date: str, ticker: str):
         "summary_md": summary_md,
         "independent_md": independent_md,
         "arbitration_md": arbitration_md,
+        "debate_md": debate_md,
+        "debate_json": debate_json,
         "local_dossier_md": local_dossier_md,
         "has_local_dossier": bool(local_dossier_md),
         "has_deep_research": has_deep,

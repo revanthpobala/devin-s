@@ -19,6 +19,8 @@ from src.tracking.watch_manager import _get_connection, _db_lock, _now_iso
 
 logger = logging.getLogger(__name__)
 
+_SCHEMA_READY: set[str] = set()
+
 
 def _compute_hash(
     ticker: str,
@@ -80,6 +82,16 @@ def log_rejected_plan(ticker: str, date_str: str, plan: Dict[str, Any], reasons:
 
 def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
     """Ensure suggestions table and all schema migration columns exist."""
+    try:
+        db_id = str(conn.execute("PRAGMA database_list").fetchone()[2] or ":memory:")
+    except Exception:
+        db_id = ":memory:"
+    # Once-per-process: the ~30 ALTERs + rebuild checks only need to run on first touch.
+    # Re-verify the table exists so a DB recreated in-process still gets migrated.
+    if db_id in _SCHEMA_READY and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='suggestions'"
+    ).fetchone():
+        return
     cursor = conn.cursor()
 
     # Check if table exists and has old UNIQUE constraint or legacy DEFAULT 'PASS'
@@ -284,9 +296,7 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
             logger.debug(f"[ledger] Coalesce before unique index warning: {e_d}")
 
         cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_sugg ON suggestions(ticker, date, source)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_gate_date ON suggestions(gate_status, date)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_date ON suggestions(date)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_exit ON suggestions(exit_reason, exit_date)")
 
         for col_def in [
             ("gate_status", "TEXT"),
@@ -321,11 +331,19 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
             ("breakout_target_1", "REAL"),
             ("breakout_target_2", "REAL"),
             ("judge_verdict", "TEXT"),
+            ("macro_regime", "TEXT"),
+            ("spy_gex_regime", "TEXT"),
+            ("options_flow_sentiment", "TEXT"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE suggestions ADD COLUMN {col_def[0]} {col_def[1]}")
             except Exception:
                 pass
+
+        # Indexes on migrated columns must run after the ALTERs above: a legacy
+        # table lacks gate_status/exit_reason/exit_date until they are added.
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_gate_date ON suggestions(gate_status, date)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_suggestions_exit ON suggestions(exit_reason, exit_date)")
 
     # One-time migration for legacy rows
     try:
@@ -341,8 +359,26 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
             cursor.execute("PRAGMA user_version = 2")
             conn.commit()
             logger.info("[ledger] Applied one-time legacy migration: user_version = 2.")
+        if uv < 3:
+            # Rows stamped PASS that were never tradeable: shadow lanes and skip/watch
+            # verdicts. Scoped to gate_status='PASS' only -- REJECTED_BY_GATE rows keep
+            # the gate's counterfactual record untouched.
+            cursor.execute(
+                """
+                UPDATE suggestions
+                SET gate_status = 'WATCH_SHADOW'
+                WHERE gate_status = 'PASS'
+                  AND (setup_lane = 'WATCH_SHADOW'
+                       OR verdict IN ('CASH_SKIP', 'WATCH (EVENT RISK)'))
+                """
+            )
+            cursor.execute("PRAGMA user_version = 3")
+            conn.commit()
+            logger.info("[ledger] Applied shadow/skip gate cleanup: user_version = 3.")
     except Exception as e:
         logger.debug(f"[ledger] Migration check error: {e}")
+
+    _SCHEMA_READY.add(db_id)
 
 
 def append_suggestion(data: Dict[str, Any]) -> int:
@@ -487,10 +523,26 @@ def append_suggestion(data: Dict[str, Any]) -> int:
                         live_spot, move_since_bar_pct, _now_iso(),
                     ),
                 )
+                # Market-context snapshot: stamp regime/flow the moment the
+                # suggestion is written. NULL-safe: a cold cache keeps prior
+                # values rather than wiping them.
+                _ctx = {"macro_regime": None, "spy_gex_regime": None, "options_flow_sentiment": None}
+                try:
+                    from src.tracking.regime_snapshot import current_context
+                    _ctx.update(current_context(ticker) or {})
+                except Exception:
+                    pass
+                _ctx = {k: data.get(k) or v for k, v in _ctx.items()}
                 cursor.execute(
-                    "UPDATE suggestions SET breakout_target_1 = ?, breakout_target_2 = ?, judge_verdict = ? WHERE ticker = ? AND date = ? AND source = ?",
+                    """UPDATE suggestions SET breakout_target_1 = ?, breakout_target_2 = ?, judge_verdict = ?,
+                       macro_regime = COALESCE(?, macro_regime),
+                       spy_gex_regime = COALESCE(?, spy_gex_regime),
+                       options_flow_sentiment = COALESCE(?, options_flow_sentiment)
+                       WHERE ticker = ? AND date = ? AND source = ?""",
                     (_to_num(shares_plan.get("breakout_target_1")), _to_num(shares_plan.get("breakout_target_2")),
-                     data.get("judge_verdict"), ticker, date_str, source),
+                     data.get("judge_verdict"),
+                     _ctx.get("macro_regime"), _ctx.get("spy_gex_regime"), _ctx.get("options_flow_sentiment"),
+                     ticker, date_str, source),
                 )
                 conn.commit()
 

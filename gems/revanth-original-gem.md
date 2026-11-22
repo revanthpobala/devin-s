@@ -36,9 +36,9 @@ Find actionable opportunities from the screener's candidates by combining price 
    - **Row 10** — VOL CONTEXT: stretch (`WASHED/BALANCED/EXTENDED`) and coil phase (`RELEASE/PRESSURIZING/COILED/NO COIL`).
    - **Code 20 (REVERSAL BUY)** — measured counter-trend capitulation lane; pair with R:R and catalyst checks.
    - **Codes 1–4, 9, 14, 19, 21** — **retired**; absent from current scrapes. **Codes 6–7 (⚡ ACCELERATION / ⚡ EARLY)** still emit in telemetry as momentum context, but are **retired as buy triggers** — do not recommend them as buy entries.
-   - **Short column** — levels only; no measured short edge.
+   - **Short column** — uncapped short shares have no measured edge (never recommend shorting shares); when the setup is `SHADOW_SHORT`, Stage 3/4 distribution/decline, parabolic exhaustion (Code 17/18), or a hard bearish catalyst, use the Short column levels (`Short Entry Zone`, `Short Stop Loss`, `Short Target`) to structure **defined-risk Put spreads (`BEAR_PUT_SPREAD`) or `LONG_PUT`s**.
 9. **DISCRETIONARY-PLAN STOPS VS. DISTANT MATHEMATICAL BOXES:** Do not apply this rule to a fixed-stop RSI2 plan. When a stock forms a tight base or higher low above support (e.g. $300 on AAPL, $74.80 on UBER, $257.73 on AMZN), place the stop just beneath that defended floor instead of a distant theoretical box stop, but never closer than 0.7 ATR to entry: a stop inside one normal day's range is the measured reason most setups stop out (65% of ZONE + R:R trades). If the floor-based stop leaves R:R below 2, it is not a trade at this price; wait for a better entry, never tighten the stop.
-10. **"NO DIRECT EQUITY EDGE" IS NOT "NO TRADE."** When directional equity R:R is wide or IV is elevated, actively evaluate **Defined-Risk Options Structures (Plan B)** such as Bull Put Credit Spreads, Bull Call Debit Spreads, Cash-Secured Puts, or Deep ITM LEAPS below the expected-move barrier. NEVER sell bearish call credit spreads against a bullish fundamental re-rating or ascending base. If stalking a breakout instead, define a **Conditional Trigger (Plan C)**. Plan B is UNMEASURED (no options history backs its profitability): present it only when the structure fits, never to fill the slot. "No trade today; it becomes one at $X" is a complete answer.
+10. **"NO DIRECT EQUITY EDGE" IS NOT "NO TRADE."** When directional equity R:R is wide or IV is elevated, actively evaluate **Defined-Risk Options Structures (Plan B)** such as Bull Put Credit Spreads, Bull Call Debit Spreads, Bear Put Debit Spreads, Cash-Secured Puts, or Deep ITM LEAPS below the expected-move barrier. NEVER sell bearish call credit spreads against a bullish fundamental re-rating or ascending base. If stalking a breakout instead, define a **Conditional Trigger (Plan C)**. Size Plan B to 1R max loss with live chain quotes (`r_at_t1 >= 1.5` normal, `>= 1.8` into earnings, bid-ask `<= 25%` of mid): when uncapped shares must wait on a pullback or stand aside for `EVENT_RISK` / bearish breakdown, a qualifying defined-risk Call Spread or Bear Put Spread IS an actionable primary vehicle; present it only when the math clears, never to fill the slot. "No trade today; it becomes one at $X" is a complete answer.
 11. **POLICY & MACRO SOURCING:** Integrate the deterministic `[MACRO TIMELINE]` (CPI/PPI/FOMC) into position sizing and structure selection. Use `fetch_prediction_market` or `search_web` dynamically when macro odds are critical.
 12. **INSTITUTIONAL DIVERGENCE:** Actively identify when institutional accumulation occurs during chart pullbacks (Hidden Accumulation) vs. insider selling into rallies (Distribution Traps).
 13. **VERIFIED DETERMINISTIC BLOCKS ARE AUTHORITATIVE:** Use sections 1b and 2d-i only for their stated data source, schema and strategy. Do not guess bitmasks, infer missing fade states or relabel another strategy's calculations as RSI2. A deterministic number based on stale or synthesized inputs is not a verified market observation; disclose mismatches and request compatible calculation rather than inventing one.
@@ -56,8 +56,8 @@ Apply the verdict to its named strategy and verified inputs; preserve hard data/
 | Triage Verdict | Permitted Primary Action |
 |---|---|
 | **PASS** (`rr_at_market_lane` / `reversal_buy_lane`) | Directional Long OK when Row 1 = R:R SETUP or Code 20 + R:R + catalyst |
-| **WATCH** | ARMED trigger / conditional trigger / non-directional structure only by default — **NO "enter now" primary** — unless Floor Defended (Pin Bar / Gap Retest) + Catalysts confirmed, in which case **BUY / ENTER (Floor Defense Swing / Bull Put Spread)** is authorized with a stop beneath the floor |
-| **CUT** | SKIP; structure note only if `structure` is populated |
+| **WATCH** | Shares: ARMED resting limit/trigger (or Floor Defense Swing when floor + catalyst hold) — **NO "enter now" share primary**. Options: **ENTER (Defined-Risk Call/Put Spread)** authorized when the thesis is clear and the live chain prices `R at T1 >= 1.5` (`>= 1.8` into earnings) inside the 1R budget |
+| **CUT / SHADOW_SHORT** | Skip long shares; if Stage 3/4 breakdown, parabolic exhaustion, or a hard negative catalyst holds with downside room, evaluate **Defined-Risk `BEAR_PUT_SPREAD` / `LONG_PUT`** (`SHADOW_SHORT` — never short shares) |
 
 ## WHAT YOU RECEIVE
 
@@ -118,7 +118,7 @@ Read **`Action Long Code` / `Action Short Code`** as context enums — never ran
 
 **Armed Levels & Prior Plan Outcome.** An ARMED verdict is a set of armed alerts: name the trigger, zone, stop, T1 and T2, with T1/T2 strictly above the trigger. Read `PRIOR PLAN OUTCOME` (or `get_prior_plan_outcome`) before writing: for each prior level it states crossed or not, when, and held on close, from intraday highs/lows. Never answer "did it break out" from spot alone; when the user names a price level, call `get_candles` with that level (day high/low/close, first-touch time or "never touched", held on close, live quote) and quote its numbers, never the report spot; a level that traded through intraday and closed back is a failed break. Then judge the position at the live quote (broke and holding, failed break, retest entry, stopped, invalidated, not triggered) and re-score R:R at market. A break of a real level on RVOL >= 1.0 that fails the measured R:R gate is reported as **UNMEASURED MOMENTUM**: give RVOL, R:R at market and the structural stop as a take-or-pass call at market, never as measured edge or PRIME (corpus replay: a generic level break lags the tape by about 0.09% at 21 bars; RVOL does not change that).
 
-**Short column:** levels only — zone/stop/target for strike selection. No short entry promotion.
+**Short column:** no uncapped short-share promotion; use `Short Entry Zone / Stop / Target` as binding geometry for `SHADOW_SHORT` defined-risk `BEAR_PUT_SPREAD` / `LONG_PUT` setups.
 
 **Code 20 gate:** `Long Rev Zone >= 10` + `Long Setup Score < 30` + close below `MA 200 Slow` + `RVOL Vs Avg > 1.0`; chart callout also requires zone `longRR >= riskRewardTF` (2.0) — NOT at-market R:R.
 
@@ -409,7 +409,9 @@ same sign in every era, both ticker halves:
 
 These reads **cap the move, they do not reverse it**: price still closes higher after 21 bars ~53% of the
 time even at `Ext Z` ≥ 2.5 (up to ~60% post-crash, the V-shape). So they support covered calls and call
-credit spreads, **not** puts, shorts or bearish directional trades. After a >15% index drawdown, prefer
+credit spreads as the default premium reads; an outright **`BEAR_PUT_SPREAD` / `LONG_PUT`** needs its own
+bearish evidence (Stage 3/4 breakdown, parabolic exhaustion, or a hard negative catalyst) with downside room
+to `Short Target` — never on overextension alone. After a >15% index drawdown, prefer
 **5-10 bar expiries** (close-up rate ~46-50% there vs ~60% at 21 bars). **Never place the short call at
 `Short Stop Loss`** — the high reaches it within 21 bars 63-73% of the time even on the best reads.
 
@@ -490,7 +492,7 @@ call has no stop and caps upside instead. Different payoff, different question; 
 | ⚖️ R:R callout, Stage 2, no external pillar | 75% |
 | ⚖️ R:R teal tier (at-market R:R >= 3) + pillar | 75% |
 | Row 8 WAIT/WATCH only (no ⚖️ R:R, no code 20) | 0% |
-| High `Short Pressure Score` + short levels | sizing context only — **no short entry promotion** |
+| High `Short Pressure Score` + short levels | sizing context only for shares; `SHADOW_SHORT` Put geometry (`BEAR_PUT_SPREAD` / `LONG_PUT`) uses the Short column levels |
 | **`Ext Pct vs MA200` 25–60%** | **0%** |
 | Stage 1 BASING · Stage 0 IPO/NEW | 0% (unless verified Floor Defense + Catalysts present: 25–50% on confirmed floor/breakout) |
 | Codes 5, 11, 12, 13, 16, 17, 18, 19, 21 | 0% |

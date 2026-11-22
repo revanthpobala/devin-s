@@ -105,6 +105,7 @@ def run_deep_research_pipeline(
     job_id: str = None,
     force: bool = False,
     tier: str = "MID",
+    force_local: bool = False,
 ):
     logger.info("=" * 60)
     logger.info(f"STARTING DEEP RESEARCH PIPELINE [Tier: {tier}]")
@@ -119,7 +120,7 @@ def run_deep_research_pipeline(
     try:
         run_deep_research(
             date_str, target_ticker, force=force or bool(force_tickers),
-            tier=tier, job_id=final_job_id,
+            tier=tier, job_id=final_job_id, force_local=force_local,
         )
         
         # Automatically sync watch levels to SQLite, Tastytrade mobile push alerts, and audit ledgers
@@ -164,7 +165,7 @@ if __name__ == "__main__":
         type=str,
         default="MID",
         choices=["LITE", "MID", "FULL", "lite", "mid", "full"],
-        help="Deep research depth tier (default: MID). LITE = Model A only (1 tool round); MID = Model A only (3 tool rounds) + conditional Model B veto; FULL = Debate + Models A & B + Arbitration.",
+        help="Deep research depth tier (default: MID). All tiers run Bull/Bear Debate + Dual Models + PM Arbitration; LITE caps tool rounds at 1, MID/FULL allow multi-round tool loops.",
     )
     parser.add_argument(
         "--force",
@@ -184,6 +185,12 @@ if __name__ == "__main__":
         "--skip-local",
         action="store_true",
         help="Local triage already ran for this job; do not repeat it before deep research.",
+    )
+    parser.add_argument(
+        "--local",
+        dest="force_local",
+        action="store_true",
+        help="100% local inference (local GPU only, no remote API calls).",
     )
 
     args = parser.parse_args()
@@ -210,4 +217,5 @@ if __name__ == "__main__":
     run_deep_research_pipeline(
         target_date, target_ticker, force_tickers=force_tickers,
         job_id=args.job_id, force=bool(force_tickers), tier=tier,
+        force_local=args.force_local,
     )

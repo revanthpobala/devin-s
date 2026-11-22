@@ -54,6 +54,44 @@ window.AppDesk = {
     const tranche = (t) => `<div style="flex:1 1 220px; min-width:200px; background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px;"><div style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:var(--text-dim);">${t.label.toUpperCase()}</div><div style="font-size:14px; font-weight:900; font-family:var(--font-mono);">${money(t.budget)}</div>${(t.orders || []).length ? t.orders.map(orderRow).join('') : '<div style="font-size:10.5px; color:var(--text-dim); margin-top:4px;">no qualifying order</div>'}</div>`;
     const vet = (plan.vetoes || []).map(v => `<span style="font-size:10px; font-family:var(--font-mono); color:var(--text-dim);"><b>${v.ticker}</b> ${v.veto}</span>`).join(' · ');
     const conc = (plan.concentration || []).map(c => `${c.ticker} ${c.weight_pct}%`).join(' · ');
+    let rsHtml = '';
+    const rc = plan.rs_core;
+    if (rc && rc.available && Array.isArray(rc.leaders) && rc.leaders.length) {
+      const escH = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const bb = rc.barbell || {}, rg = rc.regime || {}, bt = rc.backtest_10y || {};
+      const totNlv = Number(pf.total || 0);
+      const swaps = (rc.vetoed_swaps || []).map(s => `<span style="color:#f43f5e;"><b>${escH(s.ticker)}</b> (${escH(s.verdict)})</span>`).join(', ');
+      const lRows = rc.leaders.map(x => {
+        const drCol = x.dr_verdict ? '#10b981' : 'var(--text-dim)';
+        const drTxt = x.dr_verdict ? `✅ ${escH(x.dr_verdict)}` : '⏳ Unvetted';
+        const usdTxt = totNlv > 0 ? `$${Math.round(totNlv * (x.portfolio_weight_pct / 100)).toLocaleString()}` : '–';
+        const tkSafe = encodeURIComponent(String(x.ticker || ''));
+        const dtSafe = String(x.dr_date || '').replace(/[^0-9-]/g, '');
+        return `<tr onclick="if(event.metaKey||event.ctrlKey){window.open('/research/${tkSafe}','_blank');return;} if(window.AppSwing&&'${dtSafe}'){AppSwing.openReportModal('${dtSafe}',decodeURIComponent('${tkSafe}'),'plan',event);}else{window.open('/research/${tkSafe}','_blank');}" style="cursor:pointer; border-top:1px solid var(--border);">
+          <td style="padding:4px 6px; color:var(--text-dim);">${Number(x.rank)}</td>
+          <td style="padding:4px 6px; font-weight:800; color:var(--cyan);">${escH(x.ticker)}</td>
+          <td style="padding:4px 6px; color:var(--text-dim);">${escH(x.sector)}</td>
+          <td style="padding:4px 6px; text-align:right;">$${Number(x.price).toFixed(2)}</td>
+          <td style="padding:4px 6px; text-align:right; color:#10b981;">+${Number(x.ret_12_1m_pct).toFixed(1)}% / +${Number(x.ret_6m_pct).toFixed(1)}%</td>
+          <td style="padding:4px 6px; text-align:right; font-weight:800;">${Number(x.portfolio_weight_pct).toFixed(2)}% <span style="color:var(--text-dim); font-weight:400;">(${usdTxt})</span></td>
+          <td style="padding:4px 6px; text-align:right; color:var(--text-dim);">$${Number(x.sma50).toFixed(2)}</td>
+          <td style="padding:4px 6px; color:${drCol};">${drTxt}</td>
+        </tr>`;
+      }).join('');
+      rsHtml = `<details style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+        <summary style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:11.5px;">
+          <span><b>🏆 70/30 BARBELL · RS-CORE COMPOUNDERS</b> <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);">· Core <b>${bb.core_vol_scaled_pct}%</b> NLV (RV20 ${rg.spy_rv20_pct}% → ${Math.round((rg.vol_scale || 1) * 100)}% throttle) · Tactical <b>${bb.tactical_active_pct}%</b> · Cash <b>${bb.cash_reserve_pct}%</b> · 10Y <b>+${bt.barbell_70_30_cagr}%/yr</b> (DD ${bt.barbell_70_30_dd}%, Sh ${bt.barbell_70_30_sharpe}, Calmar ${bt.barbell_70_30_calmar})</span></span>
+          <button class="btn secondary" onclick="event.stopPropagation(); AppDesk.queueRsCoreResearch(this)" style="padding:2px 8px; font-size:10px; font-weight:800;">🔬 Queue Unvetted for Deep Research</button>
+        </summary>
+        ${swaps ? `<div style="margin-top:5px; font-size:10.5px; font-family:var(--font-mono);">🛡️ Auto-vetoed &amp; replaced by Deep Research: ${swaps}</div>` : ''}
+        <div style="overflow-x:auto; margin-top:6px;">
+          <table style="width:100%; border-collapse:collapse; font-size:11px; font-family:var(--font-mono);">
+            <thead><tr style="color:var(--text-dim); text-align:left;"><th style="padding:3px 6px;">#</th><th style="padding:3px 6px;">Ticker</th><th style="padding:3px 6px;">GICS Sector (≤4)</th><th style="padding:3px 6px; text-align:right;">Price</th><th style="padding:3px 6px; text-align:right;">RS (12-1m / 6m)</th><th style="padding:3px 6px; text-align:right;">Target Wt (NLV)</th><th style="padding:3px 6px; text-align:right;">50-SMA Trail</th><th style="padding:3px 6px;">Deep Research</th></tr></thead>
+            <tbody>${lRows}</tbody>
+          </table>
+        </div>
+      </details>`;
+    }
     return `
     <div class="station-card" style="padding:12px 18px; border-left:4px solid var(--cyan-glow);">
       <div style="display:flex; align-items:center; gap:9px; margin-bottom:6px; flex-wrap:wrap;">
@@ -65,24 +103,47 @@ window.AppDesk = {
       ${cx.vix_band ? `<div style="margin-top:6px; font-size:11px;"><b>VIX ${cx.vix} · ${cx.vix_band.range} · ${cx.vix_band.sentiment}</b>: ${cx.vix_band.pace}. Options: ${cx.vix_band.options}.${(plan.income_candidates || []).length ? ` Over the ${sz.held_cap_pct}% cap, covered-call candidates: <b>${plan.income_candidates.join(', ')}</b>.` : ''}</div>` : ''}
       ${conc ? `<div style="margin-top:5px; font-size:10px; font-family:var(--font-mono); color:var(--text-dim);">Concentration: ${conc}</div>` : ''}
       <div style="margin-top:5px; font-size:10px; color:var(--text-dim);">VIX ${cx.vix ?? '–'} · Fear &amp; Greed ${cx.fear_greed ?? '–'} · ${cx.tide || ''}. ${plan.note || ''}</div>
+      ${rsHtml}
     </div>`;
   },
 
+  async queueRsCoreResearch(btn) {
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Queueing…'; }
+    try {
+      const r = await fetch('/api/trades/rs-core/queue-research', { method: 'POST' });
+      const j = await r.json();
+      if (btn) btn.textContent = j && j.count ? `✅ Queued ${j.count} (${(j.queued || []).join(', ')})` : '✅ All Vetted / Queued';
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '⚠️ Retry Queue'; }
+    }
+  },
+
   renderAlertSetups(d) {
-    const setups = (d && d.setups) || {};
+    if (!d) return '';
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const setups = d.setups || {};
     const names = Object.keys(setups);
-    if (!names.length) return '';
+    if (!names.length) {
+      if (!d.computing && !d.error) return '';
+      return `
+      <div class="station-card" style="padding:10px 18px; border-left:4px solid var(--amber);">
+        <div style="font-size:12px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE</div>
+        <div style="font-size:11px; color:${d.error ? 'var(--rose-light)' : 'var(--text-muted)'};">${d.error ? `⚠️ Refresh error: ${esc(d.error)}` : '⏳ Computing 21-bar replay across Daily LONG email alerts…'}</div>
+      </div>`;
+    }
     const f = (v, dp = 2) => (v === null || v === undefined ? '–' : Number(v).toFixed(dp));
     const row = (k) => {
       const e = setups[k] || {};
       const col = (e.mean_r_rel || 0) > 0 ? 'var(--green)' : 'var(--rose-light)';
-      return `<div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:3px 0; border-top:1px dashed var(--border);"><b style="min-width:190px;">${k}</b><span>n ${e.n || 0}${e.pending ? ` (+${e.pending} pending)` : ''}</span><span>R ${f(e.mean_r)} / med ${f(e.median_r)}</span><span style="color:${col};">vs tape ${f(e.mean_r_rel)}</span><span>win ${f(e.win_pct, 0)}%</span><span>breadth ${f(e.breadth_pct, 0)}% of ${e.tickers || 0}</span><span style="color:${e.status === 'MEASURED' ? 'var(--green)' : 'var(--amber)'};">${e.status || 'UNMEASURED'}</span></div>`;
+      const extras = [e.pending ? `+${e.pending} pending` : '', e.skipped ? `${e.skipped} skipped` : ''].filter(Boolean).join(', ');
+      return `<div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:3px 0; border-top:1px dashed var(--border);"><b style="min-width:190px;">${esc(k)}</b><span>n ${e.n || 0}${extras ? ` (${extras})` : ''}</span><span>R ${f(e.mean_r)} / med ${f(e.median_r)}</span><span style="color:${col};">vs tape ${f(e.mean_r_rel)}</span><span>win ${f(e.win_pct, 0)}%</span><span>breadth ${f(e.breadth_pct, 0)}% of ${e.tickers || 0}</span><span style="color:${e.status === 'MEASURED' ? 'var(--green)' : 'var(--amber)'};">${esc(e.status || 'UNMEASURED')}</span></div>`;
     };
     return `
     <div class="station-card" style="padding:10px 18px; border-left:4px solid var(--amber);">
-      <div style="font-size:12px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE</div>
+      <div style="font-size:12px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE${d.as_of ? ` <span style="font-weight:600; font-size:10px; color:var(--text-muted);">· as of ${esc(d.as_of)}</span>` : ''}</div>
       ${names.map(row).join('')}
-      <div style="margin-top:5px; font-size:10px; color:var(--text-dim);">${d.note || ''}</div>
+      ${d.error ? `<div style="margin-top:4px; font-size:10px; color:var(--amber);">⚠️ Last refresh warning: ${esc(d.error)}</div>` : ''}
+      <div style="margin-top:5px; font-size:10px; color:var(--text-dim);">${esc(d.note || '')}</div>
     </div>`;
   },
 
@@ -113,6 +174,9 @@ window.AppDesk = {
     this._refreshAlertSetups();
     this._refreshThesis();
     this._refreshRegimeLane();
+    if (document.getElementById('desk-bench-chart') && window.AppWatchlist && typeof window.AppWatchlist.loadBenchmarkChart === 'function') {
+      window.AppWatchlist.loadBenchmarkChart('desk-bench-chart');
+    }
   },
 
   renderMacro(d) {
@@ -422,54 +486,44 @@ window.AppDesk = {
   _etfFlowData: null,
   _isFetchingEtfFlow: false,
 
-  async fetchEtfFlowNow() {
+  async fetchEtfFlowNow(force = true) {
     if (this._isFetchingEtfFlow) return;
     this._isFetchingEtfFlow = true;
-    const btns = document.querySelectorAll('#btn-fetch-etf-flow');
+    const btns = document.querySelectorAll ? document.querySelectorAll('.btn-fetch-etf-flow, #btn-fetch-etf-flow') : [];
     btns.forEach(b => b.innerHTML = '⏳ Fetching Option Chains...');
+    const qs = force ? '?force=true' : '';
 
     try {
-      // 1. Try dedicated endpoint first
-      const res = await window.AppApi.request('/api/desk/etf-flow', { timeoutMs: 25000 });
-      if (res && res.matrix) {
-        this._etfFlowData = res.matrix;
-        const cont = document.getElementById('desk-macro-flow');
-        if (cont) cont.innerHTML = this.renderEtfFlowBar(res.matrix);
-        const subCont = document.getElementById('subtab-flow-container');
-        if (subCont) subCont.innerHTML = this.renderEtfFlowTab(res.matrix);
-        const subPill = document.getElementById('subtab-regime-flow');
-        if (subPill) subPill.textContent = this.formatRegimeLabel(res.matrix, true);
-        return;
+      let matrix = null;
+      try {
+        const res = await window.AppApi.request(`/api/desk/etf-flow${qs}`, { timeoutMs: 25000 });
+        if (res && res.matrix) matrix = res.matrix;
+      } catch (e) {
+        console.warn('Dedicated /api/desk/etf-flow fetch attempt:', e);
       }
-    } catch (e) {
-      console.warn('Dedicated /api/desk/etf-flow fetch attempt:', e);
-    }
 
-    try {
-      // 2. Fallback to /api/etf-flow
-      const res2 = await window.AppApi.request('/api/etf-flow', { timeoutMs: 25000 });
-      if (res2 && res2.matrix) {
-        this._etfFlowData = res2.matrix;
-        const cont = document.getElementById('desk-macro-flow');
-        if (cont) cont.innerHTML = this.renderEtfFlowBar(res2.matrix);
-        const subCont = document.getElementById('subtab-flow-container');
-        if (subCont) subCont.innerHTML = this.renderEtfFlowTab(res2.matrix);
-        const subPill = document.getElementById('subtab-regime-flow');
-        if (subPill) subPill.textContent = this.formatRegimeLabel(res2.matrix, true);
-        return;
+      if (!matrix) {
+        try {
+          const res2 = await window.AppApi.request(`/api/etf-flow${qs}`, { timeoutMs: 25000 });
+          if (res2 && res2.matrix) matrix = res2.matrix;
+        } catch (e2) {
+          console.warn('Fallback /api/etf-flow fetch attempt:', e2);
+        }
       }
-    } catch (e2) {
-      console.warn('Fallback /api/etf-flow fetch attempt:', e2);
-    }
 
-    try {
-      // 3. Fallback: force Today reload
-      await this.loadToday(false);
-    } catch (e3) {
-      console.error('All ETF flow fetch attempts failed:', e3);
+      if (matrix) {
+        this._etfFlowData = matrix;
+        if (this._lastTodayData) this._lastTodayData.etf_flow = matrix;
+        const cont = document.getElementById('desk-macro-flow');
+        if (cont) cont.innerHTML = this.renderEtfFlowBar(matrix);
+        const subCont = document.getElementById('subtab-flow-container');
+        if (subCont) subCont.innerHTML = this.renderEtfFlowTab(matrix);
+        const subPill = document.getElementById('subtab-regime-flow');
+        if (subPill) subPill.innerText = this.formatRegimeLabel(matrix, true);
+      }
     } finally {
       this._isFetchingEtfFlow = false;
-      const b2 = document.querySelectorAll('#btn-fetch-etf-flow');
+      const b2 = document.querySelectorAll ? document.querySelectorAll('.btn-fetch-etf-flow, #btn-fetch-etf-flow') : [];
       b2.forEach(b => b.innerHTML = '🔄 Refresh Flow');
     }
   },
@@ -1068,51 +1122,51 @@ window.AppDesk = {
         if (isBear) {
           zSetup = {
             verdict: 'TAKE_PUTS',
-            verdict_label: '🔴 TAKE PUTS',
-            conviction: (best && (best.side === 'Ask' || best.side === 'Above')) ? 8 : 7,
-            play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}P ATM`,
+            verdict_label: 'PUT FLOW BIAS (UNMEASURED)',
+            conviction: 4,
+            play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}P reference`,
             side: 'PUT',
             expiry: expLabel,
             strike: chosenStrike,
-            entry: `$${numSpot.toFixed(2)} (or pullback to $${(numSpot + 0.40).toFixed(2)})`,
+            entry: `$${numSpot.toFixed(2)} (reference spot)`,
             stop: `$${(numSpot + Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
-            target1: `$${(numSpot - Math.max(2.5, numSpot * 0.006)).toFixed(2)} (Liquidity Expansion)`,
+            target1: `$${(numSpot - Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-            why: `Aggressive put flow (${putToCall} P/C, ${putPct}% Puts); smart money swept $${bestPremM}M on ${bestSide} (${bestVoi}x OI).`,
+            why: `Descriptive put flow (${putToCall} P/C, ${putPct}% Puts; unmeasured): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
             kill_it_if: 'Spot 5m candle closes back above entry resistance on volume.'
           };
         } else {
           zSetup = {
             verdict: 'TAKE_CALLS',
-            verdict_label: '🟢 TAKE CALLS',
-            conviction: (best && (best.side === 'Ask' || best.side === 'Above')) ? 8 : 7,
-            play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}C ATM`,
+            verdict_label: 'CALL FLOW BIAS (UNMEASURED)',
+            conviction: 4,
+            play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}C reference`,
             side: 'CALL',
             expiry: expLabel,
             strike: chosenStrike,
-            entry: `$${numSpot.toFixed(2)} (or pullback to $${(numSpot - 0.40).toFixed(2)})`,
+            entry: `$${numSpot.toFixed(2)} (reference spot)`,
             stop: `$${(numSpot - Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
-            target1: `$${(numSpot + Math.max(2.5, numSpot * 0.006)).toFixed(2)} (Upside Expansion)`,
+            target1: `$${(numSpot + Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-            why: `Aggressive call accumulation (${putToCall} P/C, ${callPct}% Calls); smart money swept $${bestPremM}M on ${bestSide} (${bestVoi}x OI).`,
+            why: `Descriptive call flow (${putToCall} P/C, ${callPct}% Calls; unmeasured): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
             kill_it_if: 'Spot 5m candle closes back below entry support on volume.'
           };
         }
       } else {
         zSetup = {
           verdict: 'STAND_ASIDE',
-          verdict_label: '⛔ STAND ASIDE',
-          conviction: 4,
-          play: `${sym} ${expLabel} — NO ENTRY (PINNED / BALANCED)`,
+          verdict_label: 'STAND ASIDE (BALANCED)',
+          conviction: 3,
+          play: `${sym} ${expLabel} — NO FLOW IMBALANCE`,
           side: 'NEUTRAL',
           expiry: expLabel,
           strike: Math.round(numSpot),
           entry: '--',
           stop: '--',
           target1: '--',
-          time_box: 'Wait for volume expansion through Gamma Flip',
-          why: `Market balanced (P/C ${putToCall}, ${putPct}% Puts / ${callPct}% Calls). 0DTE theta decay crushes un-accelerated positions.`,
-          kill_it_if: 'Wait for spot to break Gamma Flip or clear major strike wall.'
+          time_box: 'Wait for confirmed price level cross',
+          why: `Balanced options tape (P/C ${putToCall}, ${putPct}% Puts / ${callPct}% Calls). Descriptive only — unmeasured.`,
+          kill_it_if: 'Trade only from validated price levels.'
         };
       }
     }
@@ -1304,7 +1358,7 @@ window.AppDesk = {
             </tr>
           </thead>
           <tbody>
-            ${rows.length ? rows.join('') : '<tr><td colspan="13" style="text-align:center; padding:36px; color:var(--text-muted); font-size:13px; font-weight:600;">No records matching this filter.</td></tr>'}
+            ${rows || '<tr><td colspan="13" style="text-align:center; padding:36px; color:var(--text-muted); font-size:13px; font-weight:600;">No records matching this filter.</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -1312,151 +1366,42 @@ window.AppDesk = {
   },
 
   getRegimeMetadata(regimeCode, flowObj = null) {
-    if (flowObj && flowObj.regime_config && flowObj.regime_config.display_name) {
-      const c = flowObj.regime_config;
-      const isBear = regimeCode === 'EXPANSION_BEARISH';
-      const isBull = regimeCode === 'EXPANSION_BULLISH';
-      const isSqueeze = regimeCode === 'ACCELERATION_BULLISH';
-      const isDiverge = regimeCode === 'BREADTH_DIVERGENCE';
-      const isPinned = regimeCode === 'PINNED_RANGE';
-      return {
-        name: c.display_name,
-        short: c.short_title || c.display_name,
-        icon: c.icon || '🌊',
-        badge: c.gamma_label || c.gamma_status,
-        tone: isBear ? 'var(--rose-light)' : (isBull ? 'var(--emerald)' : (isSqueeze ? 'var(--cyan)' : (isDiverge ? 'var(--amber)' : (isPinned ? 'var(--cyan-light)' : 'var(--text-main)')))),
-        bg: isBear ? 'rgba(244,63,94,0.08)' : (isBull ? 'rgba(5,150,105,0.08)' : (isSqueeze ? 'rgba(6,182,212,0.08)' : (isDiverge ? 'rgba(245,158,11,0.08)' : (isPinned ? 'rgba(6,182,212,0.08)' : 'var(--bg-subtle)')))),
-        border: isBear ? 'rgba(244,63,94,0.3)' : (isBull ? 'rgba(5,150,105,0.3)' : (isSqueeze ? 'rgba(6,182,212,0.3)' : (isDiverge ? 'rgba(245,158,11,0.3)' : (isPinned ? 'rgba(6,182,212,0.3)' : 'var(--border)')))),
-        volatility_score: c.volatility_score != null ? c.volatility_score : 50,
-        volatility_label: c.volatility_label || 'ACTIVE',
-        condor_verdict: c.condor_verdict || 'NEUTRAL',
-        condor_badge: c.condor_badge || '⚪ NEUTRAL',
-        prohibited: c.prohibited_strategies || [],
-        prohibited_why: c.prohibited_reason || '',
-        favored: c.favored_strategies || [],
-        tactical_rule: c.tactical_rule || '',
-      };
-    }
-    const map = {
-      EXPANSION_BEARISH: {
-        name: 'Downside Volatility Expansion',
-        short: 'Downside Expansion (-GEX)',
-        icon: '🔴',
-        badge: '⚡ Negative Gamma (-GEX) Active',
-        tone: 'var(--rose-light)',
-        bg: 'rgba(244,63,94,0.08)',
-        border: 'rgba(244,63,94,0.3)',
-        volatility_score: 90,
-        volatility_label: 'High Volatility Expansion (Range Breaking)',
-        condor_verdict: 'LETHAL',
-        condor_badge: '⛔ PROHIBITED / CONDOR TRAP',
-        prohibited: ['Iron Condors', 'Credit Put Spreads', 'Short Strangles', 'Mean-Reversion Longs'],
-        prohibited_why: 'Dealers in Short Gamma are forced to sell deltas into drops, accelerating downward momentum. Put wings get run over rapidly and rising IV expands option premiums against short vega.',
-        favored: ['Debit Put Spreads', 'Long Puts / Long Volatility (VIX)', 'Trend-Following Equities Short'],
-        tactical_rule: 'DO NOT sell neutral credit spreads or iron condors. Trade directional debit or stand aside.',
-      },
-      EXPANSION_BULLISH: {
-        name: 'Bullish Trend Support',
-        short: 'Bullish Trend (+GEX)',
-        icon: '🟢',
-        badge: '🛡️ Positive Gamma (+GEX) Active',
-        tone: 'var(--emerald)',
-        bg: 'rgba(5,150,105,0.08)',
-        border: 'rgba(5,150,105,0.3)',
-        volatility_score: 35,
-        volatility_label: 'Controlled Trend (Dips Cushioned)',
-        condor_verdict: 'SELECTIVE',
-        condor_badge: '⚠️ SELECTIVE (BULLISH BIAS)',
-        prohibited: ['Naked Call Spreads', 'Aggressive Short Equities'],
-        prohibited_why: 'Dealers in Positive Gamma buy dips and absorb selling. Shorting into +GEX results in painful mean-reversion squeezes.',
-        favored: ['Bull Call Spreads', 'Long Equities on Pullbacks', 'Covered Calls', 'Wide Credit Put Spreads (Below Put Wall)'],
-        tactical_rule: 'Dealers absorb pullbacks. Trade bullish debit spreads or buy dips near Gamma Flip.',
-      },
-      ACCELERATION_BULLISH: {
-        name: 'Upside Volatility Squeeze',
-        short: 'Upside Squeeze (-GEX)',
-        icon: '🚀',
-        badge: '⚡ Negative Gamma Short-Covering Active',
-        tone: 'var(--cyan)',
-        bg: 'rgba(6,182,212,0.08)',
-        border: 'rgba(6,182,212,0.3)',
-        volatility_score: 85,
-        volatility_label: 'High Volatility Melt-Up (Call Wing Danger)',
-        condor_verdict: 'LETHAL',
-        condor_badge: '⛔ PROHIBITED (CALL BLOWOUT)',
-        prohibited: ['Iron Condors', 'Credit Call Spreads', 'Short Strangles'],
-        prohibited_why: 'Dealers in Short Gamma above flip must buy rising underlying, accelerating upside melt-up. Call wings on neutral spreads will be blown through.',
-        favored: ['Momentum Call Debit Spreads', 'Long Calls / OTM Runners', 'Trailing Long Equity Stop Scalps'],
-        tactical_rule: 'Upside volatility expanding. Avoid selling call premium; ride upside debit.',
-      },
-      DEFENSIVE_PULLBACK: {
-        name: 'Defensive Flip Test',
-        short: 'Defensive Flip Test',
-        icon: '🛡️',
-        badge: '⚖️ Testing Gamma Flip Inflection',
-        tone: 'var(--amber)',
-        bg: 'rgba(245,158,11,0.08)',
-        border: 'rgba(245,158,11,0.3)',
-        volatility_score: 60,
-        volatility_label: 'Inflection Point (Breakout or Bounce Pending)',
-        condor_verdict: 'HIGH_RISK',
-        condor_badge: '⚠️ HIGH RISK (INFLECTION ZONE)',
-        prohibited: ['Tight Iron Condors', 'Premature Dip Buys'],
-        prohibited_why: 'Price is testing the Gamma Flip boundary. A breach into -GEX triggers immediate volatility acceleration.',
-        favored: ['Wait for Confirmation at Put Wall', 'Defined-Risk Straddles', 'Stalk Reversal / Breakdown'],
-        tactical_rule: 'Stand aside on neutral spreads until indices either hold Flip or break into -GEX.',
-      },
-      BREADTH_DIVERGENCE: {
-        name: 'Divergent Breadth Trap',
-        short: 'Breadth Divergence (Trap Risk)',
-        icon: '⚠️',
-        badge: '⚠️ Tech Floating / Small Caps Lagging',
-        tone: 'var(--amber)',
-        bg: 'rgba(245,158,11,0.08)',
-        border: 'rgba(245,158,11,0.3)',
-        volatility_score: 70,
-        volatility_label: 'Fragile Market (False Breakout Environment)',
-        condor_verdict: 'HIGH_RISK',
-        condor_badge: '⚠️ HIGH RISK (FALSE BREAKOUTS)',
-        prohibited: ['Breakout Buying without Breadth', 'Tight Iron Condors on Indexes'],
-        prohibited_why: 'SMH or IWM is severely lagging QQQ/SPY. Mega-caps hide underlying distribution. Sudden sector rotations break condor wings unpredictably.',
-        favored: ['Pair Trades (Long Leader / Short Laggard)', 'Tight Cash Posture', 'Selective High-Conviction Individual Setups'],
-        tactical_rule: 'Do not trust broad market breakout moves. Protect capital against rug-pulls.',
-      },
-      PINNED_RANGE: {
-        name: 'Range-Bound / Mean-Reverting',
-        short: 'Pinned Range (+GEX)',
-        icon: '🎯',
-        badge: '🧲 Positive Gamma Between GEX Walls',
-        tone: 'var(--cyan-light)',
-        bg: 'rgba(6,182,212,0.08)',
-        border: 'rgba(6,182,212,0.3)',
-        volatility_score: 15,
-        volatility_label: 'Low Volatility Chop (Volatility Suppressed)',
-        condor_verdict: 'FAVORED',
-        condor_badge: '🟢 PRIME FOR IRON CONDORS',
-        prohibited: ['Out-of-the-Money Debit Breakouts', 'Chasing Momentum near Call Wall'],
-        prohibited_why: 'Market makers actively dampen price velocity by selling rips and buying dips between walls. Directional debit options suffer severe theta bleed.',
-        favored: ['Iron Condors (Short strikes outside Call/Put Walls)', 'Credit Spreads (Iron Butterfly / Condor)', 'Calendar Spreads', 'Mean-Reversion Fades at Walls'],
-        tactical_rule: 'Prime environment for premium selling. Keep wings outside Call Wall and Put Wall.',
-      },
+    const TONES = {
+      red: { tone: 'var(--rose-light)', bg: 'rgba(244,63,94,0.08)', border: 'rgba(244,63,94,0.3)' },
+      green: { tone: 'var(--emerald)', bg: 'rgba(5,150,105,0.08)', border: 'rgba(5,150,105,0.3)' },
+      cyan: { tone: 'var(--cyan)', bg: 'rgba(6,182,212,0.08)', border: 'rgba(6,182,212,0.3)' },
+      amber: { tone: 'var(--amber)', bg: 'rgba(245,158,11,0.08)', border: 'rgba(245,158,11,0.3)' },
+      blue: { tone: 'var(--cyan-light)', bg: 'rgba(6,182,212,0.08)', border: 'rgba(6,182,212,0.3)' },
+      muted: { tone: 'var(--text-muted)', bg: 'var(--bg-subtle)', border: 'var(--border)' },
     };
-    return map[regimeCode] || {
-      name: (regimeCode || 'UNKNOWN').replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
-      short: (regimeCode || 'UNKNOWN').replace(/_/g, ' '),
-      icon: '🌊',
-      badge: 'Macro Flow Active',
-      tone: 'var(--text-main)',
-      bg: 'var(--bg-subtle)',
-      border: 'var(--border)',
-      volatility_score: 50,
-      volatility_label: 'Standard Market',
-      condor_verdict: 'NEUTRAL',
-      condor_badge: '⚪ NEUTRAL',
-      prohibited: [],
-      prohibited_why: 'No specific strategy prohibition active.',
-      favored: ['Evaluate ticker-specific merit'],
-      tactical_rule: 'Trade according to individual technical levels.',
+    const DEFAULTS = {
+      EXPANSION_BEARISH: ['Downside Volatility Expansion', 'Downside Expansion (-GEX)', '🔴', 'red', 90, 'UNFAVORABLE'],
+      EXPANSION_BULLISH: ['Bullish Trend Support', 'Bullish Trend (+GEX)', '🟢', 'green', 35, 'SELECTIVE'],
+      ACCELERATION_BULLISH: ['Upside Volatility Squeeze', 'Upside Squeeze (-GEX)', '🚀', 'cyan', 85, 'UNFAVORABLE'],
+      DEFENSIVE_PULLBACK: ['Defensive Flip / Skew Watch', 'Defensive Watch', '🛡️', 'amber', 55, 'HIGH_RISK'],
+      BREADTH_DIVERGENCE: ['Divergent Breadth Watch', 'Breadth Divergence', '⚠️', 'amber', 70, 'HIGH_RISK'],
+      PINNED_RANGE: ['Range-Bound / Mean-Reverting', 'Pinned Range (+GEX)', '🎯', 'blue', 20, 'FAVORED'],
+    };
+    const c = (flowObj && flowObj.regime_config) || {};
+    const d = DEFAULTS[regimeCode];
+    const clean = (regimeCode || 'UNKNOWN').replace(/_/g, ' ');
+    const palette = TONES[c.tone || (d && d[3]) || 'muted'] || TONES.muted;
+    return {
+      name: c.display_name || (d ? d[0] : clean.replace(/\b\w/g, l => l.toUpperCase())),
+      short: c.short_title || c.display_name || (d ? d[1] : clean),
+      icon: c.icon || (d ? d[2] : '🌊'),
+      badge: c.gamma_label || c.gamma_status || 'Unclassified (Unmeasured)',
+      tone: palette.tone,
+      bg: palette.bg,
+      border: palette.border,
+      volatility_score: c.volatility_score != null ? c.volatility_score : (d ? d[4] : 50),
+      volatility_label: c.volatility_label || 'Descriptive Only (Unmeasured)',
+      condor_verdict: c.condor_verdict || (d ? d[5] : 'NEUTRAL'),
+      condor_badge: c.condor_badge || 'DESCRIPTIVE CONTEXT (UNMEASURED)',
+      prohibited: c.prohibited_strategies || [],
+      prohibited_why: c.prohibited_reason || 'Dealer gamma sign is assumed, not observed; never a trade gate.',
+      favored: c.favored_strategies || ['Evaluate ticker-specific merit'],
+      tactical_rule: c.tactical_rule || 'Trade strictly from setup-specific Data Window levels.',
     };
   },
 
@@ -1469,11 +1414,9 @@ window.AppDesk = {
   },
 
   renderEtfFlowBar(flowData) {
+    if (this._todaySubTab === 'flow') return '';
     const data = flowData || this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow);
     if (!data || !data.etfs) {
-      if (!this._isFetchingEtfFlow) {
-        setTimeout(() => this.fetchEtfFlowNow(), 100);
-      }
       return `
         <div class="station-card" style="padding:14px 18px; margin-bottom:12px; border-left:4px solid var(--cyan-glow); background:linear-gradient(90deg, rgba(6,182,212,0.06) 0%, var(--bg-surface) 60%);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
@@ -1484,7 +1427,7 @@ window.AppDesk = {
                 <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">SPY, QQQ, IWM, SMH dealer gamma walls, flip inflection &amp; options order flow.</div>
               </div>
             </div>
-            <button id="btn-fetch-etf-flow" class="btn" style="font-size:11px; padding:6px 16px; font-weight:800;" onclick="AppDesk.fetchEtfFlowNow()">
+            <button id="btn-fetch-etf-flow" class="btn btn-fetch-etf-flow" style="font-size:11px; padding:6px 16px; font-weight:800;" onclick="AppDesk.fetchEtfFlowNow(true)">
               🔄 Fetch Live Flow &amp; GEX Now
             </button>
           </div>
@@ -1494,12 +1437,435 @@ window.AppDesk = {
     return `<div style="margin-bottom:14px;">${this.renderEtfFlowTab(data)}</div>`;
   },
 
+  renderIndexSetupBlock(idx, compact) {
+    if (!idx || !idx.symbol) return '';
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const f2 = (v) => (v != null && isFinite(Number(v))) ? `$${Number(v).toFixed(2)}` : '–';
+    const gate = idx.timing_gate || {};
+    const ip = idx.intraday_plan || {};
+    const sp = idx.swing_plan || {};
+    const em = idx.em || {};
+    const fmtPct = (v) => (v != null && isFinite(Number(v))) ? `${Number(v).toFixed(1)}%` : 'n/a';
+
+    let emUsed = null;
+    if (em.priced && em.dollar > 0 && idx.day_open > 0 && idx.spot > 0) {
+      emUsed = Math.min(999, (Math.abs(idx.spot - idx.day_open) / em.dollar) * 100).toFixed(0) + '%';
+    }
+
+    const stateTone = (st, side) => {
+      if (st === 'TRIGGERED') return side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)';
+      if (st === 'ARMED' || st === 'NEXT_SESSION') return 'var(--cyan)';
+      if (st === 'EXHAUSTED_EM') return 'var(--amber)';
+      return 'var(--text-dim)';
+    };
+    const statePill = (st, side, tag) => st ? `
+      <span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${stateTone(st, side)}; color:${stateTone(st, side)}; padding:1px 6px;">
+        ${tag || (st === 'NEXT_SESSION' ? 'NEXT SESSION' : st)}${side ? ` ${side}` : ''}
+      </span>` : '';
+    const measPill = (measured) => `
+      <span class="pill" style="font-size:8.5px; font-weight:900; padding:1px 5px; border:1px solid ${measured ? 'var(--green)' : 'var(--amber)'}; color:${measured ? 'var(--green)' : 'var(--amber)'};">
+        ${measured ? 'MEASURED' : 'UNMEASURED'}
+      </span>`;
+    const optLine = (opt) => {
+      if (!opt || !opt.priced) return opt && opt.why ? `<div style="font-size:9.5px; color:var(--text-dim); margin-top:2px;">options: ${esc(opt.why)}</div>` : '';
+      const legs = opt.long_strike != null
+        ? `${opt.long_strike}/${opt.short_strike}`
+        : `${opt.strike}`;
+      const cost = opt.cost_usd != null ? `max loss $${Number(opt.cost_usd).toFixed(0)}` : (opt.mid != null ? `mid $${Number(opt.mid).toFixed(2)}` : '');
+      return `<div style="font-size:10px; color:#c084fc; font-family:var(--font-mono); margin-top:2px;" title="${esc(opt.structure)} ${esc(opt.expiration)}">
+        ${opt.structure} ${opt.expiration || ''} ${legs} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${cost}${opt.r_at_t1 != null ? ` · R@T1 ${opt.r_at_t1}` : ''}
+      </div>`;
+    };
+
+    // Compact card face: one line, everything else lives behind the click.
+    if (compact) {
+      const branches = Array.isArray(ip.branches) ? ip.branches : [];
+      const best = branches.slice().sort((a, b) => (Number(b.rr) || 0) - (Number(a.rr) || 0))[0];
+      const tone = stateTone(ip.state, ip.side);
+      const head = ip.state === 'NEXT_SESSION' ? 'NEXT SESSION' : (ip.state || 'WAIT');
+      const bestTxt = best
+        ? `<span style="font-family:var(--font-mono); font-size:10.5px; color:${best.side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)'}; font-weight:800;">
+             ${esc(best.label)} ${f2(best.entry)} → ${f2(best.target_1)} · ${best.rr}R
+           </span>`
+        : `<span style="font-size:10px; color:var(--text-muted);">${esc((ip.why || 'no plan').slice(0, 64))}</span>`;
+      return `
+        <div onclick="AppDesk.openIndexPlanModal('${esc(idx.symbol)}')" title="Click for the full index plan"
+             style="cursor:pointer; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; padding:8px 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">INDEX PLAN</span>
+          <span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${tone}; color:${tone}; padding:1px 6px;">${head}${ip.side ? ` ${ip.side}` : ''}</span>
+          ${bestTxt}
+          ${branches.length > 1 ? `<span style="font-size:9px; color:var(--text-dim);">+${branches.length - 1}</span>` : ''}
+          <span style="margin-left:auto; font-size:10px; color:var(--cyan); font-weight:800;">details →</span>
+        </div>`;
+    }
+
+    const gateTone = gate.allowed ? 'var(--green)' : 'var(--amber)';
+    const levels = `VWAP ${f2(idx.vwap)} · OR ${f2(idx.or_low)}–${f2(idx.or_high)} · PDL/PDH ${f2(idx.pdl)}/${f2(idx.pdh)}`;
+    const biasTone = { EXPANSION_UP: 'var(--green)', EXPANSION_DOWN: 'var(--rose-light)', PINNED: 'var(--cyan)', NEUTRAL: 'var(--text-dim)' }[ip.gex_bias] || 'var(--text-dim)';
+    const biasLabel = { EXPANSION_UP: '-GEX TAILWIND ↑', EXPANSION_DOWN: '-GEX TAILWIND ↓', PINNED: '+GEX PINNED', NEUTRAL: 'GEX NEUTRAL' }[ip.gex_bias];
+    const stats = `SMA200 ${f2(sp.sma200)} · RSI(2) ${sp.rsi2 != null ? sp.rsi2 : 'n/a'} · IVR ${fmtPct(idx.iv_rank)}`
+      + (em.priced ? ` · EM ±$${Number(em.dollar).toFixed(2)}${emUsed ? ` (used ${emUsed})` : ''}` : '')
+      + (ip.flip_dist_pct != null ? ` · flip ${Number(ip.flip_dist_pct) > 0 ? '+' : ''}${Number(ip.flip_dist_pct).toFixed(1)}%` : '');
+
+    const branchesHtml = (ip.setup_type === 'NEXT_SESSION' && Array.isArray(ip.branches) && ip.branches.length)
+      ? ip.branches.map(b => `
+          <div style="font-size:10px; font-family:var(--font-mono); margin-top:3px; color:${b.side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)'};" title="${esc(b.why)}">
+            <b>${esc(b.label)}</b> · E ${f2(b.entry)} · S ${f2(b.stop)} · T1 ${f2(b.target_1)}${b.target_basis === '1.5ATR' ? ' (1.5ATR)' : ''} · ${b.rr}R
+          </div>`).join('')
+      : '';
+
+    const rejectedHtml = (ip.setup_type === 'NEXT_SESSION' && Array.isArray(ip.rejected) && ip.rejected.length)
+      ? ip.rejected.slice(0, 2).map(r => `
+          <div style="font-size:9.5px; font-family:var(--font-mono); margin-top:2px; color:var(--text-dim);" title="${esc(r.reason)}">
+            ✕ ${esc(r.label)} ${f2(r.entry)} → ${f2(r.target_1)} · ${r.rr}R — ${esc(r.reason)}
+          </div>`).join('')
+      : '';
+
+    const ipLevelsHtml = ip.state === 'TRIGGERED'
+      ? `<div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--text-main); margin-top:3px;">
+          E ${f2(ip.entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)} · R:R ${ip.rr ?? '–'}${ip.rvol != null ? ` · RVOL ${ip.rvol}x` : ''}
+        </div>${optLine(ip.option)}`
+      : (ip.retest_entry != null
+        ? `<div style="font-size:10.5px; font-family:var(--font-mono); font-weight:800; color:var(--cyan); margin-top:3px;">
+            Retest ${f2(ip.retest_entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)}${ip.rr != null ? ` · R:R ${ip.rr}` : ''}
+          </div>`
+        : (ip.armed_entry != null && ip.stop != null
+          ? `<div style="font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:var(--text-main); margin-top:3px;">
+              Armed ${esc(ip.armed_side || '')} ${f2(ip.armed_entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)}${ip.rr != null ? ` · R:R ${ip.rr}` : ''}
+            </div>`
+          : ''));
+
+    const ipLine = ip.state ? `
+      <div style="margin-top:6px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:9px; font-weight:900; color:var(--text-dim);">INTRADAY (0-2DTE)</span>
+          ${statePill(ip.state, ip.side || ip.armed_side)}${measPill(ip.measured)}
+          ${biasLabel ? `<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid ${biasTone}; color:${biasTone}; padding:1px 5px;" title="Descriptive dealer-gamma context (unmeasured) — not a signal on its own">${biasLabel}</span>` : ''}
+        </div>
+        ${ipLevelsHtml}${branchesHtml}${rejectedHtml}
+        <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(ip.why)}</div>
+      </div>` : '';
+
+    const spLine = sp.state ? `
+      <div style="margin-top:6px; border-top:1px dashed var(--border-subtle); padding-top:6px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:9px; font-weight:900; color:var(--text-dim);">SWING (14-45DTE)</span>
+          ${statePill(sp.state, sp.side)}${sp.state === 'TRIGGERED' ? measPill(sp.measured) : ''}
+        </div>
+        ${sp.state === 'TRIGGERED' ? `
+        <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--text-main); margin-top:3px;">
+          ${sp.rule ? sp.rule.replace('INDEX_', '').replace(/_/g, ' ') : ''} · E ${f2(sp.entry)} · S ${f2(sp.stop)} · T1 ${f2(sp.target_1)} · R:R ${sp.rr ?? '–'}
+        </div>${optLine(sp.option)}` : ''}
+        <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(sp.why)}</div>
+      </div>` : '';
+
+    return `
+      <div style="background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; padding:10px 12px; font-size:11px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:6px;">
+          <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">INDEX STRUCTURE &amp; TRADE PLAN</span>
+          <span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid ${gateTone}; color:${gateTone}; padding:1px 6px;" title="${esc(gate.why)}">
+            ${gate.label || gate.code || 'SESSION'}
+          </span>
+        </div>
+        <div style="font-size:10px; font-family:var(--font-mono); color:var(--text-main); font-weight:700;">${levels}</div>
+        <div style="font-size:9.5px; font-family:var(--font-mono); color:var(--text-muted); margin-top:2px;">${stats}</div>
+        ${ipLine}${spLine}
+      </div>`;
+  },
+
+  openIndexPlanModal(sym) {
+    const flow = this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow) || null;
+    const idx = flow && flow.etfs && flow.etfs[sym] ? flow.etfs[sym].index_setup : null;
+    this._indexPlanSym = sym;
+    let modal = document.getElementById('index-plan-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'index-plan-modal';
+      modal.style.cssText = 'position:fixed; inset:0; background:rgba(0,0,0,0.7); display:none; align-items:center; justify-content:center; z-index:9999; padding:24px;';
+      // Minimize only when the press AND release land on the backdrop — a drag that
+      // starts inside the modal (text selection, scrollbar) must not dock it.
+      modal.onmousedown = (e) => { modal._pressOnOverlay = (e.target === modal); };
+      modal.onclick = (e) => {
+        const ok = modal._pressOnOverlay && e.target === modal;
+        modal._pressOnOverlay = false;
+        if (ok) AppDesk.minimizeIndexPlanModal();
+      };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && modal.style.display !== 'none') AppDesk.minimizeIndexPlanModal();
+      });
+      document.body.appendChild(modal);
+    }
+    const openDock = document.getElementById('index-plan-dock');
+    if (openDock) openDock.style.display = 'none';
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const ip = (idx && idx.intraday_plan) || {};
+    const gate = (idx && idx.timing_gate) || {};
+    const toneMap = { purple: '#c084fc', cyan: 'var(--cyan)', amber: 'var(--amber)', green: 'var(--green)', muted: 'var(--text-dim)' };
+    const bullets = (idx && Array.isArray(idx.ai_summary)) ? idx.ai_summary : [];
+    const summaryHtml = bullets.length ? `
+      <div style="background:var(--bg-surface); border:1px solid rgba(124,58,237,0.35); border-radius:10px; padding:12px 14px; margin-bottom:14px; box-shadow:0 4px 18px rgba(0,0,0,0.25);">
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+          <span style="font-size:11px; font-weight:900; letter-spacing:0.6px; color:#c084fc;">🧠 PLAN READ</span>
+          <span class="pill" style="font-size:9px; font-weight:800; border:1px solid var(--border-subtle); color:var(--text-dim); padding:1px 6px;">deterministic · no model</span>
+        </div>
+        ${bullets.map(b => {
+          const tone = toneMap[b.tone] || 'var(--text-dim)';
+          return `<div style="display:flex; gap:8px; margin-top:6px; align-items:flex-start;">
+            <span class="pill" style="flex:0 0 auto; font-size:8.5px; font-weight:900; border:1px solid ${tone}; color:${tone}; padding:1px 6px; margin-top:1px;">${esc(b.tag || '')}</span>
+            <div style="font-size:11.5px; line-height:1.5; color:var(--text-main);">
+              <b style="color:${tone};">${esc(b.title)}:</b> ${esc(b.text)}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>` : '';
+
+    modal.innerHTML = `
+      <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:14px; width:min(820px, 96vw); max-height:min(86vh, 760px); display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 60px rgba(0,0,0,0.5);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px 18px; border-bottom:1px solid var(--border); flex:0 0 auto;">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span style="font-size:17px; font-weight:900; color:var(--cyan); font-family:var(--font-mono);">${esc(sym)}</span>
+            <span style="font-size:12px; font-weight:800; color:var(--text-main);">Index Structure &amp; Trade Plan</span>
+            <span class="pill" style="font-size:9.5px; font-weight:800; border:1px solid ${gate.allowed ? 'var(--green)' : 'var(--amber)'}; color:${gate.allowed ? 'var(--green)' : 'var(--amber)'}; padding:1px 7px;">${esc(gate.label || gate.code || 'SESSION')}</span>
+            <span class="pill" style="font-size:9px; font-weight:800; border:1px solid var(--amber); color:var(--amber); padding:1px 6px;">UNMEASURED</span>
+          </div>
+          <div style="display:flex; gap:6px; flex:0 0 auto;">
+            ${idx ? `<button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','discuss')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--blue);" title="Open Rev Chat with this plan read attached">💬 Discuss</button>` : ''}
+            <button class="btn secondary" onclick="AppDesk.checkPreTrade('${esc(sym)}','LONG')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--cyan);">✓ Check buy</button>
+            <button class="btn secondary" onclick="AppDesk.checkPreTrade('${esc(sym)}','SHORT')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--rose-light);">✓ Check short</button>
+            <button class="btn secondary" onclick="AppDesk.minimizeIndexPlanModal()" style="padding:3px 9px; font-size:12px; font-weight:800;" title="Minimize to bottom-right dock">🗕</button>
+            <button class="btn secondary" onclick="AppDesk.closeIndexPlanModal(event)" style="padding:3px 12px; font-size:12px; font-weight:800;">✕ Close</button>
+          </div>
+        </div>
+        <div id="index-pretrade-result" style="flex:0 0 auto;"></div>
+        <div style="padding:14px 18px; overflow-y:auto; flex:1 1 auto; min-height:0;">
+          ${summaryHtml}
+          ${idx ? `<div style="display:flex; gap:6px; flex-wrap:wrap; margin:-6px 0 12px;">
+            <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','option')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--violet);">🎯 Price / critique the option</button>
+            <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','risk')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--rose-light);">🛑 What invalidates this</button>
+            <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','levels')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--cyan);">📍 Walk me through the triggers</button>
+          </div>` : ''}
+          ${idx ? this.renderIndexSetupBlock(idx, false) : '<div style="color:var(--text-muted); font-size:12px;">No index plan cached for this symbol yet.</div>'}
+        </div>
+        <div style="padding:10px 18px; border-top:1px solid var(--border); font-size:10px; color:var(--text-dim); line-height:1.5; flex:0 0 auto;">
+          Levels come from today's RTH session and the live option chain. Conditional branches are prep levels, not signals —
+          a branch only counts once price reaches its trigger. ${ip.measured ? '' : 'This lane is UNMEASURED: no replay has validated it, so size it as a paper idea.'}
+        </div>
+      </div>`;
+    modal.style.display = 'flex';
+  },
+
+  // Hands the whole index plan read to Rev Chat so the user can discuss / price / poke holes in it.
+  // Intraday GEX, VWAP/OR, and 0-2DTE marks move throughout RTH — refetch with force=true at click
+  // time so the chat reasons from live intraday data (and knows explicitly when RTH is closed).
+  async discussIndexPlan(sym, ask = 'discuss') {
+    if (this._discussingIndexPlan) return;
+    this._discussingIndexPlan = true;
+    this.closeIndexPlanModal();
+    if (window.AppChat) {
+      if (window.AppChat.ensureChatOpen) window.AppChat.ensureChatOpen();
+      if (window.AppChat.setRevChatFocus) window.AppChat.setRevChatFocus(sym);
+    }
+    const chatInput = document.getElementById('rev-chat-input');
+    const prevPh = chatInput ? chatInput.placeholder : '';
+    if (chatInput) chatInput.placeholder = `⏳ Fetching live ${sym} GEX & plan...`;
+
+    try {
+      let flow = null;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+      try {
+        const r = await fetch('/api/desk/etf-flow?force=true', ctrl ? { signal: ctrl.signal } : undefined);
+        const d = r.ok ? await r.json() : null;
+        if (d && d.matrix) {
+          flow = d.matrix;
+          this._etfFlowData = d.matrix;
+          if (this._lastTodayData) this._lastTodayData.etf_flow = d.matrix;
+        }
+      } catch (e) {
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!flow) flow = this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow) || null;
+
+      const rec = flow && flow.etfs ? flow.etfs[sym] : null;
+      const idx = rec ? rec.index_setup : null;
+      const gate = (idx && idx.timing_gate) || {};
+      const ip = (idx && idx.intraday_plan) || {};
+      const sp = (idx && idx.swing_plan) || {};
+      const opp = (idx && idx.opportunity) || {};
+      const session = (idx && idx.session) || 'n/a';
+      const isRth = session === 'RTH';
+      const f2 = (v) => v != null && !isNaN(Number(v)) ? `$${Number(v).toFixed(2)}` : null;
+
+      const ctx = [
+        `$${sym} ${idx && idx.spot != null ? f2(idx.spot) : '?'} · session ${session} · gate ${gate.label || gate.code || 'SESSION'}${idx && idx.asof_et ? ` · as of ${idx.asof_et}` : ''}`,
+      ];
+
+      // Live intraday / daily structure levels
+      const structBits = [];
+      if (idx && idx.vwap != null) structBits.push(`VWAP ${f2(idx.vwap)}`);
+      if (idx && idx.or_defined && idx.or_low != null && idx.or_high != null) structBits.push(`OR ${f2(idx.or_low)}-${f2(idx.or_high)}`);
+      if (idx && (idx.pdl != null || idx.pdh != null)) structBits.push(`PDL/PDH ${f2(idx.pdl) || '–'}/${f2(idx.pdh) || '–'}`);
+      if (idx && (idx.lod != null || idx.hod != null)) structBits.push(`LOD/HOD ${f2(idx.lod) || '–'}/${f2(idx.hod) || '–'}`);
+      if (idx && idx.rvol != null) structBits.push(`RVOL ${Number(idx.rvol).toFixed(1)}x`);
+      if (idx && idx.trend_15m) structBits.push(`15m ${idx.trend_15m}`);
+      if (idx && idx.iv_rank != null) structBits.push(`IVR ${Number(idx.iv_rank).toFixed(1)}%`);
+      if (idx && idx.em && idx.em.priced && idx.em.dollar != null) {
+        structBits.push(`EM ±$${Number(idx.em.dollar).toFixed(2)}${ip.em_used_pct != null ? ` (used ${Math.round(Number(ip.em_used_pct))}%)` : ''}`);
+      }
+      if (sp.sma200 != null) structBits.push(`SMA200 ${f2(sp.sma200)}`);
+      if (sp.atr14 != null) structBits.push(`ATR14 $${Number(sp.atr14).toFixed(2)}`);
+      if (structBits.length) ctx.push(`Structure: ${structBits.join(' · ')}`);
+
+      // Real-time GEX (intraday-only regime & walls — tagged honestly outside RTH)
+      const igx = (rec && (rec.intraday_gex || rec.gex)) || {};
+      const gexReg = igx.regime && igx.regime !== 'UNAVAILABLE' ? igx.regime : (ip.gex_bias || null);
+      const flip = igx.gamma_flip ?? ip.gamma_flip;
+      const pw = igx.put_wall ?? ip.put_wall;
+      const cw = igx.call_wall ?? ip.call_wall;
+      if (gexReg || flip != null || pw != null || cw != null) {
+        const gBits = [];
+        if (gexReg) gBits.push(gexReg);
+        if (igx.net_gex_usd_per_1pct != null) gBits.push(`net $${(Number(igx.net_gex_usd_per_1pct) / 1e6).toFixed(1)}M/1%`);
+        if (flip != null) gBits.push(`flip ${f2(flip)}`);
+        if (pw != null || cw != null) gBits.push(`walls P ${f2(pw) || '–'} / C ${f2(cw) || '–'}`);
+        ctx.push(`Dealer GEX${isRth ? ' (live intraday)' : ' (last RTH snapshot — GEX & 0DTE tape only update during RTH)'}: ${gBits.join(' · ')}`);
+      } else if (!isRth) {
+        ctx.push('Dealer GEX: unavailable outside RTH (intraday GEX & 0DTE tape only run during RTH)');
+      }
+
+      // Live options tape sentiment when present
+      const oflow = rec && rec.options_flow;
+      if (oflow && (oflow.sentiment || oflow.put_call_ratio != null)) {
+        ctx.push(`Options flow${isRth ? '' : ' (prior RTH)'}: ${oflow.sentiment || 'NEUTRAL'}${oflow.put_call_ratio != null ? ` · P/C ${Number(oflow.put_call_ratio).toFixed(2)}` : ''}`);
+      }
+
+      (idx && Array.isArray(idx.ai_summary) ? idx.ai_summary : []).forEach(b => {
+        if (b && b.text) ctx.push(`${b.title}: ${b.text}`);
+      });
+
+      // Active RTH setup levels (TRIGGERED / ARMED / VWAP_RETEST) vs next-session branches
+      const branches = Array.isArray(ip.branches) ? ip.branches : [];
+      if (branches.length) {
+        branches.forEach(b => {
+          ctx.push(`Branch ${b.label}: entry $${b.entry}, stop $${b.stop}, T1 $${b.target_1}, ${b.rr}R`);
+        });
+      } else if (ip.entry != null || ip.retest_entry != null || ip.armed_entry != null) {
+        const trigLbl = ip.state === 'TRIGGERED' ? `entry ${f2(ip.entry)}`
+          : (ip.retest_entry != null ? `retest ${f2(ip.retest_entry)}` : `armed ${ip.armed_side || ''} ${f2(ip.armed_entry)}`.trim());
+        ctx.push(`Intraday setup (${ip.state}${ip.setup_type ? ' ' + ip.setup_type : ''}): ${trigLbl}, stop ${f2(ip.stop) || '–'}, T1 ${f2(ip.target_1) || '–'}, R:R ${ip.rr ?? '–'}`);
+      }
+
+      const opt = (ip.option && (ip.option.priced || ip.option.why)) ? ip.option : (opp.option || ip.option);
+      const optStruct = (opt && opt.structure) || opp.structure;
+      if (opt && opt.priced) {
+        const legs = opt.long_strike != null ? `${opt.long_strike}/${opt.short_strike}` : `${opt.strike}`;
+        const mid = opt.mid ?? opt.mid_debit ?? opt.mid_credit;
+        const maxLoss = opt.cost_usd ?? opt.max_loss;
+        ctx.push(`Option: ${optStruct} ${opt.expiration || ''} ${legs}${opt.dte != null ? ` (${opt.dte}DTE)` : ''}, mid $${mid != null ? Number(mid).toFixed(2) : '?'}${maxLoss != null ? `, max loss $${Number(maxLoss).toFixed(0)}` : ''}${opt.r_at_t1 != null ? `, R@T1 ${opt.r_at_t1}` : ''}`);
+      } else if (opt && opt.why) {
+        ctx.push(`Option: unpriced — ${opt.why}`);
+      }
+
+      const planCtx = ctx.join('\n');
+      const sessionNote = isRth
+        ? 'Market is in live RTH — ground your read in the live intraday GEX walls/flip, VWAP/OR tape, and live option bid/ask.'
+        : `Session is ${session} (intraday GEX & 0DTE quotes only update during RTH) — treat this as conditional next-session prep off closing levels rather than after-hours wide option quotes.`;
+      const prompts = {
+        discuss: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Discuss this plan with me — does the setup make sense, and how would you work it?`,
+        option: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Fetch the options chain for $${sym} and price/critique the suggested structure — is the debit fair, what fills would you work, and is there a better defined-risk structure for these levels?`,
+        risk: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} What invalidates this setup? Walk through where it goes wrong — level failures, GEX wall/flip traps, timing gate, vol regime — and what makes you stand aside.`,
+        levels: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Walk me through the trigger levels — what confirms each trigger on RTH tape/RVOL, what price action between triggers means, and the exact order type you'd work.`,
+      };
+      if (window.AppChat && window.AppChat.openChatWithPrompt) {
+        window.AppChat.openChatWithPrompt(prompts[ask] || prompts.discuss, sym);
+      }
+    } finally {
+      if (chatInput && chatInput.placeholder.startsWith('⏳')) chatInput.placeholder = prevPh;
+      this._discussingIndexPlan = false;
+    }
+  },
+
+  // Window controls — mirrors the dossier modal: backdrop click / 🗕 docks it, ✕ kills it.
+  closeIndexPlanModal(event) {
+    if (event) event.stopPropagation();
+    const modal = document.getElementById('index-plan-modal');
+    if (modal) modal.style.display = 'none';
+    const dock = document.getElementById('index-plan-dock');
+    if (dock) dock.style.display = 'none';
+  },
+
+  minimizeIndexPlanModal() {
+    const modal = document.getElementById('index-plan-modal');
+    if (modal) modal.style.display = 'none';
+    let dock = document.getElementById('index-plan-dock');
+    if (!dock) {
+      dock = document.createElement('div');
+      dock.id = 'index-plan-dock';
+      dock.className = 'minimized-dossier-dock';
+      dock.style.bottom = '76px'; // sits above the dossier dock if both are minimized
+      dock.onclick = () => this.restoreIndexPlanModal();
+      document.body.appendChild(dock);
+    }
+    const sym = String(this._indexPlanSym || '').replace(/[<>&]/g, '');
+    dock.innerHTML = `
+      <div class="dock-content">
+        <span class="dot pulse" style="background:var(--cyan-glow);"></span>
+        <span class="dock-sym">${sym}</span>
+        <span class="dock-title">Index Plan</span>
+      </div>
+      <div class="dock-actions" onclick="event.stopPropagation()">
+        <button class="dock-btn" onclick="AppDesk.restoreIndexPlanModal()">🗖 Restore</button>
+        <button class="dock-btn close-btn" onclick="AppDesk.closeIndexPlanModal(event)">✕</button>
+      </div>`;
+    dock.style.display = 'flex';
+  },
+
+  restoreIndexPlanModal() {
+    const prevPre = (document.getElementById('index-pretrade-result') || {}).innerHTML || '';
+    if (this._indexPlanSym) {
+      this.openIndexPlanModal(this._indexPlanSym);
+    } else {
+      const dock = document.getElementById('index-plan-dock');
+      if (dock) dock.style.display = 'none';
+      const modal = document.getElementById('index-plan-modal');
+      if (modal) modal.style.display = 'flex';
+    }
+    const pre = document.getElementById('index-pretrade-result');
+    if (pre && prevPre) pre.innerHTML = prevPre;
+  },
+
+  async checkPreTrade(sym, side = 'LONG') {
+    const el = document.getElementById('index-pretrade-result');
+    if (!el) return;
+    el.innerHTML = `<div style="padding:10px 14px; margin-bottom:10px; border:1px solid var(--border); border-radius:8px; font-size:11px; color:var(--text-muted);">⏳ Checking pre-trade permission for ${sym}...</div>`;
+    try {
+      const r = await fetch(`/api/desk/pre-trade-check?ticker=${encodeURIComponent(sym)}&side=${encodeURIComponent(side)}`);
+      const d = r.ok ? await r.json() : null;
+      if (!d) { el.innerHTML = ''; return; }
+      const ok = Boolean(d.permitted);
+      const tone = ok ? 'var(--green)' : (d.verdict === 'NO_DATA' ? 'var(--text-dim)' : 'var(--rose-light)');
+      const plan = d.plan || {};
+      el.innerHTML = `
+        <div style="padding:10px 14px; margin-bottom:12px; border:1px solid ${tone}; border-radius:8px; background:var(--bg-subtle); font-size:11px; line-height:1.5;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+            <b style="color:${tone}; font-size:12px;">${d.verdict}</b>
+            <span style="color:var(--text-dim);">${d.ticker} ${d.requested_side} @ $${Number(d.spot || 0).toFixed(2)}</span>
+          </div>
+          <div style="color:var(--text-main);">${d.why || ''}</div>
+          ${d.next_trigger ? `<div style="color:var(--cyan); margin-top:4px;"><b>Next:</b> ${d.next_trigger}</div>` : ''}
+          ${ok ? `<div style="margin-top:5px; font-family:var(--font-mono); color:var(--text-main);">
+            ${plan.structure || 'SHARES'} · E ${plan.entry ?? '–'} · S ${plan.stop ?? '–'} · T1 ${plan.target_1 ?? '–'} · R:R ${plan.rr ?? '–'}
+            ${plan.contracts != null ? ` · ${plan.contracts} contracts` : ''}${plan.shares != null ? ` · ${plan.shares} shares` : ''}
+            ${plan.risk_usd != null ? ` · risk $${Number(plan.risk_usd).toFixed(0)}` : ''}
+          </div>` : ''}
+        </div>`;
+    } catch (e) { el.innerHTML = ''; }
+  },
+
   renderEtfFlowTab(flowData) {
     const activeData = flowData || this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow);
     if (!activeData || !activeData.etfs) {
-      if (!this._isFetchingEtfFlow) {
-        setTimeout(() => this.fetchEtfFlowNow(), 100);
-      }
       return `
         <div class="station-card" style="padding:32px; text-align:center; max-width:650px; margin:20px auto;">
           <div style="font-size:28px; margin-bottom:12px;">🌊</div>
@@ -1509,7 +1875,7 @@ window.AppDesk = {
           <div style="font-size:12px; color:var(--text-muted); margin-bottom:18px; line-height:1.5;">
             Aggregating real-time options open interest, delta-neutral gamma inflection levels, and order flow sentiment across SPY, QQQ, IWM, and SMH.
           </div>
-          <button id="btn-fetch-etf-flow" class="btn" onclick="AppDesk.fetchEtfFlowNow()" style="padding:8px 20px; font-size:12px; font-weight:800;">
+          <button class="btn btn-fetch-etf-flow" onclick="AppDesk.fetchEtfFlowNow(true)" style="padding:8px 20px; font-size:12px; font-weight:800;">
             🔄 Fetch Live Flow &amp; GEX Now
           </button>
         </div>
@@ -1522,6 +1888,13 @@ window.AppDesk = {
     const semiLead = Number(flowObj.semi_lead_spread || 0);
     const breadthLead = Number(flowObj.breadth_lead_spread || 0);
     const etfs = flowObj.etfs || {};
+    let flowAsOf = '';
+    if (flowObj.timestamp) {
+      const dt = new Date(flowObj.timestamp);
+      if (!isNaN(dt.getTime())) {
+        flowAsOf = dt.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' ET';
+      }
+    }
 
     const meta = this.getRegimeMetadata(regime, flowObj);
     const regimeTone = meta.tone;
@@ -1529,7 +1902,7 @@ window.AppDesk = {
     const regimeBorder = meta.border;
     const volScore = Math.max(0, Math.min(100, meta.volatility_score));
 
-    const isLethal = meta.condor_verdict === 'LETHAL';
+    const isLethal = meta.condor_verdict === 'LETHAL' || meta.condor_verdict === 'UNFAVORABLE';
     const isFavored = meta.condor_verdict === 'FAVORED';
     const condorTone = isLethal ? 'var(--rose-light)' : (isFavored ? 'var(--green)' : 'var(--amber)');
     const condorBg = isLethal ? 'rgba(244,63,94,0.12)' : (isFavored ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)');
@@ -1649,10 +2022,13 @@ window.AppDesk = {
                   <span style="color:var(--rose-light);">C: $${cw != null ? cw.toFixed(1) : '–'}</span><br>
                   <span style="color:var(--green);">P: $${pw != null ? pw.toFixed(1) : '–'}</span>
                 </div>
-                ${(pw != null && cw != null) ? `<div style="font-size:9.5px; color:var(--cyan); margin-top:3px; font-family:var(--font-mono); font-weight:800;" title="Estimated neutral spread strikes clearance">Box: $${pw.toFixed(0)} – $${cw.toFixed(0)}</div>` : ''}
+                ${(pw != null && cw != null && pw < cw) ? `<div style="font-size:9.5px; color:var(--cyan); margin-top:3px; font-family:var(--font-mono); font-weight:800;" title="Estimated neutral spread strikes clearance">Box: $${pw.toFixed(0)} – $${cw.toFixed(0)}</div>` : ''}
               </div>
             </div>
           </div>
+
+          <!-- Index Structure & Trade Plan (VWAP / OR / PDH-PDL / EM / timing gate / swing) -->
+          ${this.renderIndexSetupBlock(e.index_setup, true)}
 
           <!-- Bottom Direct Launcher to Options Flow Modal -->
           <a href="/options-flow/${sym}" target="_blank" class="btn" style="width:100%; font-size:11px; font-weight:800; padding:6px 10px; background:linear-gradient(135deg, rgba(124,58,237,0.18), rgba(6,182,212,0.18)); border:1px solid rgba(6,182,212,0.4); color:var(--text-main); cursor:pointer; border-radius:6px; display:flex; align-items:center; justify-content:center; gap:6px; margin-top:2px; text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, '${sym}')" title="Click for ${sym} modal (or Ctrl/Cmd+Click for dedicated page)">
@@ -1675,6 +2051,7 @@ window.AppDesk = {
                   <span class="pill" style="font-size:9.5px; font-weight:800; padding:2px 7px; color:${regimeTone}; border:1px solid ${regimeBorder}; background:${regimeBg};">
                     ${meta.badge}
                   </span>
+                  ${flowAsOf ? `<span style="font-size:10px; color:var(--text-dim); font-family:var(--font-mono);">live · ${flowAsOf}</span>` : ''}
                 </div>
                 <div style="font-size:20px; font-weight:900; color:${regimeTone}; font-family:var(--font-display); letter-spacing:0.5px; margin-top:2px;">
                   ${meta.name}
@@ -1695,7 +2072,7 @@ window.AppDesk = {
                 <span style="color:var(--border);">|</span>
                 <span>IWM vs SPY: <b style="color:${breadthLead >= 0 ? 'var(--green)' : 'var(--rose-light)'};">${breadthLead >= 0 ? '+' : ''}${breadthLead.toFixed(2)}%</b></span>
               </div>
-              <button class="btn secondary" style="font-size:11px; padding:6px 14px; font-weight:800;" onclick="AppDesk.loadToday(false)">
+              <button class="btn secondary btn-fetch-etf-flow" style="font-size:11px; padding:6px 14px; font-weight:800;" onclick="AppDesk.fetchEtfFlowNow(true)">
                 🔄 Refresh Flow
               </button>
             </div>
@@ -1727,7 +2104,7 @@ window.AppDesk = {
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:16px;">♟️</span>
-                <span style="font-size:11.5px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">OPTIONS STRATEGY PLAYBOOK &amp; CONDOR WARNING</span>
+                <span style="font-size:11.5px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">DESCRIPTIVE REGIME CONTEXT (UNMEASURED — NOT A GATE)</span>
               </div>
               <span class="pill" style="font-size:10px; font-weight:900; padding:3px 10px; border:1px solid ${condorBorder}; background:${condorBg}; color:${condorTone};">
                 ${meta.condor_badge}
@@ -1738,10 +2115,10 @@ window.AppDesk = {
               <!-- Prohibited / Redlight Strategies -->
               <div style="background:rgba(239,68,68,0.06); border:1px solid rgba(239,68,68,0.22); border-radius:8px; padding:10px 12px;">
                 <div style="font-size:10.5px; font-weight:900; color:var(--rose-light); text-transform:uppercase; margin-bottom:6px; display:flex; align-items:center; gap:6px;">
-                  <span>⛔ PROHIBITED / HIGH RISK:</span>
+                  <span>HEADWIND STRUCTURES:</span>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
-                  ${prohibitedPills || '<span style="font-size:11px; color:var(--text-dim);">None explicitly prohibited</span>'}
+                  ${prohibitedPills || '<span style="font-size:11px; color:var(--text-dim);">None flagged</span>'}
                 </div>
                 <div style="font-size:11px; color:var(--text-muted); line-height:1.45;">
                   <b style="color:var(--text-main);">Mechanics:</b> ${meta.prohibited_why}
@@ -1751,13 +2128,13 @@ window.AppDesk = {
               <!-- Favored / Greenlight Strategies -->
               <div style="background:rgba(16,185,129,0.06); border:1px solid rgba(16,185,129,0.22); border-radius:8px; padding:10px 12px;">
                 <div style="font-size:10.5px; font-weight:900; color:var(--green); text-transform:uppercase; margin-bottom:6px; display:flex; align-items:center; gap:6px;">
-                  <span>🟢 FAVORED / PERMITTED:</span>
+                  <span>ALIGNED STRUCTURES:</span>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
                   ${favoredPills || '<span style="font-size:11px; color:var(--text-dim);">Evaluate individual merit</span>'}
                 </div>
                 <div style="font-size:11px; color:var(--text-muted); line-height:1.45;">
-                  <b style="color:var(--text-main);">Directive:</b> ${meta.tactical_rule}
+                  <b style="color:var(--text-main);">Context:</b> ${meta.tactical_rule}
                 </div>
               </div>
             </div>
@@ -2302,6 +2679,98 @@ window.AppDesk = {
     if (el) el.innerText = String(text);
   },
 
+  // The one screen that answers "what do I do today": act now, accumulate, or wait.
+  // Rendered right under the bat signal so nothing requires scrolling a research page.
+  _renderExecutiveBrief(brief) {
+    const anchor = document.getElementById('desk-bat-signal');
+    if (!anchor || !anchor.parentElement) return;
+    let host = document.getElementById('desk-exec-brief');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'desk-exec-brief';
+      anchor.parentElement.insertBefore(host, anchor.nextSibling);
+    }
+    if (!brief) { host.innerHTML = ''; return; }
+    const bucket = (title, tone, rows, fmt) => !rows || !rows.length ? '' : `
+      <div style="flex:1; min-width:240px; background:var(--bg-main); border:1px solid ${tone.border}; border-radius:10px; padding:9px 11px;">
+        <div style="font-size:9.5px; font-weight:900; letter-spacing:0.5px; color:${tone.fg}; text-transform:uppercase; margin-bottom:5px;">${title}</div>
+        ${rows.map(r => `<div style="display:flex; align-items:center; gap:6px; font-size:10.5px; font-family:var(--font-mono); margin-bottom:3px;">
+          <b style="color:var(--cyan-glow); min-width:44px;">${r.ticker}</b>
+          <span style="color:var(--text-main);">${fmt(r)}</span>
+          <button class="btn secondary" style="margin-left:auto; padding:0 5px; font-size:9.5px; font-weight:700; color:var(--blue);"
+                  onclick="if(window.AppChat) AppChat.openChatWithPrompt('Evaluate $${r.ticker} against its plan (spot $${r.spot}, zone $${r.zone ? r.zone[0] : 0}-$${r.zone ? r.zone[1] : 0}, stop $${r.stop}): enter now, wait for the zone, or take the defined-risk option?', '${r.ticker}')">💬</button>
+        </div>`).join('')}
+      </div>`;
+    host.innerHTML = `
+      <div style="margin-top:8px; border:1px solid var(--border); border-radius:10px; padding:9px 11px; background:var(--bg-subtle);">
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:7px; flex-wrap:wrap;">
+          <span style="font-size:10px; font-weight:900; letter-spacing:0.5px; color:var(--text-muted);">📋 EXECUTIVE RESEARCH BRIEF</span>
+          <span style="font-size:9px; color:var(--text-dim);">${brief.as_of || ''}</span>
+          <div style="margin-left:auto; display:inline-flex; gap:5px; align-items:center; flex-wrap:wrap;">
+            ${['QQQ','SPY','SMH','IWM'].map(s => `<button class="btn secondary" style="font-size:9.5px; padding:2px 7px; font-weight:800;" onclick="AppDesk.loadExhaustionPlaybook('${s}')">📉 ${s} Bounce</button>`).join('')}
+            <button class="btn secondary" style="font-size:9.5px; padding:2px 8px; font-weight:700;"
+                    onclick="fetch('/api/desk/executive-brief/push', {method:'POST'}).then(r=>r.json()).then(x=>alert(x.pushed ? 'Pushed to phone + bell' : (x.reason || 'Nothing to push')))">📲 Push to phone</button>
+          </div>
+        </div>
+        <div id="desk-exhaustion-drawer"></div>
+        <div style="display:flex; gap:9px; flex-wrap:wrap;">
+          ${bucket('🎯 1-4W Swings (Act Now)', { fg: '#10b981', border: 'rgba(16,185,129,0.45)' }, brief.act_now,
+                   r => `$${r.spot}${r.vehicle && r.vehicle !== 'SHARES' ? ' · ' + r.vehicle : ''}${r.rr ? ' · R:R ' + r.rr : ''}`)}
+          ${bucket('🏛️ Long-Term Compounders (In Zone)', { fg: '#38bdf8', border: 'rgba(56,189,248,0.45)' }, brief.compounders,
+                   r => `$${r.spot}${r.in_zone ? ' · IN ZONE' : ' · wait ' + (r.zone && r.zone[1] ? '$' + r.zone[1] : '')}${r.leaps_time_value_pct ? ' · LEAPS TV ' + r.leaps_time_value_pct + '%' : ''}`)}
+          ${bucket('🎣 Bottom-Fish Franchises (-20%+)', { fg: '#a855f7', border: 'rgba(168,85,247,0.45)' }, brief.bottom_fish,
+                   r => `$${r.spot} (${r.dd_52w_pct}%) · CSP / >20SMA`)}
+          ${bucket('⚡ Quick Trades (0DTE-5d Rent Only)', { fg: '#f59e0b', border: 'rgba(245,158,11,0.45)' },
+                   (brief.quick_trades && brief.quick_trades.length) ? brief.quick_trades : brief.shopping_list,
+                   r => `$${r.spot} · ${r.vehicle || 'wait >20SMA'}`)}
+        </div>
+      </div>`;
+  },
+
+  async loadExhaustionPlaybook(ticker = 'QQQ', targetUsd = null) {
+    const host = document.getElementById('desk-exhaustion-drawer');
+    if (!host) return;
+    host.innerHTML = `<div style="padding:8px 10px; margin-bottom:8px; border:1px solid var(--border); border-radius:8px; font-size:11px; color:var(--text-muted);">⏳ Computing ${ticker} selling-exhaustion, 20y analogs &amp; 1R option stress test...</div>`;
+    try {
+      const qTgt = (targetUsd && Number(targetUsd) > 0) ? `&target_profit=${Number(targetUsd)}` : '';
+      const r = await fetch(`/api/desk/exhaustion-playbook?ticker=${encodeURIComponent(ticker)}${qTgt}`);
+      const d = r.ok ? await r.json() : null;
+      if (!d || !d.success) { host.innerHTML = ''; return; }
+      const ex = d.exhaustion || {};
+      const an = (d.analogs_20y && d.analogs_20y.horizons) || {};
+      const vCol = ex.verdict === 'EXHAUSTION_CONFIRMED' ? '#10b981' : (ex.verdict.startsWith('WAIT') ? '#f43f5e' : '#f59e0b');
+      const hzLine = ['1d','5d','21d','252d'].filter(k => an[k]).map(k =>
+        `<b>${k}:</b> ${an[k].win_pct}% win (med ${an[k].median_pct >= 0 ? '+' : ''}${an[k].median_pct}%)`
+      ).join(' · ');
+      const stRows = (d.structures || []).map(s => {
+        const hi = s.tag === 'SWEET_SPOT_TIME_AND_DELTA';
+        return `<tr style="${hi ? 'background:rgba(16,185,129,0.09); font-weight:700;' : ''}">
+          <td style="padding:4px 7px;">${s.label} ${hi ? '⭐' : ''}</td>
+          <td style="padding:4px 7px; text-align:right;">$${s.cost_usd}</td>
+          <td style="padding:4px 7px; text-align:right;">-$${Math.abs(s.theta_per_day_usd)}/d</td>
+          <td style="padding:4px 7px; text-align:right;">+${s.pts_for_target ?? '?'}pt (${s.pct_move_for_target ?? '?'}%)</td>
+          <td style="padding:4px 7px; text-align:right; color:${s.pnl_on_2pct_bounce_usd >= 0 ? '#10b981' : '#f43f5e'};">${s.pnl_on_2pct_bounce_usd >= 0 ? '+' : ''}$${s.pnl_on_2pct_bounce_usd}</td>
+          <td style="padding:4px 7px; text-align:right; color:${s.pnl_after_dip_and_day25_recover_usd >= 0 ? '#10b981' : '#f43f5e'};">${s.pnl_after_dip_and_day25_recover_usd >= 0 ? '+' : ''}$${s.pnl_after_dip_and_day25_recover_usd}</td>
+        </tr>`;
+      }).join('');
+      host.innerHTML = `<div style="padding:10px 12px; margin-bottom:8px; border:1px solid ${vCol}; border-radius:8px; background:var(--bg-main); font-size:11px; font-family:var(--font-mono);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:5px;">
+          <div><b style="font-size:12.5px; color:var(--cyan-glow);">${d.ticker} $${d.spot}</b> (${ex.ret_2d_pct >= 0 ? '+' : ''}${ex.ret_2d_pct}% 2d) · <b style="color:${vCol};">${ex.verdict}</b></div>
+          <div style="display:flex; gap:5px; align-items:center;">
+            <input id="exh-sym-in" value="${d.ticker}" style="width:58px; padding:2px 5px; font-size:10.5px; background:var(--bg-surface); color:var(--text-main); border:1px solid var(--border); border-radius:4px;" />
+            <input id="exh-tgt-in" type="number" value="${d.target_profit_usd}" style="width:62px; padding:2px 5px; font-size:10.5px; background:var(--bg-surface); color:var(--text-main); border:1px solid var(--border); border-radius:4px;" />
+            <button class="btn secondary" style="padding:2px 7px; font-size:10px;" onclick="AppDesk.loadExhaustionPlaybook(document.getElementById('exh-sym-in').value, document.getElementById('exh-tgt-in').value)">Run</button>
+            <button class="btn secondary" style="padding:2px 6px; font-size:10px;" onclick="document.getElementById('desk-exhaustion-drawer').innerHTML=''">✕</button>
+          </div>
+        </div>
+        <div style="margin-bottom:4px; color:var(--text-main);">${ex.action_note}</div>
+        <div style="color:var(--text-muted); margin-bottom:4px;">RSI(2) <b>${ex.rsi2}</b> · RSI(14) <b>${ex.rsi14}</b> · Z(20SMA) <b>${ex.z_sma20}σ</b> · RVOL <b>${ex.rvol ?? 'n/a'}x</b> · Range pos <b>${ex.close_in_range_pct}%</b> · Put Wall <b>$${ex.put_wall ?? 'n/a'}</b> · Floors below: <b>${(ex.air_pocket_supports_below || []).map(x=>'$'+x).join(', ') || 'none'}</b></div>
+        ${hzLine ? `<div style="color:var(--text-main); margin-bottom:6px;">📊 20y Analogs (&le;${d.analogs_20y.threshold_2d_pct}% 2d, n=${d.analogs_20y.n_events}): ${hzLine} · 21d med retest <b>${d.analogs_20y.median_21d_further_dip_pct ?? 0}%</b></div>` : ''}
+        ${stRows ? `<table style="width:100%; border-collapse:collapse; font-size:10.5px;"><thead><tr style="border-bottom:1px solid var(--border); color:var(--text-muted);"><th style="text-align:left; padding:3px 7px;">Contract</th><th style="text-align:right; padding:3px 7px;">Cost</th><th style="text-align:right; padding:3px 7px;">Theta</th><th style="text-align:right; padding:3px 7px;">Move for +$${d.target_profit_usd}</th><th style="text-align:right; padding:3px 7px;">Mon +2%</th><th style="text-align:right; padding:3px 7px;">Dip -5% → d25 +2%</th></tr></thead><tbody>${stRows}</tbody></table>` : ''}
+      </div>`;
+    } catch (e) { host.innerHTML = ''; }
+  },
+
   /**
    * Write a memoised block into a stable element, and skip the write entirely when memoRender
    * hands back the string it produced last time. Comparing the cached HTML to what is already in
@@ -2354,9 +2823,16 @@ window.AppDesk = {
     // 2. regime strip + bat signal
     this._writeMemo('desk-regime-strip', 'regime_strip', regime, (r) => this.renderRegimeStrip(r));
     this._writeMemo('desk-bat-signal', 'bat_signal', panel, (p) => this.renderBatSignal(p));
-    const flowEl = document.getElementById('desk-macro-flow');
-    if (flowEl && (todayData.etf_flow || this._etfFlowData)) {
-      flowEl.innerHTML = this.renderEtfFlowBar(todayData.etf_flow || this._etfFlowData);
+    this._renderExecutiveBrief(data.executive_brief);
+    const activeFlow = data.etf_flow || this._etfFlowData || null;
+    if (activeFlow) {
+      this._writeMemo('desk-macro-flow', 'etf_flow_bar', { f: activeFlow, t: this._todaySubTab }, (x) => this.renderEtfFlowBar(x.f));
+      const shortLbl = this.formatRegimeLabel(activeFlow, true);
+      this._setText('subtab-regime-flow', shortLbl);
+      this._setText('desk-top-regime-flow', shortLbl);
+      if (this._todaySubTab === 'flow') {
+        this._writeMemo('subtab-flow-container', 'etf_flow_tab', activeFlow, (f0) => this.renderEtfFlowTab(f0));
+      }
     }
     this._refreshDeployPlan();
     this._refreshMacro();
@@ -2570,7 +3046,7 @@ window.AppDesk = {
     }
   },
 
-  async loadToday(silent = false) {
+  async loadToday(silent = false, force = false) {
     const now = Date.now();
     if (this._isPollingToday) {
       if (this._pollingStartedAt && (now - this._pollingStartedAt) > 10000) {
@@ -2580,9 +3056,6 @@ window.AppDesk = {
         // Skip poll because prior request is still in flight
         return;
       }
-    }
-    if (silent && document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) {
-      return;
     }
     this._isPollingToday = true;
     this._pollingStartedAt = now;
@@ -2595,8 +3068,9 @@ window.AppDesk = {
 
     try {
       // Primary fast operational feeds: all served from instant in-memory cache (<50ms)
+      const todayUrl = force ? '/api/desk/today?force=true' : '/api/desk/today';
       const requests = [
-        window.AppApi.request('/api/desk/today', { timeoutMs: 30000 }),
+        window.AppApi.request(todayUrl, { timeoutMs: 30000 }),
         window.AppApi.request('/api/desk/coverage', { timeoutMs: 6000 }).catch(() => null),
         window.AppApi.request('/api/desk/missed-moves', { timeoutMs: 6000 }).catch(() => null),
       ];
@@ -2649,6 +3123,7 @@ window.AppDesk = {
       if (feedbackData) this._lastFeedbackData = feedbackData;
       if (briefingData) this._lastBriefingData = briefingData;
       this._lastTodayData = todayData;
+      if (todayData && todayData.etf_flow) this._etfFlowData = todayData.etf_flow;
       this._lastCoverageData = coverageData;
       this._lastMissedMovesData = missedMovesData;
 
@@ -2749,11 +3224,11 @@ window.AppDesk = {
 
             ${(todayData && todayData.etf_flow) ? `
             <div onclick="AppDesk.setTodaySubTab('flow')" style="cursor:pointer; display:flex; gap:6px; align-items:center; background:var(--bg-main); border:1px solid rgba(6,182,212,0.45); border-radius:8px; padding:6px 12px;" title="Click to view Big 4 Macro Flow & GEX Dashboard">
-              <span style="font-size:11px; font-weight:800; color:var(--cyan-light); font-family:var(--font-mono);">${this.formatRegimeLabel(todayData.etf_flow, true)}</span>
+              <span id="desk-top-regime-flow" style="font-size:11px; font-weight:800; color:var(--cyan-light); font-family:var(--font-mono);">${this.formatRegimeLabel(todayData.etf_flow, true)}</span>
             </div>
             ` : ''}
 
-            <button class="btn secondary" style="font-size:11px; padding:6px 12px; font-weight:700; display:inline-flex; align-items:center; gap:5px;" onclick="AppDesk.loadToday()">
+            <button class="btn secondary" style="font-size:11px; padding:6px 12px; font-weight:700; display:inline-flex; align-items:center; gap:5px;" onclick="AppDesk.loadToday(false, true)">
               🔄 <span>Refresh Live</span>
             </button>
           </div>
@@ -2886,19 +3361,43 @@ window.AppDesk = {
             </div>
           </div>` : ''}
 
-          <!-- Opportunities Grid -->
-          <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(380px, 1fr)); gap:16px;">
+          <!-- Opportunities Table: one row per setup. A click/Enter opens the deep-research dossier modal;
+               ⌘/Ctrl-click or middle-click opens the standalone /research/<ticker> page instead. -->
+          <div style="font-size:10.5px; color:var(--text-muted); margin-bottom:6px;">
+            Click a row for the deep research dossier · ⌘/Ctrl-click or middle-click opens it in a new tab
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="data-table" style="width:100%; border-collapse:collapse; font-size:12px; min-width:940px;">
+              <thead>
+                <tr style="background:var(--bg-subtle); border-bottom:1px solid var(--border);">
+                  <th style="padding:8px 10px; text-align:left;">Symbol</th>
+                  <th style="padding:8px 10px; text-align:left;">Side</th>
+                  <th style="padding:8px 10px; text-align:left;">State</th>
+                  <th style="padding:8px 10px; text-align:right;">Spot</th>
+                  <th style="padding:8px 10px; text-align:right;">Dist %</th>
+                  <th style="padding:8px 10px; text-align:right;">Entry Zone</th>
+                  <th style="padding:8px 10px; text-align:right;">Stop</th>
+                  <th style="padding:8px 10px; text-align:right;">T1</th>
+                  <th style="padding:8px 10px; text-align:right;">R:R</th>
+                  <th style="padding:8px 10px; text-align:left;">Vehicle / Plan</th>
+                  <th class="sticky-right" style="padding:8px 10px; text-align:right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
         `;
+
+        const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const jsStr = (v) => esc(JSON.stringify(String(v == null ? '' : v)));
 
         if (filteredOpps.length === 0) {
           html += `
-            <div style="grid-column:1/-1; text-align:center; padding:32px; color:var(--text-muted); font-size:13px; background:var(--bg-main); border-radius:10px; border:1px dashed var(--border);">
-              No setups matching filter "${oppFilter}". Check all opportunities or launch deep research from Radar.
-            </div>
+            <tr><td colspan="11" style="text-align:center; padding:24px; color:var(--text-muted); font-size:12px;">
+              No setups matching filter "${esc(oppFilter)}". Check all opportunities or launch deep research from Radar.
+            </td></tr>
           `;
         } else {
           filteredOpps.forEach(opp => {
-            const sym = opp.ticker;
+            const sym = opp.ticker || '';
             const spot = opp.spot_price ? `$${parseFloat(opp.spot_price).toFixed(2)}` : '–';
             const repDate = opp.report_date || 'latest';
             const dist = opp.dist_pct !== null && opp.dist_pct !== undefined ? opp.dist_pct : 0.0;
@@ -2909,156 +3408,100 @@ window.AppDesk = {
             const rrTxt = opp.live_rr > 0 ? `R:R ${opp.live_rr.toFixed(2)}:1` : '–';
 
             // Deterministic risk cross-check: already held / earnings blackout / cluster / chasing / weak R:R
-            const riskEntry = ((todayData.action_panel || {}).risk_flags || {})[(sym || '').toUpperCase()];
+            const riskEntry = ((todayData.action_panel || {}).risk_flags || {})[sym.toUpperCase()];
             const riskChips = (riskEntry && riskEntry.flags) ? riskEntry.flags.map(f => `
-              <span style="display:inline-flex; align-items:center; gap:4px; background:var(--bg-subtle); border:1px solid ${f.tone === 'rose' ? 'rgba(220,38,38,0.45)' : (f.tone === 'cyan' ? 'rgba(6,182,212,0.45)' : 'rgba(245,158,11,0.45)')}; border-radius:4px; padding:2px 7px; font-size:9px; font-weight:800; letter-spacing:0.3px; color:${f.tone === 'rose' ? 'var(--rose-light)' : (f.tone === 'cyan' ? 'var(--cyan-glow)' : 'var(--amber)')};" title="${(f.note || '').replace(/"/g, '&quot;')}">${f.tone === 'rose' ? '⛔' : (f.tone === 'cyan' ? '👤' : '⚠️')} ${f.label}</span>`).join('') : '';
+              <span title="${esc(f.label)}${f.note ? ' — ' + esc(f.note) : ''}" style="font-size:11px; cursor:help;">${f.tone === 'rose' ? '⛔' : (f.tone === 'cyan' ? '👤' : '⚠️')}</span>`).join('') : '';
 
-            const isOptions = opp.vehicle_type === 'OPTIONS';
-            const vehicleBg = isOptions ? 'rgba(168, 85, 247, 0.08)' : 'rgba(56, 189, 248, 0.08)';
-            const vehicleBorder = isOptions ? 'rgba(168, 85, 247, 0.3)' : 'rgba(56, 189, 248, 0.3)';
-            const vehicleIcon = isOptions ? '📦' : '📊';
+            const rrTone = !(opp.live_rr > 0) ? 'var(--text-muted)' : (opp.live_rr < 2.0 ? 'var(--amber)' : 'var(--green)');
+
+            // One visible caveat per row; the full blueprint + PM thesis lives in the row tooltip.
+            const gate = (opp.gate_reasons && opp.gate_reasons[0]) || '';
+            const inval = opp.invalidation ? (opp.invalidation.rationale || (opp.invalidation.level ? `Breaches $${opp.invalidation.level}` : '')) : '';
+            const note = gate ? `⚠️ ${gate}` : (opp.pb_message ? `⏳ ${opp.pb_message}` : (opp.wait_for ? `🎯 ${opp.wait_for}` : (inval ? `🛑 ${inval}` : ((Array.isArray(opp.pm_bullets) && opp.pm_bullets[0]) ? `• ${opp.pm_bullets[0]}` : ''))));
+            const noteTone = gate || opp.pb_message ? 'var(--amber)' : (opp.wait_for ? 'var(--cyan)' : (inval ? 'var(--rose-light)' : 'var(--text-muted)'));
+            const blueprint = [
+              opp.vehicle_label,
+              (opp.options_plan && opp.options_plan.summary) || '',
+              opp.rr_paths_text || '',
+              opp.scale_plan || '',
+              opp.layers_line || '',
+              ...(Array.isArray(opp.pm_bullets) ? opp.pm_bullets : []).map(b => `• ${b}`),
+              opp.wait_for ? `Stalk Target Limit: ${opp.wait_for}` : '',
+              opp.pb_message ? `Structure Note: ${opp.pb_message}` : '',
+              gate ? `Gate Blocker: ${gate}` : '',
+              inval ? `Invalidation: ${inval}` : ''
+            ].filter(Boolean).join(' · ');
+            const rowTitle = esc(`${sym || '–'} ${opp.side || ''} · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab${blueprint ? ' · ' + blueprint : ''}`);
 
             const eLow = opp.entry_low ? `$${parseFloat(opp.entry_low).toFixed(2)}` : '–';
             const eHigh = opp.entry_high ? `$${parseFloat(opp.entry_high).toFixed(2)}` : '–';
             const stopVal = opp.tactical_stop ? `$${parseFloat(opp.tactical_stop).toFixed(2)}` : '–';
             const t1Val = opp.target_1 ? `$${parseFloat(opp.target_1).toFixed(2)}` : '–';
             const t2Val = opp.target_2 ? `$${parseFloat(opp.target_2).toFixed(2)}` : '–';
+            const takePx = opp.entry_low || opp.spot_price;
+            const canTake = opp.is_actionable === true || (opp.is_actionable === undefined && Boolean(opp.in_zone) && !gate && !opp.needs_deep_research);
+            const takeTitle = canTake
+              ? (takePx ? `Take trade at $${parseFloat(takePx).toFixed(2)}` : 'Take trade')
+              : (gate ? `Gate blocked: ${gate}` : `Not actionable yet — wait for entry zone (${eLow}–${eHigh}) & gate pass`);
+            const chatPrompt = `Evaluate $${sym} right now against its plan (Entry ${eLow}-${eHigh}, Stop ${stopVal}, T1 ${t1Val})${(opp.options_plan && opp.options_plan.structure) ? ' and suggested ' + opp.options_plan.structure : ''}: should I enter shares, take the defined-risk option, or wait?`;
 
             html += `
-              <div style="background:var(--bg-main); border:1px solid ${riskChips ? 'var(--border-subtle)' : 'var(--border)'}; border-radius:12px; padding:16px; display:flex; flex-direction:column; justify-content:space-between; gap:12px; box-shadow:0 4px 12px rgba(0,0,0,0.2); transition:transform 0.15s ease, border-color 0.15s ease;">
-                <div>
-                  ${riskChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:9px;">${riskChips}</div>` : ''}
-                  
-                  <!-- Card Header -->
-                  <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                    <div>
-                      <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="font-size:20px; font-weight:900; color:var(--cyan); cursor:pointer;" onclick="AppSwing.openReportModal('${repDate}', '${sym}', 'plan')">
-                          ${sym}
-                        </span>
-                        <span class="badge" style="border-color:${sideTone}; color:${sideTone}; font-weight:800; font-size:10px;">
-                          ${opp.side}
-                        </span>
-                        <span class="badge" style="border-color:${distTone}; color:${distTone}; font-weight:800; font-size:10px;">
-                          ${opp.in_zone ? '🎯 IN ZONE' : opp.state_label}
-                        </span>
-                        ${opp.stage === 'SCREENER_COIL' 
-                          ? `<span class="badge" style="background:rgba(168,85,247,0.15); color:#c084fc; border:1px solid rgba(168,85,247,0.3); font-weight:800; font-size:9.5px;">⚡ SCREENER COIL</span>` 
-                          : `<span class="badge" style="background:rgba(16,185,129,0.15); color:#34d399; border:1px solid rgba(16,185,129,0.3); font-weight:800; font-size:9.5px;">🔬 DEEP RESEARCH</span>`
-                        }
-                        ${opp.ran_since_cut ? `<span class="badge" style="background:rgba(239,68,68,0.12); color:#f87171; border:1px solid rgba(239,68,68,0.3); font-weight:800; font-size:9.5px;" title="Price moved > 1 ATR since triage — candidate needs re-triage">🏃 ${opp.ran_since_cut}</span>` : ''}
-                      </div>
-                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:10.5px; color:var(--text-muted); margin-top:3px;">
-                        <span class="pill ${String(opp.vintage || '').includes('TODAY') ? 'green' : 'cyan'}" style="font-size:9.5px; font-weight:800; padding:1px 6px;">
-                          ${opp.vintage || repDate}
-                        </span>
-                        ${window.AppUtils && window.AppUtils.tradeStateBadge ? window.AppUtils.tradeStateBadge(opp.trade_state, 10) : (opp.trade_state ? `<span class="badge">${opp.trade_state.label}</span>` : '')}
-                      </div>
-                    </div>
-
-                    <div style="text-align:right;">
-                      <div style="font-size:18px; font-weight:900; font-family:var(--font-mono); color:var(--text-main);">${spot}</div>
-                      <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:${distTone};">${distTxt}</div>
-                      ${opp.quote_source ? `<div style="font-size:9px; color:var(--text-muted); font-family:var(--font-mono); margin-top:1px;">${opp.quote_source.toLowerCase().includes('fallback') ? '⚠️ fallback quote' : opp.quote_source.toLowerCase()}</div>` : ''}
-                    </div>
+              <tr tabindex="0" style="cursor:pointer;" title="${rowTitle}"
+                  onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(${jsStr(repDate)}, ${jsStr(sym)}, 'plan', event)"
+                  onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(${jsStr(repDate)}, ${jsStr(sym)}, 'plan', event)"
+                  onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(${jsStr(repDate)}, ${jsStr(sym)}, 'plan', event); }">
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">${esc(sym || '–')}</b>
+                  <span title="${opp.stage === 'SCREENER_COIL' ? '⚡ SCREENER COIL' : '🔬 DEEP RESEARCH'}" style="font-size:11px; margin-left:3px;">${opp.stage === 'SCREENER_COIL' ? '⚡' : '🔬'}</span>
+                  ${opp.ran_since_cut ? `<span title="Ran ${esc(opp.ran_since_cut)} since triage — candidate needs re-triage" style="font-size:10px; margin-left:2px;">🏃</span>` : ''}
+                  ${riskChips ? `<span style="margin-left:4px; display:inline-flex; gap:2px;">${riskChips}</span>` : ''}
+                  <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
+                    <span class="pill ${String(opp.vintage || '').includes('TODAY') ? 'green' : 'cyan'}" style="font-size:9px; font-weight:800; padding:0 5px;">${esc(opp.vintage || repDate)}</span>
+                    ${window.AppUtils && window.AppUtils.tradeStateBadge ? window.AppUtils.tradeStateBadge(opp.trade_state, 10) : (opp.trade_state ? `<span class="badge">${esc(opp.trade_state.label)}</span>` : '')}
                   </div>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:${sideTone}; color:${sideTone}; font-weight:800; font-size:10px; white-space:nowrap;">${esc(opp.side || '–')}</span>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:${distTone}; color:${distTone}; font-weight:800; font-size:10px; white-space:nowrap;">${opp.in_zone ? '🎯 IN ZONE' : esc(opp.state_label || '–')}</span>
+                </td>
 
-                  <!-- Tactical Geometry Grid -->
-                  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:10px; background:var(--bg-surface); padding:8px 10px; border-radius:8px; border:1px solid var(--border); font-family:var(--font-mono); font-size:11px;">
-                    <div>
-                      <div style="font-size:9.5px; color:var(--text-muted); text-transform:uppercase;">Entry Zone</div>
-                      <div style="font-weight:700; color:var(--text-main);">${eLow}–${eHigh}</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--rose-light); text-transform:uppercase;">Stop Loss</div>
-                      <div style="font-weight:700; color:var(--rose-light);">${stopVal}</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--green); text-transform:uppercase;">Target 1 (50%)</div>
-                      <div style="font-weight:700; color:var(--green);">${t1Val}</div>
-                    </div>
-                  </div>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: ${esc(String(opp.quote_source || 'n/a').toLowerCase())}">
+                  ${spot}${String(opp.quote_source || '').toLowerCase().includes('fallback') ? ' ⚠️' : ''}
+                </td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:${distTone}; white-space:nowrap;">${distTxt}</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); white-space:nowrap;">${eLow}–${eHigh}</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--rose-light); white-space:nowrap;">${stopVal}</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--green); white-space:nowrap;" title="Target 2: ${t2Val}">${t1Val}</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:${rrTone}; white-space:nowrap;" title="${(opp.live_rr && opp.live_rr > 0 && opp.live_rr < 2.0) ? 'Below the 2.0 measured R:R floor' : 'Measured R:R at the live price'}">${rrTxt}</td>
 
-                  <!-- Execution Vehicle Blueprint -->
-                  <div style="margin-top:10px; background:${vehicleBg}; border:1px solid ${vehicleBorder}; border-radius:8px; padding:10px 12px; font-size:11.5px; line-height:1.4;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                      <div style="font-size:10px; font-weight:800; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">
-                        ${vehicleIcon} EXECUTION BLUEPRINT
-                      </div>
-                      <span class="badge" style="border-color:${(opp.live_rr && opp.live_rr < 2.0) ? 'var(--amber)' : 'var(--green)'}; color:${(opp.live_rr && opp.live_rr < 2.0) ? 'var(--amber)' : 'var(--green)'}; font-size:9.5px; font-weight:800;">
-                        ${rrTxt}${(opp.live_rr && opp.live_rr > 0 && opp.live_rr < 2.0) ? ' · below measured floor' : ''}
-                      </span>
-                    </div>
-                    <div style="font-weight:700; color:var(--text-main);">${opp.vehicle_label}</div>
-                    ${opp.rr_paths_text ? `
-                    <div style="margin-top:6px; font-size:10.5px; color:var(--text-muted); font-weight:700; font-family:var(--font-mono);" title="Each path's R:R is measured at its own entry — the limit zone at entry_high, the breakout at its trigger. A broken trigger path has targets at or below the trigger and was demoted, not blended.">
-                      ${opp.rr_paths_text}
-                    </div>` : ''}
-                  </div>
+                <td style="padding:8px 10px; max-width:340px;">
+                  <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(opp.vehicle_label || '–')}</div>
+                  ${note ? `<div style="font-size:10px; margin-top:2px; color:${noteTone}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(note)}</div>` : ''}
+                </td>
 
-                  <!-- PM Thesis / Takeaways -->
-                  ${opp.pm_bullets && opp.pm_bullets.length > 0 ? `
-                  <div style="margin-top:10px; font-size:11px; color:var(--text-main); line-height:1.4; background:var(--bg-surface); border-radius:8px; padding:8px 10px; border:1px solid var(--border);">
-                    <div style="font-size:9.5px; font-weight:800; color:var(--text-muted); text-transform:uppercase; margin-bottom:4px;">⚖️ Institutional PM Directive / Thesis:</div>
-                    ${opp.pm_bullets.map(b => `<div style="margin-bottom:3px;">• ${b}</div>`).join('')}
-                  </div>` : ''}
-
-                  <!-- Layered entry (starter + zone limits, sized to the position target when held) -->
-                  ${opp.layers_line ? `
-                  <div style="margin-top:8px; font-size:11px; color:var(--text-main); background:rgba(16,185,129,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(16,185,129,0.25); font-family:var(--font-mono);">
-                    ${String(opp.layers_line).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}
-                  </div>` : ''}
-
-                  <!-- Stalk Limit Price Target or Honest PB Note (Task f3) -->
-                  ${opp.wait_for ? `
-                  <div style="margin-top:8px; font-size:11px; color:var(--cyan); background:rgba(6,182,212,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(6,182,212,0.25); font-family:var(--font-mono); font-weight:700;">
-                    🎯 <b>Stalk Target Limit:</b> ${opp.wait_for} <span style="font-weight:400; font-size:10px; color:var(--text-muted);">(to achieve measured R:R floor)</span>
-                  </div>` : (opp.pb_message ? `
-                  <div style="margin-top:8px; font-size:10.5px; color:var(--amber); background:rgba(245,158,11,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(245,158,11,0.25); font-weight:700;">
-                    ⏳ <b>Structure Note:</b> ${opp.pb_message}
-                  </div>` : '')}
-
-                  <!-- Gate Reasons / Blocker -->
-                  ${opp.gate_reasons && opp.gate_reasons.length > 0 ? `
-                  <div style="margin-top:8px; font-size:10.5px; color:var(--amber); background:rgba(245,158,11,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(245,158,11,0.25);">
-                    ⚠️ <b>Gate Blocker:</b> ${opp.gate_reasons[0]}
-                  </div>` : ''}
-
-                  <!-- Invalidation Rule -->
-                  ${opp.invalidation && (opp.invalidation.rationale || opp.invalidation.level) ? `
-                  <div style="margin-top:8px; font-size:10px; color:var(--rose-light); font-family:var(--font-mono); background:rgba(244,63,94,0.05); padding:6px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.2);">
-                    🛑 <b>Invalidation:</b> ${opp.invalidation.rationale || `Defended floor stop breached at $${opp.invalidation.level}`}
-                  </div>` : ''}
-
-                </div>
-
-                <!-- 1-Click Action Buttons -->
-                <div style="display:flex; gap:6px; margin-top:10px; flex-wrap:wrap;">
-                  <button class="btn" style="flex:1; min-width:110px; font-size:11px; padding:6px 10px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" onclick="AppDesk.openActionablePosition('${sym}', '${opp.side}', ${opp.entry_low || opp.spot_price || 0}, ${opp.tactical_stop || 0}, ${opp.target_1 || 0}, '${opp.vehicle_label ? opp.vehicle_label.replace(/'/g, '') : 'Equity'}')">
-                    🚀 Take Trade
-                  </button>
-                  <button class="btn secondary" style="flex:1; min-width:90px; font-size:11px; padding:6px 8px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="AppSwing.openReportModal('${repDate}', '${sym}', 'plan')">
-                    📑 Dossier
-                  </button>
-                  ${opp.needs_deep_research 
-                    ? `<button class="btn" style="font-size:11px; padding:6px 12px; font-weight:800; background:linear-gradient(135deg, #7c3aed 0%, #a855f7 100%); color:white;" onclick="AppDesk.triggerDeep('${sym}', this)" title="Dispatch candidate into Autonomous Deep Research">
-                        🔬 Run Deep Research
-                      </button>`
-                    : `<button class="btn secondary" style="font-size:11px; padding:6px 10px;" onclick="AppDesk.triggerDeep('${sym}', this)" title="Re-run Multi-Pass Deep Research">
-                        🔬 Research
-                      </button>`
+                <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
+                  ${canTake
+                    ? `<button class="btn" style="font-size:12px; padding:4px 8px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" title="${esc(takeTitle)}" onclick="event.stopPropagation(); AppDesk.openActionablePosition(${jsStr(sym)}, ${jsStr(opp.side || '')}, ${Number(opp.entry_low || opp.spot_price || 0)}, ${Number(opp.tactical_stop || 0)}, ${Number(opp.target_1 || 0)}, ${jsStr(opp.vehicle_label || 'Equity')})">🚀</button>`
+                    : `<button class="btn secondary" disabled style="font-size:12px; padding:4px 8px; opacity:0.4; cursor:not-allowed;" title="${esc(takeTitle)}">🔒</button>`
                   }
-                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${sym}&interval=D" target="_blank" class="btn secondary" style="font-size:11px; padding:6px 10px; text-decoration:none; display:inline-flex; align-items:center; justify-content:center;" title="Open in your logged-in TradingView session with the Rev - Enhanced v2 layout">
-                    📈 TV
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px; color:var(--blue);" title="Ask Rev about ${esc(sym)}" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt(${jsStr(chatPrompt)}, ${jsStr(sym)})">
+                    💬
+                  </button>
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px;" title="${opp.needs_deep_research ? 'Dispatch into deep research' : 'Re-run deep research'}" onclick="event.stopPropagation(); AppDesk.triggerDeep(${jsStr(sym)}, this)">
+                    🔬
+                  </button>
+                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=${encodeURIComponent(sym)}&interval=D" target="_blank" class="btn secondary" style="font-size:12px; padding:4px 8px; text-decoration:none; display:inline-flex;" title="Open ${esc(sym)} in TradingView" onclick="event.stopPropagation();">
+                    📈
                   </a>
-                </div>
-
-              </div>
+                </td>
+              </tr>
             `;
           });
         }
 
-        html += `</div></div>`;
+        html += `</tbody></table></div></div>`;
       }
 
       // =========================================================================
@@ -3168,6 +3611,9 @@ window.AppDesk = {
       else if (activeTab === 'positions') {
         html += `
         <div style="display:flex; flex-direction:column; gap:16px;">
+
+          <!-- Interactive Research Books vs Market Indexes Chart -->
+          <div id="desk-bench-chart"></div>
 
           <!-- Scorecard KPI Banner -->
           <div class="station-card" style="padding:14px 20px; display:flex; gap:20px; flex-wrap:wrap; align-items:center;">

@@ -299,9 +299,9 @@ def main():
                     except Exception as e_brief:
                         logger.error(f"Failed to launch morning briefing: {e_brief}")
 
-            # EOD autonomous dispatch — outside market-hours gate; fires once per calendar day
+            # EOD autonomous dispatch — outside market-hours gate; fires once per calendar weekday
             now_mt = datetime.now(ZoneInfo("America/Denver"))
-            if (now_mt.hour > 14) or (now_mt.hour == 14 and now_mt.minute >= 30):
+            if now_mt.weekday() < 5 and ((now_mt.hour > 14) or (now_mt.hour == 14 and now_mt.minute >= 30)):
                 today_str = now_mt.strftime("%Y-%m-%d")
                 if eod_screener_date != today_str:
                     try:

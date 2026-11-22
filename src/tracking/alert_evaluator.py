@@ -266,7 +266,7 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
 def evaluate_risk_vetoes(
     symbol: str,
     action: str,
-    score: int,
+    score: Optional[int],
     current_time_et: str,
     eastern_dt: datetime,
     grade: str = "A",
@@ -350,7 +350,8 @@ def evaluate_risk_vetoes(
     m = eastern_dt.minute
     is_mid_morning = (h == 10 and m >= 30) or (h == 11 and m < 30)
     mid_morning_threshold = _env_int("MID_MORNING_MIN_SCORE", 85)
-    if is_mid_morning and score < mid_morning_threshold:
+    # Fail closed on a missing score — an unscored setup never bypasses the window gates.
+    if is_mid_morning and (score is None or score < mid_morning_threshold):
         hdr = f"[{symbol}] [{current_time_et}] — ⛔ STAND ASIDE (10:30-11:30 ET EXHAUSTION TRAP)"
         pb = (
             f"{hdr}\n\n"
@@ -388,7 +389,7 @@ def evaluate_risk_vetoes(
 
     # 5. Lunch Chop Window Hard-Gate (1:15 PM – 2:45 PM ET / 11:15 AM – 12:45 PM MT)
     is_lunch = (h == 13 and m >= 15) or (h == 14 and m <= 45)
-    if is_lunch and score < 88:
+    if is_lunch and (score is None or score < 88):
         rvol_bypass = rvol is not None and rvol > 1.8
         if not rvol_bypass:
             hdr = f"[{symbol}] [{current_time_et}] — ⛔ STAND ASIDE (LUNCH CHOP)"
@@ -453,7 +454,7 @@ def evaluate_risk_vetoes(
 
             if loss_count >= 3:
                 # Clearing: Grade A+ (score >= 88) clears the pause.
-                if score < 88:
+                if score is None or score < 88:
                     hdr = f"[{symbol}] [{current_time_et}] — ⛔ STAND ASIDE (DAY PAUSE)"
                     pb = (
                         f"{hdr}\n\n"
@@ -859,7 +860,7 @@ Channel #ponytail ruthlessly:
 1. Measured risk/reward: Evaluate price action, broker volatility (Tastytrade IV/HV), and earnings proximity (STRICT RULE: always use earnings_proximity.days_remaining and earnings_gate; DO NOT guess or calculate days manually).
 2. Hard defensive anchor stop level (exact dollar value).
 3. Recommended vehicle (SHARES, BULL_PUT_SPREAD, BULL_CALL_SPREAD, BEAR_PUT_SPREAD, BEAR_CALL_SPREAD, DEEP_ITM_LEAPS, or STALK_CASH).
-4. Triage verdict: PASS (Deep Research), WATCH, or CUT. PASS means the measured gate cleared (Long In Zone + Long RR At Market >= 2.0 + PB funnel + fade off + stop >= 0.7 ATR) OR action code is Code 20 (REVERSAL BUY). A break of a real level on RVOL >= 1.0 that fails the gate is WATCH with MOMENTUM_LONG (unmeasured — no measured edge, matching revanth-gem-local.md).
+4. Triage verdict: PASS (Deep Research), WATCH, or CUT. PASS means the measured gate cleared (Long In Zone + Long RR At Market >= 2.0 + PB funnel + fade off + stop >= 0.7 ATR) OR action code is Code 20 (REVERSAL BUY). A break of a real level on RVOL >= 1.0 that fails the gate is WATCH with MOMENTUM_LONG (unmeasured — no measured edge, matching revanth-gem-local.md). On confirmed Stage 3/4 distribution, parabolic exhaustion, or negative catalyst breakdowns with R:R >= 2.0 to downside support, output WATCH with MOMENTUM_SHORT or MEAN_REVERSION_SHORT, populate tactical_stop (ceiling) and target_1 (downside target), and set recommended_vehicle to BEAR_PUT_SPREAD.
 
 Output strictly valid JSON matching the revanth-gem-local.md schema.
 """

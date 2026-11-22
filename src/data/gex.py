@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
@@ -19,10 +20,12 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 _ET = ZoneInfo("America/New_York")
+_LOCK = threading.Lock()
 _CACHE: Dict[str, tuple] = {}
 _CACHE_TTL = 120
 _LEDGER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "gex_ledger.jsonl")
 _LEDGER_SEEN: set = set()
+_LEDGER_DAY: Optional[str] = None
 LEDGER_BUCKET_MIN = 30
 INTRADAY_MAX_DTE = 1
 SWING_MAX_DTE = 45
@@ -60,7 +63,12 @@ def _net_gex(contracts: List[dict], spot: float, now_et: Optional[datetime]) -> 
 
 def _find_flip(contracts: List[dict], spot: float, now_et: Optional[datetime]) -> Optional[float]:
     """Spot where net GEX changes sign, nearest to current spot within +/-10%."""
-    steps = [spot * (0.90 + 0.005 * i) for i in range(41)]
+    ks = [c["strike"] for c in contracts]
+    lo = max(spot * 0.90, min(ks) * 0.97)
+    hi = min(spot * 1.10, max(ks) * 1.03)
+    if lo >= hi:
+        return None
+    steps = [lo + (hi - lo) * i / 40 for i in range(41)]
     vals = [_net_gex(contracts, s, now_et) for s in steps]
     best = None
     for i in range(len(steps) - 1):
@@ -72,9 +80,25 @@ def _find_flip(contracts: List[dict], spot: float, now_et: Optional[datetime]) -
     return round(best, 2) if best is not None else None
 
 
+def _pick_wall(
+    by_strike: Dict[float, Dict[str, float]], spot: float, side: str, exclude: Optional[float] = None
+) -> Optional[float]:
+    other = "P" if side == "C" else "C"
+    in_side = (lambda k: k >= spot) if side == "C" else (lambda k: k <= spot)
+    cands = [(k, v) for k, v in by_strike.items() if in_side(k) and k != exclude]
+    net_pos = [(k, v[side] - v[other]) for k, v in cands if v[side] - v[other] > 0]
+    if net_pos:
+        return max(net_pos, key=lambda kv: kv[1])[0]
+    gross = [(k, v[side]) for k, v in cands if v[side] > 0]
+    return max(gross, key=lambda kv: kv[1])[0] if gross else None
+
+
 def compute_gex(contracts: List[dict], spot: float, max_dte: int, now_et: Optional[datetime] = None) -> Optional[dict]:
     """contracts: dicts with side ('C'/'P'), strike, oi, iv (decimal), dte (int)."""
-    cs = [c for c in contracts if c["oi"] > 0 and c["iv"] >= MIN_IV and 0 <= c["dte"] <= max_dte]
+    now_et = now_et or datetime.now(_ET)
+    # 0DTE equity/ETF options stop trading by 16:15 ET; exclude expired 0DTE contracts after settlement
+    min_dte = 1 if (now_et.hour, now_et.minute) >= (16, 15) else 0
+    cs = [c for c in contracts if c["oi"] > 0 and c["iv"] >= MIN_IV and min_dte <= c["dte"] <= max_dte]
     if not cs or spot <= 0:
         return None
     by_strike: Dict[float, Dict[str, float]] = {}
@@ -84,8 +108,8 @@ def compute_gex(contracts: List[dict], spot: float, max_dte: int, now_et: Option
         d = by_strike.setdefault(c["strike"], {"C": 0.0, "P": 0.0})
         d[c["side"]] += v
     net = sum(d["C"] - d["P"] for d in by_strike.values())
-    call_wall = max(by_strike.items(), key=lambda kv: kv[1]["C"])
-    put_wall = max(by_strike.items(), key=lambda kv: kv[1]["P"])
+    call_wall = _pick_wall(by_strike, spot, "C")
+    put_wall = _pick_wall(by_strike, spot, "P", exclude=call_wall)
     top = sorted(by_strike.items(), key=lambda kv: abs(kv[1]["C"] - kv[1]["P"]), reverse=True)[:3]
     flip = _find_flip(cs, spot, now_et)
     return {
@@ -94,13 +118,14 @@ def compute_gex(contracts: List[dict], spot: float, max_dte: int, now_et: Option
         "net_gex_usd_per_1pct": round(net),
         "regime": "LONG_GAMMA" if net > 0 else "SHORT_GAMMA",
         "gamma_flip": flip,
-        "call_gex_wall": call_wall[0] if call_wall[1]["C"] > 0 else None,
-        "put_gex_wall": put_wall[0] if put_wall[1]["P"] > 0 else None,
+        "call_gex_wall": call_wall,
+        "put_gex_wall": put_wall,
         "top_net_strikes": [{"strike": k, "net_gex": round(v["C"] - v["P"])} for k, v in top],
     }
 
 
 def build_gex(contracts: List[dict], spot: float, source: str, now_et: Optional[datetime] = None) -> dict:
+    now_et = now_et or datetime.now(_ET)
     return {
         "status": "ok",
         "spot": spot,
@@ -117,13 +142,18 @@ def _schwab_contracts(ticker: str) -> Optional[tuple]:
     client = get_schwab_client()
     sym = ticker.upper().replace(".", "/")
     etf = sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
-    r = client.get_option_chain(
-        sym,
-        contract_type=client.Options.ContractType.ALL,
-        strike_count=40 if etf else 50,
-        to_date=(date.today() + timedelta(days=SWING_MAX_DTE)),
-    )
-    if r.status_code != 200:
+    r = None
+    # ponytail: step down strike_count on daily-expiry ETFs if Schwab gateway overflows
+    for sc in ((100, 60, 40) if etf else (80, 50)):
+        r = client.get_option_chain(
+            sym,
+            contract_type=client.Options.ContractType.ALL,
+            strike_count=sc,
+            to_date=(date.today() + timedelta(days=SWING_MAX_DTE)),
+        )
+        if r.status_code == 200:
+            break
+    if r is None or r.status_code != 200:
         return None
     data = r.json()
     if data.get("status") != "SUCCESS":
@@ -167,29 +197,40 @@ def _yfinance_contracts(ticker: str) -> Optional[tuple]:
 
 def _record_ledger(sym: str, res: dict) -> None:
     """Append one snapshot per ticker per 30-min bucket so net GEX / flip / walls can be scored against forward returns."""
+    global _LEDGER_DAY
     if os.getenv("GEX_NO_LEDGER"):
         return
     now = datetime.now(timezone.utc)
-    key = (sym, now.strftime("%Y-%m-%d"), now.hour, now.minute // LEDGER_BUCKET_MIN)
-    if key in _LEDGER_SEEN:
-        return
-    _LEDGER_SEEN.add(key)
+    day = now.strftime("%Y-%m-%d")
+    key = (sym, day, now.hour, now.minute // LEDGER_BUCKET_MIN)
     row = {"recorded_utc": now.isoformat(), "ticker": sym, "spot": res["spot"], "source": res["source"],
            "intraday": res["intraday"], "swing": res["swing"]}
-    try:
-        os.makedirs(os.path.dirname(_LEDGER_PATH), exist_ok=True)
-        with open(_LEDGER_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-    except Exception as e:
-        logger.debug(f"gex ledger write failed: {e}")
+    with _LOCK:
+        if _LEDGER_DAY != day:
+            _LEDGER_SEEN.clear()
+            _LEDGER_DAY = day
+        if key in _LEDGER_SEEN:
+            return
+        _LEDGER_SEEN.add(key)
+        try:
+            os.makedirs(os.path.dirname(_LEDGER_PATH), exist_ok=True)
+            with open(_LEDGER_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except Exception as e:
+            logger.debug(f"gex ledger write failed: {e}")
 
 
 def fetch_gex(ticker: str, force_refresh: bool = False) -> dict:
     sym = ticker.upper().strip()
-    hit = _CACHE.get(sym)
-    if hit and not force_refresh and time.time() - hit[0] < _CACHE_TTL:
-        return hit[1]
+    now = time.time()
+    with _LOCK:
+        hit = _CACHE.get(sym)
+        if hit and not force_refresh and now - hit[0] < _CACHE_TTL:
+            return hit[1]
     for name, fn in (("schwab", _schwab_contracts), ("yfinance", _yfinance_contracts)):
+        # Keep recent Schwab GEX over downgrading to delayed yfinance IVs on a single transient timeout
+        if name == "yfinance" and hit and not force_refresh and hit[1].get("source") == "schwab" and now - hit[0] < 3 * _CACHE_TTL:
+            return hit[1]
         try:
             got = fn(sym)
         except Exception as e:
@@ -198,7 +239,8 @@ def fetch_gex(ticker: str, force_refresh: bool = False) -> dict:
         if got:
             res = build_gex(got[0], got[1], name)
             if res["intraday"] or res["swing"]:
-                _CACHE[sym] = (time.time(), res)
+                with _LOCK:
+                    _CACHE[sym] = (time.time(), res)
                 _record_ledger(sym, res)
                 return res
     return {"status": "error", "error": "no option chain with open interest and IV"}

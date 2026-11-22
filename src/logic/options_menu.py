@@ -1,8 +1,11 @@
-"""Three-tier options menu built from the live chain and the plan's own levels, whatever the verdict.
+"""Three-tier defined-risk options menu built from the live chain and the plan's own levels.
 
-Tier 1: 30-45 DTE bull call spread (long ATM, short at or below T1). Tier 2: deep-ITM LEAPS call near 0.80 delta.
-Tier 3: cash-secured put at or below the stop. Real mids, real R:R, earnings flag. These are PAPER ideas with no
-measured edge: never actionable, never a ticket.
+LONG: Tier 1 30-45 DTE bull call spread (long ATM, short at or below T1). Tier 2 deep-ITM LEAPS call near 0.80 delta.
+Tier 3 cash-secured put at or below the stop.
+SHORT: Tier 1 bear put spread (long near-spot put, short at or above T1). Tier 2 deep-ITM LEAPS put near -0.80 delta.
+Tier 3 defined-risk bear call spread above the stop (never a naked short call).
+Real mids, real R:R, earnings flag. `evaluate_option_actionability` promotes a tier to actionable only when its
+payoff at T1, liquidity and 1R premium budget all clear; otherwise the tier stays an informational paper idea.
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-TAG = "PAPER idea, no measured edge"
+TAG = "defined-risk"
 
 
 def _f(v: Any) -> float:
@@ -66,6 +69,32 @@ def _mid(row) -> Optional[float]:
     return mid if (a - b) / mid <= 0.40 else None
 
 
+def _ba_pct(row) -> Optional[float]:
+    """Bid-ask spread as % of mid: the liquidity check the actionability gate applies at 25%."""
+    b, a = _f(row.get("bid")), _f(row.get("ask"))
+    mid = (a + b) / 2
+    return round(100.0 * (a - b) / mid, 1) if mid > 0 and a > 0 else None
+
+
+def _bs_put(spot: float, k: float, iv: float, years: float) -> float:
+    """Put value from put-call parity (zero rates)."""
+    return _bs_call(spot, k, iv, years) - spot + k
+
+
+def _iv_put(spot: float, k: float, mid: float, years: float) -> Optional[float]:
+    """Put implied vol via the call-equivalent mid (parity), as shifted_chain does."""
+    return _implied_vol(spot, k, mid + spot - k, years)
+
+
+def _years_to(exp: str, today: Optional[date]) -> Optional[float]:
+    if not today:
+        return None
+    try:
+        return max((date.fromisoformat(exp) - today).days, 1) / 365
+    except ValueError:
+        return None
+
+
 def _pick_exp(exps: List[str], today: date, lo: int, hi: int, want: int, fetch=None, spot: float = 0.0) -> Optional[str]:
     """Expiry in the DTE window with the most strikes near spot (thin weeklies give no usable spread), then closest to `want`."""
     c = [e for e in exps if lo <= (date.fromisoformat(e) - today).days <= hi]
@@ -86,34 +115,58 @@ def _flag(exp: str, earnings: Optional[str]) -> str:
     return f" ⚠ expiry spans earnings {earnings}" if earnings and exp >= earnings else ""
 
 
-def _levels(plan: Dict[str, Any], spot: float, em_pct: float) -> Dict[str, float]:
+def _levels(plan: Dict[str, Any], spot: float, em_pct: float, side: str = "LONG") -> Dict[str, float]:
     stop, t1 = _f(plan.get("tactical_stop")), _f(plan.get("target_1"))
-    if not (stop and t1 and stop < spot < t1):
+    bear = str(side or "LONG").upper() == "SHORT"
+    ok = (t1 and stop and t1 < spot < stop) if bear else (stop and t1 and stop < spot < t1)
+    if not ok:
         em = (em_pct or 8.0) / 100
-        stop, t1 = round(spot * (1 - em / 2), 2), round(spot * (1 + em), 2)
+        stop, t1 = (round(spot * (1 + em / 2), 2), round(spot * (1 - em), 2)) if bear else \
+                   (round(spot * (1 - em / 2), 2), round(spot * (1 + em), 2))
     return {"stop": stop, "t1": t1}
 
 
-def _tier1(calls, exp: str, spot: float, t1: float, stop: float, earnings: Optional[str]) -> Dict[str, Any]:
+def _tier1(calls, exp: str, spot: float, t1: float, stop: float, earnings: Optional[str],
+           today: Optional[date] = None) -> Dict[str, Any]:
     strikes = sorted(float(k) for k in calls["strike"].unique())
     lk = max((k for k in strikes if k <= spot), default=None)
     if lk is None:
         return {"structure": "NONE", "summary": "no call strike at or below spot"}
     ml = _mid(calls[calls["strike"] == lk].iloc[0])
     best = None
-    for sk in (k for k in strikes if lk < k <= t1):
+    cands = [k for k in strikes if lk < k <= t1]
+    if not cands:
+        # A $5/$10 strike grid can straddle T1 (spot 60.50, T1 63.36, strikes 60/65). The nearest
+        # strike above T1 still caps risk at the debit; it is valued at T1, not at full width.
+        above = [k for k in strikes if k > t1]
+        if above and above[0] - lk <= max(2.5, 0.15 * spot):
+            cands = [above[0]]
+    years = _years_to(exp, today)
+    for sk in cands:
         ms = _mid(calls[calls["strike"] == sk].iloc[0])
         if ml is None or ms is None:
             continue
         debit, width = ml - ms, sk - lk
         if not 0 < debit < width:
             continue
-        r = (min(width, max(0.0, t1 - lk)) - debit) / debit
+        if sk <= t1:
+            r = (min(width, max(0.0, t1 - lk)) - debit) / debit
+        else:
+            val = max(0.0, t1 - lk)
+            if years:
+                iv_l, iv_s = _implied_vol(spot, lk, ml, years), _implied_vol(spot, sk, ms, years)
+                if iv_l and iv_s:
+                    val = _bs_call(t1, lk, iv_l, years) - _bs_call(t1, sk, iv_s, years)
+            r = (min(width, max(0.0, val)) - debit) / debit
+        ba = max(x for x in (_ba_pct(calls[calls["strike"] == lk].iloc[0]),
+                             _ba_pct(calls[calls["strike"] == sk].iloc[0])) if x is not None) \
+            if any(x is not None for x in (_ba_pct(calls[calls["strike"] == lk].iloc[0]),
+                                           _ba_pct(calls[calls["strike"] == sk].iloc[0]))) else None
         if best is None or r > best["r_at_t1"]:
             best = {"structure": "BULL_CALL_SPREAD", "expiration": exp, "long_strike": lk, "short_strike": sk,
                     "mid_debit": round(debit, 2), "max_loss": round(debit * 100, 2),
                     "max_profit": round((width - debit) * 100, 2), "breakeven": round(lk + debit, 2),
-                    "r_at_t1": round(r, 2)}
+                    "r_at_t1": round(r, 2), "bid_ask_pct": ba}
     if not best:
         return {"structure": "NONE", "summary": f"no liquid call spread {exp} with short strike <= T1 {t1:.2f}"}
     best["summary"] = (f"{exp} {best['long_strike']:g}/{best['short_strike']:g} call spread, debit {best['mid_debit']:.2f} "
@@ -122,7 +175,7 @@ def _tier1(calls, exp: str, spot: float, t1: float, stop: float, earnings: Optio
     return best
 
 
-def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str]) -> Dict[str, Any]:
+def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str], t1: float = 0.0) -> Dict[str, Any]:
     years = (date.fromisoformat(exp) - today).days / 365
     best = None
     for _, r in calls.iterrows():
@@ -139,7 +192,8 @@ def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str]) -
     extrinsic = max(0.0, mid - max(0.0, spot - k))
     out = {"structure": "LONG_CALL", "expiration": exp, "long_strike": k, "short_strike": None,
            "mid_debit": round(mid, 2), "max_loss": round(mid * 100, 2), "max_profit": None,
-           "breakeven": round(k + mid, 2), "delta": round(d, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1)}
+           "breakeven": round(k + mid, 2), "delta": round(d, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
+           "r_at_t1": round((t1 - k - mid) / mid, 2) if t1 and mid else None, "bid_ask_pct": _ba_pct(r)}
     out["summary"] = (f"{exp} {k:g} call ~{d:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
                       f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
     return out
@@ -148,18 +202,123 @@ def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str]) -
 def _tier3(puts, exp: str, spot: float, stop: float, today: date, earnings: Optional[str]) -> Dict[str, Any]:
     strikes = sorted(float(k) for k in puts["strike"].unique())
     for k in sorted((k for k in strikes if k <= stop), reverse=True):
-        mid = _mid(puts[puts["strike"] == k].iloc[0])
+        row = puts[puts["strike"] == k].iloc[0]
+        mid = _mid(row)
         if mid and mid > 0:
             days = max((date.fromisoformat(exp) - today).days, 1)
             out = {"structure": "CASH_SECURED_PUT", "expiration": exp, "short_strike": k, "long_strike": None,
                    "mid_credit": round(mid, 2), "max_loss": round((k - mid) * 100, 2), "max_profit": round(mid * 100, 2),
                    "breakeven": round(k - mid, 2), "yield_pct": round(100 * mid / k, 2),
-                   "annualized_pct": round(100 * mid / k * 365 / days, 1), "below_spot_pct": round(100 * (spot - k) / spot, 1)}
+                   "annualized_pct": round(100 * mid / k * 365 / days, 1), "below_spot_pct": round(100 * (spot - k) / spot, 1),
+                   "r_at_t1": round(mid / (k - mid), 2) if k > mid else None, "bid_ask_pct": _ba_pct(row)}
             out["summary"] = (f"{exp} {k:g} put, credit {mid:.2f}, collateral ${k * 100:,.0f}, BE {out['breakeven']}, "
                               f"{out['yield_pct']}% in {days}d (~{out['annualized_pct']}% ann), {out['below_spot_pct']}% below spot"
                               f"{_flag(exp, earnings)} · {TAG}")
             return out
     return {"structure": "NONE", "summary": f"no liquid put at or below stop {stop:.2f} for {exp}"}
+
+
+def _bear_tier1(puts, exp: str, spot: float, t1: float, stop: float, earnings: Optional[str],
+                today: Optional[date] = None) -> Dict[str, Any]:
+    """BEAR_PUT_SPREAD: long the near-spot put, short the strike at or above the downside target."""
+    strikes = sorted(float(k) for k in puts["strike"].unique())
+    lk = min((k for k in strikes if k >= spot), default=None)
+    if lk is None:
+        return {"structure": "NONE", "summary": "no put strike at or above spot"}
+    ml = _mid(puts[puts["strike"] == lk].iloc[0])
+    best = None
+    cands = [k for k in strikes if t1 <= k < lk]
+    if not cands:
+        below = [k for k in strikes if k < t1]
+        if below and lk - below[-1] <= max(2.5, 0.15 * spot):
+            cands = [below[-1]]
+    years = _years_to(exp, today)
+    for sk in cands:
+        ms = _mid(puts[puts["strike"] == sk].iloc[0])
+        if ml is None or ms is None:
+            continue
+        debit, width = ml - ms, lk - sk
+        if not 0 < debit < width:
+            continue
+        if sk >= t1:
+            r = (min(width, max(0.0, lk - t1)) - debit) / debit
+        else:
+            val = max(0.0, lk - t1)
+            if years:
+                iv_l, iv_s = _iv_put(spot, lk, ml, years), _iv_put(spot, sk, ms, years)
+                if iv_l and iv_s:
+                    val = _bs_put(t1, lk, iv_l, years) - _bs_put(t1, sk, iv_s, years)
+            r = (min(width, max(0.0, val)) - debit) / debit
+        ba_l, ba_s = _ba_pct(puts[puts["strike"] == lk].iloc[0]), _ba_pct(puts[puts["strike"] == sk].iloc[0])
+        ba = max(x for x in (ba_l, ba_s) if x is not None) if any(x is not None for x in (ba_l, ba_s)) else None
+        if best is None or r > best["r_at_t1"]:
+            best = {"structure": "BEAR_PUT_SPREAD", "expiration": exp, "long_strike": lk, "short_strike": sk,
+                    "mid_debit": round(debit, 2), "max_loss": round(debit * 100, 2),
+                    "max_profit": round((width - debit) * 100, 2), "breakeven": round(lk - debit, 2),
+                    "r_at_t1": round(r, 2), "bid_ask_pct": ba}
+    if not best:
+        return {"structure": "NONE", "summary": f"no liquid put spread {exp} with short strike >= T1 {t1:.2f}"}
+    best["summary"] = (f"{exp} {best['long_strike']:g}/{best['short_strike']:g} put spread, debit {best['mid_debit']:.2f} "
+                       f"(max loss ${best['max_loss']:.0f}, max gain ${best['max_profit']:.0f}), BE {best['breakeven']}, "
+                       f"R at T1 {best['r_at_t1']}:1{' - thin' if best['r_at_t1'] < 1.5 else ''}{_flag(exp, earnings)} · {TAG}")
+    return best
+
+
+def _bear_tier2(puts, exp: str, spot: float, today: date, earnings: Optional[str], t1: float = 0.0) -> Dict[str, Any]:
+    """LONG_PUT deep ITM near -0.80 delta: the bearish LEAPS analogue."""
+    years = (date.fromisoformat(exp) - today).days / 365
+    best = None
+    for _, r in puts.iterrows():
+        mid = _mid(r)
+        d = _row_delta(r, spot, years, mid) if mid else None
+        if mid is None or d is None:
+            continue
+        pd = d - 1.0
+        if best is None or abs(pd + 0.80) < abs(best[1] + 0.80):
+            best = (r, pd, mid)
+    if not best:
+        return {"structure": "NONE", "summary": f"no liquid LEAPS put {exp}"}
+    r, pd, mid = best
+    k = _f(r["strike"])
+    extrinsic = max(0.0, mid - max(0.0, k - spot))
+    out = {"structure": "LONG_PUT", "expiration": exp, "long_strike": k, "short_strike": None,
+           "mid_debit": round(mid, 2), "max_loss": round(mid * 100, 2), "max_profit": None,
+           "breakeven": round(k - mid, 2), "delta": round(pd, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
+           "r_at_t1": round((k - t1 - mid) / mid, 2) if t1 and mid else None, "bid_ask_pct": _ba_pct(r)}
+    out["summary"] = (f"{exp} {k:g} put ~{pd:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
+                      f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
+    return out
+
+
+def _bear_tier3(calls, exp: str, spot: float, stop: float, today: date, earnings: Optional[str]) -> Dict[str, Any]:
+    """Defined-risk BEAR_CALL_SPREAD above the stop: short call at/above stop, protective long one rung up."""
+    strikes = sorted(float(k) for k in calls["strike"].unique())
+    sk = min((k for k in strikes if k >= stop), default=None)
+    if sk is None:
+        return {"structure": "NONE", "summary": f"no call strike at or above stop {stop:.2f}"}
+    above = [k for k in strikes if k > sk]
+    if not above:
+        return {"structure": "NONE", "summary": f"no protective call strike above {sk:g}"}
+    lk = above[0]
+    ms, ml = _mid(calls[calls["strike"] == sk].iloc[0]), _mid(calls[calls["strike"] == lk].iloc[0])
+    if ms is None or ml is None:
+        return {"structure": "NONE", "summary": f"no liquid bear call spread {exp}"}
+    credit, width = ms - ml, lk - sk
+    if not 0 < credit < width:
+        return {"structure": "NONE", "summary": f"no liquid bear call spread {exp} (credit {credit:.2f}, width {width:.2f})"}
+    if credit / width < 0.25:
+        return {"structure": "NONE", "summary": f"bear call spread {exp} credit/width {credit / width:.0%} below 25%"}
+    days = max((date.fromisoformat(exp) - today).days, 1)
+    risk = width - credit
+    ba_l, ba_s = _ba_pct(calls[calls["strike"] == lk].iloc[0]), _ba_pct(calls[calls["strike"] == sk].iloc[0])
+    ba = max(x for x in (ba_l, ba_s) if x is not None) if any(x is not None for x in (ba_l, ba_s)) else None
+    out = {"structure": "BEAR_CALL_SPREAD", "expiration": exp, "long_strike": lk, "short_strike": sk,
+           "mid_credit": round(credit, 2), "max_loss": round(risk * 100, 2), "max_profit": round(credit * 100, 2),
+           "breakeven": round(sk + credit, 2), "r_at_t1": round(credit / risk, 2), "bid_ask_pct": ba}
+    out["summary"] = (f"{exp} {sk:g}/{lk:g} bear call spread, credit {credit:.2f} "
+                      f"(max gain ${out['max_profit']:.0f}, max loss ${out['max_loss']:.0f}), BE {out['breakeven']}, "
+                      f"R {out['r_at_t1']}:1 in {days}d{_flag(exp, earnings)} · {TAG}")
+    return out
 
 
 def _broker_chain(ticker: str):
@@ -300,14 +459,16 @@ def _covered_call(exps: List[str], fetch, spot: float, shares: float, em_pct: fl
 def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: float = 0.0,
                        earnings: Optional[str] = None, today: Optional[date] = None, chain=None,
                        tactical_lo: int = 28, kind: Optional[str] = None, held_qty: float = 0.0,
-                       atr: float = 0.0, income_only: bool = False) -> Dict[str, Any]:
+                       atr: float = 0.0, income_only: bool = False,
+                       side: str = "LONG") -> Dict[str, Any]:
     """chain = (expiries, fetch(exp)->(calls_df, puts_df)[, source]). Defaults to broker routing, then yfinance."""
     today = today or date.today()
+    bear = str(side or "LONG").upper() == "SHORT"
     if chain is None:
         chain = load_chain(ticker)
     exps, fetch = chain[0], chain[1]
     source = chain[2] if len(chain) > 2 else "custom"
-    lv = _levels(plan, spot, em_pct)
+    lv = _levels(plan, spot, em_pct, side)
     menu: Dict[str, Any] = {"levels_used": lv, "source": source}
     for key, lo, hi, want in (() if income_only else
                               (("tactical_spread", tactical_lo, 50, 37), ("leaps", 150, 800, 270), ("income_or_csp", 20, 50, 33))):
@@ -318,14 +479,32 @@ def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: f
         try:
             calls, puts = fetch(exp)
             if key == "tactical_spread":
-                menu[key] = _tier1(calls, exp, spot, lv["t1"], lv["stop"], earnings)
+                menu[key] = (_bear_tier1(puts, exp, spot, lv["t1"], lv["stop"], earnings, today) if bear
+                             else _tier1(calls, exp, spot, lv["t1"], lv["stop"], earnings, today))
             elif key == "leaps":
-                menu[key] = _tier2(calls, exp, spot, today, earnings)
+                menu[key] = (_bear_tier2(puts, exp, spot, today, earnings, lv["t1"]) if bear
+                             else _tier2(calls, exp, spot, today, earnings, lv["t1"]))
             else:
-                menu[key] = _tier3(puts, exp, spot, lv["stop"], today, earnings)
+                menu[key] = (_bear_tier3(calls, exp, spot, lv["stop"], today, earnings) if bear
+                             else _tier3(puts, exp, spot, lv["stop"], today, earnings))
         except Exception as e:
             menu[key] = {"structure": "NONE", "summary": f"chain error {exp}: {type(e).__name__}"}
-    if str(kind or "").upper() == "MANAGE" and held_qty >= 100:
+    # STALK pullback/rally plans: also price Tier 1 as if spot had reached the entry zone.
+    z_hi, z_lo = _f(plan.get("entry_zone_high")), _f(plan.get("entry_zone_low"))
+    zone_ref = (z_lo if (bear and z_lo > spot * 1.01) else (z_hi if (not bear and 0 < z_hi < spot * 0.99) else 0.0))
+    if zone_ref and not income_only and isinstance(menu.get("tactical_spread"), dict):
+        try:
+            s_exps, s_fetch = shifted_chain((exps, fetch), spot, zone_ref, today, today + timedelta(days=3))
+            z_exp = _pick_exp(s_exps, today + timedelta(days=3), max(14, tactical_lo - 3), 50, 34, s_fetch, zone_ref)
+            if z_exp:
+                zc, zp = s_fetch(z_exp)
+                zq = (_bear_tier1(zp, z_exp, zone_ref, lv["t1"], lv["stop"], earnings, today + timedelta(days=3)) if bear
+                      else _tier1(zc, z_exp, zone_ref, lv["t1"], lv["stop"], earnings, today + timedelta(days=3)))
+                if zq.get("structure") not in (None, "NONE"):
+                    menu["tactical_spread"]["entry_zone_quote"] = {"at_price": round(zone_ref, 2), **zq}
+        except Exception as e:
+            logger.debug(f"[{ticker}] shifted_chain zone quote skipped: {e}")
+    if str(kind or "").upper() == "MANAGE" and held_qty >= 100 and not bear:
         try:
             menu["covered_call"] = _covered_call(exps, fetch, spot, held_qty, em_pct, atr, today, earnings)
         except Exception as e:
@@ -336,9 +515,10 @@ def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: f
 def attach_options_menu(watch_data: Dict[str, Any], ticker: str, spot: float, em_pct: float = 0.0,
                         earnings: Optional[str] = None, kind: Optional[str] = None,
                         position: Optional[Dict[str, Any]] = None) -> None:
-    """Overwrite watch_data['options_menu'] with chain-built tiers. LONG only; never sets actionable."""
-    if str(watch_data.get("side") or "LONG").upper() != "LONG" or spot <= 0:
+    """Overwrite watch_data['options_menu'] with chain-built tiers for the document's own side."""
+    if spot <= 0:
         return
+    side = str(watch_data.get("side") or "LONG").upper()
     # A covered call is income on a position you keep; on an EXIT verdict it contradicts the ruling.
     cc_kind = kind if str(watch_data.get("verdict") or "").upper() != "EXIT" else None
     held_qty = _f((position or {}).get("quantity"))
@@ -355,7 +535,7 @@ def attach_options_menu(watch_data: Dict[str, Any], ticker: str, spot: float, em
     try:
         menu = build_options_menu(ticker, spot, watch_data.get("shares_plan") or {}, em_pct, earnings,
                                   kind=cc_kind, held_qty=held_qty, atr=_f(watch_data.get("atr14")) or 0.0,
-                                  income_only=income_only)
+                                  income_only=income_only, side=side)
     except Exception as e:
         logger.warning(f"[{ticker}] options menu skipped: {e}")
         return
@@ -366,3 +546,108 @@ def attach_options_menu(watch_data: Dict[str, Any], ticker: str, spot: float, em
     if legs or any((menu.get(k) or {}).get("structure") not in (None, "NONE")
                    for k in ("tactical_spread", "leaps", "income_or_csp", "covered_call")):
         watch_data["options_menu"] = menu
+
+
+def evaluate_option_actionability(menu: Dict[str, Any], side: str = "LONG", verdict: str = "",
+                                  veto: str = "NONE", horizons: Optional[Dict[str, Any]] = None,
+                                  risk_budget_usd: Optional[float] = None,
+                                  min_r: float = 1.5, event_min_r: float = 1.8,
+                                  model_touch: Optional[Dict[str, Any]] = None,
+                                  spy_above_ema20: Optional[bool] = None) -> Dict[str, Any]:
+    """First defined-risk tier that can be entered now: payoff at T1, liquidity, MC EV and 1R budget.
+
+    `r_at_t1` is the tier's own payoff at the plan's target, so a spread whose premium eats the move
+    never clears. When Deep-Research Monte Carlo `model_touch` is present, requires positive MC EV
+    (`p_reach * r_at_t1 - (1 - p_reach) >= 0`) and flags `mc_stop_shield` when P(Stop 21d) >= 75%
+    (empirically 93.8% of raw share entries stopped out when MC P(Stop) >= 75%).
+    """
+    from src.tracking import trade_rules as _tr
+
+    budget = _f(risk_budget_usd) or _f(_tr.DEFAULT_RISK_BUDGET_USD) or 500.0
+    bear = str(side or "LONG").upper() == "SHORT"
+    v_up = str(verdict or "").upper()
+    veto_up = str(veto or "").upper()
+    event = veto_up == "EVENT_RISK"
+    floor = event_min_r if event else min_r
+    mt = model_touch or {}
+    t_key = "PINE_SHORT_TARGET" if bear else "PINE_TARGET"
+    s_key = "PINE_SHORT_STOP" if bear else "PINE_STOP"
+    raw_pt = (mt.get(t_key) or mt.get("TARGET_1") or {}).get("p_touch_21b")
+    raw_ps = (mt.get(s_key) or mt.get("ATR_FLOOR_STOP") or {}).get("p_touch_21b")
+    p_t1 = _f(raw_pt) if raw_pt is not None else None
+    p_stp = _f(raw_ps) if raw_ps is not None else None
+    stop_shield = bool(p_stp is not None and p_stp >= 75.0)
+    out: Dict[str, Any] = {"actionable": False, "tier": None, "plan": None, "contracts": 0,
+                           "mc_ev_r": None, "mc_stop_pct": p_stp, "mc_stop_shield": stop_shield, "reason": ""}
+    if v_up == "CASH_SKIP" and not (bear and veto_up == "HARD_FUNDAMENTAL"):
+        out["reason"] = "CASH_SKIP thesis cannot auto-upgrade to options"
+        return out
+    # Selling bullish premium into a confirmed downtrend is the worst measured lane: INCOME went
+    # 0W/12L (-12.81R) and CASH_SECURED_PUT lost 13.3% a trade in SPY <= 20 EMA tape.
+    if not bear and spy_above_ema20 is False:
+        out["reason"] = "SPY below 20 EMA: bullish premium selling (CSP / bull put) blocked"
+        return out
+    hz = horizons or {}
+    want = "UNFAVORABLE" if bear else "FAVORABLE"
+    if hz and not any((hz.get(k) or {}).get("stance") == want for k in ("1W", "1M")):
+        out["reason"] = f"no {want} 1W/1M horizon"
+        return out
+    for key in ("tactical_spread", "leaps"):
+        m = menu.get(key) or {}
+        s = str(m.get("structure") or "").upper()
+        if s in ("", "NONE"):
+            continue
+        r = _f(m.get("r_at_t1"))
+        if r is None or r < floor:
+            out["reason"] = out["reason"] or f"{key}: R at T1 {r} below floor {floor:g}"
+            continue
+        ba = m.get("bid_ask_pct")
+        if ba is not None and _f(ba) > 25.0:
+            out["reason"] = out["reason"] or f"{key}: bid-ask {ba}% of mid above 25%"
+            continue
+        ml = _f(m.get("max_loss"))
+        if ml <= 0:
+            continue
+        if ml > budget:
+            out["reason"] = out["reason"] or f"{key}: premium ${ml:.0f} exceeds 1R ${budget:.0f} risk budget"
+            continue
+        mc_ev = round((p_t1 / 100.0) * r - (1.0 - p_t1 / 100.0), 2) if p_t1 is not None else None
+        if mc_ev is not None and mc_ev < 0.0:
+            out["reason"] = out["reason"] or f"{key}: GBM touch EV {mc_ev:+.2f}R < 0 (P(T1) {p_t1:.0f}% vs R {r:g})"
+            continue
+        contracts = int(budget // ml)
+        if contracts < 1:
+            continue
+        mc_note = f", GBM EV {mc_ev:+.2f}R" if mc_ev is not None else ""
+        if stop_shield:
+            mc_note += f", P(Stop 21b) {p_stp:.0f}% -> spread shields noise stop"
+        out.update(actionable=True, tier=key, plan=m, contracts=contracts, mc_ev_r=mc_ev,
+                   reason=f"{s} ({key}): R at T1 {r:g} >= {floor:g}, max loss ${ml:.0f} x {contracts}{mc_note}")
+        return out
+    return out
+
+
+def promote_primary_option(menu: Dict[str, Any], tier: Optional[str] = None, side: str = "LONG",
+                           contracts: int = 0, spy_above_ema20: Optional[bool] = None) -> Dict[str, Any]:
+    """Flat options_plan dict (structure/summary/strikes/debit) for the DB columns and cards."""
+    if not isinstance(menu, dict):
+        return {}
+    order = (tier,) if tier else ("tactical_spread", "leaps", "income_or_csp", "covered_call")
+    for key in order:
+        m = menu.get(key) or {}
+        s = str(m.get("structure") or "").upper()
+        if s and s != "NONE":
+            if spy_above_ema20 is False and s in ("CASH_SECURED_PUT", "BULL_PUT_SPREAD", "PUT_CREDIT_SPREAD"):
+                continue
+            income = s in ("CASH_SECURED_PUT", "COVERED_CALL", "BEAR_CALL_SPREAD", "BULL_PUT_SPREAD")
+            ml = _f(m.get("max_loss"))
+            qty = max(1, int(contracts)) if contracts else (1 if ml > 0 else 0)
+            return {"structure": s, "summary": m.get("summary") or "", "expiration": m.get("expiration"),
+                    "long_strike": m.get("long_strike"), "short_strike": m.get("short_strike"),
+                    "target_debit": None if income else (m.get("mid_debit") or m.get("target_debit")),
+                    "mid_credit": m.get("mid_credit"), "max_profit": m.get("max_profit"),
+                    "max_loss": m.get("max_loss"), "r_at_t1": m.get("r_at_t1"),
+                    "recommended_contracts": qty, "max_risk_usd": round(ml * qty, 2) if ml else None,
+                    "entry_zone_quote": m.get("entry_zone_quote"),
+                    "tier": key, "side": str(side or "LONG").upper(), "actionable": False}
+    return {}

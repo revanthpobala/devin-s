@@ -5,7 +5,7 @@ Provides non-blocking read-only SQLite WAL connections and telemetry for write l
 
 from __future__ import annotations
 
-import inspect
+import sys
 import logging
 from pathlib import Path
 import sqlite3
@@ -46,13 +46,9 @@ class InstrumentedLock:
                 self.acquire_time = time.time()
                 self.total_acquisitions += 1
                 try:
-                    stack = inspect.stack()
-                    caller = stack[1] if len(stack) > 1 else None
-                    if caller:
-                        file_name = Path(caller.filename).name
-                        self.holder_info = f"{file_name}:{caller.lineno} in {caller.function}()"
-                    else:
-                        self.holder_info = "unknown"
+                    caller = sys._getframe(1)
+                    file_name = Path(caller.f_code.co_filename).name
+                    self.holder_info = f"{file_name}:{caller.f_lineno} in {caller.f_code.co_name}()"
                 except Exception:
                     self.holder_info = "unresolved_stack"
         return acquired
@@ -117,11 +113,11 @@ def get_readonly_connection(db_path: Path | str, timeout: float = 10.0) -> sqlit
     """
     path_obj = Path(db_path).resolve()
     if not path_obj.exists():
-        path_obj.parent.mkdir(parents=True, exist_ok=True)
-        # Touch file if doesn't exist so uri ro doesn't fail
-        conn = sqlite3.connect(str(path_obj), timeout=timeout, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.close()
+        # A read-only handle must never create the DB. An empty in-memory handle surfaces the
+        # same sqlite3.OperationalError ("no such table") callers already handle.
+        conn = sqlite3.connect(":memory:", timeout=timeout, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
 
     uri_path = f"file:{path_obj.as_posix()}?mode=ro"
     try:

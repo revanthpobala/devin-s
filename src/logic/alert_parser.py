@@ -1,8 +1,14 @@
 import html
 import json
+import logging
 import re
 from email.message import Message
 from typing import Any, Dict
+
+logger = logging.getLogger(__name__)
+
+# Cap email bodies before they reach LLM prompts (prompt-injection / context bloat guard).
+MAX_BODY_CHARS = 20_000
 
 
 def strip_html(html_content: str) -> str:
@@ -47,6 +53,9 @@ def extract_body(msg: Message) -> str:
 
     # Unescape HTML entities
     body = html.unescape(body)
+    if len(body) > MAX_BODY_CHARS:
+        logger.warning(f"Email body truncated from {len(body)} to {MAX_BODY_CHARS} chars.")
+        body = body[:MAX_BODY_CHARS]
     return body.strip()
 
 

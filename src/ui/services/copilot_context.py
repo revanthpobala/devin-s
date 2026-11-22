@@ -1294,6 +1294,7 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     arb_file: Optional[Path] = None
     ind_file: Optional[Path] = None
     sum_file: Optional[Path] = None
+    deb_text: str = ""
 
     if local_wl:
         shares_plan = dict(local_wl.get("shares_plan") or {})
@@ -1378,6 +1379,46 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
             ind_cand = t_rep_dir / f"{ticker_u}_independent.md"
         if ind_cand.exists():
             ind_file = ind_cand
+
+        safe_u = ticker_u.replace(":", "_")
+        deb_dates = [d for d in ([report_date, latest_dt] + list(sorted_hist_dates)) if d]
+        for dd in dict.fromkeys(deb_dates):
+            deb_cand = rep_root / dd / f"{safe_u}_debate.md"
+            if deb_cand.exists():
+                try:
+                    deb_text = deb_cand.read_text(encoding="utf-8")
+                    break
+                except Exception:
+                    pass
+            for dj in (
+                raw_root / dd / ticker_u / f"{safe_u}_debate_v2.json",
+                raw_root / dd / safe_u / f"{safe_u}_debate_v2.json",
+                config.BASE_DIR / "data" / "triage" / dd / "_DEEP_RESEARCH" / safe_u / f"{safe_u}_debate_v2.json",
+                config.BASE_DIR / "data" / "triage" / dd / "_DEEP_RESEARCH" / f"{safe_u}_debate_v2.json",
+                config.BASE_DIR / "data" / "triage" / dd / "force" / safe_u / f"{safe_u}_debate_v2.json",
+                config.BASE_DIR / "data" / "triage" / dd / "force" / f"{safe_u}_debate_v2.json",
+            ):
+                if dj.exists():
+                    try:
+                        from src.logic.deep_research.debate import DebateResult, format_debate_markdown
+
+                        d_obj = json.loads(dj.read_text(encoding="utf-8"))
+                        deb_text = format_debate_markdown(
+                            ticker_u,
+                            dd,
+                            DebateResult(
+                                bull_case=str(d_obj.get("bull_case") or ""),
+                                bear_case=str(d_obj.get("bear_case") or ""),
+                                bull_rebuttal=str(d_obj.get("bull_rebuttal") or ""),
+                                bear_rebuttal=str(d_obj.get("bear_rebuttal") or ""),
+                            ),
+                        )
+                        if deb_text:
+                            break
+                    except Exception:
+                        pass
+            if deb_text:
+                break
 
     # 2. Multi-Threaded Concurrent Ingestion: Quotes, Options, Flow, GEX, Quant, Candles, SEC, and News
     from concurrent.futures import ThreadPoolExecutor
@@ -2065,6 +2106,12 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
                     f"### 🔬 LATEST MULTI-MODEL SYNTHESIS DOSSIER ({ticker_u} — Date: {report_date}):\n"
                     f"> ⚠️ **HISTORICAL DOSSIER FROM {report_date}**{spot_comp_str}:\n\n"
                     + sum_file.read_text(encoding='utf-8')[:3500]
+                )
+
+            if deb_text:
+                parts.append(
+                    f"### BULL VS BEAR DEBATE TRANSCRIPT ({ticker_u} — Date: {report_date}):\n"
+                    + deb_text[:3500]
                 )
 
             # Senior PM Arbitration Directive
@@ -3108,6 +3155,8 @@ Every user query (including conversational queries like "thoughts for today", "w
      (a) Holds >= 100 shares or a long LEAP: an OTM covered call / PMCC leg (15-30 delta, 30-45 DTE).
      (b) A real support floor below spot: a cash-secured put or bull put spread below it.
      (c) A multi-quarter thesis: a deep ITM LEAP (0.75-0.85 delta) instead of a short-dated call.
+     (d) Bullish thesis intact while spot sits above the share buy zone (or into earnings with R at T1 >= 1.8): a defined-risk BULL_CALL_SPREAD (30-50 DTE, long ATM / short <= T1, max loss <= 1R budget) priced from fetch_options_chain.
+     (e) Bearish breakdown, Stage 3/4 distribution, or hard negative catalyst: a defined-risk BEAR_PUT_SPREAD or LONG_PUT (never uncapped short shares), priced from fetch_options_chain with ceiling stop and downside T1.
    - Every premium-selling alternative is UNMEASURED: no options history backs its profitability. Do not quote win rates or probabilities you did not compute with a tool, and never present a high win rate as edge (on this system, the setups that win most often have the lowest expectancy).
 7. DO NOT output a broad multi-ticker desk briefing of other companies (AVGO, META, TSLA, GOOGL, etc.) unless the user explicitly asks for other tickers."""
 
@@ -3361,6 +3410,9 @@ Guidelines:
       Call `fetch_options_flow(ticker='...')` in your FIRST response to retrieve live Schwab option chain tape, Put/Call volume ratios, traded dollar premiums, and top whale clusters.
     - When the user asks about Big 4 Macro ETF flow, dealer Gamma Exposure (GEX), gamma flip inflection, or market-wide regime:
       Call `fetch_macro_etf_flow()` to retrieve the institutional dealer regime across SPY, QQQ, IWM, and SMH.
+    - The same tool returns each ETF's Index Trade Structure (VWAP, 15m Opening Range, prior-day levels, RVOL, expected-move guard, timing gate, intraday/swing plan state with entry/stop/target and its MEASURED/UNMEASURED verdict) plus a `Structure:` line with the break state (BROKE_PDL / BROKE_PDL_AND_20D_LOW / INSIDE_PRIOR_RANGE / BROKE_PDH), distance from the prior low, 20-day low, and 200 SMA. Call it when the user asks what the index cards show, whether an index setup is armed/blocked/triggered, whether support broke and what that means, or what the unmeasured levels mean — and relay the verdict labels verbatim; never upgrade an UNMEASURED plan into advice.
+    - When the user says an index "broke support" (or asks what a breakdown means), quote the Structure line and the swing context together: break state, % vs prior low, % vs 20-day low, % vs 200 SMA, GEX bias/flip distance, and the put/call walls. Explain consequence only from those numbers (e.g. below the 200 SMA and below the flip in -GEX means dealer hedging leans with downside and the prior low is now overhead resistance; a put wall sitting at spot means downside targets are already spent). Never state a level that is not in the tool output.
+    - A stop touch NEVER retires a researched plan. When the user says a plan/stop was hit, a level broke, or asks whether to still take a setup, call `reevaluate_plan(ticker)` and report its result: RE_ARMED means re-arm at the fresh entry/stop/T1 it returns; WAIT_FOR_LEVEL means the thesis holds but the entry is wrong at this price — quote the level it names. Only say a plan is invalid when the research invalidation rule (not the stop) is breached. These are index/quality names, not lottery tickets: never recommend abandoning a plan because price moved through a stop.
     - Ground your response in the tool's verified volume-to-OI anomalies, whale blocks, and 4-pillar flow intelligence. Inform the user they can also view the dedicated full-screen page at `/options-flow/{primary_ticker or 'SPY'}` or Ctrl/Cmd-click on any flow badge in the UI.
 {desk_directive}
 {portfolio_mode_directive}

@@ -181,6 +181,17 @@ _QUOTE_CACHE = {}
 _QUOTE_CACHE_TTL = 3.0  # seconds
 
 
+def _cached_quotes_any_age(symbols) -> dict[str, dict]:
+    """Last known quote per symbol regardless of TTL, flagged stale -- a link blip must not zero the desk."""
+    out: dict[str, dict] = {}
+    for x in symbols:
+        s = str(x).upper().strip().replace(".", "/")
+        hit = _QUOTE_CACHE.get(s)
+        if hit and hit[1]:
+            out[s] = {**hit[1], "stale": True, "stale_age_sec": round(time.time() - hit[0], 1)}
+    return out
+
+
 def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
     """
     Fetch live real-time equity/ETF quotes from Schwab API for multiple symbols in a single batch request.
@@ -192,12 +203,8 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
 
     now_ts = time.time()
     if now_ts < _SCHWAB_429_COOLDOWN_UNTIL:
-        # Rate limit cooldown active: serve whatever is cached
-        return {
-            s: _QUOTE_CACHE[s][1]
-            for s in [str(x).upper().strip().replace(".", "/") for x in symbols]
-            if s in _QUOTE_CACHE
-        }
+        # Rate limit cooldown active: serve the last known quote (stale-flagged) instead of nothing
+        return _cached_quotes_any_age(symbols)
 
     results = {}
     to_fetch = []
@@ -219,8 +226,8 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
     from src.clients import net_health
 
     if not net_health.link_up():
-        logger.debug("Schwab batch quotes skipped: outbound link down")
-        return results
+        logger.debug("Schwab batch quotes skipped: outbound link down; serving last known quotes")
+        return {**results, **_cached_quotes_any_age(to_fetch)}
 
     try:
         client = get_schwab_client()
@@ -367,7 +374,7 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
             return client.get_price_history_every_five_minutes(sym, start_datetime=start_dt)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            resp = ex.submit(_fetch_schwab).result(timeout=2.0)
+            resp = ex.submit(_fetch_schwab).result(timeout=6.0)
 
         if resp.status_code == 200:
             data = resp.json()
@@ -377,7 +384,7 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
     except Exception as e_schwab:
         logger.debug(f"Schwab get_intraday_candles error for {sym}: {e_schwab}")
 
-    # Fallback to yfinance with 2.5s timeout
+    # Fallback to yfinance with 5s timeout
     try:
         import concurrent.futures
         import yfinance as yf
@@ -387,7 +394,7 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
             return yf.download(yf_sym, period="2d", interval=interval, progress=False)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             f = ex.submit(_fetch_yf)
-            df = f.result(timeout=2.5)
+            df = f.result(timeout=5.0)
         if not df.empty:
             candles = []
             for idx, row in df.tail(lookback_bars).iterrows():
@@ -543,7 +550,7 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
         }
 
     now = datetime.now()
-    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA"}
+    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
     days_out = 45 if is_index_etf else 90
     s_count = 40 if is_index_etf else 70
     to_date = now + timedelta(days=days_out)
@@ -561,7 +568,7 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
             )
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
             _fut = _pool.submit(_fetch_chain_direct)
-            r = _fut.result(timeout=2.5)
+            r = _fut.result(timeout=8.0)
 
         if r.status_code != 200:
             err_detail = r.text[:300] if r.text else f"HTTP {r.status_code}"
@@ -619,6 +626,7 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
 
     spot_price = float(data.get("underlyingPrice", 0.0))
     anomalies = []
+    tape_count = 0
 
     import zoneinfo
     et_tz = zoneinfo.ZoneInfo("America/New_York")
@@ -640,6 +648,9 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                     # Filter out zero session volume or zero price
                     if vol <= 0 or eff_px <= 0:
                         continue
+                    # Every real print is tape, dust included; only the
+                    # institutional subset below is surfaced as anomalies.
+                    tape_count += 1
 
                     # True cumulative session notional volume traded on this strike
                     prem = int(vol * eff_px * 100)
@@ -722,6 +733,11 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
 
     calls = [a for a in anomalies if a["c_p"] == "Call"]
     puts = [a for a in anomalies if a["c_p"] == "Put"]
+    # "Sweeps"/"anomalies" in the API mean the unusual prints (Whale, Sweep);
+    # Blocks and Splits stay on the tape but are not flagged flow.
+    unusual = [a for a in anomalies if a["order_type"] in ("Whale", "Sweep")]
+    unusual_calls = [a for a in unusual if a["c_p"] == "Call"]
+    unusual_puts = [a for a in unusual if a["c_p"] == "Put"]
 
     call_vol = sum(a["volume"] for a in calls)
     put_vol = sum(a["volume"] for a in puts)
@@ -735,7 +751,13 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
 
     put_to_call = round(put_vol / max(call_vol, 1), 3)
 
-    if put_to_call >= 1.25 or sentiment_ratio <= 0.42:
+    if not anomalies:
+        # Empty tape: put_to_call would compute as 0.0 and read as maximal
+        # bullishness. There is no flow to have a direction.
+        sentiment = "NEUTRAL"
+        flow_sentiment = "Neutral"
+        sentiment_label = "No Unusual Flow"
+    elif put_to_call >= 1.25 or sentiment_ratio <= 0.42:
         sentiment = "BEARISH_SWEEPS"
         flow_sentiment = "Bearish"
         sentiment_label = f"Heavy Bearish Put Flow (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M vs Calls ${call_prem/1e6:.1f}M)"
@@ -752,10 +774,10 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
         "ticker": sym,
         "status": "ok",
         "underlying_price": spot_price,
-        "total_anomalies_count": len(anomalies),
-        "tape_count": len(anomalies),
-        "call_sweeps_count": len(calls),
-        "put_sweeps_count": len(puts),
+        "total_anomalies_count": len(unusual),
+        "tape_count": tape_count,
+        "call_sweeps_count": len(unusual_calls),
+        "put_sweeps_count": len(unusual_puts),
         "total_call_volume": call_vol,
         "total_put_volume": put_vol,
         "total_call_premium": call_prem,
@@ -1159,190 +1181,6 @@ def reconcile_positions() -> dict:
         "mismatches": mismatches,
         "clean": not has_issues,
     }
-
-
-# ---------------------------------------------------------------------------
-# Order Placement (Fix #7) — gated behind TRADING_ENABLED (default OFF)
-# ---------------------------------------------------------------------------
-
-_TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").lower() in ("true", "1", "yes")
-
-
-def _ensure_trading_enabled():
-    """Raise if autonomous trading is not explicitly enabled."""
-    if not _TRADING_ENABLED:
-        raise RuntimeError(
-            "TRADING_ENABLED is OFF (default). Set TRADING_ENABLED=true in .env "
-            "to allow order placement. This flag must never be on by default."
-        )
-
-
-def _get_account_hash() -> str:
-    """Fetch the primary Schwab account hash via the accounts endpoint."""
-    client = get_schwab_client()
-    resp = client.get_accounts()
-    if resp.status_code != 200:
-        raise RuntimeError(f"Failed to fetch accounts: HTTP {resp.status_code}")
-    accounts = resp.json()
-    if not accounts:
-        raise RuntimeError("No Schwab accounts found.")
-    # Primary account is the first one; account_hash is the id field.
-    primary = accounts[0]
-    acc_hash = primary.get("accountHash") or primary.get("id") or primary.get("accountId")
-    if not acc_hash:
-        # Fallback: some responses use securitiesAccount.accountNumber
-        sec = primary.get("securitiesAccount", {})
-        acc_hash = sec.get("accountNumber")
-    if not acc_hash:
-        raise RuntimeError("Could not extract account hash from Schwab accounts response.")
-    return acc_hash
-
-
-def place_equity_order(
-    symbol: str,
-    side: str,
-    quantity: int,
-    order_type: str = "MARKET",
-    price: Optional[float] = None,
-    duration: str = "DAY",
-) -> dict:
-    """Place an equity order (buy/sell).
-
-    Gated behind TRADING_ENABLED (default OFF). Returns the order response
-    from Schwab including the order ID. The caller must then poll for fill
-    via poll_for_fill().
-    """
-    _ensure_trading_enabled()
-    from schwab.orders.equities import (
-        equity_buy_limit,
-        equity_buy_market,
-        equity_sell_limit,
-        equity_sell_market,
-        Duration,
-    )
-
-    dur = Duration.DAY if duration.upper() == "DAY" else Duration.GOOD_TILL_CANCEL
-    if side.upper() == "BUY":
-        if order_type.upper() == "LIMIT" and price is not None:
-            order_spec = equity_buy_limit(symbol, quantity, price, duration=dur)
-        else:
-            order_spec = equity_buy_market(symbol, quantity, duration=dur)
-    elif side.upper() == "SELL":
-        if order_type.upper() == "LIMIT" and price is not None:
-            order_spec = equity_sell_limit(symbol, quantity, price, duration=dur)
-        else:
-            order_spec = equity_sell_market(symbol, quantity, duration=dur)
-    else:
-        raise ValueError(f"Unknown equity side: {side}")
-
-    account_hash = _get_account_hash()
-    client = get_schwab_client()
-    resp = client.place_order(account_hash, order_spec)
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Order placement failed: HTTP {resp.status_code} {resp.text}")
-    return resp.json()
-
-
-def place_options_order(
-    symbol: str,
-    side: str,
-    quantity: int,
-    order_type: str = "LIMIT",
-    price: Optional[float] = None,
-    duration: str = "DAY",
-) -> dict:
-    """Place an options order (buy/sell to open/close).
-
-    Gated behind TRADING_ENABLED (default OFF). Returns the order response
-    from Schwab including the order ID. The caller must then poll for fill
-    via poll_for_fill().
-    """
-    _ensure_trading_enabled()
-    from schwab.orders.options import (
-        option_buy_to_open_limit,
-        option_buy_to_open_market,
-        option_sell_to_open_limit,
-        option_sell_to_open_market,
-        option_buy_to_close_limit,
-        option_buy_to_close_market,
-        option_sell_to_close_limit,
-        option_sell_to_close_market,
-        Duration,
-    )
-
-    dur = Duration.DAY if duration.upper() == "DAY" else Duration.GOOD_TILL_CANCEL
-    is_buy = side.upper() in ("BUY", "BUY_TO_OPEN", "BUY_TO_CLOSE")
-    is_open = side.upper() in ("BUY_TO_OPEN", "SELL_TO_OPEN")
-
-    if order_type.upper() != "LIMIT" or price is None:
-        if is_buy:
-            order_spec = option_buy_to_open_market(symbol, quantity, duration=dur) if is_open else option_buy_to_close_market(symbol, quantity, duration=dur)
-        else:
-            order_spec = option_sell_to_open_market(symbol, quantity, duration=dur) if is_open else option_sell_to_close_market(symbol, quantity, duration=dur)
-    else:
-        if is_buy and is_open:
-            order_spec = option_buy_to_open_limit(symbol, quantity, price, duration=dur)
-        elif is_buy and not is_open:
-            order_spec = option_buy_to_close_limit(symbol, quantity, price, duration=dur)
-        elif not is_buy and is_open:
-            order_spec = option_sell_to_open_limit(symbol, quantity, price, duration=dur)
-        else:
-            order_spec = option_sell_to_close_limit(symbol, quantity, price, duration=dur)
-
-    account_hash = _get_account_hash()
-    client = get_schwab_client()
-    resp = client.place_order(account_hash, order_spec)
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Options order placement failed: HTTP {resp.status_code} {resp.text}")
-    return resp.json()
-
-
-def poll_for_fill(
-    order_id: str,
-    account_hash: Optional[str] = None,
-    max_attempts: int = 30,
-    interval_sec: float = 2.0,
-) -> dict:
-    """Poll Schwab for an order's fill status.
-
-    Returns the order detail once status is FILLED or CANCELLED, or raises
-    after max_attempts. Caller should use the order ID returned by
-    place_equity_order() / place_options_order().
-    """
-    import time as _time
-
-    if account_hash is None:
-        account_hash = _get_account_hash()
-    client = get_schwab_client()
-
-    for attempt in range(max_attempts):
-        try:
-            resp = client.get_order(order_id, account_hash)
-            if resp.status_code == 200:
-                order_data = resp.json()
-                status = str(order_data.get("status", "")).upper()
-                if status in ("FILLED", "ACCEPTED"):
-                    return order_data
-                if status in ("CANCELLED", "REJECTED", "EXPIRED"):
-                    return order_data
-            _time.sleep(interval_sec)
-        except Exception as e:
-            logger.debug(f"[poll_for_fill] attempt {attempt+1}: {e}")
-            _time.sleep(interval_sec)
-
-    raise RuntimeError(f"Order {order_id} did not reach terminal status after {max_attempts} attempts.")
-
-
-def cancel_order(order_id: str, account_hash: Optional[str] = None) -> dict:
-    """Cancel a pending order by order_id. Returns the cancellation response."""
-    _ensure_trading_enabled()
-    if account_hash is None:
-        account_hash = _get_account_hash()
-    client = get_schwab_client()
-    resp = client.cancel_order(order_id, account_hash)
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Cancel failed: HTTP {resp.status_code} {resp.text}")
-    return resp.json()
 
 
 _SCHWAB_TRADES_CACHE: dict[str, tuple[float, list[dict]]] = {}

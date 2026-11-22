@@ -85,10 +85,11 @@ window.AppTrades = {
     const panel = document.getElementById('trades-scoreboard-panel');
     if (!panel) return;
     try {
-      const [resScoreboard, resSources, trust] = await Promise.all([
+      const [resScoreboard, resSources, trust, patLab] = await Promise.all([
         fetch('/api/scoreboard').then(r => r.ok ? r.json() : null).catch(() => null),
         fetch('/api/trades/sources').then(r => r.ok ? r.json() : null).catch(() => null),
         fetch('/api/notifications/trust').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/trades/pattern-lab').then(r => r.ok ? r.json() : null).catch(() => null),
       ]);
 
       const sources = (resSources && resSources.sources) ? resSources.sources : ((resScoreboard && resScoreboard.swing) ? resScoreboard.swing : []);
@@ -224,7 +225,77 @@ window.AppTrades = {
         `;
       }
 
+      if (patLab && patLab.success) {
+        const ra = patLab.reanalyze || {};
+        const sa = ra.stop_attribution || {};
+        const ta = sa.type_a_noise || {};
+        const tb = sa.type_b_breakdown || {};
+        const sweep = ra.atr_sweep || {};
+        const pats = patLab.patterns || [];
+        const fmtPct = (o) => (o && o.mean != null) ? `${o.mean >= 0 ? '+' : ''}${(o.mean * 100).toFixed(1)}% (n=${o.n || 0})` : '–';
+        const fmtR = (o) => (o && o.mean != null) ? `${o.mean >= 0 ? '+' : ''}${Number(o.mean).toFixed(3)}R` : '–';
+        const sweepChips = Object.entries(sweep).map(([k, v]) =>
+          `<span class="pill ${(v && v.mean >= 0) ? 'green' : ''}" style="font-size:10px; font-family:var(--font-mono);">${k}: ${fmtR(v)}</span>`
+        ).join(' ');
+        html += `
+          <details style="background:var(--bg-surface); border:1px solid var(--border); border-radius:8px; padding:8px 12px; margin-top:8px;">
+            <summary style="font-size:11px; font-weight:700; color:var(--cyan-light); cursor:pointer;">
+              🔬 Research Pattern &amp; Stop-Attribution Lab (Type A/B Stops · ATR Sweep · Long &amp; Shadow-Short Cuts vs SPY)
+            </summary>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px; margin-top:10px; font-size:11px; font-family:var(--font-mono);">
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
+                <div style="font-size:9.5px; color:var(--text-muted); font-weight:700;">SPOT ALPHA (10D VS SPY)</div>
+                <div style="font-size:14px; font-weight:800; color:#10b981; margin-top:2px;">${fmtPct((ra.spot_vs_plan || {}).hold10_vs_spy)}</div>
+              </div>
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
+                <div style="font-size:9.5px; color:var(--amber); font-weight:700;">TYPE A NOISE STOPS (BEAT SPY)</div>
+                <div style="font-size:14px; font-weight:800; color:var(--amber); margin-top:2px;">${ta.n || 0} stops · ${fmtPct(ta.hold10_vs_spy)}</div>
+              </div>
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
+                <div style="font-size:9.5px; color:var(--rose-light); font-weight:700;">TYPE B TRUE BREAKDOWNS</div>
+                <div style="font-size:14px; font-weight:800; color:var(--rose-light); margin-top:2px;">${tb.n || 0} stops · ${fmtPct(tb.hold10_vs_spy)}</div>
+              </div>
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px;">
+                <div style="font-size:9.5px; color:var(--text-muted); font-weight:700;">CONSTANT-RISK ATR STOP SWEEP</div>
+                <div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:4px;">${sweepChips || '–'}</div>
+              </div>
+            </div>
+            ${pats.length ? `
+            <div style="overflow-x:auto; margin-top:10px;">
+              <table class="data-table" style="width:100%; border-collapse:collapse; font-size:11px; font-family:var(--font-mono);">
+                <thead>
+                  <tr style="background:var(--bg-subtle); border-bottom:1px solid var(--border); text-transform:uppercase; font-size:9.5px; color:var(--text-muted);">
+                    <th style="text-align:left; padding:5px 10px;">Pattern Cut</th>
+                    <th style="text-align:right; padding:5px 8px;">N</th>
+                    <th style="text-align:right; padding:5px 8px;">Dates</th>
+                    <th style="text-align:right; padding:5px 8px;">Date-Weighted (DEW)</th>
+                    <th style="text-align:right; padding:5px 8px;">Raw Mean</th>
+                    <th style="text-align:right; padding:5px 8px;">% Neg</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${pats.map(p => `
+                    <tr style="border-bottom:1px solid var(--border);">
+                      <td style="padding:4px 10px; font-weight:700;">${p.cut}</td>
+                      <td style="padding:4px 8px; text-align:right;">${p.n}</td>
+                      <td style="padding:4px 8px; text-align:right; color:var(--text-muted);">${p.n_dates}</td>
+                      <td style="padding:4px 8px; text-align:right; font-weight:800; color:${p.dew >= 0 ? '#10b981' : '#f43f5e'};">${p.dew >= 0 ? '+' : ''}${Number(p.dew).toFixed(3)}</td>
+                      <td style="padding:4px 8px; text-align:right; color:var(--text-muted);">${p.raw >= 0 ? '+' : ''}${Number(p.raw).toFixed(3)}</td>
+                      <td style="padding:4px 8px; text-align:right;">${p.hit_pct}%</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>` : ''}
+          </details>
+        `;
+      }
+
+      html += `<div id="trades-bench-chart-host" style="margin-top:8px;"></div>`;
       panel.innerHTML = html;
+      if (window.AppWatchlist && typeof window.AppWatchlist.loadBenchmarkChart === 'function') {
+        window.AppWatchlist.loadBenchmarkChart('trades-bench-chart-host');
+      }
     } catch (e) {
       console.warn('Failed loading scoreboard panel:', e);
     }
@@ -368,8 +439,11 @@ window.AppTrades = {
     el.innerHTML = '<div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase; font-weight:800; padding:8px 14px 0;">Best setups now (R:R 2.0+, highest first)</div><div style="display:flex; gap:10px; flex-wrap:wrap; padding:8px 14px 12px;">' +
       cand.map((t) => {
         const a = t.action, act = a.label === 'ACT', rr = act ? t.rr_live : a.rr_top, c = act ? '#10b981' : '#f59e0b';
-        return `<div style="border:1px solid ${c}; border-radius:8px; padding:8px 12px; min-width:190px; cursor:pointer;" onclick="AppSwing.handleTickerClick(event,'${t.ticker}','${t.date}','trades')">
-          <b style="font-family:var(--font-mono);">${t.ticker}</b> <span style="color:${c}; font-weight:900; font-size:11px;">${a.label}</span> <span style="font-size:11px;">R:R ${Number(rr).toFixed(1)}${act ? '' : ' at zone top'}</span>
+        return `<div style="border:1px solid ${c}; border-radius:8px; padding:8px 12px; min-width:210px; cursor:pointer;" onclick="AppSwing.handleTickerClick(event,'${t.ticker}','${t.date}','trades')">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <span><b style="font-family:var(--font-mono);">${t.ticker}</b> <span style="color:${c}; font-weight:900; font-size:11px;">${a.label}</span> <span style="font-size:11px;">R:R ${Number(rr).toFixed(1)}${act ? '' : ' at zone top'}</span></span>
+            <button class="btn secondary" style="padding:1px 6px; font-size:10px; font-weight:700; color:var(--blue);" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt('Evaluate $${t.ticker} right now against its plan (Zone $${Number(t.entry_zone_low||0).toFixed(2)}-$${Number(t.entry_zone_high||0).toFixed(2)}, Stop $${Number(t.tactical_stop||0).toFixed(2)}, T1 $${Number(t.target_1||0).toFixed(2)}): should I enter shares, take the defined-risk option, or wait?', '${t.ticker}')" title="Ask Rev Chat about ${t.ticker}">💬</button>
+          </div>
           <div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">${act ? 'in zone now' : 'limit $' + Number(t.entry_zone_high).toFixed(2)} · stop $${Number(t.tactical_stop).toFixed(2)} · T1 $${Number(t.target_1).toFixed(2)}</div></div>`;
       }).join('') + '</div>';
   },

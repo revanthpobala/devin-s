@@ -30,8 +30,6 @@ _SPENDING_CAP_EXCEEDED = False
 
 def _has_quota() -> bool:
     global _SPENDING_CAP_EXCEEDED
-    if _SPENDING_CAP_EXCEEDED:
-        return False
     with _USAGE_LOCK:
         now = datetime.now(timezone.utc)
         month_key = now.strftime("%Y-%m")
@@ -44,6 +42,8 @@ def _has_quota() -> bool:
         if usage.get("month") != month_key:
             _SPENDING_CAP_EXCEEDED = False
             return True
+        if _SPENDING_CAP_EXCEEDED:
+            return False
         if usage.get("spending_cap_exceeded"):
             _SPENDING_CAP_EXCEEDED = True
             logger.debug(f"Gemini grounding monthly spending cap exceeded for {month_key}. Fast-failing API query.")

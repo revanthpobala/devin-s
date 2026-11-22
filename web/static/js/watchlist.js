@@ -501,7 +501,7 @@ window.AppWatchlist = {
     const avgWin$ = wonCount > 0 ? (wonDollars / wonCount).toFixed(2) : 'n/a';
     const avgLoss$ = lostCount > 0 ? (lostDollars / lostCount).toFixed(2) : 'n/a';
     const netDollars = (wonDollars + lostDollars + activeDollars).toFixed(2);
-    const netSign = Number(netDollars) >= 0 ? '+' : '';
+    const netSign = Number(netDollars) >= 0 ? '+' : '-';
     const netColor = Number(netDollars) >= 0 ? 'var(--emerald-light, #10b981)' : 'var(--rose-light, #f43f5e)';
     const profitFactor = Math.abs(lostDollars) > 0 ? (Math.abs(wonDollars) / Math.abs(lostDollars)).toFixed(2) : 'n/a';
 
@@ -2197,9 +2197,12 @@ window.AppWatchlist = {
   // ON-DEMAND SUGGESTED TRADES AUDIT & PERFORMANCE TRAIL MODAL
   // =========================================================================
   _auditPage: 1,
-  _auditPageSize: 10,
-  _auditWindow: 100,
+  _auditPageSize: 25,
+  _auditWindow: 0,
   _activeAuditTab: 'ALL',
+  _groupByThesis: true,
+  _auditSort: 'filled_first',
+  _auditReqSeq: 0,
   _auditSearchQuery: '',
   _auditSearchTimer: null,
 
@@ -2229,6 +2232,7 @@ window.AppWatchlist = {
   },
 
   async loadAuditData(forceEvaluate = false) {
+    const seq = ++this._auditReqSeq;
     try {
       const params = {
         tab: this._activeAuditTab || 'ALL',
@@ -2236,6 +2240,8 @@ window.AppWatchlist = {
         page: this._auditPage || 1,
         page_size: this._auditPageSize || 10,
         window: (this._auditWindow !== undefined) ? this._auditWindow : 100,
+        primary_only: Boolean(this._groupByThesis),
+        sort: this._auditSort || 'filled_first',
       };
 
       let res;
@@ -2245,6 +2251,7 @@ window.AppWatchlist = {
       } else {
         res = await window.AppApi.getTradesAudit(params);
       }
+      if (seq !== this._auditReqSeq) return; // Discard stale out-of-order response
       this._auditData = res;
       this.renderAuditModal();
       this.updateAuditToolbarBadge();
@@ -2258,11 +2265,15 @@ window.AppWatchlist = {
     if (!badge || !this._auditData || !this._auditData.summary) return;
     const s = this._auditData.summary;
     const net = Number(s.net_profit || 0);
-    const sign = net >= 0 ? '+' : '';
+    const sign = net >= 0 ? '+' : '-';
     const wr = s.resolved_win_rate !== undefined ? `${s.resolved_win_rate}% WR` : '';
     const winLabel = (s.window && s.window > 0) ? `Last ${s.window}` : 'All';
-    badge.innerText = `${sign}${net.toFixed(2)}R (${wr}) . ${winLabel}`;
-    badge.className = net >= 0 ? 'pill green' : 'pill red';
+    // The index test, not the raw R: a -2% book in a -8% tape is winning.
+    const alpha = s.mean_alpha_vs_spy_pct;
+    const alphaTxt = (alpha === null || alpha === undefined) ? '' :
+      ` · ${Number(alpha) >= 0 ? '+' : ''}${Number(alpha).toFixed(2)}% vs SPY${s.beat_spy_pct !== null && s.beat_spy_pct !== undefined ? ` (${s.beat_spy_pct}% beat)` : ''}`;
+    badge.innerText = `${sign}${Math.abs(net).toFixed(2)}R (${wr})${alphaTxt} . ${winLabel}`;
+    badge.className = (net >= 0 || (alpha !== null && alpha !== undefined && Number(alpha) >= 0)) ? 'pill green' : 'pill red';
   },
 
   async triggerAuditEvaluation() {
@@ -2275,6 +2286,8 @@ window.AppWatchlist = {
 
     try {
       await this.loadAuditData(true);
+      this._benchData = null;
+      this.loadBenchmarkChart('modal-audit-bench-chart');
       if (window.AppStatus && window.AppStatus.showToast) {
         window.AppStatus.showToast('✅ Evaluated realtime quotes for active setups on demand without API overload.');
       }
@@ -2293,6 +2306,20 @@ window.AppWatchlist = {
   setAuditTab(tab) {
     this._activeAuditTab = tab;
     this._auditPage = 1;
+    if (tab === 'IN_PROFIT' || tab === 'WON') this._auditSort = 'r_desc';
+    else if (tab === 'IN_LOSS' || tab === 'STOPPED') this._auditSort = 'r_asc';
+    else if (this._auditSort === 'r_desc' || this._auditSort === 'r_asc') this._auditSort = 'filled_first';
+    const sortEl = document.getElementById('select-audit-sort');
+    if (sortEl) sortEl.value = this._auditSort;
+    const bookMap = { ALL: 'barbell_70_30', DR_APPROVED: 'dr_approved', MECH_SCAN: 'picks_hold', OPTIONS: 'options_r', SHORT: 'shorts_r', SHARES: 'gated_r' };
+    if (bookMap[tab]) {
+      this._pendingBenchBook = bookMap[tab];
+      if (this._benchData && this._benchData.books && this._benchData.books[bookMap[tab]]) {
+        this._benchBook = bookMap[tab];
+        this._pendingBenchBook = null;
+        this.renderBenchmarkChart('modal-audit-bench-chart');
+      }
+    }
     const container = document.getElementById('audit-modal-filter-tabs');
     if (container) {
       container.querySelectorAll('button').forEach(btn => {
@@ -2356,6 +2383,80 @@ window.AppWatchlist = {
     const p = this._auditData.pagination || {};
     const trades = this._auditData.trades || [];
 
+    // Ensure modal body & table container never collapse to 1 row across all 10 HTML templates,
+    // and ensure Layered / Shadow Short tabs + per-vehicle KPI strip exist everywhere.
+    const modalBox = document.querySelector('#modal-watchlist-audit .modal-content');
+    if (modalBox) modalBox.style.maxHeight = '95vh';
+    const modalBody = document.getElementById('watchlist-audit-modal-body');
+    if (modalBody) { modalBody.style.padding = '8px 14px'; modalBody.style.gap = '8px'; }
+    const tblBox = document.getElementById('audit-table-container');
+    if (tblBox) { tblBox.style.flexShrink = '0'; tblBox.style.minHeight = '340px'; }
+    const winSel = document.getElementById('select-audit-window');
+    if (winSel && String(this._auditWindow) !== winSel.value) winSel.value = String(this._auditWindow);
+    const mBodyEl = document.getElementById('watchlist-audit-modal-body');
+    if (mBodyEl) {
+      mBodyEl.style.padding = '12px 18px';
+      mBodyEl.style.gap = '10px';
+    }
+    const kpiStrip = document.getElementById('modal-audit-kpi-strip');
+    if (kpiStrip && !document.getElementById('modal-audit-vehicle-kpis')) {
+      const vk = document.createElement('div');
+      vk.id = 'modal-audit-vehicle-kpis';
+      vk.style.cssText = 'display:flex; gap:8px; flex-wrap:wrap; margin:0;';
+      kpiStrip.parentNode.insertBefore(vk, kpiStrip.nextSibling);
+    }
+    if (kpiStrip && !document.getElementById('modal-audit-bench-chart')) {
+      const bc = document.createElement('div');
+      bc.id = 'modal-audit-bench-chart';
+      const anchor = document.getElementById('modal-audit-vehicle-kpis') || kpiStrip;
+      anchor.parentNode.insertBefore(bc, anchor.nextSibling);
+    }
+    this.loadBenchmarkChart('modal-audit-bench-chart');
+    const tabsRow = document.getElementById('audit-modal-filter-tabs');
+    if (tabsRow && !tabsRow.querySelector('[data-audit-tab="LAYERED"]')) {
+      const sharesBtn = tabsRow.querySelector('[data-audit-tab="SHARES"]');
+      const htmlAdd = `<button class="tab-pill-btn" data-audit-tab="IN_PROFIT" onclick="AppWatchlist.setAuditTab('IN_PROFIT')" title="All filled trades currently or closed in profit (+R), sorted highest R first">🟢 In Profit <span class="pill green" id="audit-tab-count-in-profit">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="IN_LOSS" onclick="AppWatchlist.setAuditTab('IN_LOSS')" title="All filled trades currently or closed in loss (-R), sorted worst loss first">🔴 In Loss <span class="pill red" id="audit-tab-count-in-loss">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="DR_APPROVED" onclick="AppWatchlist.setAuditTab('DR_APPROVED')" title="Pure Deep Research ENTER / ARMED + Short dossiers">🔬 DR Approved <span class="pill green" id="audit-tab-count-dr-approved">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="LAYERED" onclick="AppWatchlist.setAuditTab('LAYERED')">🪜 Layered <span class="pill blue" id="audit-tab-count-layered">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="SHORT" onclick="AppWatchlist.setAuditTab('SHORT')" title="Short setups (short equity / bear put spreads)">🐻 Shorts <span class="pill red" id="audit-tab-count-short">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="DR_STALK" onclick="AppWatchlist.setAuditTab('DR_STALK')" title="Deep Research conditional STALK / WATCH shelves (not auto-entered)">👀 DR Stalk <span class="pill amber" id="audit-tab-count-dr-stalk">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="MECH_SCAN" onclick="AppWatchlist.setAuditTab('MECH_SCAN')" title="Unresearched mechanical RSI2 / Rule scans (quarantined from Deep Research KPI)">🤖 Mech Scans <span class="pill" id="audit-tab-count-mech-scan">0</span></button>` +
+                      `<button class="tab-pill-btn" data-audit-tab="SHADOW" onclick="AppWatchlist.setAuditTab('SHADOW')" title="Gate-rejected &amp; CASH_SKIP rows">👻 Shadow <span class="pill" id="audit-tab-count-shadow">0</span></button>`;
+      if (sharesBtn) sharesBtn.insertAdjacentHTML('afterend', htmlAdd);
+    }
+    if (tabsRow) {
+      tabsRow.style.gap = '5px';
+      tabsRow.querySelectorAll('button').forEach(btn => {
+        btn.style.padding = '4px 8px';
+        btn.style.fontSize = '10.5px';
+        btn.classList.toggle('active', btn.dataset.auditTab === this._activeAuditTab);
+      });
+    }
+    const searchInp = document.getElementById('audit-search-input');
+    if (searchInp && !document.getElementById('btn-audit-group-thesis')) {
+      const searchBox = searchInp.parentNode;
+      searchBox.style.minWidth = '210px';
+      searchBox.insertAdjacentHTML('afterend',
+        `<div style="display:inline-flex; align-items:center; gap:6px;">` +
+        `<select id="select-audit-sort" onchange="AppWatchlist._auditSort=this.value; AppWatchlist._auditPage=1; AppWatchlist.loadAuditData();" style="width:auto; font-size:10.5px; font-weight:700; padding:4px 8px; border-radius:6px; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-main); cursor:pointer;">` +
+        `<option value="filled_first">Sort: Filled &amp; Newest First</option>` +
+        `<option value="r_desc">Sort: 🟢 Best +R First</option>` +
+        `<option value="r_asc">Sort: 🔴 Worst -R First</option>` +
+        `<option value="pnl_desc">Sort: 💰 Best $ P&amp;L</option>` +
+        `<option value="date_desc">Sort: Newest (incl. Waiting)</option>` +
+        `</select>` +
+        `<button id="btn-audit-group-thesis" onclick="AppWatchlist._groupByThesis=!AppWatchlist._groupByThesis; AppWatchlist._auditPage=1; AppWatchlist.loadAuditData();" class="pill" title="Toggle between 1 primary row per thesis vs expanding every Shares / Layered / Options leg" style="cursor:pointer; white-space:nowrap; font-size:10.5px; font-weight:800; padding:5px 10px; border:1px solid var(--border);"></button>` +
+        `</div>`
+      );
+    }
+    const grpBtn = document.getElementById('btn-audit-group-thesis');
+    if (grpBtn) {
+      grpBtn.textContent = this._groupByThesis ? '☑️ 1 Row / Thesis' : '📚 All Legs';
+      grpBtn.style.background = this._groupByThesis ? 'rgba(16,185,129,0.12)' : 'var(--bg-subtle)';
+      grpBtn.style.color = this._groupByThesis ? '#10b981' : 'var(--text-muted)';
+    }
+
     // 1. Update Evaluation Timestamp
     const timeEl = document.getElementById('modal-audit-evaluated-time');
     if (timeEl && s.last_evaluated_at) {
@@ -2374,12 +2475,21 @@ window.AppWatchlist = {
     setAuditBadge('audit-tab-count-all', tc.all);
     setAuditBadge('audit-tab-count-options', tc.options);
     setAuditBadge('audit-tab-count-shares', tc.shares);
+    setAuditBadge('audit-tab-count-in-profit', tc.in_profit);
+    setAuditBadge('audit-tab-count-in-loss', tc.in_loss);
+    setAuditBadge('audit-tab-count-dr-approved', tc.dr_approved);
+    setAuditBadge('audit-tab-count-layered', tc.layered);
+    setAuditBadge('audit-tab-count-short', tc.short);
+    setAuditBadge('audit-tab-count-dr-stalk', tc.dr_stalk);
+    setAuditBadge('audit-tab-count-mech-scan', tc.mech_scan);
+    setAuditBadge('audit-tab-count-shadow', tc.shadow);
     setAuditBadge('audit-tab-count-won', tc.won);
     setAuditBadge('audit-tab-count-stopped', tc.stopped);
     setAuditBadge('audit-tab-count-active', tc.active);
     setAuditBadge('audit-tab-count-stalking', tc.stalking);
     setAuditBadge('audit-tab-count-income', tc.income);
     setAuditBadge('audit-tab-count-invalid', tc.invalid);
+    this.renderVehicleKpis(this._auditData.by_vehicle || {}, this._auditData.by_pattern || {});
 
     // 4. Update Pagination Bar
     this.renderAuditPagination(p);
@@ -2420,6 +2530,718 @@ window.AppWatchlist = {
     }
   },
 
+  renderVehicleKpis(byVehicle, byPattern = {}) {
+    // Compact single-line inline pill bar for Vehicles + Patterns (saves ~140px of vertical height so trades stay visible)
+    const el = document.getElementById('modal-audit-vehicle-kpis');
+    if (!el) return;
+    const order = ['SHARES', 'DIRECTIONAL_OPTIONS', 'LAYERED', 'INCOME', 'SHORT'];
+    const label = { SHARES: '📈 Shares', LAYERED: '🪜 Layered', DIRECTIONAL_OPTIONS: '⚡ Options',
+                    INCOME: '💵 Income', SHORT: '🐻 Shorts' };
+    const tabFor = { SHARES: 'SHARES', LAYERED: 'LAYERED', DIRECTIONAL_OPTIONS: 'OPTIONS', INCOME: 'INCOME', SHORT: 'SHORT' };
+    const vChips = order.filter((k) => byVehicle[k]).map((k) => {
+      const v = byVehicle[k];
+      const nr = Number(v.net_r || 0);
+      const col = nr >= 0 ? '#10b981' : '#f43f5e';
+      return `<button onclick="AppWatchlist.setAuditTab('${tabFor[k]}')" title="${v.count} rows · ${Number(v.win_rate_pct || 0).toFixed(0)}% win · $${Number(v.net_dollar || 0).toFixed(0)}" style="cursor:pointer; display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; background:var(--bg-subtle); border:1px solid var(--border); font-size:11px;">
+        <span style="font-weight:700; color:var(--text-main);">${label[k] || k}</span>
+        <span style="font-weight:800; font-family:var(--font-mono); color:${col};">${nr >= 0 ? '+' : ''}${nr.toFixed(2)}R</span>
+        <span style="font-size:10px; color:var(--text-muted);">(${v.count})</span>
+      </button>`;
+    });
+
+    const patMeta = {
+      RSI2: '📉 RSI2',
+      RR_SETUP: '⚖️ Zone R:R',
+      RR_SETUP_STRONG: '⚖️ Strong R:R',
+      OVERSOLD: '🩸 Oversold',
+      EARNINGS_DRIFT: '📣 PEAD',
+      CODE20: '🔄 Code20',
+      COIL: '🌀 Coil',
+      DEEP_DISCRETIONARY: '🔬 Deep Plan',
+      SHORT_CEILING: '🐻 Short',
+    };
+    const patChips = Object.entries(byPattern || {}).sort((a, b) => (b[1].count || 0) - (a[1].count || 0)).map(([k, p]) => {
+      const nr = Number(p.net_r || 0);
+      const col = nr >= 0 ? '#10b981' : '#f43f5e';
+      return `<button onclick="const inp=document.getElementById('audit-search-input'); if(inp) inp.value='${k}'; AppWatchlist.setAuditSearch('${k}');" title="${p.count} setups · ${p.won}W/${p.lost}L (${p.active} open) — click to filter" style="cursor:pointer; display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border-radius:999px; background:var(--bg-surface); border:1px solid var(--border); font-size:10.5px;">
+        <span style="font-weight:800; color:var(--cyan);">${patMeta[k] || k}</span>
+        <span style="font-weight:800; font-family:var(--font-mono); color:${col};">${nr >= 0 ? '+' : ''}${nr.toFixed(2)}R</span>
+        <span style="font-size:9.5px; color:var(--text-muted);">${p.won}W/${p.lost}L</span>
+      </button>`;
+    });
+
+    el.style.cssText = 'display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:0;';
+    el.innerHTML = vChips.join('') + (patChips.length ? `<span style="color:var(--border); padding:0 2px;">|</span><span style="font-size:10px; font-weight:800; color:var(--text-muted);">PATTERNS:</span>` + patChips.join('') : '');
+  },
+
+  _benchData: null,
+  _benchBook: 'barbell_70_30',
+  _benchCompareBook: null, // optional 2nd research book overlaid as dashed emerald line
+  _benchIndexes: { SPY: true, QQQ: true, IWM: true, DIA: true },
+  _benchView: 'cum',       // 'cum' | 'daily' | 'monthly' | 'alpha'
+  _benchRange: 'ALL',      // '1W' | '2W' | '1M' | '3M' | 'ALL' | 'M:YYYY-MM'
+  _benchPrimary: 'SPY',    // benchmark for alpha spread, daily bars & capture ratio
+  _benchMeta: {},          // hostId -> rendered geometry for hover/click/drag
+  _benchSelectedDate: null,
+  _benchDrag: {},          // hostId -> { down, startIdx, endIdx }
+
+  async loadBenchmarkChart(hostId = 'modal-audit-bench-chart') {
+    const el = document.getElementById(hostId);
+    if (!el) return;
+    if (!this._benchData) {
+      if (!el.innerHTML) {
+        el.innerHTML = `<div style="padding:14px 16px; border-radius:10px; background:var(--bg-subtle); border:1px solid var(--border); font-size:12px; color:var(--text-muted);">Loading index benchmark comparison…</div>`;
+      }
+      try {
+        const r = await fetch('/api/trades/benchmark-curve');
+        const j = r.ok ? await r.json() : null;
+        if (j && j.success && j.dates && j.dates.length > 1) this._benchData = j;
+      } catch (e) {}
+    }
+    if (!this._benchData) {
+      el.innerHTML = '';
+      return;
+    }
+    if (this._pendingBenchBook && this._benchData.books && this._benchData.books[this._pendingBenchBook]) {
+      this._benchBook = this._pendingBenchBook;
+      this._pendingBenchBook = null;
+    }
+    if (!this._benchData.books || !this._benchData.books[this._benchBook]) {
+      this._benchBook = Object.keys((this._benchData && this._benchData.books) || {})[0] || 'picks_hold';
+    }
+    this.renderBenchmarkChart(hostId);
+  },
+
+  toggleBenchIndex(sym, hostId) {
+    this._benchIndexes[sym] = !this._benchIndexes[sym];
+    this.renderBenchmarkChart(hostId);
+  },
+
+  setBenchBook(bookKey, hostId) {
+    this._benchBook = bookKey;
+    if (this._benchCompareBook === bookKey) this._benchCompareBook = null;
+    this.renderBenchmarkChart(hostId);
+  },
+
+  setBenchCompareBook(bookKey, hostId) {
+    this._benchCompareBook = (bookKey && bookKey !== this._benchBook) ? bookKey : null;
+    this.renderBenchmarkChart(hostId);
+  },
+
+  setBenchView(view, hostId) {
+    this._benchView = view;
+    if (view === 'monthly') this._benchRange = 'ALL';
+    this.renderBenchmarkChart(hostId);
+  },
+
+  setBenchRange(range, hostId) {
+    this._benchRange = range;
+    this.renderBenchmarkChart(hostId);
+  },
+
+  setBenchPrimary(sym, hostId) {
+    this._benchPrimary = sym;
+    this._benchIndexes[sym] = true;
+    this.renderBenchmarkChart(hostId);
+  },
+
+  _benchSlice(d) {
+    const dates = d.dates || [];
+    const n = dates.length;
+    let i0 = 0, i1 = n - 1;
+    const rng = this._benchRange || 'ALL';
+    if (rng.startsWith('M:')) {
+      const ym = rng.slice(2);
+      const idxs = [];
+      dates.forEach((dt, idx) => { if (String(dt).startsWith(ym)) idxs.push(idx); });
+      if (idxs.length) {
+        i0 = idxs[0];
+        i1 = idxs[idxs.length - 1];
+      }
+    } else if (rng === '1W') i0 = Math.max(0, n - 6);
+    else if (rng === '2W') i0 = Math.max(0, n - 11);
+    else if (rng === '1M') i0 = Math.max(0, n - 22);
+    else if (rng === '3M') i0 = Math.max(0, n - 64);
+
+    if (i1 - i0 < 1 && i0 > 0) i0 = Math.max(0, i1 - 1);
+    const rebase = (arr) => {
+      const base = Number((arr && arr[i0]) || 0);
+      const denom = Math.max(0.01, 1 + base / 100);
+      const out = [];
+      for (let i = i0; i <= i1; i++) {
+        const v = Number((arr && arr[i]) || 0);
+        out.push(Number((((1 + v / 100) / denom - 1) * 100).toFixed(2)));
+      }
+      return out;
+    };
+    const daily = (arr) => {
+      const out = [];
+      for (let i = i0; i <= i1; i++) {
+        const cur = Number((arr && arr[i]) || 0);
+        const prev = i > 0 ? Number((arr && arr[i - 1]) || 0) : cur;
+        const denom = Math.max(0.01, 1 + prev / 100);
+        out.push(i === 0 ? 0 : Number((((1 + cur / 100) / denom - 1) * 100).toFixed(2)));
+      }
+      return out;
+    };
+    return {
+      i0, i1,
+      dates: dates.slice(i0, i1 + 1),
+      regime: (d.regime_bull || []).slice(i0, i1 + 1),
+      rebase,
+      daily,
+    };
+  },
+
+  _benchMonthly(d, bookVals, idxMeta) {
+    const dates = d.dates || [];
+    const months = [];
+    const byM = {};
+    dates.forEach((dt, idx) => {
+      const ym = String(dt).slice(0, 7);
+      if (!byM[ym]) { byM[ym] = { ym, first: idx, last: idx }; months.push(byM[ym]); }
+      byM[ym].last = idx;
+    });
+    const mRet = (arr, first, last) => {
+      const bIdx = first > 0 ? first - 1 : first;
+      const b = 1 + Number((arr && arr[bIdx]) || 0) / 100;
+      const e = 1 + Number((arr && arr[last]) || 0) / 100;
+      return Number(((e / Math.max(0.01, b) - 1) * 100).toFixed(2));
+    };
+    return months.map(m => {
+      const row = { ym: m.ym, label: m.ym, book: mRet(bookVals, m.first, m.last), idx: {} };
+      idxMeta.forEach(im => {
+        const iv = d.indexes && d.indexes[im.k];
+        if (iv) row.idx[im.k] = mRet(iv, m.first, m.last);
+      });
+      return row;
+    });
+  },
+
+  _benchStats(bookCum, benchCum, bookDaily, benchDaily) {
+    let beat = 0, totalDays = 0;
+    let upB = 0, upI = 0, dnB = 0, dnI = 0;
+    for (let i = 0; i < bookDaily.length; i++) {
+      if (i === 0 && bookDaily[i] === 0 && benchDaily[i] === 0) continue;
+      totalDays++;
+      if (bookDaily[i] > benchDaily[i]) beat++;
+      if (benchDaily[i] > 0.05) { upB += bookDaily[i]; upI += benchDaily[i]; }
+      else if (benchDaily[i] < -0.05) { dnB += bookDaily[i]; dnI += benchDaily[i]; }
+    }
+    const maxDd = (cum) => {
+      let peak = 1, dd = 0;
+      for (const v of cum) {
+        const eq = 1 + v / 100;
+        if (eq > peak) peak = eq;
+        const d = (eq / peak - 1) * 100;
+        if (d < dd) dd = d;
+      }
+      return Number(dd.toFixed(2));
+    };
+    const activeDaily = [], activeAlpha = [];
+    for (let i = 0; i < bookDaily.length; i++) {
+      if (i === 0 && bookDaily[i] === 0 && benchDaily[i] === 0) continue;
+      activeDaily.push(bookDaily[i]);
+      activeAlpha.push(bookDaily[i] - benchDaily[i]);
+    }
+    const annRatio = (arr) => {
+      if (arr.length < 3) return null;
+      const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+      const variance = arr.reduce((a, b) => a + (b - mean) ** 2, 0) / (arr.length - 1);
+      const sd = Math.sqrt(variance);
+      return sd > 1e-6 ? Number(((mean / sd) * Math.sqrt(252)).toFixed(2)) : null;
+    };
+    return {
+      beat, totalDays,
+      beatPct: totalDays ? Math.round((beat / totalDays) * 100) : null,
+      upCap: upI > 0.1 ? Math.round((upB / upI) * 100) : null,
+      dnCap: dnI < -0.1 ? Math.round((dnB / dnI) * 100) : null,
+      bookDd: maxDd(bookCum),
+      benchDd: maxDd(benchCum),
+      sharpe: annRatio(activeDaily),
+      infoRatio: annRatio(activeAlpha),
+    };
+  },
+
+  _benchIdxFromEvt(evt, meta) {
+    const rect = evt.currentTarget.getBoundingClientRect();
+    if (!rect.width || meta.count < 1) return null;
+    const relX = ((evt.clientX - rect.left) / rect.width) * meta.W;
+    const clamped = Math.max(meta.padL, Math.min(meta.W - meta.padR, relX));
+    const frac = (clamped - meta.padL) / Math.max(1, meta.plotW);
+    const idx = meta.count === 1 ? 0 : (
+      meta.barMode
+        ? Math.max(0, Math.min(meta.count - 1, Math.floor(frac * meta.count)))
+        : Math.max(0, Math.min(meta.count - 1, Math.round(frac * (meta.count - 1))))
+    );
+    return { idx, rect };
+  },
+
+  _benchDown(evt, hostId) {
+    const meta = this._benchMeta && this._benchMeta[hostId];
+    if (!meta || meta.view === 'monthly') return;
+    const hit = this._benchIdxFromEvt(evt, meta);
+    if (!hit) return;
+    this._benchDrag[hostId] = { down: true, startIdx: hit.idx, endIdx: hit.idx, dragged: false };
+  },
+
+  _benchUp(evt, hostId) {
+    const meta = this._benchMeta && this._benchMeta[hostId];
+    const dr = this._benchDrag && this._benchDrag[hostId];
+    if (!meta) return;
+    if (dr && dr.down) {
+      dr.down = false;
+      if (dr.dragged && dr.startIdx !== dr.endIdx) {
+        this._benchRenderDragSummary(hostId, Math.min(dr.startIdx, dr.endIdx), Math.max(dr.startIdx, dr.endIdx));
+        return;
+      }
+    }
+    const hit = this._benchIdxFromEvt(evt, meta);
+    if (!hit) return;
+    if (meta.onSelect) meta.onSelect(hit.idx);
+  },
+
+  _benchClearDrag(hostId) {
+    this._benchDrag[hostId] = null;
+    const box = document.getElementById(`${hostId}-drag`);
+    if (box) box.style.display = 'none';
+    const readout = document.getElementById(`${hostId}-measure`);
+    if (readout) readout.style.display = 'none';
+  },
+
+  _benchRenderDragSummary(hostId, a, b) {
+    const meta = this._benchMeta && this._benchMeta[hostId];
+    const el = document.getElementById(`${hostId}-measure`);
+    if (!meta || !el || !meta.measureHtml) return;
+    el.innerHTML = meta.measureHtml(a, b) + ` <button onclick="AppWatchlist._benchClearDrag('${hostId}')" style="margin-left:8px; border:none; background:transparent; color:var(--text-muted); cursor:pointer; font-size:10px;">✕ clear</button>`;
+    el.style.display = 'block';
+  },
+
+  _benchHover(evt, hostId) {
+    const meta = this._benchMeta && this._benchMeta[hostId];
+    if (!meta) return;
+    const hit = this._benchIdxFromEvt(evt, meta);
+    if (!hit) return;
+    const { idx, rect } = hit;
+    const cx = meta.xOf(idx);
+
+    const dr = this._benchDrag && this._benchDrag[hostId];
+    if (dr && dr.down) {
+      dr.endIdx = idx;
+      if (idx !== dr.startIdx) dr.dragged = true;
+      const box = document.getElementById(`${hostId}-drag`);
+      if (box && dr.dragged) {
+        const x1 = Math.min(meta.xOf(dr.startIdx), cx), x2 = Math.max(meta.xOf(dr.startIdx), cx);
+        box.setAttribute('x', x1.toFixed(1));
+        box.setAttribute('width', Math.max(2, x2 - x1).toFixed(1));
+        box.style.display = '';
+        this._benchRenderDragSummary(hostId, Math.min(dr.startIdx, idx), Math.max(dr.startIdx, idx));
+      }
+    }
+
+    const line = document.getElementById(`${hostId}-xhair`);
+    if (line) { line.setAttribute('x1', cx.toFixed(1)); line.setAttribute('x2', cx.toFixed(1)); line.style.display = ''; }
+    const dots = document.getElementById(`${hostId}-xdots`);
+    if (dots && meta.dotsAt) dots.innerHTML = meta.dotsAt(idx, cx);
+
+    const tip = document.getElementById(`${hostId}-tip`);
+    if (tip) {
+      tip.innerHTML = meta.tipHtml(idx);
+      tip.style.display = 'block';
+      const rightSide = (evt.clientX - rect.left) < rect.width * 0.55;
+      tip.style.left = rightSide ? 'auto' : '12px';
+      tip.style.right = rightSide ? '56px' : 'auto';
+    }
+  },
+
+  _benchLeave(hostId) {
+    const dr = this._benchDrag && this._benchDrag[hostId];
+    if (dr && dr.down) dr.down = false;
+    const line = document.getElementById(`${hostId}-xhair`);
+    if (line) line.style.display = 'none';
+    const dots = document.getElementById(`${hostId}-xdots`);
+    if (dots) dots.innerHTML = '';
+    const tip = document.getElementById(`${hostId}-tip`);
+    if (tip) tip.style.display = 'none';
+  },
+
+  renderBenchmarkChart(hostId = 'modal-audit-bench-chart') {
+    const el = document.getElementById(hostId);
+    const d = this._benchData;
+    if (!el || !d || !d.dates || d.dates.length < 2) return;
+
+    const book = (d.books && d.books[this._benchBook]) || (d.books && d.books.picks_hold) || { label: 'Research Book', values: [] };
+    const idxMeta = [
+      { k: 'SPY', name: 'S&P 500', color: '#38bdf8' },
+      { k: 'QQQ', name: 'NASDAQ', color: '#a855f7' },
+      { k: 'IWM', name: 'Russell 2000', color: '#f59e0b' },
+      { k: 'DIA', name: 'DJIA', color: '#94a3b8' },
+    ];
+    const primKey = (d.indexes && d.indexes[this._benchPrimary]) ? this._benchPrimary : 'SPY';
+    const primMeta = idxMeta.find(m => m.k === primKey) || idxMeta[0];
+    const sl = this._benchSlice(d);
+    const bookCum = sl.rebase(book.values || []);
+    const bookDaily = sl.daily(book.values || []);
+    const primCum = sl.rebase((d.indexes && d.indexes[primKey]) || []);
+    const primDaily = sl.daily((d.indexes && d.indexes[primKey]) || []);
+    const stats = this._benchStats(bookCum, primCum, bookDaily, primDaily);
+
+    const endBook = bookCum.length ? bookCum[bookCum.length - 1] : 0;
+    const endPrim = primCum.length ? primCum[primCum.length - 1] : 0;
+    const alphaEnd = Number((endBook - endPrim).toFixed(2));
+    const fmtP = (v) => `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}%`;
+
+    const isModal = hostId === 'modal-audit-bench-chart';
+    const W = 860, H = isModal ? 155 : 200, padL = 12, padR = 52, padT = 14, padB = 22;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const view = this._benchView || 'cum';
+
+    // Distinct months available for quick Month pills
+    const monthKeys = [...new Set((d.dates || []).map(dt => String(dt).slice(0, 7)))];
+    const fmtMonth = (ym) => {
+      const [y, m] = ym.split('-');
+      const mn = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(m) - 1] || m;
+      return `${mn} '${y.slice(2)}`;
+    };
+
+    let svgBody = '';
+    let hoverMeta = null;
+
+    if (view === 'monthly') {
+      const mRows = this._benchMonthly(d, book.values || [], idxMeta);
+      const activeIdx = idxMeta.filter(m => this._benchIndexes[m.k] && d.indexes && d.indexes[m.k]);
+      const allV = mRows.flatMap(r => [r.book, ...activeIdx.map(m => r.idx[m.k] ?? 0)]).concat([0]);
+      const minY = Math.min(-2, Math.floor(Math.min(...allV) - 1));
+      const maxY = Math.max(2, Math.ceil(Math.max(...allV) + 1));
+      const yOf = (v) => padT + ((maxY - v) / Math.max(0.01, maxY - minY)) * plotH;
+      const yZero = yOf(0);
+      const groupW = plotW / Math.max(1, mRows.length);
+      const series = [{ k: 'BOOK', name: book.label, color: '#0284c7' }].concat(activeIdx);
+      const barW = Math.min(28, Math.max(8, (groupW * 0.72) / series.length));
+
+      const bars = mRows.map((r, gi) => {
+        const gx = padL + gi * groupW + (groupW - barW * series.length) / 2;
+        const rects = series.map((s, si) => {
+          const v = s.k === 'BOOK' ? r.book : (r.idx[s.k] ?? 0);
+          const y1 = yOf(Math.max(0, v)), y2 = yOf(Math.min(0, v));
+          return `<rect x="${(gx + si * barW).toFixed(1)}" y="${y1.toFixed(1)}" width="${(barW - 2).toFixed(1)}" height="${Math.max(1.5, y2 - y1).toFixed(1)}" rx="2" fill="${s.color}" opacity="${s.k === 'BOOK' ? '0.95' : '0.78'}" />`;
+        }).join('');
+        const al = Number((r.book - (r.idx[primKey] ?? 0)).toFixed(2));
+        const cx = padL + (gi + 0.5) * groupW;
+        return rects +
+          `<text x="${cx.toFixed(1)}" y="${(padT - 3).toFixed(1)}" fill="${al >= 0 ? '#10b981' : '#f43f5e'}" font-size="9.5" font-weight="800" text-anchor="middle" font-family="var(--font-mono)">α ${fmtP(al)}</text>` +
+          `<text x="${cx.toFixed(1)}" y="${H - 6}" fill="var(--text-muted)" font-size="10.5" font-weight="700" text-anchor="middle" font-family="var(--font-mono)">${fmtMonth(r.ym)}</text>`;
+      }).join('');
+      const yTicks = [maxY, 0, minY].map(v =>
+        `<text x="${W - 4}" y="${(yOf(v) + 3).toFixed(1)}" fill="var(--text-muted)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${v > 0 ? '+' : ''}${v}%</text>`
+      ).join('');
+      svgBody = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${W - padR}" y2="${yZero.toFixed(1)}" stroke="#64748b" stroke-width="1" stroke-dasharray="3,3" />${bars}${yTicks}`;
+      hoverMeta = {
+        view, barMode: true, W, padL, padR, plotW, count: mRows.length,
+        xOf: (i) => padL + ((i + 0.5) / Math.max(1, mRows.length)) * plotW,
+        dotsAt: () => '',
+        onSelect: (i) => {
+          const r = mRows[i];
+          if (!r) return;
+          this._benchRange = `M:${r.ym}`;
+          this._benchView = 'daily';
+          this.renderBenchmarkChart(hostId);
+        },
+        tipHtml: (i) => {
+          const r = mRows[i];
+          const al = Number((r.book - (r.idx[primKey] ?? 0)).toFixed(2));
+          return `<div style="font-weight:800; margin-bottom:3px;">${fmtMonth(r.ym)} (${r.ym}) <span style="opacity:0.65; font-weight:400;">· click to zoom</span></div>` +
+            `<div style="color:#0284c7; font-weight:800;">Book: ${fmtP(r.book)} <span style="color:${al >= 0 ? '#10b981' : '#f43f5e'};">(α ${fmtP(al)} vs ${primKey})</span></div>` +
+            activeIdx.map(m => `<div style="color:${m.color};">${m.name}: ${fmtP(r.idx[m.k] ?? 0)}</div>`).join('');
+        },
+      };
+    } else if (view === 'daily') {
+      const n = sl.dates.length;
+      const allV = bookDaily.concat(primDaily, [0]);
+      const minY = Math.min(-1, Math.floor(Math.min(...allV) - 0.5));
+      const maxY = Math.max(1, Math.ceil(Math.max(...allV) + 0.5));
+      const yOf = (v) => padT + ((maxY - v) / Math.max(0.01, maxY - minY)) * plotH;
+      const yZero = yOf(0);
+      const slotW = plotW / Math.max(1, n);
+      const bw = Math.max(2, Math.min(12, slotW * 0.38));
+
+      const bars = sl.dates.map((dt, i) => {
+        const cx = padL + (i + 0.5) * slotW;
+        const b = bookDaily[i], p = primDaily[i];
+        const by1 = yOf(Math.max(0, b)), by2 = yOf(Math.min(0, b));
+        const py1 = yOf(Math.max(0, p)), py2 = yOf(Math.min(0, p));
+        const bg = sl.regime.length && sl.regime[i] === false
+          ? `<rect x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="rgba(244,63,94,0.06)" />` : '';
+        return bg +
+          `<rect x="${(cx - bw - 0.5).toFixed(1)}" y="${by1.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1.2, by2 - by1).toFixed(1)}" rx="1" fill="#0284c7" />` +
+          `<rect x="${(cx + 0.5).toFixed(1)}" y="${py1.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1.2, py2 - py1).toFixed(1)}" rx="1" fill="${primMeta.color}" opacity="0.6" />`;
+      }).join('');
+      const tickIdxs = [...new Set([0, Math.floor((n - 1) / 3), Math.floor((2 * (n - 1)) / 3), n - 1])];
+      const xTicks = tickIdxs.map(i =>
+        `<text x="${(padL + (i + 0.5) * slotW).toFixed(1)}" y="${H - 6}" fill="var(--text-muted)" font-size="10" text-anchor="${i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle')}" font-family="var(--font-mono)">${sl.dates[i].slice(5)}</text>`
+      ).join('');
+      const yTicks = [maxY, 0, minY].map(v =>
+        `<text x="${W - 4}" y="${(yOf(v) + 3).toFixed(1)}" fill="var(--text-muted)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${v > 0 ? '+' : ''}${v}%</text>`
+      ).join('');
+      svgBody = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${W - padR}" y2="${yZero.toFixed(1)}" stroke="#64748b" stroke-width="1" stroke-dasharray="3,3" />${bars}${xTicks}${yTicks}`;
+      hoverMeta = {
+        barMode: true, W, padL, padR, plotW, count: n,
+        xOf: (i) => padL + ((i + 0.5) / Math.max(1, n)) * plotW,
+        dotsAt: () => '',
+        tipHtml: (i) => {
+          const b = bookDaily[i], p = primDaily[i], al = Number((b - p).toFixed(2));
+          const reg = sl.regime.length ? (sl.regime[i] ? '<span style="color:#10b981;">🐂 SPY>20EMA</span>' : '<span style="color:#f43f5e;">🐻 SPY≤20EMA</span>') : '';
+          return `<div style="font-weight:800; margin-bottom:2px;">${sl.dates[i]} ${reg}</div>` +
+            `<div style="color:#0284c7; font-weight:800;">Book 1D: ${fmtP(b)} (Cum ${fmtP(bookCum[i])})</div>` +
+            `<div style="color:${primMeta.color};">${primMeta.name} 1D: ${fmtP(p)} (Cum ${fmtP(primCum[i])})</div>` +
+            `<div style="color:${al >= 0 ? '#10b981' : '#f43f5e'}; font-weight:800;">Day Alpha: ${fmtP(al)}</div>`;
+        },
+      };
+    } else if (view === 'alpha') {
+      const n = sl.dates.length;
+      const spread = bookCum.map((v, i) => Number((v - (primCum[i] || 0)).toFixed(2)));
+      const minY = Math.min(-1, Math.floor(Math.min(...spread, 0) - 0.5));
+      const maxY = Math.max(1, Math.ceil(Math.max(...spread, 0) + 0.5));
+      const xOf = (i) => padL + (i / Math.max(1, n - 1)) * plotW;
+      const yOf = (v) => padT + ((maxY - v) / Math.max(0.01, maxY - minY)) * plotH;
+      const yZero = yOf(0);
+      const pts = spread.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+      const area = `${xOf(0).toFixed(1)},${yZero.toFixed(1)} ${pts} ${xOf(n - 1).toFixed(1)},${yZero.toFixed(1)}`;
+      const tone = spread[n - 1] >= 0 ? '#10b981' : '#f43f5e';
+      const fill = spread[n - 1] >= 0 ? 'rgba(16,185,129,0.16)' : 'rgba(244,63,94,0.16)';
+      const tickIdxs = [...new Set([0, Math.floor((n - 1) / 2), n - 1])];
+      const xTicks = tickIdxs.map(i =>
+        `<text x="${xOf(i).toFixed(1)}" y="${H - 6}" fill="var(--text-muted)" font-size="10" text-anchor="${i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle')}" font-family="var(--font-mono)">${sl.dates[i].slice(5)}</text>`
+      ).join('');
+      const yTicks = [maxY, 0, minY].map(v =>
+        `<text x="${W - 4}" y="${(yOf(v) + 3).toFixed(1)}" fill="var(--text-muted)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${v > 0 ? '+' : ''}${v}%</text>`
+      ).join('');
+      svgBody = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${W - padR}" y2="${yZero.toFixed(1)}" stroke="#64748b" stroke-width="1" stroke-dasharray="3,3" />` +
+        `<polygon points="${area}" fill="${fill}" />` +
+        `<polyline fill="none" stroke="${tone}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="${pts}" />${xTicks}${yTicks}`;
+      hoverMeta = {
+        W, padL, padR, plotW, count: n, xOf,
+        dotsAt: (i, cx) => `<circle cx="${cx.toFixed(1)}" cy="${yOf(spread[i]).toFixed(1)}" r="4" fill="${tone}" stroke="var(--bg-surface)" stroke-width="1.5" />`,
+        tipHtml: (i) => {
+          const al = spread[i];
+          return `<div style="font-weight:800; margin-bottom:2px;">${sl.dates[i]}</div>` +
+            `<div style="color:${al >= 0 ? '#10b981' : '#f43f5e'}; font-weight:800;">Excess Alpha vs ${primKey}: ${fmtP(al)}</div>` +
+            `<div style="color:var(--text-muted);">Book ${fmtP(bookCum[i])} · ${primKey} ${fmtP(primCum[i])}</div>`;
+        },
+      };
+    } else {
+      // Default: Cumulative % lines + Bear-regime shading + optional 2nd comparison book
+      const n = sl.dates.length;
+      const activeSeries = [{ k: 'BOOK', name: book.label, color: '#0284c7', width: 2.7, dash: '', vals: bookCum, daily: bookDaily }];
+      const cmpBook = this._benchCompareBook && d.books && d.books[this._benchCompareBook];
+      if (cmpBook) {
+        activeSeries.push({ k: 'CMP', name: cmpBook.label, color: '#10b981', width: 2.2, dash: '5,3', vals: sl.rebase(cmpBook.values || []), daily: sl.daily(cmpBook.values || []) });
+      }
+      idxMeta.forEach(m => {
+        if (this._benchIndexes[m.k] && d.indexes && d.indexes[m.k]) {
+          activeSeries.push({ k: m.k, name: m.name, color: m.color, width: m.k === primKey ? 1.9 : 1.3, dash: '', vals: sl.rebase(d.indexes[m.k]), daily: sl.daily(d.indexes[m.k]) });
+        }
+      });
+      const allV = activeSeries.flatMap(s => s.vals).concat([0]);
+      const minY = Math.min(-2, Math.floor(Math.min(...allV) - 1));
+      const maxY = Math.max(2, Math.ceil(Math.max(...allV) + 1));
+      const xOf = (i) => padL + (i / Math.max(1, n - 1)) * plotW;
+      const yOf = (v) => padT + ((maxY - v) / Math.max(0.01, maxY - minY)) * plotH;
+      const yZero = yOf(0);
+      const stepW = plotW / Math.max(1, n - 1);
+      const bearShade = sl.regime.map((bull, i) =>
+        bull === false ? `<rect x="${Math.max(padL, xOf(i) - stepW * 0.5).toFixed(1)}" y="${padT}" width="${stepW.toFixed(1)}" height="${plotH}" fill="rgba(244,63,94,0.06)" />` : ''
+      ).join('');
+      const paths = activeSeries.map(s => {
+        const pts = s.vals.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+        return `<polyline fill="none" stroke="${s.color}" stroke-width="${s.width}" ${s.dash ? `stroke-dasharray="${s.dash}"` : ''} stroke-linejoin="round" stroke-linecap="round" points="${pts}" />`;
+      }).join('');
+      const tickIdxs = [...new Set([0, Math.floor((n - 1) / 3), Math.floor((2 * (n - 1)) / 3), n - 1])];
+      const xTicks = tickIdxs.map(i =>
+        `<text x="${xOf(i).toFixed(1)}" y="${H - 6}" fill="var(--text-muted)" font-size="10" text-anchor="${i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle')}" font-family="var(--font-mono)">${sl.dates[i].slice(5)}</text>`
+      ).join('');
+      const yTicks = [maxY, 0, minY].map(v =>
+        `<text x="${W - 4}" y="${(yOf(v) + 3).toFixed(1)}" fill="var(--text-muted)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${v > 0 ? '+' : ''}${v}%</text>`
+      ).join('');
+      svgBody = `${bearShade}<line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-width="0.6" />` +
+        `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${W - padR}" y2="${yZero.toFixed(1)}" stroke="#64748b" stroke-width="1" stroke-dasharray="3,3" />` +
+        `<line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--border)" stroke-width="0.8" />` +
+        `${paths}${xTicks}${yTicks}`;
+      hoverMeta = {
+        W, padL, padR, plotW, count: n, xOf,
+        dotsAt: (i, cx) => activeSeries.map(s =>
+          `<circle cx="${cx.toFixed(1)}" cy="${yOf(s.vals[i]).toFixed(1)}" r="${s.k === 'BOOK' ? 4 : 3}" fill="${s.color}" stroke="var(--bg-surface)" stroke-width="1.5" />`
+        ).join(''),
+        tipHtml: (i) => {
+          const reg = sl.regime.length ? (sl.regime[i] ? '<span style="color:#10b981;">🐂 SPY>20EMA</span>' : '<span style="color:#f43f5e;">🐻 SPY≤20EMA</span>') : '';
+          const bVal = bookCum[i], pVal = primCum[i], al = Number((bVal - pVal).toFixed(2));
+          return `<div style="font-weight:800; margin-bottom:2px;">${sl.dates[i]} ${reg}</div>` +
+            activeSeries.map(s => {
+              const v = s.vals[i], d1 = s.daily[i];
+              const extra = s.k === 'BOOK' ? ` <span style="color:${al >= 0 ? '#10b981' : '#f43f5e'};">(α ${fmtP(al)})</span>` : '';
+              return `<div style="color:${s.color}; font-weight:${s.k === 'BOOK' ? 800 : 600};">${s.name}: ${fmtP(v)} <span style="opacity:0.75;">(1D ${fmtP(d1)})</span>${extra}</div>`;
+            }).join('');
+        },
+      };
+    }
+    // Shared day-select & drag-measure callbacks for all non-monthly views
+    if (view !== 'monthly' && hoverMeta) {
+      hoverMeta.view = view;
+      hoverMeta.onSelect = (i) => {
+        const dt = sl.dates[i];
+        this._benchSelectedDate = (this._benchSelectedDate === dt) ? null : dt;
+        this.renderBenchmarkChart(hostId);
+      };
+      hoverMeta.measureHtml = (a, b) => {
+        const segRet = (cum) => {
+          const e0 = Math.max(0.01, 1 + (cum[a] || 0) / 100);
+          const e1 = 1 + (cum[b] || 0) / 100;
+          return Number(((e1 / e0 - 1) * 100).toFixed(2));
+        };
+        const rb = segRet(bookCum), rp = segRet(primCum), ra = Number((rb - rp).toFixed(2));
+        return `<b>📏 ${sl.dates[a]} → ${sl.dates[b]} (${b - a}d):</b> Book <b style="color:${rb >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(rb)}</b> · ${primKey} <b style="color:${rp >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(rp)}</b> · Alpha <b style="color:${ra >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(ra)}</b>`;
+      };
+    }
+    this._benchMeta[hostId] = hoverMeta;
+
+    const btnStyle = (on, accent = '#0284c7') =>
+      `padding:2px 8px; font-size:10px; font-weight:800; cursor:pointer; ${on ? `border-color:${accent}; color:${accent}; background:rgba(2,132,199,0.12);` : ''}`;
+
+    const bookSelectOpts = Object.entries(d.books || {}).map(([k, b]) =>
+      `<option value="${k}" ${k === this._benchBook ? 'selected' : ''}>${b.label} (${b.n})</option>`
+    ).join('');
+    const bookSelect = `<select onchange="AppWatchlist.setBenchBook(this.value,'${hostId}')" title="Select curve to compare against market indexes" style="width:auto; max-width:340px; flex:0 0 auto; font-size:11px; padding:3px 8px; border-radius:6px; border:1px solid #0284c7; background:rgba(2,132,199,0.08); color:#0284c7; font-weight:800; cursor:pointer;">${bookSelectOpts}</select>`;
+    const activeBookDays = bookDaily.filter((v, idx) => idx > 0 && Math.abs(v) > 0.0001).length;
+
+    const cmpOpts = Object.entries(d.books || {}).filter(([k]) => k !== this._benchBook).map(([k, b]) =>
+      `<option value="${k}" ${this._benchCompareBook === k ? 'selected' : ''}>+ ${b.label}</option>`
+    ).join('');
+    const cmpSelect = view === 'cum' && cmpOpts ? `
+      <select onchange="AppWatchlist.setBenchCompareBook(this.value,'${hostId}')" title="Overlay a 2nd research book as dashed emerald line" style="width:auto; max-width:190px; flex:0 0 auto; font-size:10px; padding:2px 6px; border-radius:4px; border:1px solid var(--border); background:var(--bg-surface); color:${this._benchCompareBook ? '#10b981' : 'var(--text-muted)'}; font-weight:700; cursor:pointer;">
+        <option value="">Compare 2nd book…</option>
+        ${cmpOpts}
+      </select>` : '';
+
+    // Day Contributors Drill-Down Drawer (populated when user clicks any date on the chart)
+    let drillHtml = '';
+    if (this._benchSelectedDate && view !== 'monthly') {
+      const selIdx = sl.dates.indexOf(this._benchSelectedDate);
+      if (selIdx !== -1) {
+        const dt = this._benchSelectedDate;
+        const allContribs = (d.daily_contributors && d.daily_contributors[dt]) || [];
+        const isBullDay = sl.regime.length ? sl.regime[selIdx] !== false : true;
+        const wantBook = this._benchBook === 'regime_switched' ? (isBullDay ? 'picks_hold' : 'shorts_r') : this._benchBook;
+        const contribs = allContribs.filter(c => !c.book || c.book === wantBook);
+        const b1d = bookDaily[selIdx], p1d = primDaily[selIdx], al1d = Number((b1d - p1d).toFixed(2));
+        const regLbl = sl.regime.length ? (isBullDay ? '🐂 SPY > 20 EMA' : '🐻 SPY ≤ 20 EMA') : '';
+        const chips = contribs.length ? contribs.slice(0, 8).map(c => {
+          const tc = (c.ret_pct ?? 0) >= 0 ? '#10b981' : '#f43f5e';
+          const metric = c.r !== undefined ? `${c.r >= 0 ? '+' : ''}${Number(c.r).toFixed(2)}R` : fmtP(c.ret_pct);
+          return `<button onclick="if(window.AppSwing) AppSwing.openReportModal('${dt}','${c.ticker}','plan',event)" title="Click for ${c.ticker} dossier (${c.side || 'LONG'})" style="display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:4px; border:1px solid var(--border); background:var(--bg-surface); font-family:var(--font-mono); font-size:10.5px; cursor:pointer;"><b style="color:var(--cyan);">${c.ticker}</b><span style="color:${tc}; font-weight:800;">${metric}</span></button>`;
+        }).join('') : `<span style="color:var(--text-muted); font-size:10.5px;">No ${wantBook.replace('_', ' ')} exits/movers recorded on ${dt}.</span>`;
+        drillHtml = `
+          <div id="${hostId}-drill" style="margin-top:6px; padding:7px 10px; border-radius:6px; background:var(--bg-subtle); border:1px solid var(--cyan); font-size:11px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:5px; font-family:var(--font-mono);">
+              <span><b>📌 ${dt}</b> ${regLbl} · Book 1D <b style="color:${b1d >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(b1d)}</b> · ${primKey} 1D <b>${fmtP(p1d)}</b> · Day α <b style="color:${al1d >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(al1d)}</b></span>
+              <button onclick="AppWatchlist._benchSelectedDate=null; AppWatchlist.renderBenchmarkChart('${hostId}')" style="border:none; background:transparent; color:var(--text-muted); cursor:pointer; font-size:11px;">✕</button>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <span style="font-size:10px; color:var(--text-muted); font-weight:700;">Top movers:</span>
+              ${chips}
+            </div>
+          </div>`;
+      }
+    }
+
+    const viewBtns = [
+      ['cum', '📈 Cumulative'],
+      ['daily', '📊 By Day'],
+      ['monthly', '📅 By Month'],
+      ['alpha', '⚡ Alpha Spread'],
+    ].map(([k, lbl]) =>
+      `<button class="btn secondary" onclick="AppWatchlist.setBenchView('${k}','${hostId}')" style="${btnStyle(view === k, '#10b981')}">${lbl}</button>`
+    ).join('');
+
+    const rangeBtns = ['1W', '2W', '1M', '3M', 'ALL'].map(r =>
+      `<button class="btn secondary" onclick="AppWatchlist.setBenchRange('${r}','${hostId}')" style="${btnStyle(this._benchRange === r)}">${r}</button>`
+    ).concat(monthKeys.map(ym =>
+      `<button class="btn secondary" onclick="AppWatchlist.setBenchRange('M:${ym}','${hostId}')" style="${btnStyle(this._benchRange === 'M:' + ym, '#a855f7')}">${fmtMonth(ym)}</button>`
+    )).join('');
+
+    const idxPills = idxMeta.map(m => {
+      const on = Boolean(this._benchIndexes[m.k]);
+      const isPrim = m.k === primKey;
+      const rebased = (d.indexes && d.indexes[m.k]) ? sl.rebase(d.indexes[m.k]) : [0];
+      const endV = rebased.length ? rebased[rebased.length - 1] : 0;
+      return `<span style="display:inline-flex; align-items:center; border-radius:999px; border:1.5px solid ${on ? m.color : 'var(--border)'}; background:${on ? 'var(--bg-surface)' : 'var(--bg-subtle)'}; opacity:${on ? 1 : 0.5}; overflow:hidden;">
+        <button onclick="AppWatchlist.toggleBenchIndex('${m.k}','${hostId}')" title="Toggle ${m.name} line" style="display:inline-flex; align-items:center; gap:5px; padding:3px 8px; font-size:10.5px; font-weight:700; cursor:pointer; border:none; background:transparent; color:var(--text-main);">
+          <span style="width:8px; height:8px; border-radius:50%; background:${m.color}; display:inline-block;"></span>
+          <span>${m.name}</span>
+          <span style="font-family:var(--font-mono); font-size:10px; color:${endV >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(endV)}</span>
+        </button>
+        <button onclick="AppWatchlist.setBenchPrimary('${m.k}','${hostId}')" title="Measure Alpha & Capture vs ${m.name}" style="padding:3px 6px; font-size:9px; font-weight:800; cursor:pointer; border:none; border-left:1px solid var(--border); background:${isPrim ? m.color : 'transparent'}; color:${isPrim ? '#fff' : 'var(--text-muted)'};">${isPrim ? '★ BASE' : 'vs'}</button>
+      </span>`;
+    }).join('');
+
+    el.innerHTML = `
+      <details open style="background:var(--bg-surface); border:1px solid var(--border); border-radius:8px; padding:8px 12px;">
+        <summary style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; list-style:none;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--text-main);">
+            <b>Index Benchmark</b>
+            <span onclick="event.stopPropagation()">${bookSelect}</span>
+            <b style="color:${endBook >= 0 ? '#10b981' : '#f43f5e'}; font-family:var(--font-mono);">${fmtP(endBook)}</b>
+            <span style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">vs ${primMeta.name} ${fmtP(endPrim)} · Alpha <b style="color:${alphaEnd >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(alphaEnd)}</b></span>
+          </div>
+          <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;" onclick="event.stopPropagation()">
+            ${viewBtns}${cmpSelect}
+            <span style="color:var(--border); padding:0 2px;">|</span>
+            ${rangeBtns}
+          </div>
+        </summary>
+
+        <!-- Attribution Strip: Alpha, Win Days, Up/Down Capture, Max DD, Sharpe & IR -->
+        <div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:10.5px; margin-top:6px; padding:4px 10px; background:var(--bg-subtle); border-radius:6px; border:1px solid var(--border);">
+          <span>Alpha vs ${primKey}: <b style="color:${alphaEnd >= 0 ? '#10b981' : '#f43f5e'};">${fmtP(alphaEnd)}</b></span>
+          <span>Beat ${primKey}: <b>${stats.beat}/${stats.totalDays}d${stats.beatPct !== null ? ` (${stats.beatPct}%)` : ''}</b></span>
+          <span>Capture: <b style="color:#10b981;">Up ${stats.upCap !== null ? stats.upCap + '%' : '–'}</b> / <b style="color:${stats.dnCap !== null && stats.dnCap < 80 ? '#10b981' : '#f59e0b'};">Down ${stats.dnCap !== null ? stats.dnCap + '%' : '–'}</b></span>
+          <span>Max DD: <b style="color:#f43f5e;">${stats.bookDd.toFixed(1)}%</b> <span style="color:var(--text-muted);">(vs ${primKey} ${stats.benchDd.toFixed(1)}%)</span></span>
+          ${activeBookDays >= 20 && stats.sharpe !== null ? `<span>Sharpe: <b style="color:${stats.sharpe >= 0 ? '#10b981' : '#f43f5e'};">${stats.sharpe.toFixed(2)}</b></span>` : ''}
+          <span title="Information Ratio = annualized daily alpha / tracking error">IR: <b style="color:${(stats.infoRatio || 0) >= 0 ? '#10b981' : '#f43f5e'};">${stats.infoRatio !== null ? stats.infoRatio.toFixed(2) : '–'}</b></span>
+          ${sl.regime.some(x => x === false) ? `<span style="margin-left:auto; color:#f43f5e; font-size:9.5px;">■ Rose shade = SPY ≤ 20 EMA</span>` : ''}
+        </div>
+
+        <div id="${hostId}-measure" style="display:none; margin-top:4px; padding:3px 8px; border-radius:5px; background:rgba(2,132,199,0.1); border:1px solid rgba(2,132,199,0.35); font-family:var(--font-mono); font-size:10.5px;"></div>
+
+        <!-- Interactive SVG Canvas: hover crosshair, click day/month to drill down, drag to measure range -->
+        <div style="position:relative; margin-top:3px;">
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:${isModal ? 112 : 185}px; display:block; cursor:crosshair; user-select:none;"
+               onmousedown="AppWatchlist._benchDown(event, '${hostId}')"
+               onmousemove="AppWatchlist._benchHover(event, '${hostId}')"
+               onmouseup="AppWatchlist._benchUp(event, '${hostId}')"
+               ondblclick="AppWatchlist._benchClearDrag('${hostId}')"
+               onmouseleave="AppWatchlist._benchLeave('${hostId}')">
+            <rect id="${hostId}-drag" x="0" y="${padT}" width="0" height="${plotH}" fill="rgba(2,132,199,0.16)" stroke="rgba(2,132,199,0.5)" stroke-width="0.8" style="display:none; pointer-events:none;" />
+            ${svgBody}
+            <line id="${hostId}-xhair" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2,2" style="display:none; pointer-events:none;" />
+            <g id="${hostId}-xdots" style="pointer-events:none;"></g>
+          </svg>
+          <div id="${hostId}-tip" style="display:none; position:absolute; top:8px; right:56px; pointer-events:none; background:var(--bg-card, var(--bg-surface)); border:1px solid var(--border); border-radius:6px; padding:6px 9px; font-family:var(--font-mono); font-size:10.5px; line-height:1.45; box-shadow:0 4px 12px rgba(0,0,0,0.25); z-index:5;"></div>
+        </div>
+        ${drillHtml}
+        <div style="font-size:9.5px; color:var(--text-muted); margin-top:3px;">
+          ${view === 'monthly' ? 'Click any month group to zoom into its daily bars' : 'Click any day to inspect top movers · Drag across chart to measure any custom date range (double-click to clear)'}
+        </div>
+
+        <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-top:6px;">
+          <span style="font-size:10px; font-weight:700; color:var(--text-muted); margin-right:2px;">Benchmarks:</span>
+          <span style="display:inline-flex; align-items:center; gap:5px; border-radius:999px; padding:3px 10px; font-size:10.5px; font-weight:800; border:1.5px solid #0284c7; color:#0284c7;">
+            <span style="width:9px; height:9px; border-radius:50%; background:#0284c7; display:inline-block;"></span>${book.label} ${fmtP(endBook)}
+          </span>
+          ${idxPills}
+        </div>
+      </details>`;
+  },
+
   renderAuditKpis(s) {
     const container = document.getElementById('modal-audit-kpi-strip');
     if (!container) return;
@@ -2430,50 +3252,67 @@ window.AppWatchlist = {
     const avgWin = Number(s.avg_win || 0);
     const avgLoss = Number(s.avg_loss || 0);
     const net = Number(s.net_profit || 0);
-    const netSign = net >= 0 ? '+' : '';
+    const netSign = net >= 0 ? '+' : '-';
     const netColor = net >= 0 ? '#10b981' : '#f43f5e';
     const pf = s.profit_factor !== undefined ? Number(s.profit_factor).toFixed(2) : '0.00';
     const actCount = s.actionable_count || 0;
     const winNote = (s.window && s.window > 0) ? `Last ${s.window}` : 'All Time';
 
+    container.style.cssText = 'display:grid; grid-template-columns:repeat(auto-fit, minmax(158px, 1fr)); gap:10px; margin:0;';
     container.innerHTML = `
       <div class="perf-kpi-card win-rate" style="cursor:pointer;" onclick="AppWatchlist.setAuditTab('WON')" title="Click to filter to won trades">
         <span class="perf-kpi-title" title="Modelled from plan levels, not your fills. Under 200 resolved plans this is not a verdict.">🏆 Modelled Win Rate (${winNote})</span>
-        <div class="perf-kpi-val" style="color:#10b981;">
+        <div class="perf-kpi-val" style="color:#10b981; white-space:nowrap;">
           ${winRate}%
-          <span class="perf-kpi-sub">(${wonCount} Won / ${lostCount} Stopped${wonCount + lostCount < 200 ? ", n<200: not a verdict" : ""})</span>
+          <span class="perf-kpi-sub" style="white-space:normal;">(${wonCount}W / ${lostCount}L${wonCount + lostCount < 200 ? ', n<200' : ''})</span>
         </div>
       </div>
 
-      <div class="perf-kpi-card avg-win">
-        <span class="perf-kpi-title">📈 Avg Win (${winNote})</span>
-        <div class="perf-kpi-val" style="color:#34d399;">
-          +${avgWin.toFixed(2)} R
-          <span class="perf-kpi-sub">${wonCount} Trades Hit</span>
+      <div class="perf-kpi-card avg-win" style="cursor:pointer;" onclick="AppWatchlist.setAuditTab('STOPPED')" title="Average realized win vs average stop-out">
+        <span class="perf-kpi-title">⚖️ Avg Win / Avg Loss</span>
+        <div class="perf-kpi-val" style="white-space:nowrap; font-size:17px;">
+          <span style="color:#34d399;">+${avgWin.toFixed(2)}R</span> <span style="color:var(--text-muted); font-weight:400;">/</span> <span style="color:#f87171;">-${Math.abs(avgLoss).toFixed(2)}R</span>
         </div>
-      </div>
-
-      <div class="perf-kpi-card avg-loss" style="cursor:pointer;" onclick="AppWatchlist.setAuditTab('STOPPED')" title="Click to filter to stopped trades">
-        <span class="perf-kpi-title">📉 Avg Loss (Defined Risk)</span>
-        <div class="perf-kpi-val" style="color:#f87171;">
-          -${Math.abs(avgLoss).toFixed(2)} R
-          <span class="perf-kpi-sub">${lostCount} Stopped</span>
-        </div>
+        <div class="perf-kpi-sub" style="margin-top:2px;">${wonCount}W · ${lostCount}L</div>
       </div>
 
       <div class="perf-kpi-card net-alpha">
         <span class="perf-kpi-title">💰 Net Return (${winNote})</span>
-        <div class="perf-kpi-val" style="color:${netColor};">
-          ${netSign}${Math.abs(net).toFixed(2)} R
-          <span class="perf-kpi-sub">(${pf} Profit Factor)</span>
+        <div class="perf-kpi-val" style="color:${netColor}; white-space:nowrap;">
+          ${netSign}${Math.abs(net).toFixed(2)}R
+          <span class="perf-kpi-sub" style="white-space:normal;">(${pf} Profit Factor)</span>
         </div>
       </div>
 
-      <div class="perf-kpi-card actionable" style="cursor:pointer;" onclick="AppWatchlist.setAuditTab('ACTIVE')" title="Click to filter to active setups">
-        <span class="perf-kpi-title">⚡ Actionable Now</span>
-        <div class="perf-kpi-val" style="color:#f59e0b;">
-          ${actCount} Setups
-          <span class="perf-kpi-sub">In Zone / In Trade</span>
+      <div class="perf-kpi-card alpha-vs-spy" title="Shares only: each plan's return (R x plan risk%) minus SPY's return over its exact entry-to-exit window (never charging post-stop market drops).">
+        <span class="perf-kpi-title">🎯 Alpha vs SPY</span>
+        <div class="perf-kpi-val" style="color:${(s.mean_alpha_vs_spy_pct || 0) >= 0 ? '#10b981' : '#f43f5e'}; white-space:nowrap;">
+          ${s.mean_alpha_vs_spy_pct === null || s.mean_alpha_vs_spy_pct === undefined ? '–' : `${Number(s.mean_alpha_vs_spy_pct) >= 0 ? '+' : ''}${Number(s.mean_alpha_vs_spy_pct).toFixed(2)}%`}
+          <span class="perf-kpi-sub" style="white-space:normal;">${s.beat_spy_pct === null || s.beat_spy_pct === undefined ? 'no matched sample' : `${s.beat_spy_pct}% beat SPY (n=${s.alpha_sample || 0})`}</span>
+        </div>
+      </div>
+
+      <div class="perf-kpi-card veto-lift" onclick="AppWatchlist.setAuditTab('SHADOW')" style="cursor:pointer;" title="Zero-lookahead Deep Research test: Approved dossier outcome minus Vetoed/Rejected dossier outcome (meaningful once total n >= 50). Click to inspect Shadow/Vetoed rows.">
+        <span class="perf-kpi-title">🧠 Deep Research Lift</span>
+        <div class="perf-kpi-val" style="color:${((s.veto_lift && (s.veto_lift.lift_alpha_pct ?? s.veto_lift.lift_r)) || 0) >= 0 ? '#10b981' : '#f43f5e'}; white-space:nowrap;">
+          ${(() => {
+            const vl = s.veto_lift || {};
+            if (vl.lift_alpha_pct !== null && vl.lift_alpha_pct !== undefined) return `${vl.lift_alpha_pct >= 0 ? '+' : ''}${Number(vl.lift_alpha_pct).toFixed(2)}%`;
+            if (vl.lift_r !== null && vl.lift_r !== undefined) return `${vl.lift_r >= 0 ? '+' : ''}${Number(vl.lift_r).toFixed(2)}R`;
+            return '–';
+          })()}
+          <span class="perf-kpi-sub" style="white-space:normal;">${(() => {
+            const vl = s.veto_lift || {};
+            return `${vl.approved_n || 0} ok vs ${vl.vetoed_n || 0} vetoed${vl.ready ? '' : ' (n<50)'}`;
+          })()}</span>
+        </div>
+      </div>
+
+      <div class="perf-kpi-card actionable" style="cursor:pointer;" onclick="AppWatchlist.setAuditTab('ACTIVE')" title="Historical plans currently open in trade (NOT new entry triggers today)">
+        <span class="perf-kpi-title">💼 Open In-Trade</span>
+        <div class="perf-kpi-val" style="color:#f59e0b; white-space:nowrap;">
+          ${actCount} Open
+          <span class="perf-kpi-sub" style="white-space:normal;">${s.stalking_count || 0} Stalking</span>
         </div>
       </div>
     `;
@@ -2491,13 +3330,15 @@ window.AppWatchlist = {
     tbody.innerHTML = trades.map(t => {
       const isOptions = t.trade_type === 'OPTIONS';
       const isIncome = t.trade_type === 'INCOME';
-      // A covered call / CSP rendered with an OPTIONS or SHARES pill is worse than no row at
-      // all: it puts an income structure in the same R-scale bucket as a debit spread.
+      const isLayered = String(t.trade_structure || '').startsWith('LAYERED_');
+      const isShort = String(t.side || '').toUpperCase() === 'SHORT';
       const typeBadge = isIncome
         ? `<span class="pill green" style="font-size:10px; padding:1px 6px; font-weight:700;"
-               title="Income structure — not R-scored. See the INCOME alert tier.">💵 INCOME</span>`
+               title="Income structure — credit capture.">💵 INCOME</span>`
         : isOptions
-        ? `<span class="pill cyan" style="font-size:10px; padding:1px 6px; font-weight:700;">OPTIONS</span>`
+        ? `<span class="pill cyan" style="font-size:10px; padding:1px 6px; font-weight:700;">⚡ OPTIONS</span>`
+        : isLayered
+        ? `<span class="pill blue" style="font-size:10px; padding:1px 6px; font-weight:700;">🪜 LAYERED</span>`
         : `<span class="pill blue" style="font-size:10px; padding:1px 6px; font-weight:700;">SHARES</span>`;
 
       let statusBadge = '';
@@ -2566,16 +3407,25 @@ window.AppWatchlist = {
         rocDisplay = `${pSign}${Math.abs(pPct).toFixed(1)}%`;
       }
 
+      const repDate = t.report_date || t.date || '';
+      const hasRep = Boolean(t.has_deep_research);
       return `
         <tr style="border-bottom:1px solid var(--border); transition:background 0.15s;" onmouseover="this.style.background='var(--bg-subtle)'" onmouseout="this.style.background='transparent'">
           <td style="padding:10px 14px;">
-            <div style="font-family:'Outfit',sans-serif; font-size:14px; font-weight:800; color:var(--text-main);">${t.ticker}</div>
-            <div style="font-size:11px; color:var(--text-muted);">${t.date}</div>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span style="font-family:'Outfit',sans-serif; font-size:14px; font-weight:800; color:${hasRep ? 'var(--cyan)' : 'var(--text-main)'}; ${hasRep ? 'cursor:pointer;' : ''}" ${hasRep ? `onclick="AppSwing.openReportModal('${repDate}', '${t.ticker}', 'plan')" title="Click to open ${t.ticker} Deep Research Dossier (${repDate})"` : ''}>${t.ticker}</span>
+              ${isShort ? `<span class="pill red" style="font-size:9px; padding:1px 5px; font-weight:800;">SHORT</span>` : ''}
+              ${hasRep ? `<button class="btn secondary" onclick="AppSwing.openReportModal('${repDate}', '${t.ticker}', 'plan')" style="padding:1px 6px; font-size:9.5px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" title="Open Deep Research Dossier (${repDate})">🔬 Dossier</button>` : ''}
+              <button class="btn secondary" onclick="if(window.AppChat) AppChat.openChatWithPrompt('Evaluate $${t.ticker} (${t.trade_label || t.trade_structure}) against its plan: status ${st}, spot ${spotStr}.', '${t.ticker}')" style="padding:1px 5px; font-size:9.5px; font-weight:700; color:var(--blue);" title="Ask Rev Chat about ${t.ticker}">💬</button>
+            </div>
+            <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${t.date}${hasRep && repDate !== t.date ? ` · report ${repDate}` : ''}</div>
           </td>
           <td style="padding:10px 14px;">
-            <div style="display:flex; align-items:center; gap:6px;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
               ${typeBadge}
               <span style="font-size:10px; font-weight:700; color:var(--text-muted);">${t.side}</span>
+              ${t.setup_lane ? `<span class="pill" style="font-size:9.5px; padding:1px 5px; font-weight:700;">${t.setup_lane}</span>` : ''}
+              ${(() => { const tkClean = String(t.ticker || '').replace(/[^A-Z0-9._^-]/gi, ''); return (this._groupByThesis && Number(t.extra_legs || 0) > 0) ? `<button onclick="const i=document.getElementById('audit-search-input'); if(i) i.value='${tkClean}'; AppWatchlist.setAuditSearch('${tkClean}');" class="pill blue" title="Click to inspect all ${Number(t.extra_legs) + 1} vehicle legs (Shares, Layered, Options) for ${tkClean}" style="cursor:pointer; font-size:9.5px; padding:1px 5px; font-weight:800; border:none;">+${Number(t.extra_legs)} legs</button>` : ''; })()}
             </div>
             <div style="font-size:12px; font-weight:600; color:var(--text-main); margin-top:2px;">${t.trade_label || t.trade_structure}</div>
           </td>
@@ -2591,6 +3441,7 @@ window.AppWatchlist = {
           </td>
           <td style="padding:10px 14px; text-align:right;">
             <span style="font-family:'JetBrains Mono',monospace; font-size:13px; font-weight:800; color:${pnlColor};">${pnlDisplay}</span>
+            ${(t.alpha_vs_spy_pct !== null && t.alpha_vs_spy_pct !== undefined) ? `<div style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; color:${Number(t.alpha_vs_spy_pct) >= 0 ? '#10b981' : '#f87171'};" title="Trade return minus SPY return over matched dates">α ${Number(t.alpha_vs_spy_pct) >= 0 ? '+' : ''}${Number(t.alpha_vs_spy_pct).toFixed(2)}% vs SPY</div>` : ''}
           </td>
           <td style="padding:10px 14px; text-align:right;">
             <span style="font-family:'JetBrains Mono',monospace; font-size:12px; font-weight:700; color:${pnlColor};">${rocDisplay}</span>

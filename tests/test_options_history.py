@@ -96,9 +96,12 @@ def test_record_and_get_history(temp_db):
 
 def test_upsert_same_day(temp_db):
     mgr = temp_db
+    # A hardcoded past date ages out of the days=30 window and the test
+    # silently degrades to asserting on an empty history.
+    same_day = datetime.now().strftime("%Y-%m-%d")
     data1 = {
         "ticker": "NVDA",
-        "date": "2026-10-15",
+        "date": same_day,
         "underlying_price": 130.0,
         "sentiment": "NEUTRAL",
         "sentiment_label": "Balanced Flow",
@@ -110,7 +113,7 @@ def test_upsert_same_day(temp_db):
     # Later on same day, update with new sweeps
     data2 = {
         "ticker": "NVDA",
-        "date": "2026-10-15",
+        "date": same_day,
         "underlying_price": 132.5,
         "sentiment": "BULLISH_SWEEPS",
         "sentiment_label": "Bullish Sweeps",

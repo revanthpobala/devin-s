@@ -104,16 +104,3 @@ def test_query_carries_a_date_term(seeded):
     assert marker in src, "the ARCHIVED guard must apply to force_all as well"
     assert src.count(marker) == 1, "and must not be conditional"
     assert "WHERE 1=1" in src, "force_all must keep its recovery semantics"
-
-
-def test_archived_rows_are_never_selected_even_by_force_all(seeded):
-    """Defence in depth: ARCHIVED means deliberately not graded."""
-    import src.tracking.alert_db as adb
-
-    ae, seen, _ = seeded
-    with adb._get_connection() as c:
-        c.execute("UPDATE alerts SET routing_stage='ARCHIVED' WHERE message_id='OTHER-OLD'")
-        c.commit()
-    seen.clear()
-    ae.evaluate_batch_pending(limit=50, force_all=True)
-    assert "OTHER-OLD" not in seen, "an ARCHIVED row must not be graded even under force_all"

@@ -417,6 +417,13 @@ def _plan_view_from_row(t: Dict[str, Any]) -> Dict[str, Any]:
     the trigger rather than authored.
     """
     sp = t.get("shares_plan") or {}
+    if not sp:
+        # DB rows keep the plan inside raw_json; sync callers pass it directly.
+        try:
+            rj = t.get("raw_json")
+            sp = (json.loads(rj) if isinstance(rj, str) else (rj or {})).get("shares_plan") or {}
+        except Exception:
+            sp = {}
     return {
         "entry_type": sp.get("entry_type") or t.get("entry_type") or "LIMIT",
         "entry_zone_low": t.get("entry_zone_low") or sp.get("entry_zone_low"),
@@ -433,6 +440,7 @@ def _plan_view_from_row(t: Dict[str, Any]) -> Dict[str, Any]:
         "targets_rebuilt": t.get("targets_rebuilt") or sp.get("targets_rebuilt"),
         "targets_rebuilt_basis": t.get("targets_rebuilt_basis") or sp.get("targets_rebuilt_basis"),
         "setup_lane": t.get("setup_lane") or t.get("lane") or sp.get("setup_lane"),
+        "layers": sp.get("layers"),
     }
 
 
@@ -522,6 +530,252 @@ def _emit_level_alert(ticker: str, trigger_type: str, message: str, price: float
     except Exception as e:
         logger.debug(f"[{ticker}] level alert {trigger_type} failed: {e}")
         return False
+
+
+_CREDIT_OPTION_STRUCTS = {
+    "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "CASH_SECURED_PUT",
+    "COVERED_CALL", "PUT_CREDIT_SPREAD", "CALL_CREDIT_SPREAD",
+}
+_OPTION_MENU_TIERS = ("tactical_spread", "leaps", "income_or_csp", "covered_call")
+
+
+def _parse_watch_raw(t: Dict[str, Any]) -> Dict[str, Any]:
+    """The watch row's raw_json payload, {} when absent/unparseable."""
+    raw = t.get("raw_json")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        return {}
+
+
+def _option_menu_structures(raw: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Every real option structure the research emitted: the four options_menu
+    tiers plus the ticket's option_alternative."""
+    om = raw.get("options_menu") or {}
+    out = [(tier, om[tier]) for tier in _OPTION_MENU_TIERS
+           if isinstance(om.get(tier), dict)
+           and str(om[tier].get("structure") or "").upper() not in ("", "NONE")]
+    alt = raw.get("option_alternative") or (raw.get("ticket") or {}).get("option_alternative") or {}
+    if isinstance(alt, dict) and str(alt.get("structure") or "").upper() not in ("", "NONE"):
+        out.append(("option_alternative", alt))
+    return out
+
+
+def _net_structure_mid(ticker: str, expiry: str, struct: str, long_k, short_k):
+    """Net mid per share to BUY the structure now (long legs +, short -) via the
+    4-provider router, or (None, provider)."""
+    try:
+        from src.clients.options_client import quote_option_legs
+
+        cp = "P" if "PUT" in str(struct).upper() else "C"
+        legs = [(cp, float(k)) for k in (long_k, short_k) if k and float(k) > 0]
+        if not legs:
+            return None, None
+        res = quote_option_legs(ticker, expiry, legs)
+        if not res.get("priced"):
+            return None, res.get("provider")
+        net = 0.0
+        for (_c, k), q in res["quotes"].items():
+            m = float(q.get("mid") or 0.0)
+            net += m if (long_k and abs(k - float(long_k)) < 1e-6) else -m
+        return net, res.get("provider")
+    except Exception:
+        return None, None
+
+
+def _evaluate_vehicle_opportunities(t: Dict[str, Any], live_price: float, now_et) -> None:
+    """Option + lifecycle opportunity evaluator for one watch row.
+
+    Tranche (LAYER_<n>) entries are armed in level_engine and fire as normal
+    cross alerts; this evaluator covers what the level engine cannot see:
+    option structures that only become actionable once priced across the
+    4-provider router, plus DTE/stop/target lifecycle events.
+    """
+    ticker = str(t.get("ticker") or "").upper()
+    if not ticker or live_price <= 0:
+        return
+    raw = _parse_watch_raw(t)
+    if not raw:
+        return
+    pv = _plan_view_from_row(t)
+    z_lo, z_hi = _f(pv.get("entry_zone_low")), _f(pv.get("entry_zone_high"))
+    bo = _f(pv.get("breakout_level"))
+    stop = _f(pv.get("tactical_stop")) or _f(pv.get("invalidation_price"))
+    t1 = _f(pv.get("target_1"))
+    # Short structures mirror every threshold: the zone sits above price, the stop above it and
+    # the target below. The same evaluator then covers BEAR_PUT_SPREAD / LONG_PUT / BEAR_CALL_SPREAD.
+    short_side = str(t.get("side") or pv.get("side") or "LONG").upper() == "SHORT"
+    actionable = bool((z_lo > 0 and z_lo <= live_price <= (z_hi or z_lo))
+                      or (bo > 0 and (live_price <= bo if short_side else live_price >= bo))
+                      or bool(t.get("options_actionable")))
+    stopped = bool(stop > 0 and (live_price >= stop if short_side else live_price <= stop))
+    target_hit = bool(t1 > 0 and (live_price <= t1 if short_side else live_price >= t1))
+    in_trade = str(t.get("status") or "").upper() in ("IN_TRADE", "IN_ZONE")
+    if not (actionable or stopped or target_hit or in_trade):
+        return
+    today = now_et.date() if hasattr(now_et, "date") else now_et
+
+    for tier, m in _option_menu_structures(raw):
+        struct = str(m.get("structure") or "").upper()
+        exp = str(m.get("expiration") or "")[:10]
+        lk, sk = _f(m.get("long_strike")), _f(m.get("short_strike"))
+        plan_px = _f(m.get("mid_debit") or m.get("target_debit") or m.get("mid_credit"))
+        is_credit = struct in _CREDIT_OPTION_STRUCTS
+        try:
+            dte = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days if exp else None
+        except Exception:
+            dte = None
+
+        # Lifecycle: roll/expiry window — fires regardless of underlying state.
+        if dte is not None and 0 <= dte <= 7:
+            msg = f"[{ticker}] {struct} {exp} DTE {dte}: roll/expire window ({tier})"
+            if _emit_level_alert(ticker, f"OPT_DTE_{tier}", msg, live_price):
+                try:
+                    from src.tracking import notification_center
+                    notification_center.add("RISK", "WARN", f"{ticker} option roll window",
+                                            msg, ticker=ticker,
+                                            dedupe_key=f"optdte:{ticker}:{tier}:{exp}:{today}")
+                except Exception:
+                    pass
+        if dte is not None and dte < 0:
+            continue
+
+        # Underlying-state lifecycle alerts need no option quote.
+        if stopped:
+            msg = (f"[{ticker}] {struct} {exp} ({tier}): underlying stop ${stop:.2f} breached "
+                   f"at ${live_price:.2f} — structure invalidated")
+            if _emit_level_alert(ticker, f"OPT_STOP_{tier}", msg, live_price):
+                try:
+                    from src.tracking import notify as _notify
+                    _notify.notify("RISK", f"{ticker} option structure stopped", msg,
+                                   dedupe_key=f"optstop:{ticker}:{tier}:{today}")
+                except Exception:
+                    pass
+            continue
+        if target_hit:
+            msg = (f"[{ticker}] {struct} {exp} ({tier}): underlying T1 ${t1:.2f} reached "
+                   f"at ${live_price:.2f} — profit-taking window on the structure")
+            _emit_level_alert(ticker, f"OPT_TARGET_{tier}", msg, live_price)
+            continue
+
+        net, provider = _net_structure_mid(ticker, exp, struct, lk, sk)
+        if net is None or plan_px <= 0:
+            continue
+
+        # +50%–75% option profit lifecycle alert when active/in-trade, even before underlying hits T1.
+        if in_trade:
+            max_p = _f(m.get("max_profit"))
+            gain_ps = (plan_px - (-net)) if is_credit else (net - plan_px)
+            pct_prof = ((100.0 * gain_ps / plan_px) if is_credit
+                        else (100.0 * (gain_ps * 100.0) / max_p if max_p > 0 else 100.0 * gain_ps / plan_px))
+            if pct_prof >= 50.0:
+                pmsg = (f"[{ticker}] {struct} {exp} ({tier}): +{pct_prof:.0f}% profit captured "
+                        f"(mark {(-net if is_credit else net):.2f} vs plan {plan_px:.2f} via {provider}) — scale/take profit")
+                if _emit_level_alert(ticker, f"OPT_PROFIT50_{tier}", pmsg, live_price):
+                    try:
+                        from src.tracking import notify as _notify, notification_center
+                        _notify.notify("EXIT", f"{ticker} {struct} +{pct_prof:.0f}% profit", pmsg,
+                                       dedupe_key=f"optprof50:{ticker}:{tier}:{today}")
+                        notification_center.add("EXIT", "INFO", f"{ticker} {struct} +{pct_prof:.0f}% profit",
+                                                pmsg, ticker=ticker,
+                                                dedupe_key=f"optprof50:{ticker}:{tier}:{today}")
+                    except Exception:
+                        pass
+
+        # Entry opportunity: underlying/option actionable AND the structure re-prices at
+        # or better than the plan, with the plan's own R:R floor.
+        if not actionable:
+            continue
+        rr = _f(m.get("r_at_t1"))
+        if rr and rr < 1.5:
+            continue
+        if is_credit:
+            better = (-net) >= plan_px     # live credit available >= planned credit
+            live_val = -net
+        else:
+            better = net <= plan_px        # live debit cost <= planned debit
+            live_val = net
+        if not better:
+            continue
+        unit = "credit" if is_credit else "debit"
+        k_txt = f" {lk:g}/{sk:g}" if (lk and sk) else (f" {sk:g}" if sk else (f" {lk:g}" if lk else ""))
+        msg = (f"[{ticker}] {struct}{k_txt} {exp} ({tier}): live {unit} {live_val:.2f} vs plan "
+               f"{plan_px:.2f} via {provider} — structure actionable with spot ${live_price:.2f}")
+        if _emit_level_alert(ticker, f"ENTRY_OPPORTUNITY_OPT_{tier}", msg, live_price):
+            try:
+                from src.tracking import notify as _notify, notification_center
+                _notify.notify("ENTRY", f"{ticker} {struct} actionable", msg,
+                               dedupe_key=f"optopp:{ticker}:{tier}:{today}")
+                notification_center.add("ENTRY", "INFO", f"{ticker} {struct} actionable",
+                                        msg, ticker=ticker,
+                                        dedupe_key=f"optopp:{ticker}:{tier}:{today}")
+            except Exception:
+                pass
+
+
+_FLOW_CHECK_TTL_SEC = 600  # one unusual-flow pass per 10 min (each check is a full 90d chain fetch)
+_FLOW_CHECK_LAST = 0.0
+
+
+def _evaluate_whale_flow(targets: List[Dict[str, Any]]) -> None:
+    """Alert when Whale/Sweep flow lands on a held Schwab name or an IN_ZONE watch target.
+
+    Held = skin in the game; IN_ZONE = the entry is armed right now. Either way a
+    whale print is actionable information. Fires into notification_center +
+    notify, deduped per (ticker, sentiment, day).
+    """
+    global _FLOW_CHECK_LAST
+    if time.time() - _FLOW_CHECK_LAST < _FLOW_CHECK_TTL_SEC:
+        return
+    _FLOW_CHECK_LAST = time.time()
+
+    names: Dict[str, str] = {}  # sym -> "HELD" | "IN_ZONE"
+    try:
+        from src.tracking.schwab_portfolio_manager import get_portfolio_positions
+        for p in get_portfolio_positions(asset_type="EQUITY") or []:
+            s = str(p.get("underlying_symbol") or p.get("symbol") or "").upper().strip()
+            if s:
+                names.setdefault(s, "HELD")
+    except Exception as e:
+        logger.debug(f"whale-flow held positions read failed: {e}")
+    for t in targets:
+        if str(t.get("status") or "").upper() == "IN_ZONE" and t.get("ticker"):
+            names.setdefault(str(t["ticker"]).upper(), "IN_ZONE")
+    if not names:
+        return
+
+    from src.clients.schwab_client import get_unusual_options_flow_data
+    from src.tracking import notification_center
+    try:
+        from src.tracking import notify as _notify
+    except Exception:
+        _notify = None
+    today = datetime.now().strftime("%Y-%m-%d")
+    for sym, role in names.items():
+        try:
+            flow = get_unusual_options_flow_data(sym) or {}
+        except Exception as e:
+            logger.debug(f"[{sym}] whale-flow fetch failed: {e}")
+            continue
+        if flow.get("status") != "ok" or not flow.get("total_anomalies_count"):
+            continue
+        sentiment = flow.get("sentiment")
+        if sentiment not in ("BULLISH_SWEEPS", "BEARISH_SWEEPS"):
+            continue
+        whales = flow.get("call_sweeps_count", 0) + flow.get("put_sweeps_count", 0)
+        msg = (f"[{sym}] {sentiment.replace('_', ' ')} on {role} name — "
+               f"{whales} unusual prints, {flow.get('sentiment_label', '')}")
+        severity = "INFO" if sentiment == "BULLISH_SWEEPS" else "WARN"
+        try:
+            notification_center.add("FLOW", severity, f"{sym} {sentiment.replace('_', ' ')} ({role})",
+                                    msg, ticker=sym, dedupe_key=f"flow:{sym}:{sentiment}:{today}")
+            if _notify is not None:
+                _notify.notify("FLOW", f"{sym} unusual options flow", msg,
+                               dedupe_key=f"flow:{sym}:{sentiment}:{today}")
+        except Exception as e:
+            logger.debug(f"[{sym}] whale-flow alert emit failed: {e}")
 
 
 def _level_cross_message(ticker: str, cross, t: Dict[str, Any], rvol: Optional[float]) -> str:
@@ -1137,6 +1391,12 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
     except Exception as e_etf:
         logger.debug(f"ETF flow check failed: {e_etf}")
 
+    # Whale/Sweep flow on held or IN_ZONE names (self-throttled to 10 min)
+    try:
+        _evaluate_whale_flow(targets)
+    except Exception as e_wf:
+        logger.debug(f"whale-flow check failed: {e_wf}")
+
     target_syms = [t["ticker"] for t in targets if t.get("ticker")]
     coverage_syms = [c["ticker"] for c in coverage]
     from src.clients.quote_router import quote_router
@@ -1610,6 +1870,18 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
         option_quote_log.run_cycle()
     except Exception as e_oq:
         logger.debug(f"option quote log failed: {e_oq}")
+
+    # A8: option + lifecycle vehicle evaluator — deduplicated opportunity alerts
+    # for structures that price actionable across the 4-provider router, and
+    # DTE/stop/target lifecycle events. Layered tranches fire as LAYER_<n> crosses.
+    now_et8 = get_eastern_now()
+    for t in targets:
+        try:
+            lp = prices.get(t.get("ticker")) or t.get("last_price") or 0.0
+            if lp and lp > 0:
+                _evaluate_vehicle_opportunities(t, lp, now_et8)
+        except Exception as e_veh:
+            logger.debug(f"[{t.get('ticker')}] vehicle opportunity eval failed: {e_veh}")
 
     # 4. Mirror to Google Sheets WATCH-TRIGGERS tab
     if sync_sheets and updated_targets:

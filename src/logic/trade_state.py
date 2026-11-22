@@ -35,11 +35,42 @@ def _band(rr: float) -> str:
 
 def trade_state(price: Any, zone_low: Any, zone_high: Any, stop: Any, target: Any, atr: Any = None,
                 side: str = "LONG", gate_rejected: bool = False, reasons: Optional[Iterable[str]] = None,
-                fade: Any = None) -> Dict[str, Any]:
+                fade: Any = None, in_zone_now: Optional[bool] = None) -> Dict[str, Any]:
+    """`in_zone_now` lets the caller pass the same tolerance the gate used (screener shorts carry a
+    single ceiling price, so an exact lo <= px <= hi test would never read in-zone)."""
     px, lo, hi, st, t1, a = (_f(x) for x in (price, zone_low, zone_high, stop, target, atr))
     out = lambda state, label, detail="": {"state": state, "label": label, "detail": detail}
     if str(side or "LONG").upper() == "SHORT":
-        return out("NO_TRADE", "NO TRADE · levels only", "short side has no measured edge")
+        # Symmetric mirror of the long rule. Measured on research_pattern_lab in SPY <= 20 EMA tape:
+        # the short limit rally paid +0.74R/trade (74.1% win, n=27), so the short side is no longer
+        # "levels only" -- it uses the same in-zone + R:R floor contract, inverted.
+        if not (px and st and t1):
+            return out("NO_TRADE", "NO TRADE · no plan", "missing price, stop or target")
+        if px >= st:
+            return out("NO_TRADE", "NO TRADE · above stop", f"price {px:.2f} at or over stop {st:.2f}")
+        if px <= t1:
+            return out("NO_TRADE", "NO TRADE · at target", f"price {px:.2f} at or below target {t1:.2f}")
+        rr = (px - t1) / (st - px)
+        in_zone = bool(in_zone_now) if in_zone_now is not None else bool(lo and hi and lo <= px <= hi)
+        faded = fade is not None and str(fade) not in ("0", "0.0", "False", "")
+        if in_zone and rr >= RR_MIN and not faded:
+            return out("ACTIONABLE", f"ACTIONABLE · R:R {rr:.1f}", f"in ceiling zone, R:R {rr:.2f} at market ({_band(rr)})")
+        limit = (t1 + RR_MIN * st) / (1 + RR_MIN)
+        if lo and rr >= RR_MIN:
+            limit = max(limit, lo)
+        if not a or limit >= st:
+            return out("NO_TRADE", f"NO TRADE · R:R {rr:.1f}", f"R:R {rr:.2f} at market; no usable limit")
+        if limit <= px:
+            why = "fade active" if faded else ("price above the ceiling zone" if hi and px > hi else "no ceiling zone")
+            return out("NO_TRADE", f"NO TRADE · R:R {rr:.1f}", f"{why}; R:R {rr:.2f} at market is outside the measured in-zone rule")
+        k = max(0.0, (limit - px) / a)
+        odds = fill_odds_10d(k)
+        if k > MAX_ARM_ATR:
+            return out("NO_TRADE", f"NO TRADE · R:R {rr:.1f}",
+                       f"R:R {rr:.2f} at market; R:R {RR_MIN:g} needs {limit:.2f}, {k:.1f} ATR above (~{odds}% fill in 10d)")
+        why = "fade active" if faded else ("out of zone" if rr >= RR_MIN else f"R:R {rr:.2f} at market")
+        return out("ARMED", f"ARMED {limit:.2f} · {odds}% fill",
+                   f"{why}; limit {limit:.2f} is {k:.1f} ATR above, ~{odds}% fill odds in 10 days, R:R >= {RR_MIN:g} there")
     if gate_rejected:
         first = next(iter(reasons or []), "") or "rejected by the level gate"
         return out("NO_TRADE", "NO TRADE · gate", str(first)[:160])
@@ -50,7 +81,7 @@ def trade_state(price: Any, zone_low: Any, zone_high: Any, stop: Any, target: An
     if px >= t1:
         return out("NO_TRADE", "NO TRADE · at target", f"price {px:.2f} at or above target {t1:.2f}")
     rr = (t1 - px) / (px - st)
-    in_zone = bool(lo and hi and lo <= px <= hi)
+    in_zone = bool(in_zone_now) if in_zone_now is not None else bool(lo and hi and lo <= px <= hi)
     faded = fade is not None and str(fade) not in ("0", "0.0", "False", "")
     if in_zone and rr >= RR_MIN and not faded:
         return out("ACTIONABLE", f"ACTIONABLE · R:R {rr:.1f}", f"in zone, R:R {rr:.2f} at market ({_band(rr)})")

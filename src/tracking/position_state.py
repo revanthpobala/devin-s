@@ -321,6 +321,7 @@ def close_position(ticker: str, exit_price: float | None = None, exit_reason: st
         runner_pnl = round(pts * rem_qty * mult, 2)
         realized_prior = rec.get("realized_pnl", 0.0) or 0.0
         total_pnl = round(realized_prior + runner_pnl - fees - slippage, 2)
+        rec["net_pnl"] = total_pnl
         rec["remaining_quantity"] = 0.0
         # Calculate exit_r on underlying using unified compute_r
         initial_stop = rec.get("initial_stop")

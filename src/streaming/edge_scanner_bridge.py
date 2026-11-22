@@ -135,11 +135,6 @@ def get_candidates() -> List[Dict[str, Any]]:
         return sorted(_CANDIDATES.values(), key=lambda c: (-c["score"], c["received_at"]), reverse=False)
 
 
-def clear_candidates() -> None:
-    """Clear the candidate registry (e.g. on new trading day or manual reset)."""
-    with _CANDIDATES_LOCK:
-        _CANDIDATES.clear()
-
 
 def _fan_out_to_subscribers(alert: Dict[str, Any]) -> None:
     """Push an alert to every connected browser WebSocket subscriber queue.
@@ -164,7 +159,7 @@ def start_bridge_daemon(min_score: float = 75.0, auto_deep: bool = True, max_dee
     _BRIDGE_RUNNING = True
 
     def _worker():
-        global _ACTIVE_BRIDGE  # type: ignore
+        global _ACTIVE_BRIDGE, _BRIDGE_RUNNING  # type: ignore
         bridge = EdgeScannerBridge(min_score=min_score, auto_deep=auto_deep, max_deep_per_day=max_deep)
         _ACTIVE_BRIDGE = bridge
         loop = asyncio.new_event_loop()
@@ -172,8 +167,8 @@ def start_bridge_daemon(min_score: float = 75.0, auto_deep: bool = True, max_dee
         try:
             loop.run_until_complete(bridge.run_listener())
         finally:
-            global _BRIDGE_RUNNING  # type: ignore
             _BRIDGE_RUNNING = False
+            _ACTIVE_BRIDGE = None
 
     _BRIDGE_THREAD = threading.Thread(target=_worker, name="EdgeScannerBridge", daemon=True)
     _BRIDGE_THREAD.start()
@@ -253,8 +248,12 @@ class EdgeScannerBridge:
             return False
 
         direction = str(alert.get("direction", "LONG")).upper()
-        if direction != "LONG":
-            logger.info(f"🚫 {sym} is SHORT setup; auto-dispatch is LONG only.")
+        shadow_on = str(os.getenv("SHADOW_SHORT_RESEARCH", "1")).strip().lower() not in ("0", "false", "no")
+        if direction not in ("LONG", "SHORT"):
+            logger.info(f"🚫 {sym} direction {direction!r} is not dispatchable.")
+            return False
+        if direction == "SHORT" and not shadow_on:
+            logger.info(f"🚫 {sym} is SHORT setup; SHADOW_SHORT research is disabled (SHADOW_SHORT_RESEARCH=0).")
             return False
 
         today_str = self._get_today_str()
@@ -427,11 +426,17 @@ class EdgeScannerBridge:
                 run_deep=True,
                 date_str=today_str,
                 headless=True,
+                allow_shadow_shorts=(direction == "SHORT"),
             )
             # count=0 with no exception means the gate refused it. Reporting COMPLETED on that
             # is a silent no-op, so surface it instead.
             if not res or int(res.get("count", 0) or 0) <= 0:
-                msg = f"dispatch gate refused {sym} — nothing dispatched"
+                reason = (res or {}).get("reason") or "GATE_REFUSED"
+                msg = (
+                    f"SHORT dispatch unsupported — deep research documents LONG only"
+                    if reason == "SHORT_UNSUPPORTED"
+                    else f"dispatch gate refused {sym} — nothing dispatched"
+                )
                 logger.warning(f"🚫 {msg}")
                 _set_candidate_status(sym, "SKIPPED_NO_DISPATCH", error=msg)
                 return
@@ -473,7 +478,7 @@ class EdgeScannerBridge:
             # Run watch alerts sync to extract levels and push to Tastytrade mobile
             import subprocess
             cmd = [sys.executable, "run_watch_alerts.py", "--sync", "--once"]
-            res = subprocess.run(cmd, cwd=str(config.BASE_DIR), capture_output=True, text=True)
+            res = subprocess.run(cmd, cwd=str(config.BASE_DIR), capture_output=True, text=True, timeout=180)
             if res.returncode == 0:
                 logger.info(f"📱 Tastytrade mobile cloud alerts successfully synced for {sym}!")
             else:
@@ -537,6 +542,9 @@ class EdgeScannerBridge:
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 1.5, 30.0)
             except Exception as e:
+                if "cannot schedule new futures" in str(e).lower() or getattr(sys, "is_finalizing", lambda: False)():
+                    logger.info("Process shutdown in progress; terminating WebSocket loop cleanly.")
+                    break
                 logger.error(f"Unexpected error in WebSocket loop: {e}", exc_info=True)
                 await asyncio.sleep(5.0)
 

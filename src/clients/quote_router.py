@@ -345,16 +345,6 @@ class QuoteRouter:
             if cached and (now - cached[0] < self.ttl_execution):
                 return cached[1]
 
-        # 1b. Fast-path Schwab WebSocket streamer tick check (0.00ms latency)
-        try:
-            from src.streaming.schwab_streamer import schwab_streamer
-
-            ws_tick = schwab_streamer.get_latest_quote(clean_sym)
-            if ws_tick and (now - ws_tick.timestamp < self.ttl_execution):
-                return ws_tick
-        except Exception:
-            pass
-
         # 2. Coalesce concurrent requests for the same symbol
         ticker_lock = self._get_ticker_lock(f"exec_{clean_sym}")
         with ticker_lock:
@@ -1135,7 +1125,7 @@ class QuoteRouter:
             # pyrefly: ignore [missing-import]
             import yfinance as yf
 
-            t = yf.Ticker(symbol)
+            t = yf.Ticker(symbol.replace(".", "-").replace("/", "-"))
             fi = t.fast_info
             px = fi.get("last_price")
             if px and float(px) > 0:

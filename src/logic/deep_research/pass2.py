@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass
+from typing import Optional
 
 from src import config
 from src.clients.llm_client import query_local_llm

@@ -5,6 +5,19 @@
 - **Never delete files or folders without explicit permission first.** Always ask for confirmation before any destructive operation, including deletions, overwrites, or irreversible file changes.
 - **Playwright is already available locally.** Never attempt to download, install, or fetch Playwright binaries or driver archives from external CDNs (e.g. Azure, Akamai, or Verizon CDN 404s). Use the local Playwright installation (`playwright 1.61.0`) and local Chrome/Chromium binaries directly via Python scripts.
 
+## Parallel Agents (one worktree per agent)
+
+Two agents editing `D:\My-Projects\Stock` on `main` overwrite each other's uncommitted work — the tree carries 150+ dirty files at any time, so an edit is only as safe as the last commit.
+
+- **One agent, one worktree, one branch.** `main` is the integration branch; nobody edits it directly while another agent is working.
+  - Agent A: `D:\My-Projects\Stock` (branch `main`, or its own `agent/a` worktree).
+  - Agent B: `D:\My-Projects\Stock-b` on branch `agent/b` (already created: `git worktree add -b agent/b D:\My-Projects\Stock-b main`).
+- **Point the agent at its own path before it starts** — a worktree is only isolation if the process `cwd` is inside it.
+- **Commit small and often** (`git add -A && git commit`). With two agents there is no merge-free alternative: an uncommitted edit is the only thing another process can silently destroy.
+- **Merge through `main` only** (`git checkout main && git merge --no-ff agent/b`), never by copying files between worktrees.
+- Shared state (`data/*.db`, `reports/`, `logs/`) is **not** isolated by worktrees: keep write jobs (`run_continuous_screener`, `run_watch_alerts`, `main.py --loop`) on one machine/worktree only.
+
+
 ---
 
 ## Email Alert Ingestor
@@ -609,6 +622,15 @@ One-off experiments and targeted tests (not part of the daily pipeline). Highlig
 ```bash
 pytest
 ```
+
+### Test suite speed & parallelism (measured 2026-11-19)
+
+- **Serial is faster than parallel here.** `-n 4 --dist loadfile` took **71.2s** on the desk/DB subset vs **23.7s** serial: the wall clock is dominated by per-process network timeouts (Schwab 2.5s chain timeouts, Alpaca circuit breakers re-established in every worker), not CPU. `pytest-xdist` is installed — use `-n auto --dist loadfile` only for pure-CPU files (`test_pattern_miner`, `test_research_scorecard`, `test_options_geometry_gate`), never as the default.
+- **Never touch the network in a unit test.** `test_expired_itm_income_settles_at_intrinsic_not_free_win` called `evaluate_all_suggested_trades`, whose bar prefetch hit yfinance for the fake ticker `ITM_CSP` and cost **67.67s** — now **0.1s** by patching `src.tracking.execution_validator.get_bars_since_date`. Patch the fetcher, don't name a real ticker to "make it work".
+- **No duplicate test names in a file.** Python lets a second `def test_x` silently shadow the first, so one copy never runs (found in `test_batch_eval_scope.py`). Grep before adding.
+- **Three tests skip unconditionally** because their fixtures are not produced: `test_alert_setups.py:30` (`honest_entry_replay`), `test_b4_judge_and_extractor.py:228` (GOOGL 2026-09-30 datawindow), `test_phase0_gates.py:114` (`rejected_plans` snapshot). They document intent; delete them only when the fixtures are formally abandoned.
+- `tests/ui_wiring_audit.py` declares no tests by design — run it directly (`python tests/ui_wiring_audit.py`) to verify every `onclick` handler resolves; it is not collected by pytest.
+
 
 
 ## Off-exchange / dark-pool tape (`src/data/darkpool.py`) — descriptive only

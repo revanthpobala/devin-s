@@ -57,9 +57,11 @@ class ConformalPredictionPlugin(BaseAnalyticsPlugin):
         if not close_col or not high_col or not low_col:
             return {}
 
-        closes = df[close_col].dropna().values.astype(float)
-        highs = df[high_col].dropna().values.astype(float)
-        lows = df[low_col].dropna().values.astype(float)
+        # Drop NaNs across the three price columns together so OHLC stays row-aligned.
+        clean = df[[close_col, high_col, low_col]].apply(pd.to_numeric, errors="coerce").dropna()
+        closes = clean[close_col].values.astype(float)
+        highs = clean[high_col].values.astype(float)
+        lows = clean[low_col].values.astype(float)
 
         n_bars = len(closes)
         if n_bars < 30:

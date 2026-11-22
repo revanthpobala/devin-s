@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "stock-research"
 version = "0.1.0"
 description = "TradingView alert ingestion, market data triage, and LLM-assisted trading workflow"
-readme = "README.md"
 requires-python = ">=3.10"
 authors = [
     { name = "Revanth Pobala" }

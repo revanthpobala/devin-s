@@ -52,10 +52,22 @@ def test_amd_row_is_rejected():
     )
     assert ok is False
     joined = " ".join(defects)
-    assert "480.00 is -21.0% from spot" in joined, joined      # stale-price leg
-    assert "510.00 is -16.0% from spot" in joined, joined
-    # Spread intrinsic = (607.50-480) - (607.50-510) = the full 30.00 width, against a $12.70 debit.
+    assert "480.00 is -21.0% from spot" in joined, joined      # stale-price long leg
+    # The short leg's -16.0% sits inside the target-aware band (AMD's own target is +7%, so the
+    # floor is 20%), so this row is rejected on the stale long leg and the impossible intrinsic.
     assert "below the $30.00 intrinsic of 480/510" in joined, joined
+    # Spread intrinsic = (607.50-480) - (607.50-510) = the full 30.00 width, against a $12.70 debit.
+
+
+def test_short_leg_drift_uses_the_target_aware_band():
+    """An +18% short leg is inside the 20% floor; +30% is a genuinely stale quote."""
+    assert validate_spread_geometry("BULL_CALL_SPREAD", 100.0, 98.0, 118.0, 3.0)[0] is True
+    ok, defects = validate_spread_geometry("BULL_CALL_SPREAD", 100.0, 98.0, 130.0, 3.0)
+    assert ok is False
+    assert any("short strike" in d and "different quotes" in d for d in defects), defects
+    # A plan whose own target sits further out widens the band: +30% passes at target +40%.
+    assert validate_spread_geometry("BULL_CALL_SPREAD", 100.0, 98.0, 130.0, 3.0,
+                                    target=140.0)[0] is True
 
 
 def test_amd_row_pnl_was_the_wrong_sign():

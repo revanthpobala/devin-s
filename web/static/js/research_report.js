@@ -13,8 +13,9 @@ window.ResearchDecision = (() => {
   const kbadge = (kind) => kind && KIND_LABEL[kind] ? `<sup class="rd-kind rd-kind-${kind}">${KIND_LABEL[kind]}</sup>` : '';
 
   const DEC_CLASS = {
-    BUY_NOW: 'rd-d-buynow', BUY_ON_PULLBACK: 'rd-d-pullback', WAIT: 'rd-d-wait',
-    HOLD: 'rd-d-hold', TRIM: 'rd-d-wait', EXIT: 'rd-d-sell', SELL: 'rd-d-sell', AVOID: 'rd-d-avoid',
+    BUY_NOW: 'rd-d-buynow', BUY_OPTIONS_NOW: 'rd-d-buynow', BUY_ON_PULLBACK: 'rd-d-pullback',
+    WAIT: 'rd-d-wait', HOLD: 'rd-d-hold', TRIM: 'rd-d-wait',
+    SELL_NOW: 'rd-d-sell', SELL_ON_RALLY: 'rd-d-wait', EXIT: 'rd-d-sell', SELL: 'rd-d-sell', AVOID: 'rd-d-avoid',
   };
 
   // Plan price-line styling: when the contract rejected the levels they are drawn

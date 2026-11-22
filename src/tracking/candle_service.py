@@ -41,33 +41,35 @@ def _schwab_daily_candles(sym: str, days: int) -> List[Dict[str, Any]]:
     """Daily bars from Schwab price history (primary source). [] when unavailable."""
     try:
         from datetime import datetime as _dt
+        from datetime import timedelta, timezone
 
         from src.clients.schwab_client import get_schwab_client
 
         client = get_schwab_client()
-        client.session.timeout = 6.0
-        if days <= 10:
-            period_type, period = client.PriceHistory.PeriodType.DAY, max(1, days)
-        else:
-            period_type, period = client.PriceHistory.PeriodType.MONTH, 6
+        # Schwab's SDK exposes daily history only via get_price_history_every_day(start_datetime=...);
+        # PriceHistory.Frequency has no EVERY_DAY, so the old frequency_type=DAILY call raised
+        # AttributeError on every invocation and silently fell through to yfinance.
+        start = _dt.now() - timedelta(days=int(days * 1.5) + 30)
+
         import concurrent.futures
+
         def _call_price_history():
-            return client.get_price_history(
-                sym,
-                period_type=period_type,
-                period=period,
-                frequency_type=client.PriceHistory.FrequencyType.DAILY,
-                frequency=client.PriceHistory.Frequency.EVERY_DAY,
-            )
+            return client.get_price_history_every_day(sym, start_datetime=start)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            resp = ex.submit(_call_price_history).result(timeout=2.0)
+            resp = ex.submit(_call_price_history).result(timeout=12.0)
         if getattr(resp, "status_code", 0) != 200:
             return []
         out: List[Dict[str, Any]] = []
+        from zoneinfo import ZoneInfo
+
+        _et = ZoneInfo("America/New_York")
         for c in resp.json().get("candles", []):
             ts = c.get("datetime")
+            # Schwab stamps a daily bar at 00:00 ET (05:00 UTC); formatting in host-local time
+            # shifts every bar back a day on a non-ET box, which mislabels today's close as yesterday's.
             out.append({
-                "date": _dt.fromtimestamp(ts / 1000).strftime("%Y-%m-%d") if ts else "",
+                "date": _dt.fromtimestamp(ts / 1000, tz=timezone.utc).astimezone(_et).strftime("%Y-%m-%d") if ts else "",
                 "open": _num(c.get("open")),
                 "high": _num(c.get("high")),
                 "low": _num(c.get("low")),

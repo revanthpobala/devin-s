@@ -100,7 +100,11 @@ def _load_or_fetch_gex(ticker: str, gex_path: Path, tdir: Path, date_str: str) -
 
     if gex_path.exists():
         try:
-            return json.loads(gex_path.read_text(encoding="utf-8")).get("gex", "")
+            cached = json.loads(gex_path.read_text(encoding="utf-8"))
+            # Freshness: the cache is only valid for the session it was fetched for. Without
+            # this, a stale GEX block from a prior date silently feeds today's prompt.
+            if str(cached.get("date") or "") == str(date_str):
+                return cached.get("gex", "")
         except Exception:
             pass
 

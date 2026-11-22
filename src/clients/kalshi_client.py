@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -72,12 +73,12 @@ def fetch_prediction_market(query: str) -> str:
             
         events = res.json().get("events", [])
         
-        # Step 2: Very basic keyword matching on the event title or ticker
-        query_terms = query.lower().split()
+        # Step 2: Word-boundary keyword matching on the event title
+        query_terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if t]
         matched_events = []
         for e in events:
             title = e.get("title", "").lower()
-            if any(term in title for term in query_terms):
+            if any(re.search(rf"\b{re.escape(term)}\b", title) for term in query_terms):
                 matched_events.append(e)
                 
         if not matched_events:

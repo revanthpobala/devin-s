@@ -46,19 +46,27 @@ def dry_powder(summary: Dict[str, Any], positions: List[Dict[str, Any]]) -> Dict
 
 
 VIX_BANDS = (
-    (15.0, "Below 15", "Complacency", "Halted or slow: accumulate cash, build watchlists, no chasing", "Buy cheap protective puts or calls"),
-    (25.0, "15-25", "Normal", "Steady and systematic: rebalance laggards, keep existing risk", "Standard covered calls or credit spreads"),
-    (35.0, "25-35", "Stress", "Moderate, tiered: deploy first tranche (about 25% of dry powder) into blue chips", "Sell cash-secured puts on high-conviction names"),
-    (float("inf"), "Above 35", "Panic", "Rapid: deploy remaining tranches, focus on index ETFs", "Short-term long-volatility hedges"),
+    # (top_exclusive, range, sentiment, tranche_pct_of_dry_powder, action, options_expression)
+    (15.0, "Below 15", "Complacency", 0.0,
+     "Pause new buying; raise or hold cash reserves", "Buy cheap protective puts or calls"),
+    (20.0, "15-20", "Normal / Calm", None,
+     "Standard dollar-cost-average purchases", "Standard covered calls or credit spreads"),
+    (30.0, "20-30", "Elevated Stress", 0.30,
+     "Start scaling in; deploy 30% of available cash", "Sell cash-secured puts / defined-risk credit spreads"),
+    (40.0, "30-40", "Severe Panic", 0.40,
+     "Aggressive buying; deploy 40% of available cash", "Defined-risk debit spreads into capitulation"),
+    (float("inf"), "Above 40", "Maximum Crash", 0.30,
+     "Deep value tranches; deploy the final 30% of cash", "Long-dated calls / deep value equity"),
 )
 
 
-def vix_pace(vix: Optional[float]) -> Optional[Dict[str, str]]:
+def vix_pace(vix: Optional[float]) -> Optional[Dict[str, Any]]:
     if vix is None:
         return None
-    for top, rng, mood, pace, hedge in VIX_BANDS:
+    for top, rng, mood, tranche, pace, hedge in VIX_BANDS:
         if vix < top:
-            return {"range": rng, "sentiment": mood, "pace": pace, "options": hedge}
+            return {"range": rng, "sentiment": mood, "pace": pace, "options": hedge,
+                    "deploy_pct": tranche}
     return None
 
 
@@ -76,25 +84,52 @@ def _order(o: Dict[str, Any], kind: str, entry: float, risk_dollars: float, budg
     stop = o.get("tactical_stop")
     tgt = o.get("target_1")
     sym = o["ticker"]
-    base = {"ticker": sym, "type": kind, "entry": round(entry, 2), "stop": stop, "target": tgt}
-    if not (stop and tgt and entry > stop and tgt > entry):
-        return {**base, "veto": "levels invalid"}
-    rr = (tgt - entry) / (entry - stop)
+    side = str(o.get("side") or "LONG").upper()
+    base = {"ticker": sym, "side": side, "type": kind, "entry": round(entry, 2), "stop": stop, "target": tgt}
+
+    # Defined-risk vertical spread (works in both margin and cash accounts; contractual max loss = 1R).
+    opt = o.get("options_plan") or {}
+    opt_struct = str(opt.get("structure") or "").upper()
+    if str(o.get("vehicle_type") or "").upper() == "OPTIONS" and opt_struct in ("BEAR_PUT_SPREAD", "BULL_CALL_SPREAD"):
+        ml = float(opt.get("max_loss") or 0.0)
+        r_t1 = float(opt.get("r_at_t1") or 0.0)
+        if ml <= 0:
+            return {**base, "veto": "spread max_loss missing"}
+        if r_t1 > 0 and r_t1 < min_rr:
+            return {**base, "rr": round(r_t1, 2), "veto": f"R:R {r_t1:.2f} < {min_rr:.2f} floor"}
+        contracts = math.floor(min(risk_dollars, budget) / ml)
+        if contracts < 1:
+            return {**base, "veto": "budget too small for 1 spread"}
+        notional = round(contracts * ml, 2)
+        return {**base, "structure": opt_struct, "contracts": contracts, "notional": notional,
+                "risk": notional, "rr": round(r_t1, 2) if r_t1 else None,
+                "weight_after_pct": round((held_w * total + notional) / total * 100, 1) if total else 0.0}
+
+    if side == "SHORT":
+        if not (stop and tgt and stop > entry > tgt > 0):
+            return {**base, "veto": "levels invalid"}
+        per_share = stop - entry
+        rr = (entry - tgt) / per_share
+    else:
+        if not (stop and tgt and entry > stop and tgt > entry):
+            return {**base, "veto": "levels invalid"}
+        per_share = entry - stop
+        rr = (tgt - entry) / per_share
     base["rr"] = round(rr, 2)
     band = rr_size_mult(rr, min_rr)
     if band == 0.0:
         return {**base, "veto": f"R:R {rr:.2f} < {min_rr:.2f} floor"}
     base["size_mult"] = band
-    if held_w >= HELD_CAP_PCT:
+    if side != "SHORT" and held_w >= HELD_CAP_PCT:
         return {**base, "veto": f"already {held_w*100:.0f}% of portfolio (cap {HELD_CAP_PCT*100:.0f}%)"}
-    per_share = entry - stop
-    cap_dollars = max(0.0, min(total * NAME_CAP_PCT * mult, total * HELD_CAP_PCT - held_w * total, budget))
+    cap_dollars = max(0.0, min(total * NAME_CAP_PCT * mult,
+                               total * HELD_CAP_PCT - (0.0 if side == "SHORT" else held_w * total), budget))
     shares = math.floor(min(risk_dollars * band / per_share, cap_dollars / entry))
     if shares < 1:
         return {**base, "veto": "budget too small for 1 share"}
     notional = shares * entry
     return {**base, "shares": shares, "notional": round(notional, 2), "risk": round(shares * per_share, 2),
-            "weight_after_pct": round((held_w * total + notional) / total * 100, 1)}
+            "weight_after_pct": round((held_w * total + notional) / total * 100, 1) if total else 0.0}
 
 
 def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, Any],
@@ -105,8 +140,17 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
     dp = dry_powder(summary, positions)
     tide = regime.get("tide") or {}
     bullish = bool(tide.get("is_bullish"))
+    spy_px = float(tide.get("spy") or 0.0)
+    ema20 = float(tide.get("ema20") or 0.0)
+    # Production regime['tide'] carries spy + ema20 (and may omit 'available'); check both.
+    spy_below_ema20 = (spy_px > 0 and ema20 > 0 and spy_px <= ema20) or (bool(tide.get("available")) and not bullish)
     mult = 1.0 if bullish else 0.5
     now_pct, limit_pct = (0.33, 0.33) if bullish else (0.25, 0.25)
+    if spy_below_ema20:
+        # Buying dips while SPY is under its 20 EMA lost -0.60R/trade across 197 measured fills, and the
+        # 10-year verbatim run showed mechanical shorts lose -45% to -52%/yr (PF 0.74 IS / 0.79 OOS).
+        # Bear tape therefore holds the dry powder instead of deploying into longs or shorts.
+        now_pct, limit_pct = 0.0, 0.0
     weights = held_weights(positions, total)
     risk_dollars = total * RISK_PCT * mult
 
@@ -115,10 +159,14 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
     left_now, left_lim = t_now["budget"], t_lim["budget"]
     vetoes: List[Dict[str, Any]] = []
 
+    if now_pct <= 0:
+        # Regime decision, not a budget failure: say it once instead of vetoing every name.
+        t_now["note"] = "SPY below its 20 EMA: no long tranche deployed, dry powder held"
     for o in opps or []:
         sym = o.get("ticker")
         if not sym:
             continue
+        side = str(o.get("side") or "LONG").upper()
         fails = set(o.get("gate_reasons") or [])
         why = (blocked or {}).get(sym)
         if why is None and days_to_earnings is not None:
@@ -128,7 +176,14 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
         if why and (o.get("is_actionable") or (fails and fails <= ONLY_ZONE_FAIL)):
             vetoes.append({"ticker": sym, "veto": why})
             continue
-        if o.get("is_actionable") and o.get("opportunity_state") == "TAKE_NOW":
+        if side == "SHORT":
+            # No mechanical short deployment. The 10-year verbatim run measured single-stock shorting
+            # at PF 0.74 (70% IS) / 0.79 (30% OOS) across 9,112 trades with 75% stopped out in 4-7
+            # days, so a bear tape holds cash instead of paying -45% to -52% a year to short.
+            if o.get("is_actionable"):
+                vetoes.append({"ticker": sym, "veto": "mechanical shorts are shadow-only (10y PF 0.74/0.79)"})
+            continue
+        if o.get("is_actionable") and o.get("opportunity_state") == "TAKE_NOW" and now_pct > 0:
             entry = float(o.get("spot_price") or o.get("entry_high") or 0.0)
             od = _order(o, "buy now", entry, risk_dollars, left_now, total, weights.get(_root(sym), 0.0), min_rr, mult)
             if od.get("veto"):
@@ -145,8 +200,20 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
                 t_lim["orders"].append(od)
                 left_lim -= od["notional"]
 
-    committed = sum(x["notional"] for t in (t_now, t_lim) for x in t["orders"])
+    tranches = [t_now, t_lim]
+    committed = sum(x["notional"] for t in tranches for x in t["orders"])
     reserve = round(dp["total"] - committed, 2)
+    tranches.append({"label": "Reserve", "pct": round(reserve / dp["total"], 3) if dp["total"] else 0,
+                     "budget": reserve, "orders": []})
+    rs_core_payload = None
+    try:
+        from src.screener.rs_core_engine import compute_rs_core_portfolio
+        rc = compute_rs_core_portfolio()
+        if rc.get("available"):
+            rs_core_payload = rc
+    except Exception:
+        rs_core_payload = None
+
     return {
         "context": {
             "vix": (regime.get("vix") or {}).get("price"),
@@ -162,9 +229,9 @@ def plan(regime: Dict[str, Any], opps: List[Dict[str, Any]], summary: Dict[str, 
                       "dry_powder_pct": round(dp["total"] / total * 100, 1) if total else None},
         "sizing": {"risk_pct_per_name": RISK_PCT * mult * 100, "name_cap_pct": NAME_CAP_PCT * mult * 100,
                    "held_cap_pct": HELD_CAP_PCT * 100, "size_multiplier": mult, "min_rr": min_rr},
-        "tranches": [t_now, t_lim, {"label": "Reserve", "pct": round(reserve / dp["total"], 3) if dp["total"] else 0,
-                                    "budget": reserve, "orders": []}],
+        "tranches": tranches,
         "vetoes": vetoes,
+        "rs_core": rs_core_payload,
         "income_candidates": sorted((k for k, v in weights.items() if v >= HELD_CAP_PCT), key=lambda k: -weights[k]),
         "concentration": sorted(({"ticker": k, "weight_pct": round(v * 100, 1)} for k, v in weights.items() if v >= 0.05),
                                 key=lambda x: -x["weight_pct"]),

@@ -189,11 +189,20 @@ window.AppChat = {
       });
     }
     const cal = ap.calibration || {};
-    if (cal.real && (cal.real.scored || 0) > 0) {
-      const r = cal.real, m = cal.model || {}, cov = cal.coverage || {};
+    if ((cal.real && (cal.real.scored || 0) > 0) || cal.benchmark_alpha) {
+      const r = cal.real || {}, m = cal.model || {}, cov = cal.coverage || {};
+      const pa = (cal.paper && cal.paper.aggregate) || null;
+      const ba = cal.benchmark_alpha || null;
       lines.push(`\n**🎓 CALIBRATION — SPLIT BY DATA POOL (never blended):**`);
-      lines.push(`   • PAPER (100 shares at the thesis spot, resolved on real bars): ${(ap.calibration.paper.aggregate || {}).resolved || 0} resolved | ${(ap.calibration.paper.aggregate || {}).thesis_correct_rate_pct}% of theses reached their target | avg ${(ap.calibration.paper.aggregate || {}).avg_r}R | PF ${(ap.calibration.paper.aggregate || {}).profit_factor} | total $${(ap.calibration.paper.aggregate || {}).total_pnl_dollars} | MFE/MAE ${(ap.calibration.paper.aggregate || {}).avg_mfe_pct}% / ${(ap.calibration.paper.aggregate || {}).avg_mae_pct}% — this is the screen's own hit rate, independent of the user's execution.`);
-      lines.push(`   • REAL executed trades (${r.scored} scored, ${r.unmeasured} unmeasured): win rate ${r.win_rate_pct}% vs a ${r.breakeven_win_rate_pct}% breakeven implied by the payoff ratio | profit factor ${r.profit_factor} | expectancy ${r.expectancy}R | total ${r.total_realized_r}R`);
+      if (ba && ba.mean_alpha_vs_spy_pct !== null && ba.mean_alpha_vs_spy_pct !== undefined) {
+        lines.push(`   • BENCHMARK ALPHA (suggested trades vs SPY over matched dates, n=${ba.alpha_sample || 0}): mean ${ba.mean_alpha_vs_spy_pct >= 0 ? '+' : ''}${ba.mean_alpha_vs_spy_pct}% vs SPY | ${ba.beat_spy_pct}% beat SPY (${ba.shadow_rejected_count || 0} gate-rejected/shadow rows quarantined at ${ba.shadow_net_r}R).`);
+      }
+      if (pa) {
+        lines.push(`   • PAPER (100 shares at the thesis spot, resolved on real bars): ${pa.resolved || 0} resolved | ${pa.thesis_correct_rate_pct}% of theses reached their target | avg ${pa.avg_r}R | PF ${pa.profit_factor} | total $${pa.total_pnl_dollars} | MFE/MAE ${pa.avg_mfe_pct}% / ${pa.avg_mae_pct}% — this is the screen's own hit rate, independent of the user's execution.`);
+      }
+      if ((r.scored || 0) > 0) {
+        lines.push(`   • REAL executed trades (${r.scored} scored, ${r.unmeasured} unmeasured): win rate ${r.win_rate_pct}% vs a ${r.breakeven_win_rate_pct}% breakeven implied by the payoff ratio | profit factor ${r.profit_factor} | expectancy ${r.expectancy}R | total ${r.total_realized_r}R`);
+      }
       if ((m.scored || 0) > 0) {
         lines.push(`   • MODEL simulated (${m.scored} scored): win rate ${m.win_rate_pct}% | profit factor ${m.profit_factor} | expectancy ${m.expectancy}R — this is a backtest with perfect fills, NOT evidence about the user's execution; do not size from it.`);
       }
@@ -1521,6 +1530,11 @@ window.AppChat = {
   openChatWithPrompt(prompt, sym = null) {
     this.ensureChatOpen();
     if (sym) {
+      if (this._portfolioMode || this._forcePortfolioChat) {
+        this._forcePortfolioChat = false;
+        this.exitPortfolioMode();
+        this._revSessionId = `sess_${String(sym).trim().toUpperCase()}_${Date.now()}`;
+      }
       this.setRevChatFocus(sym);
       const tickerInput = document.getElementById('ticker-input');
       if (tickerInput && !tickerInput.value) tickerInput.value = sym;

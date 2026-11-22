@@ -309,7 +309,7 @@ def test_api_indexes_endpoint(client, monkeypatch):
     import src.ui.routes.research as res_mod
 
     # Reset cache to test live path
-    res_mod._INDEX_CACHE = {"data": None, "ts": 0.0}
+    monkeypatch.setattr(res_mod, "_INDEX_CACHE", {"data": None, "ts": 0.0})
 
     res = client.get("/api/indexes")
     assert res.status_code == 200
@@ -355,7 +355,7 @@ def test_api_indexes_error_resilience(client, monkeypatch):
         "timestamp": "12:00:00 PM",
         "indexes": [{"symbol": "SPY", "name": "S&P 500", "price": 500.0, "change": 1.0, "change_pct": 0.2, "volume": 100}]
     }
-    res_mod._INDEX_CACHE = {"data": cached, "ts": 1.0}
+    monkeypatch.setattr(res_mod, "_INDEX_CACHE", {"data": cached, "ts": 1.0})
 
     # Monkeypatch get_realtime_quotes_batch to raise
     def _mock_raise(*args, **kwargs):

@@ -17,8 +17,8 @@ assert.ok(!/_generateHistoricalBars|generateHistoricalBars/.test(tlg),
           'synthetic bar generator still present in trade_level_graph.js');
 assert.ok(tlg.includes('/candles'), 'trade_level_graph.js does not fetch real candles');
 
-// 2. All six decision codes are styled.
-['BUY_NOW', 'BUY_ON_PULLBACK', 'WAIT', 'HOLD', 'SELL', 'AVOID'].forEach(k =>
+// 2. All decision codes (including defined-risk options & short labels) are styled.
+['BUY_NOW', 'BUY_OPTIONS_NOW', 'BUY_ON_PULLBACK', 'WAIT', 'HOLD', 'SELL', 'SELL_NOW', 'SELL_ON_RALLY', 'AVOID'].forEach(k =>
   assert.ok(rd.includes(k), `decision code ${k} unhandled`));
 
 // 3. All six horizons render.

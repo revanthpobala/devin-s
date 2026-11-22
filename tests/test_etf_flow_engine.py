@@ -7,6 +7,12 @@ import pytest
 from src.data import etf_flow_engine
 
 
+@pytest.fixture(autouse=True)
+def _no_live_index_network(monkeypatch):
+    monkeypatch.setattr("src.logic.index_trade_engine.prefetch_ivr_batch", lambda *a, **k: None)
+    monkeypatch.setattr("src.logic.index_trade_engine.get_index_setup", lambda *a, **k: None)
+
+
 def test_etf_symbols_restricted_to_big4():
     """Verify universe is strictly restricted to the Big 4 ETFs to prevent network I/O bloat."""
     assert etf_flow_engine.ETF_SYMBOLS == ("SPY", "QQQ", "IWM", "SMH")
@@ -64,7 +70,7 @@ def test_classify_master_regime():
         qqq_spot=505.0,
     )
     assert regime == "EXPANSION_BEARISH"
-    assert "Downside volatility danger" in summary
+    assert "Downside volatility risk" in summary
 
     # 2b. Bearish acceleration when gamma_flip is None in SHORT_GAMMA (100% negative dealer gamma)
     spy_gex_none_flip = {"swing": {"regime": "SHORT_GAMMA", "gamma_flip": None}}
@@ -110,48 +116,56 @@ def test_classify_master_regime():
     assert regime == "BREADTH_DIVERGENCE"
     assert "breakout failure risk" in summary
 
+    # 4. Missing GEX returns UNKNOWN instead of faking DEFENSIVE_PULLBACK
+    regime, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=None,
+        qqq_gex=None,
+        semi_lead=0.0,
+        breadth_lead=0.0,
+        spy_spot=590.0,
+        qqq_spot=510.0,
+    )
+    assert regime == "UNKNOWN"
 
-def test_check_etf_alignment():
-    """Verify trade setup alignment checks."""
-    mock_matrix = {
-        "master_regime": "EXPANSION_BULLISH",
-        "semi_lead_spread": +0.40,
-        "etfs": {
-            "SPY": {"spot": 590.0, "gex": {"call_wall": 605.0}},
-            "QQQ": {"spot": 510.0, "gex": {}},
-            "IWM": {"spot": 220.0, "gex": {}},
-            "SMH": {"spot": 250.0, "gex": {}},
-        },
-    }
+    # 5. Put-skewed -GEX with flat/green tape -> DEFENSIVE_PULLBACK (not false EXPANSION_BEARISH)
+    regime, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_gex_none_flip,
+        qqq_gex=qqq_gex_short,
+        semi_lead=+0.82,
+        breadth_lead=-0.58,
+        spy_spot=729.04,
+        qqq_spot=505.0,
+        spy_chg=-0.16,
+        qqq_chg=+0.35,
+    )
+    assert regime == "DEFENSIVE_PULLBACK"
 
-    # Standard long under bullish expansion -> ALIGNED
-    res = etf_flow_engine.check_etf_alignment("long", sector="Industrial", matrix=mock_matrix)
-    assert res["aligned"] is True
-    assert res["verdict"] == "ALIGNED"
+    # 6. Put-skewed -GEX with real red tape -> EXPANSION_BEARISH
+    regime, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_gex_none_flip,
+        qqq_gex=qqq_gex_short,
+        semi_lead=-0.40,
+        breadth_lead=-0.58,
+        spy_spot=729.04,
+        qqq_spot=505.0,
+        spy_chg=-0.65,
+        qqq_chg=-0.80,
+    )
+    assert regime == "EXPANSION_BEARISH"
 
-    # Tech setup with massive semi drag -> HEADWIND_WARNING
-    mock_matrix["semi_lead_spread"] = -0.75
-    res = etf_flow_engine.check_etf_alignment("long", sector="Technology", matrix=mock_matrix)
-    assert res["aligned"] is False
-    assert res["verdict"] == "HEADWIND_WARNING"
-
-    # SPY pinned directly at Call Wall -> TRAP_RISK
-    mock_matrix["etfs"]["SPY"]["spot"] = 604.80
-    mock_matrix["etfs"]["SPY"]["gex"]["call_wall"] = 605.0
-    res = etf_flow_engine.check_etf_alignment("long", sector="Health Care", matrix=mock_matrix)
-    assert res["aligned"] is False
-    assert res["verdict"] == "TRAP_RISK"
-    assert "pinned at major Call Wall" in res["reason"]
-
-    # Short setup under bearish expansion -> ALIGNED
-    mock_matrix_bear = {
-        "master_regime": "EXPANSION_BEARISH",
-        "semi_lead_spread": -0.50,
-        "etfs": {"SPY": {"spot": 570.0, "gex": {}}},
-    }
-    res = etf_flow_engine.check_etf_alignment("short", matrix=mock_matrix_bear)
-    assert res["aligned"] is True
-    assert res["verdict"] == "ALIGNED"
+    # 7. PINNED_RANGE is reachable when +GEX indices sit inside walls on muted tape
+    spy_boxed = {"swing": {"regime": "LONG_GAMMA", "gamma_flip": 580.0, "put_wall": 585.0, "call_wall": 595.0}}
+    regime, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_boxed,
+        qqq_gex=qqq_gex,
+        semi_lead=+0.10,
+        breadth_lead=+0.05,
+        spy_spot=590.0,
+        qqq_spot=510.0,
+        spy_chg=+0.12,
+        qqq_chg=+0.18,
+    )
+    assert regime == "PINNED_RANGE"
 
 
 def test_two_speed_cache_invalidation():
@@ -213,9 +227,69 @@ def test_regime_summary_formatting():
     summary = etf_flow_engine.get_etf_regime_summary(mock_matrix)
     assert "MACRO ETF REGIME & DEALER GAMMA FLOW" in summary
     assert "Master Regime: EXPANSION_BULLISH" in summary
+    assert "Unmeasured" in summary
+    assert "Prohibited:" not in summary
     assert "SPY: $595.00 (+0.80%) [BUY_PRESSURE]" in summary
     assert "SMH: $252.00 (+1.45%) [BUY_PRESSURE]" in summary
     assert "Call Wall: $600.0" in summary
+
+
+def test_regime_summary_includes_index_structure():
+    """Index trade structure (VWAP/OR/PD/gate/plans + verdicts) renders into the LLM summary."""
+    mock_matrix = {
+        "master_regime": "EXPANSION_BULLISH", "master_summary": "t",
+        "semi_lead_spread": 0.0, "breadth_lead_spread": 0.0,
+        "etfs": {
+            "SPY": {"spot": 100.0, "change_pct_1d": 1.0,
+                    "gex": {"regime": "LONG_GAMMA", "gamma_flip": 95.0},
+                    "index_setup": {
+                        "vwap": 99.5, "or_low": 98.0, "or_high": 100.2,
+                        "pdl": 97.5, "pdh": 100.8, "rvol": 1.4,
+                        "em": {"priced": True, "dollar": 1.2},
+                        "timing_gate": {"label": "Morning window", "allowed": True},
+                        "intraday_plan": {"state": "TRIGGERED", "side": "LONG", "entry": 100.4,
+                                          "stop": 99.4, "target_1": 102.0, "rr": 1.6,
+                                          "verdict": "UNMEASURED", "why": "OR LONG break"},
+                        "swing_plan": {"state": "FLAT", "verdict": "UNMEASURED",
+                                       "why": "No index swing signal"}}},
+            "QQQ": {}, "IWM": {}, "SMH": {},
+        },
+    }
+    summary = etf_flow_engine.get_etf_regime_summary(mock_matrix)
+    assert "Index Struct: VWAP $99.50 | OR $98.00-$100.20 | PD $97.50/$100.80" in summary
+    assert "EM ±$1.20" in summary
+    assert "Intraday (0-2DTE): TRIGGERED LONG E $100.40 S $99.40 T1 $102.00 R:R 1.6 [UNMEASURED]" in summary
+    assert "Swing (14-45DTE): FLAT [UNMEASURED] No index swing signal" in summary
+
+
+def test_poll_cycle_serves_last_good_when_providers_down(monkeypatch):
+    """A provider outage must not blank the desk: keep the last good matrix and retry."""
+    live = {s: {"spot": 715.0, "bid": 714.9, "ask": 715.1, "spread": 0.2, "change_pct_1d": -2.0,
+                "volume": 1000, "flow_pressure": "NEUTRAL", "quote_location": 0.5, "source": "SCHWAB"}
+            for s in etf_flow_engine.ETF_SYMBOLS}
+    with patch.object(etf_flow_engine, "fetch_etf_quotes", return_value=live), \
+         patch.object(etf_flow_engine, "fetch_etf_gex_batch", return_value={}), \
+         patch.object(etf_flow_engine, "fetch_etf_options_flow", return_value={}), \
+         patch.object(etf_flow_engine, "_load_disk_cache", return_value=None), \
+         patch.object(etf_flow_engine, "_save_disk_cache"):
+        etf_flow_engine.poll_cycle(force_flow=True, force_gex=True)
+        good = etf_flow_engine._CACHED_MATRIX
+        assert good["etfs"]["SPY"]["spot"] == 715.0
+
+        dead = {s: {"spot": 0.0, "source": "UNAVAILABLE"} for s in etf_flow_engine.ETF_SYMBOLS}
+        with patch.object(etf_flow_engine, "fetch_etf_quotes", return_value=dead):
+            mat = etf_flow_engine.poll_cycle(force_flow=True)
+        assert mat is good and mat["etfs"]["SPY"]["spot"] == 715.0
+
+
+def test_matrix_falls_back_to_stale_disk_cache(monkeypatch):
+    """Cold start during a provider outage must serve the last good matrix, flagged stale."""
+    dead = {"etfs": {s: {"spot": 0.0} for s in etf_flow_engine.ETF_SYMBOLS}}
+    stale = {"etfs": {s: {"spot": 700.0} for s in etf_flow_engine.ETF_SYMBOLS}}
+    monkeypatch.setattr(etf_flow_engine, "get_etf_matrix", lambda force_refresh=False: dead)
+    monkeypatch.setattr(etf_flow_engine, "_load_disk_cache", lambda max_age=None: dict(stale))
+    out = etf_flow_engine.get_etf_matrix_with_fallback()
+    assert out["stale"] is True and out["etfs"]["SPY"]["spot"] == 700.0
 
 
 def test_ai_summary_none_resilience():
@@ -236,6 +310,8 @@ def test_ai_summary_none_resilience():
     assert summary["status"] == "ok"
     assert len(summary["bullets"]) == 4
     assert any("Dominant Whale Clusters" == b["title"] for b in summary["bullets"])
+    assert summary["zero_dte_setup"]["conviction"] <= 4
+    assert summary["zero_dte_setup"]["measured"] is False
 
 
 def test_classify_master_regime_no_cross_contamination():
@@ -268,8 +344,9 @@ def test_poll_cycle_with_none_change_pct():
          patch.object(etf_flow_engine, "fetch_etf_options_flow", return_value={}):
         mat = etf_flow_engine.poll_cycle(force_flow=True, force_gex=True)
         assert mat is not None
-        assert "master_regime" in mat
-        assert mat["semi_lead_spread"] == -2.0  # -2.0 - 0.0
+        assert mat["master_regime"] == "UNKNOWN"
+        # Missing QQQ change_pct_1d must NOT fabricate a -2.0% semi_lead_spread against 0.0%
+        assert mat["semi_lead_spread"] == 0.0
 
 
 def test_breadth_divergence_when_breadth_lead_lags():
@@ -288,27 +365,11 @@ def test_breadth_divergence_when_breadth_lead_lags():
     assert "breakout failure risk" in summary
 
 
-def test_check_etf_alignment_breadth_divergence():
-    """Verify check_etf_alignment issues HEADWIND_WARNING for longs under BREADTH_DIVERGENCE."""
-    mock_matrix = {
-        "master_regime": "BREADTH_DIVERGENCE",
-        "semi_lead_spread": -0.70,
-        "breadth_lead_spread": -0.90,
-        "etfs": {
-            "SPY": {"spot": 590.0, "gex": {"call_wall": 610.0}},
-            "QQQ": {"spot": 510.0, "gex": {}},
-            "IWM": {"spot": 220.0, "gex": {}},
-            "SMH": {"spot": 250.0, "gex": {}},
-        },
-    }
-    res = etf_flow_engine.check_etf_alignment("long", sector="Financials", matrix=mock_matrix)
-    assert res["aligned"] is False
-    assert res["verdict"] == "HEADWIND_WARNING"
-    assert "Divergent market breadth" in res["reason"]
-
-
 def test_disk_cache_cross_process_synchronization(tmp_path, monkeypatch):
-    """Verify get_etf_matrix loads fresh cache from disk without triggering network calls."""
+    """Verify get_etf_matrix loads fresh cache from disk and preserves file mtime for TTL."""
+    import os
+    import time as _time
+
     cache_file = tmp_path / "etf_flow_matrix.json"
     monkeypatch.setattr(etf_flow_engine, "DISK_CACHE_PATH", cache_file)
 
@@ -321,9 +382,9 @@ def test_disk_cache_cross_process_synchronization(tmp_path, monkeypatch):
         "etfs": {"SPY": {"spot": 750.0}},
     }
     etf_flow_engine._save_disk_cache(sample_matrix)
-    assert cache_file.exists()
+    past_mtime = _time.time() - 8.0
+    os.utime(cache_file, (past_mtime, past_mtime))
 
-    # Reset in-memory cache to simulate a different OS process
     etf_flow_engine._CACHED_MATRIX = None
     etf_flow_engine._LAST_FLOW_POLL = 0.0
 
@@ -331,34 +392,137 @@ def test_disk_cache_cross_process_synchronization(tmp_path, monkeypatch):
         mat = etf_flow_engine.get_etf_matrix()
         assert mat["master_regime"] == "ACCELERATION_BULLISH"
         assert mat["etfs"]["SPY"]["spot"] == 750.0
-        # poll_cycle must NOT have been called because fresh disk cache was loaded
+        assert abs(etf_flow_engine._LAST_FLOW_POLL - past_mtime) < 1.0
         assert mock_poll.call_count == 0
 
 
-def test_master_regime_options_strategy_guidance():
-    """Verify Master Regime config provides explicit strategy warnings for Iron Condors."""
-    # 1. Bearish Expansion must flag Iron Condors as LETHAL / Prohibited
+def test_master_regime_descriptive_guidance():
+    """Verify Master Regime config is explicitly descriptive/unmeasured and omits Mean-Reversion Longs prohibition."""
     cfg_bear = etf_flow_engine.get_regime_config("EXPANSION_BEARISH")
     assert cfg_bear["display_name"] == "Downside Volatility Expansion"
-    assert cfg_bear["condor_verdict"] == "LETHAL"
-    assert "PROHIBITED" in cfg_bear["condor_badge"]
-    assert "Iron Condors" in cfg_bear["prohibited_strategies"]
-    assert "Short Strangles" in cfg_bear["prohibited_strategies"]
-    assert "Debit Put Spreads" in cfg_bear["favored_strategies"]
+    assert cfg_bear["descriptive_only"] is True
+    assert cfg_bear["condor_verdict"] == "UNFAVORABLE"
+    assert "UNMEASURED" in cfg_bear["condor_badge"]
+    assert "Mean-Reversion Longs" not in cfg_bear["prohibited_strategies"]
     assert cfg_bear["volatility_score"] >= 80
 
-    # 2. Pinned Range must flag Iron Condors as FAVORED
     cfg_pinned = etf_flow_engine.get_regime_config("PINNED_RANGE")
     assert cfg_pinned["display_name"] == "Range-Bound / Mean-Reverting"
     assert cfg_pinned["condor_verdict"] == "FAVORED"
-    assert "PRIME FOR IRON CONDORS" in cfg_pinned["condor_badge"]
     assert any("Iron Condor" in s for s in cfg_pinned["favored_strategies"])
     assert cfg_pinned["volatility_score"] <= 25
 
-    # 3. Fallback for unknown regime must be safe
     cfg_unk = etf_flow_engine.get_regime_config("SOME_NEW_REGIME")
     assert cfg_unk["condor_verdict"] == "NEUTRAL"
     assert cfg_unk["display_name"] == "Some New Regime"
 
 
+def test_sequencing_no_scope_chimera_or_tape_cross_contamination():
+    """Verify swing SHORT_GAMMA (flip=None) never splices intraday LONG_GAMMA flip, and tape selling binds per-index."""
+    # 1. Chimera guard: swing SHORT_GAMMA (flip=None) + intraday LONG_GAMMA (flip=725 < spot=729)
+    # must NOT splice flip=725 onto SHORT_GAMMA and invent ACCELERATION_BULLISH.
+    chimera_spy = {
+        "swing": {"regime": "SHORT_GAMMA", "gamma_flip": None},
+        "intraday": {"regime": "LONG_GAMMA", "gamma_flip": 725.0},
+    }
+    regime, flip, _, _, _ = etf_flow_engine._resolve_gex_profile(chimera_spy)
+    assert regime == "SHORT_GAMMA" and flip is None
 
+    # 2. Per-index tape binding: SPY in +GEX above flip dipping -0.35% while QQQ in -GEX below flip rallies +0.80%
+    # must NOT cross-contaminate into EXPANSION_BEARISH.
+    spy_pos = {"swing": {"regime": "LONG_GAMMA", "gamma_flip": 700.0}}
+    qqq_neg = {"swing": {"regime": "SHORT_GAMMA", "gamma_flip": 680.0}}
+    reg, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_pos, qqq_gex=qqq_neg,
+        semi_lead=+0.40, breadth_lead=+0.10,
+        spy_spot=729.0, qqq_spot=665.0,
+        spy_chg=-0.35, qqq_chg=+0.80,
+    )
+    assert reg == "DEFENSIVE_PULLBACK"
+
+    # 3. Missing change_pct_1d (None) must NOT masquerade as 0.0% muted tape and trigger PINNED_RANGE
+    reg_none_chg, _ = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_pos, qqq_gex=spy_pos,
+        semi_lead=+0.10, breadth_lead=+0.10,
+        spy_spot=729.0, qqq_spot=729.0,
+        spy_chg=None, qqq_chg=None,
+    )
+    assert reg_none_chg == "EXPANSION_BULLISH"
+
+
+def test_force_refresh_forwards_force_gex_and_preserves_transient_blip():
+    """Verify get_etf_matrix(force_refresh=True) forces GEX refresh, while background blips preserve recent GEX."""
+    good_quotes = {
+        s: {"spot": 100.0, "bid": 99.9, "ask": 100.1, "spread": 0.2, "change_pct_1d": 1.0, "volume": 1000,
+            "flow_pressure": "NEUTRAL", "quote_location": 0.5, "source": "TEST"}
+        for s in etf_flow_engine.ETF_SYMBOLS
+    }
+    good_gex = {
+        s: {"status": "ok", "swing": {"regime": "LONG_GAMMA", "net_gex_usd_per_1pct": 1000, "gamma_flip": 95.0, "call_wall": 105.0, "put_wall": 90.0}}
+        for s in etf_flow_engine.ETF_SYMBOLS
+    }
+    partial_blip_gex = {"SPY": None, "QQQ": good_gex["QQQ"], "IWM": good_gex["IWM"], "SMH": good_gex["SMH"]}
+
+    with patch.object(etf_flow_engine, "fetch_etf_quotes", return_value=good_quotes), \
+         patch.object(etf_flow_engine, "fetch_etf_gex_batch", side_effect=[good_gex, partial_blip_gex, good_gex]) as mock_g, \
+         patch.object(etf_flow_engine, "fetch_etf_options_flow", return_value={}), \
+         patch.object(etf_flow_engine, "_load_disk_cache", return_value=None), \
+         patch.object(etf_flow_engine, "_save_disk_cache"):
+
+        etf_flow_engine.get_etf_matrix(force_refresh=True)
+        assert mock_g.call_args_list[-1] == ((True,),)
+
+        # Background refresh after GEX TTL: SPY transiently returns None, retains recent SPY GEX
+        with patch("time.time", return_value=etf_flow_engine._LAST_GEX_POLL + 185):
+            mat = etf_flow_engine.get_etf_matrix(force_refresh=False)
+            assert mat["etfs"]["SPY"]["gex"]["regime"] == "LONG_GAMMA"
+
+
+
+
+
+def _flow_anoms():
+    return [
+        {"c_p": "Put", "strike": 709.0, "price": 9.48, "premium": 124_600_000.0,
+         "dte": 0, "vol_to_oi": 23.0, "side": "Ask"},
+        {"c_p": "Put", "strike": 700.0, "price": 2.54, "premium": 146_500_000.0,
+         "dte": 0, "vol_to_oi": 8.8, "side": "Ask", "bid": 2.52, "ask": 2.56},
+    ]
+
+
+def test_zero_dte_deep_itm_is_not_a_trade():
+    from src.data.etf_flow_engine import extract_0dte_action_setup
+
+    out = extract_0dte_action_setup("SPY", 699.0, [_flow_anoms()[0]], "SHORT_GAMMA", 741.4, 760.0, 700.0, 2.25, 69)
+    assert out["verdict"] == "STAND_ASIDE"
+    assert out["reason_code"] == "NO_ATM_CONTRACT"
+    assert out["strike"] != 709.0
+
+
+def test_zero_dte_stale_mid_is_rejected():
+    from src.data.etf_flow_engine import extract_0dte_action_setup
+
+    bad = [{"c_p": "Put", "strike": 700.0, "price": 0.50, "premium": 100_000_000.0,
+            "dte": 0, "vol_to_oi": 5.0, "side": "Ask"}]
+    out = extract_0dte_action_setup("SPY", 699.0, bad, "SHORT_GAMMA", 741.4, 760.0, 680.0, 2.25, 69)
+    assert out["verdict"] == "STAND_ASIDE" and "STALE_MID" in out["reason_code"]
+
+
+def test_zero_dte_reports_actual_premium_not_fake_rr():
+    from src.data.etf_flow_engine import extract_0dte_action_setup
+
+    out = extract_0dte_action_setup("SPY", 699.0, _flow_anoms(), "SHORT_GAMMA", 741.4, 760.0, 680.0, 2.25, 69)
+    assert out["verdict"] == "TAKE_PUTS" and out["measured"] is False
+    assert out["strike"] == 700.0 and out["contract_price"] == 2.54
+    assert out["premium_at_risk_usd"] == 254.0
+    assert out["intrinsic_at_target"] == 20.0
+    assert "not an intraday R:R" in out["payoff_note"]
+
+
+def test_zero_dte_unpriced_contract_is_not_a_ticket():
+    from src.data.etf_flow_engine import extract_0dte_action_setup
+
+    bad = [{"c_p": "Put", "strike": 700.0, "price": 0.0, "premium": 100_000_000.0,
+            "dte": 0, "vol_to_oi": 5.0, "side": "Ask"}]
+    out = extract_0dte_action_setup("SPY", 699.0, bad, "SHORT_GAMMA", 741.4, 760.0, 680.0, 2.25, 69)
+    assert out["verdict"] == "STAND_ASIDE" and out["reason_code"] == "NO_PRICE"

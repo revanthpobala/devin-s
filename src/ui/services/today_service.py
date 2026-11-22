@@ -151,7 +151,7 @@ def _timed_call(label: str, fn, *args):
         _BUILD_TIMINGS[label] = round(time.time() - t0, 2)
 
 
-def _build_today_payload_sync() -> Dict[str, Any]:
+def _build_today_payload_sync(force: bool = False) -> Dict[str, Any]:
     """Execute high-speed read-only WAL queries and enrich Today desk."""
     _t_build = time.time()
     today_str = get_eastern_date_str()
@@ -214,6 +214,9 @@ def _build_today_payload_sync() -> Dict[str, Any]:
                         w.ext_z as w_ext_z,
                         w.atr_at_signal as w_atr_at_signal,
                         w.rr_at_market_at_signal as w_rr_at_market_at_signal,
+                        w.options_structure,
+                        w.options_summary,
+                        w.options_actionable,
                         ROW_NUMBER() OVER (
                             PARTITION BY LOWER(s.ticker)
                             ORDER BY s.id DESC
@@ -221,7 +224,7 @@ def _build_today_payload_sync() -> Dict[str, Any]:
                     FROM suggestions s
                     LEFT JOIN watch_targets w
                         ON LOWER(s.ticker) = LOWER(w.ticker)
-                    WHERE s.gate_status = 'PASS'
+                    WHERE s.gate_status IN ('PASS', 'OPTIONS_DEFINED_RISK')
                       AND s.date >= date('now', '-21 days')
                 )
                 SELECT * FROM ranked_suggestions
@@ -236,6 +239,10 @@ def _build_today_payload_sync() -> Dict[str, Any]:
                     (last_price - stop) / NULLIF(entry_high - stop, 0) DESC
             """)
             suggestion_rows = [dict(r) for r in cursor.fetchall()]
+            for r in suggestion_rows:
+                r["options_structure"] = r.get("options_structure") or "NONE"
+                r["options_summary"] = r.get("options_summary") or ""
+                r["options_actionable"] = bool(r.get("options_actionable"))
 
             cursor.execute("""
                 SELECT LOWER(ticker) as sym, status as job_status, stage, stage_detail
@@ -674,7 +681,7 @@ def _build_today_payload_sync() -> Dict[str, Any]:
     try:
         futs = (
             ("market_pulse", ex.submit(_timed_call, "market_pulse", get_live_market_pulse), 12.0, {}),
-            ("market_regime", ex.submit(_timed_call, "market_regime", get_market_regime), 25.0, {}),
+            ("market_regime", ex.submit(_timed_call, "market_regime", get_market_regime, force), 25.0, {}),
             ("deep_research_opps", ex.submit(_timed_call, "deep_research_opps", collect_active_deep_research_opportunities, 3), 20.0, []),
         )
         got = {}
@@ -706,10 +713,18 @@ def _build_today_payload_sync() -> Dict[str, Any]:
 
     etf_flow = None
     try:
-        from src.data.etf_flow_engine import get_etf_matrix
-        etf_flow = _timed_call("etf_flow", get_etf_matrix)
+        from src.data.etf_flow_engine import get_etf_matrix_with_fallback
+        etf_flow = _timed_call("etf_flow", get_etf_matrix_with_fallback, force)
     except Exception as e_ef:
         logger.debug(f"Failed attaching ETF flow to today payload: {e_ef}")
+
+    # One-screen research brief: act now / compounders in zone / shopping list (60s cached, read-only).
+    executive_brief = None
+    try:
+        from src.tracking.income_digest import build_executive_brief
+        executive_brief = _timed_call("executive_brief", build_executive_brief, 5)
+    except Exception as e_eb:
+        logger.debug(f"Failed attaching executive brief to today payload: {e_eb}")
 
     _BUILD_TIMINGS["total"] = round(time.time() - _t_build, 2)
 
@@ -718,6 +733,7 @@ def _build_today_payload_sync() -> Dict[str, Any]:
         "market_pulse": market_pulse,
         "market_regime": market_regime,
         "etf_flow": etf_flow,
+        "executive_brief": executive_brief,
         "action_panel": action_panel,
         "top_opportunities": top_opportunities,
         "actionable_alerts": actionable_alerts,
@@ -1226,14 +1242,6 @@ def _background_cycle(force: bool = False):
     start_ts = time.time()
     now_ts = start_ts
 
-    # Scheduled writer: resolve paper theses on a 5-minute throttle, off the read path.
-    try:
-        from src.ui.services.action_engine import _maybe_refresh_paper
-
-        _maybe_refresh_paper()
-    except Exception as e_paper:
-        logger.debug(f"[TodayBackgroundService] paper refresh dispatch skipped: {e_paper}")
-
     builders = {
         "today": _build_today_payload_sync,
         "coverage": _build_coverage_payload_sync,
@@ -1267,6 +1275,14 @@ def _background_cycle(force: bool = False):
                         logger.error(f"[TodayBackgroundService] {name} cycle error: {type(e).__name__} {e}")
             finally:
                 executor.shutdown(wait=False)
+
+        # Scheduled writer: resolve paper theses on a 5-minute throttle, AFTER live desk payloads land.
+        try:
+            from src.ui.services.action_engine import _maybe_refresh_paper
+
+            _maybe_refresh_paper()
+        except Exception as e_paper:
+            logger.debug(f"[TodayBackgroundService] paper refresh dispatch skipped: {e_paper}")
 
         logger.info(
             f"⚡ [TodayBackgroundService] Cycle refreshed {','.join(due)} "
@@ -1338,7 +1354,8 @@ def get_today_payload(force: bool = False) -> Dict[str, Any]:
     payload is returned without any DB work, so the GET stays sub-second even while
     deep research holds the write lock.
     """
-    return serve_payload("today", _build_today_payload_sync, force_refresh=force)
+    builder = (lambda: _build_today_payload_sync(force=True)) if force else _build_today_payload_sync
+    return serve_payload("today", builder, force_refresh=force)
 
 
 def get_coverage_payload(force: bool = False) -> Dict[str, Any]:

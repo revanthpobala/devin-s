@@ -653,7 +653,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_macro_etf_flow",
-            "description": "Fetches the Big 4 Macro ETF Flow & Dealer Gamma Exposure matrix across SPY, QQQ, IWM, and SMH (gamma flips, call/put walls, intermarket spreads, and options flow regimes). Use when the user asks about macro market regime, index options flow, semiconductor drag, or market-wide positioning.",
+            "description": "Fetches the Big 4 Macro ETF Flow & Dealer Gamma Exposure matrix across SPY, QQQ, IWM, and SMH (gamma flips, call/put walls, intermarket spreads, options flow regimes) plus the Index Trade Structure per ETF: session VWAP, 15m Opening Range, prior-day high/low, RVOL, expected-move guard, timing gate, and the intraday (0-2DTE) + swing (14-45DTE) plan state with entry/stop/target and MEASURED/UNMEASURED verdicts. Use when the user asks about macro market regime, index options flow, index trade plans, VWAP/opening-range levels, whether an index setup is armed/blocked/triggered, semiconductor drag, or market-wide positioning.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -672,6 +672,37 @@ TOOLS = [
                         "type": "string",
                         "description": "The stock ticker symbol (e.g. 'META', 'AAPL', 'NVDA')",
                     },
+                },
+                "required": ["ticker"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reevaluate_plan",
+            "description": "Re-evaluates a researched trade plan against current structure instead of retiring it. Use whenever the user says a plan or stop was hit, a level broke, or asks to re-evaluate / re-arm / 'should I still take this'. Returns RE_ARMED with a fresh entry, stop, T1 and R:R rebuilt from the current 20-day low/high, recent swing and ATR, or WAIT_FOR_LEVEL naming the price that would make the setup pay again. Never call a plan dead just because a stop was touched.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ticker": {"type": "string", "description": "Ticker to re-evaluate (e.g. 'QQQ', 'SPY', 'MCK')"},
+                    "side": {"type": "string", "description": "'LONG' or 'SHORT' (default LONG)"},
+                    "live_price": {"type": "number", "description": "Optional live price; defaults to the last daily close"},
+                },
+                "required": ["ticker"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_exhaustion_playbook",
+            "description": "Runs the deterministic 3-pillar selling-exhaustion & bounce playbook for any ETF/stock (e.g. 'QQQ', 'SPY', 'SMH', 'NVDA'): 1) RSI2/RSI14/Z-score stretch, RVOL capitulation, intraday range position, Monthly OpEx gamma-flush warning, Put Wall, and air-pocket support floors below spot; 2) 20-year historical forward returns on matching 2-day drops (1d/5d/21d/1Y win% & median dip); 3) Live option stress-test matrix showing exact cost, daily theta, move needed for +$target_profit_usd (including -1.5pt IV crush), and survival after a -5% dip.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ticker": {"type": "string", "description": "Ticker symbol (e.g. 'QQQ', 'SPY', 'NVDA')"},
+                    "target_profit_usd": {"type": "number", "description": "Optional dollar profit target; defaults to the account's 1R risk budget"},
                 },
                 "required": ["ticker"],
             },
@@ -1066,83 +1097,6 @@ TOOLS = [
         },
     },
 ]
-
-
-def _fetch_ohlc_df_fallback(ticker: str) -> "tuple":
-    """Fetch ~1y daily OHLCV when no on-disk datawindow exists.
-
-    Uses yfinance. (Tastytrade's Open API exposes live quotes + market-metrics but has
-    NO historical-candles endpoint — the old /prices/{symbol}/candles path is decommissioned.)
-
-    Returns (df, dw). df has a `time` column plus Open/High/Low/Close/Volume.
-    dw is a minimal on-the-fly snapshot {"close","price"} = last close (spot) so plugins
-    that read either key work. Volume Profile / AVWAP / gamma-wall sections are skipped
-    because those require a TradingView datawindow (not computable from OHLCV alone).
-    Raises on failure; caller must catch and surface the error to the LLM.
-    """
-    import pandas as pd
-
-    try:
-        import concurrent.futures
-        import yfinance as yf
-
-        def _do_download():
-            return yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=False)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            raw = ex.submit(_do_download).result(timeout=2.0)
-        if raw is None or raw.empty:
-            raise RuntimeError("no data")
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        raw = raw.rename_axis("time").reset_index()
-        keep = [c for c in ["time", "Open", "High", "Low", "Close", "Volume"] if c in raw.columns]
-        df = raw[keep].copy()
-    except Exception as e_yf:
-        logger.debug(f"[plugin-fallback:{ticker}] yfinance failed: {e_yf}")
-        raise RuntimeError(f"Could not fetch OHLCV for {ticker} (no on-disk datawindow; yfinance failed).")
-
-    if df.empty or "Close" not in df.columns:
-        raise RuntimeError(f"Empty OHLCV frame for {ticker}")
-
-    # Minimal on-the-fly dw: spot price under both keys plugins read.
-    last_close = float(df["Close"].iloc[-1])
-    dw: Dict[str, Any] = {}
-    if last_close > 0:
-        dw["close"] = last_close
-        dw["price"] = last_close
-
-    # Enrich with live Tastytrade IV/volatility so the Monte Carlo baseline and
-    # skew/GEX plugins see real implied vol on a no-datawindow run (otherwise they
-    # degrade to HISTORICAL_ONLY). Best-effort: any failure is ignored.
-    try:
-        from src.clients.tastytrade_client import TastytradeClient
-
-        metrics = TastytradeClient().get_market_metrics(ticker)
-        if metrics:
-            m = metrics[0]
-            iv_rank_raw = m.get("tos-implied-volatility-index-rank") or m.get("implied-volatility-index-rank")
-            if iv_rank_raw is not None:
-                dw["tastytrade_iv_rank"] = round(float(iv_rank_raw) * 100, 2)
-            iv_pct_raw = m.get("implied-volatility-percentile")
-            if iv_pct_raw is not None:
-                dw["tastytrade_iv_percentile"] = round(float(iv_pct_raw) * 100, 2)
-            iv30 = float(m.get("implied-volatility-30-day") or 0.0)
-            if iv30 > 0:
-                dw["tastytrade_iv_30d"] = iv30
-                dw["Energy IV30 Ann Pct"] = iv30  # Monte Carlo baseline primary key
-                dw["IV30"] = iv30
-            hv20 = float(m.get("historical-volatility-30-day") or 0.0)
-            if hv20 > 0:
-                dw["tastytrade_hv_30d"] = hv20
-            spread = float(m.get("iv-hv-30-day-difference") or 0.0)
-            if spread:
-                dw["tastytrade_iv_hv_spread"] = spread
-            logger.debug(f"[plugin-fallback:{ticker}] injected Tastytrade IV (IV30={iv30}, rank={dw.get('tastytrade_iv_rank')})")
-    except Exception as e_tt:
-        logger.debug(f"[plugin-fallback:{ticker}] Tastytrade IV enrichment skipped: {e_tt}")
-
-    return df, dw
 
 
 def run_quantitative_plugin_tool(ticker: str, plugin_name: str = "all", date_str: str = None, is_independent: bool = False) -> str:
@@ -2122,6 +2076,22 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
         res_str = get_etf_regime_summary()
         artifact_cache.save(date_str, "GLOBAL", cache_key, res_str)
         return res_str
+    elif function_name == "reevaluate_plan":
+        t_req = (args.get("ticker") or ticker or "").upper()
+        logger.info(f"LLM executed tool: reevaluate_plan(ticker='{t_req}')")
+        from src.tracking.plan_outcome import reevaluate_plan as _reeval
+
+        res = _reeval(t_req, side=str(args.get("side") or "LONG"), live_price=args.get("live_price"))
+        res_str = json.dumps(res, indent=2, default=str)
+        artifact_cache.save(date_str, t_req or "GLOBAL", cache_key, res_str)
+        return res_str
+    elif function_name == "analyze_exhaustion_playbook":
+        t_req = (args.get("ticker") or ticker or "QQQ").upper()
+        raw_tgt = args.get("target_profit_usd")
+        tgt = float(raw_tgt) if raw_tgt else None
+        logger.info(f"LLM executed tool: analyze_exhaustion_playbook(ticker='{t_req}', target={tgt})")
+        from src.tracking.catalyst_ledger import analyze_exhaustion_playbook as _aep
+        return json.dumps(_aep(t_req, tgt), indent=2, default=str)
     elif function_name == "fetch_gex":
         t_req = (args.get("ticker") or ticker or "").upper()
         logger.info(f"LLM executed tool: fetch_gex(ticker='{t_req}')")

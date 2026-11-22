@@ -32,6 +32,40 @@ def test_walls_and_flip_between_put_and_call_clusters():
     assert r["call_gex_wall"] == 105 and r["put_gex_wall"] == 95
 
 
+def test_walls_do_not_collide_on_atm_straddle_or_put_skew():
+    # Huge balanced ATM straddle at 730 must NOT hijack both call_wall and put_wall
+    cs_straddle = [
+        _c("P", 720, 15000, 5),
+        _c("C", 730, 40000, 5),
+        _c("P", 730, 40000, 5),
+        _c("C", 740, 15000, 5),
+    ]
+    r1 = gex.compute_gex(cs_straddle, 729.0, 45, NOW)
+    assert r1["put_gex_wall"] == 720
+    assert r1["call_gex_wall"] == 740
+
+    # 100% put-skewed ETF book (P > C on every strike): walls stay distinct and ordered
+    cs_skew = [
+        _c("P", 725, 30000, 5), _c("C", 725, 5000, 5),
+        _c("P", 730, 35000, 5), _c("C", 730, 20000, 5),
+        _c("P", 735, 25000, 5), _c("C", 735, 18000, 5),
+    ]
+    r2 = gex.compute_gex(cs_skew, 729.04, 45, NOW)
+    assert r2["put_gex_wall"] == 725
+    assert r2["call_gex_wall"] == 730
+    assert r2["put_gex_wall"] < r2["call_gex_wall"]
+
+    # Put-heavy strike above spot must NEVER become put_gex_wall > call_gex_wall (MCK/SPY regression)
+    cs_inverted = [
+        _c("C", 1050, 20000, 5), _c("P", 1050, 5000, 5),
+        _c("P", 1080, 30000, 5), _c("C", 1080, 2000, 5),
+        _c("C", 1100, 15000, 5),
+    ]
+    r3 = gex.compute_gex(cs_inverted, 1062.89, 45, NOW)
+    assert r3["put_gex_wall"] == 1050 and r3["put_gex_wall"] <= 1062.89
+    assert r3["call_gex_wall"] == 1100 and r3["call_gex_wall"] >= 1062.89
+
+
 def test_flip_found_when_sign_changes():
     cs = [_c("P", 100, 30000, 5), _c("C", 110, 30000, 5)]
     r = gex.compute_gex(cs, 100.0, 45, NOW)
@@ -48,6 +82,13 @@ def test_dte_window_filters_and_empty():
 
 def test_zero_dte_uses_time_left():
     assert gex._t_years(0, NOW) < gex._t_years(1, NOW)
+
+
+def test_expired_zero_dte_excluded_after_1615_et():
+    after_close = datetime(2026, 10, 26, 16, 30, tzinfo=ZoneInfo("America/New_York"))
+    assert gex.compute_gex([_c("P", 100, 50000, 0)], 100.0, 45, after_close) is None
+    r = gex.compute_gex([_c("P", 100, 50000, 0), _c("C", 100, 5000, 5)], 100.0, 45, after_close)
+    assert r["regime"] == "LONG_GAMMA" and r["contracts"] == 1
 
 
 def test_summary_and_block(monkeypatch):

@@ -44,9 +44,46 @@ _error: Optional[str] = None
 
 
 def _tracking_dir() -> Path:
-    d = config.BASE_DIR / "data" / "tracking"
+    d = config.tracking_dir()
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+class _BuiltinReplay:
+    """Self-contained honest 21-bar next-open replay when external honest_entry_replay.py is absent."""
+    HORIZON = 21
+    MIN_PRICE = 5.0
+    FEE = 0.0005  # 5 bps per side
+
+    @staticmethod
+    def _walk_trade(o, h, l, c, stop, tgt, i: int, min_price: float = 5.0):
+        import math
+        n = len(o)
+        if i + 1 >= n:
+            return None, "pending", 0
+        sig_c, st, tg = float(c[i]), float(stop[i]), float(tgt[i])
+        if any(math.isnan(x) for x in (sig_c, st, tg)) or sig_c < min_price:
+            return None, "invalid", 0
+        risk = sig_c - st
+        if risk <= 0 or tg <= sig_c:
+            return None, "invalid", 0
+        entry = float(o[i + 1])
+        if math.isnan(entry) or entry <= st or entry >= tg:
+            return None, "gap", 0
+        end = min(n, i + 1 + _BuiltinReplay.HORIZON)
+        exit_px = float(c[end - 1])
+        bars = end - (i + 1)
+        for j in range(i + 1, end):
+            if l[j] <= st:
+                exit_px = st if j == i + 1 else min(float(o[j]), st)
+                bars = j - i
+                break
+            if h[j] >= tg:
+                exit_px = tg if j == i + 1 else max(float(o[j]), tg)
+                bars = j - i
+                break
+        fee = _BuiltinReplay.FEE
+        return float((exit_px * (1.0 - fee) - entry * (1.0 + fee)) / risk), None, bars
 
 
 def _replay():
@@ -58,59 +95,187 @@ def _replay():
                 sys.path.insert(0, c)
             import honest_entry_replay
             return honest_entry_replay
-    raise RuntimeError("honest_entry_replay.py not found; set HONEST_REPLAY_DIR")
+    return _BuiltinReplay
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    # Network/SMB mounts under /Volumes hang in kernel fcntl() on ?mode=ro; ?immutable=1 skips locking.
+    if sys.platform == "darwin" and str(path.resolve()).startswith("/Volumes/"):
+        return sqlite3.connect(f"file:{path}?immutable=1", uri=True, timeout=1)
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except sqlite3.OperationalError:
+        return sqlite3.connect(f"file:{path}?immutable=1", uri=True, timeout=1)
 
 
 def load_alerts(db_path: Optional[Path] = None) -> Dict[str, Any]:
     """Real Daily LONG emails as {(setup, symbol): sorted dates}, plus every symbol the table has seen."""
     path = db_path or config.alerts_db_path()
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5) as conn:
+    if not path.exists():
+        return {"events": {}, "universe": []}
+    placeholders = ",".join("?" for _ in LONG_SETUPS)
+    conn = _connect_ro(path)
+    try:
         rows = conn.execute(
-            "SELECT setup, symbol, date, raw_payload FROM alerts WHERE strategy = 'Daily' AND message_id NOT LIKE 'synth-%'"
+            f"SELECT setup, symbol, date, strategy, message_id, "
+            f"CASE WHEN strategy = 'Daily' AND setup IN ({placeholders}) THEN raw_payload END "
+            f"FROM alerts",
+            LONG_SETUPS,
         ).fetchall()
-        universe = {r[0].upper() for r in conn.execute("SELECT DISTINCT symbol FROM alerts")}
+    finally:
+        conn.close()
+    universe: set = set()
     events: Dict[tuple, set] = {}
-    for setup, sym, date, payload in rows:
-        if setup not in LONG_SETUPS:
+    for setup, sym, date, strategy, msg_id, payload in rows:
+        if not sym:
+            continue
+        sym_u = sym.upper()
+        universe.add(sym_u)
+        if strategy != "Daily" or setup not in LONG_SETUPS or not date or str(msg_id or "").startswith("synth-"):
             continue
         try:
             if json.loads(payload).get("side") != "LONG":
                 continue
         except (TypeError, ValueError):
             continue
-        events.setdefault((setup, sym.upper()), set()).add(date)
+        events.setdefault((setup, sym_u), set()).add(str(date)[:10])
     return {"events": {k: sorted(v) for k, v in events.items()}, "universe": sorted(universe)}
 
 
+def _fetch_bars_http(symbols: List[str], start: str, last_closed: str) -> Dict[str, Any]:
+    """Pure-stdlib concurrent Yahoo Chart REST fallback when yfinance is unavailable."""
+    import concurrent.futures
+    import urllib.request
+    from datetime import timezone
+    import pandas as pd
+
+    p1 = int(datetime.fromisoformat(start).replace(tzinfo=timezone.utc).timestamp())
+    p2 = int((datetime.fromisoformat(last_closed).replace(tzinfo=timezone.utc) + timedelta(days=2)).timestamp())
+
+    def _one(sym: str):
+        ys = sym.replace(".", "-").replace("/", "-")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ys}?period1={p1}&period2={p2}&interval=1d"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode())
+            res = data["chart"]["result"][0]
+            ts = res.get("timestamp") or []
+            q = (res.get("indicators", {}).get("quote") or [{}])[0]
+            rows = []
+            for t, o, h, l, c in zip(ts, q.get("open", []), q.get("high", []), q.get("low", []), q.get("close", [])):
+                if None in (o, h, l, c):
+                    continue
+                dt = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")
+                if dt <= last_closed:
+                    rows.append((float(o), float(h), float(l), float(c), dt))
+            if rows:
+                return sym, pd.DataFrame(rows, columns=["open", "high", "low", "close", "date"])
+        except Exception:
+            pass
+        return sym, None
+
+    out: Dict[str, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        for sym, df in ex.map(_one, symbols):
+            if df is not None:
+                out[sym] = df
+    return out
+
+
+def _unpickle_compat(raw: bytes) -> Any:
+    """Load pickle safely even if DataFrames were written by pandas 3 (StringDtype) and read on pandas 2."""
+    try:
+        return pickle.loads(raw)
+    except Exception:
+        import io
+        import pandas as pd
+        from pandas._libs.internals import _unpickle_block
+        from pandas.core.indexes.base import _new_Index as _orig_new_index
+
+        class _Wrap:
+            def __setstate__(self, st):
+                self.arr = st[1] if isinstance(st, tuple) else st
+
+        class _Compat(pickle.Unpickler):
+            def find_class(self, module, name):
+                if name == "StringDtype":
+                    return lambda *args, **kw: None
+                if name == "__pyx_unpickle_NDArrayBacked":
+                    return lambda cls, chk, st: _Wrap()
+                if name == "_unpickle_block":
+                    def _ub(vals, plc, ndim):
+                        if isinstance(vals, _Wrap):
+                            vals = vals.arr.reshape(1, -1) if ndim == 2 and vals.arr.ndim == 1 else vals.arr
+                        return _unpickle_block(vals, plc, ndim)
+                    return _ub
+                if name == "_new_Index":
+                    return lambda cls, d: _orig_new_index(cls, {**d, "data": d["data"].arr} if isinstance(d.get("data"), _Wrap) else d)
+                return super().find_class(module, name)
+
+        return _Compat(io.BytesIO(raw)).load()
+
+
 def fetch_bars(symbols: List[str], start: str) -> Dict[str, Any]:
-    """One bounded batch yfinance download of daily OHLC, cached per closed session."""
+    """Bounded batch download of daily OHLC, cached per closed session with negative-lookup memo (`requested`)."""
+    import pandas as pd
     from src.tracking.execution_validator import _get_last_closed_session_date
 
     last_closed = _get_last_closed_session_date()
-    cache = _tracking_dir() / "alert_bars_cache.pkl"
-    if cache.exists():
-        try:
-            c = pickle.loads(cache.read_bytes())
-            if c["last_closed"] == last_closed and c["start"] <= start and set(symbols) <= set(c["bars"]):
-                return c["bars"]
-        except Exception:
-            pass
-    import yfinance as yf
-
-    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-    raw = yf.download(symbols, start=start, end=(datetime.fromisoformat(last_closed) + timedelta(days=1)).strftime("%Y-%m-%d"),
-                      group_by="ticker", auto_adjust=False, progress=False, threads=True, timeout=60)
+    cache_v2 = _tracking_dir() / "alert_bars_v2.pkl"
+    cache_v1 = _tracking_dir() / "alert_bars_cache.pkl"
     bars: Dict[str, Any] = {}
-    for s in symbols:
-        try:
-            d = raw[s].dropna(subset=["Open", "High", "Low", "Close"])
-        except KeyError:
-            continue
-        if len(d):
-            d = d.rename(columns=str.lower)[["open", "high", "low", "close"]].copy()
-            d["date"] = [str(i)[:10] for i in d.index]
-            bars[s] = d.reset_index(drop=True)
-    cache.write_bytes(pickle.dumps({"last_closed": last_closed, "start": start, "bars": bars}))
+    attempted: set = set()
+
+    for cp in (cache_v2, cache_v1):
+        if cp.exists():
+            try:
+                c = _unpickle_compat(cp.read_bytes())
+                if c["last_closed"] == last_closed and c["start"] <= start:
+                    bars = {k: (v if hasattr(v, "sort_values") else pd.DataFrame(v)) for k, v in c["bars"].items()}
+                    attempted = set(c.get("requested") or c["bars"])
+                    break
+            except Exception:
+                pass
+
+    to_fetch = sorted(set(symbols) - attempted)
+    if not to_fetch and bars:
+        return bars
+
+    target_syms = to_fetch if bars else list(symbols)
+    fetched: Dict[str, Any] = {}
+    try:
+        import yfinance as yf
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        raw = yf.download(target_syms, start=start, end=(datetime.fromisoformat(last_closed) + timedelta(days=1)).strftime("%Y-%m-%d"),
+                          group_by="ticker", auto_adjust=False, progress=False, threads=True, timeout=60)
+        for s in target_syms:
+            try:
+                d = (raw[s] if len(target_syms) > 1 else raw).dropna(subset=["Open", "High", "Low", "Close"])
+            except Exception:
+                continue
+            if len(d):
+                d = d.rename(columns=str.lower)[["open", "high", "low", "close"]].copy()
+                d["date"] = [str(i)[:10] for i in d.index]
+                fetched[s] = d.reset_index(drop=True)
+    except ImportError:
+        fetched = _fetch_bars_http(target_syms, start, last_closed)
+
+    bars.update(fetched)
+    serializable = {
+        s: {col: [str(x)[:10] if col == "date" else float(x) for x in d[col].tolist()] for col in ("open", "high", "low", "close", "date")}
+        for s, d in bars.items()
+    }
+    tmp = cache_v2.with_suffix(".pkl.tmp")
+    tmp.write_bytes(pickle.dumps({
+        "last_closed": last_closed,
+        "start": start,
+        "requested": sorted(attempted | set(symbols)),
+        "bars": serializable,
+    }))
+    tmp.replace(cache_v2)
     return bars
 
 
@@ -217,7 +382,19 @@ def _cache_path() -> Path:
 def _refresh() -> None:
     global _running, _error
     try:
-        _cache_path().write_text(json.dumps(build_scoreboard()), encoding="utf-8")
+        built = build_scoreboard()
+        p = _cache_path()
+        # Never clobber a populated scoreboard with an empty-DB result unless no good cache exists.
+        if built.get("as_of") is None and p.exists():
+            try:
+                prev = json.loads(p.read_text(encoding="utf-8"))
+                if prev.get("as_of") is not None:
+                    return
+            except Exception:
+                pass
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(built), encoding="utf-8")
+        tmp.replace(p)
         _error = None
     except Exception as e:
         logger.warning("alert setup scoreboard failed: %s", e)
@@ -228,17 +405,23 @@ def _refresh() -> None:
 
 
 def summary() -> Dict[str, Any]:
-    """Cached scoreboard; a stale or missing cache starts one background refresh and never blocks the caller."""
+    """Cached scoreboard; a stale, missing, or empty-DB cache starts one background refresh and never blocks."""
     global _running, _last_try
     p = _cache_path()
-    cached = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
-    if cached is None or time.time() - p.stat().st_mtime > CACHE_TTL_S:
+    cached = None
+    if p.exists():
+        try:
+            cached = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            cached = None
+    is_empty_cache = isinstance(cached, dict) and cached.get("as_of") is None and cached.get("note") == "no long email alerts"
+    if cached is None or is_empty_cache or time.time() - p.stat().st_mtime > CACHE_TTL_S:
         with _lock:
             start = not _running and time.time() - _last_try > RETRY_S
             if start:
                 _running, _last_try = True, time.time()
         if start:
             threading.Thread(target=_refresh, daemon=True).start()
-    if cached:
-        return cached
+    if cached is not None:
+        return {**cached, "error": _error} if _error else cached
     return {"computing": not _error, "error": _error}

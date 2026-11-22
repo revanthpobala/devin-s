@@ -422,6 +422,38 @@ def review_tv_exit(symbol: str, alert: dict) -> dict:
     }
 
 
+def intraday_regime_blocks_entry(raw_side: str, alert: dict) -> Optional[str]:
+    """Block LONG 0DTE entries when SPY <= 20 EMA and intraday tape/VWAP is bearish.
+
+    Allows SHORT / 0DTE Put entries on bearish trend days (20/20 prior 0DTE signals were
+    LONG-only into a -9.55% SPY / -17.75% QQQ selloff and lost -9.68R, PF 0.17).
+    """
+    side_u = str(raw_side or "").upper().strip()
+    if side_u not in ("LONG", "BUY", "CALL", "CALLS"):
+        return None
+    try:
+        from src.ui.services.opportunity_service import _spy_above_ema20
+        spy_bull = _spy_above_ema20()
+    except Exception:
+        spy_bull = None
+    if spy_bull is not False:
+        return None
+    ctx = " ".join(str(alert.get(k) or "") for k in ("context", "bias", "verdict", "why_now")).lower()
+    # Also check SPY dealer GEX posture when cached (SHORT_GAMMA = spot below gamma flip -> accelerates drops)
+    gex_short = "short_gamma" in ctx
+    if not gex_short:
+        try:
+            from src.data import gex as _gex_mod
+            spy_gex = (_gex_mod._CACHE.get("SPY") or (0, None))[1]
+            if isinstance(spy_gex, dict) and (spy_gex.get("net_gex") or 0) < 0:
+                gex_short = True
+        except Exception:
+            pass
+    if gex_short or any(m in ctx for m in ("below vwap", "vwap: below", "bear", "expansion_bearish")) or not ctx.strip():
+        return "SPY <= 20 EMA & bearish/short-gamma intraday regime — LONG 0DTE blocked (favor 0DTE puts)"
+    return None
+
+
 def _is_exit_event(alert: dict) -> bool:
     """Heuristic: does this alert describe closing/exiting the position?
 
@@ -610,7 +642,15 @@ class PositionMonitor(threading.Thread):
                 atr = round(entry * 0.01, 2) if entry and entry > 0 else 1.0
             qty = float(rec.get("remaining_quantity", 100) or 100)
             be_buffer = max(0.05, 0.1 * atr)
-            be_trigger = 0.5 * atr * qty
+            # Initial 1R risk per share: raising the BE trigger from +0.5 ATR to +1.0R (with a 50%
+            # partial scale first) prevents premature profit-locks that choked +2R intraday winners
+            # down to +0.04R-+0.38R while losers still took -1.2R (0.17 PF across 17 0DTE signals).
+            init_stop = rec.get("initial_stop") if rec.get("initial_stop") is not None else stop
+            initial_risk_ps = (
+                abs(float(entry) - float(init_stop))
+                if (entry and init_stop and abs(float(entry) - float(init_stop)) > 0.01)
+                else float(atr)
+            )
             runner_trigger = 2.0 * atr * qty
 
             # 2a. Track High-Water Mark (Peak Price)
@@ -623,17 +663,26 @@ class PositionMonitor(threading.Thread):
                     peak_price = price
                     update_position(self.ticker, peak_price=peak_price)
 
-            # 2b. Early Breakeven Protection (+0.5R or >= $100 Unrealized Gain)
-            # Never let a trade that achieved meaningful traction turn into a red loss.
+            # 2b. +1.0R Scale & Breakeven Protection: bank 50% at +1.0R before moving runner stop to BE.
             if entry and entry > 0:
                 unrealized_gain = (price - entry) if side == "LONG" else (entry - price)
                 unrealized_pnl = unrealized_gain * rec.get("remaining_quantity", 100) * rec.get("multiplier", 1)
-                halfway_to_target = False
-                if target and entry:
-                    target_dist = abs(float(target) - float(entry))
-                    halfway_to_target = unrealized_gain >= (0.5 * target_dist)
+                reached_1r = initial_risk_ps > 0 and unrealized_gain >= initial_risk_ps
 
-                if not be_locked and (unrealized_pnl >= be_trigger or halfway_to_target):
+                if not be_locked and reached_1r:
+                    if not scaled_at_t1:
+                        try:
+                            from src.tracking.position_state import scale_position
+                            scale_position(
+                                self.ticker,
+                                scale_pct=0.5,
+                                fill_price=price,
+                                atr=atr,
+                                reason=f"+1.0R partial scale at ${price:.2f} before BE lock",
+                            )
+                            scaled_at_t1 = True
+                        except Exception as e_sc:
+                            logger.debug(f"[monitor:{self.ticker}] +1.0R partial scale skipped: {e_sc}")
                     be_stop = round(float(entry) + be_buffer, 2) if side == "LONG" else round(float(entry) - be_buffer, 2)
                     should_move = (side == "LONG" and (stop is None or float(stop) < be_stop)) or \
                                   (side == "SHORT" and (stop is None or float(stop) > be_stop))
@@ -641,10 +690,10 @@ class PositionMonitor(threading.Thread):
                         stop = be_stop
                         trailed_stop = True
                         be_locked = True
-                        eval_reason = f"🛡️ Gain traction reached (+${unrealized_pnl:.2f} / 0.5R). Stop ratcheted to BE+ (${stop})."
+                        eval_reason = f"🛡️ +1.0R reached (+${unrealized_pnl:.2f}). Scaled 50% & ratcheted stop to BE+ (${stop})."
                         logger.info(
-                            f"[monitor:{self.ticker}] 🛡️ GAIN TRACTION TRIGGERED (+${unrealized_pnl:.2f} / 0.5R reached) — "
-                            f"AUTONOMOUSLY RATCHETED STOP TO BREAK-EVEN+ (${stop})."
+                            f"[monitor:{self.ticker}] 🛡️ +1.0R REACHED (+${unrealized_pnl:.2f}) — "
+                            f"SCALED 50% & RATCHETED STOP TO BREAK-EVEN+ (${stop})."
                         )
 
             # 2c. Target 1 Reached: Golden Lock (50% scale + trail runner to BE+ max($0.05, 0.1×ATR))
@@ -989,10 +1038,17 @@ class PositionManager:
         eastern_now = get_eastern_now()
         current_time_et = eastern_now.strftime("%I:%M %p ET")
         score_raw = payload.get("score") or alert.get("score")
-        score_val = int(float(score_raw)) if score_raw not in (None, "") else None
+        try:
+            score_val = int(float(score_raw)) if score_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            score_val = None
         grade_raw = payload.get("grade") or alert.get("grade")
         grade_val = str(grade_raw).upper() if grade_raw else None
         align_val = str(payload.get("align") or alert.get("align") or "")
+        try:
+            _rvol_val = float(payload.get("rvol", 0)) if payload.get("rvol") is not None else None
+        except (TypeError, ValueError):
+            _rvol_val = None
 
         risk_veto = evaluate_risk_vetoes(
             symbol=symbol,
@@ -1002,7 +1058,7 @@ class PositionManager:
             eastern_dt=eastern_now,
             grade=grade_val,
             align=align_val,
-            rvol=float(payload.get("rvol", 0)) if payload.get("rvol") is not None else None,
+            rvol=_rvol_val,
         )
         if risk_veto:
             hdr, pb = risk_veto

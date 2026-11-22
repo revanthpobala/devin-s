@@ -361,6 +361,128 @@ def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG")
     }
 
 
+def reevaluate_plan(
+    ticker: str,
+    side: str = "LONG",
+    live_price: Optional[float] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    bars: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Rebuild a plan against current structure instead of retiring it.
+
+    A stop touch is information, not a thesis failure: the research was about the level, so the
+    level gets recomputed. Returns RE_ARMED with fresh entry/stop/T1 when the new geometry still
+    pays to target, otherwise WAIT_FOR_LEVEL naming the level that would make it pay again.
+    Nothing is deleted -- the original plan is carried in `supersedes`.
+    """
+    try:
+        from src.tracking.rr_config import min_rr
+    except Exception:
+        min_rr = lambda: 2.0  # noqa: E731
+
+    sym = (ticker or "").upper().strip()
+    side_u = str(side or "LONG").upper()
+    out: Dict[str, Any] = {"ticker": sym, "side": side_u, "status": "NO_DATA", "why": ""}
+    if not sym:
+        out["why"] = "no ticker"
+        return out
+
+    try:
+        if bars is None:
+            # Reuse the index engine's loader: it handles Schwab/yfinance (MultiIndex columns),
+            # zero-close placeholder bars, and the provider fallback chain in one place.
+            from src.logic.index_trade_engine import _daily_bars
+
+            series = _daily_bars(sym)
+        else:
+            series = _daily_series(bars)
+    except Exception as e:
+        logger.debug(f"[reeval {sym}] bar load failed: {e}")
+        series = []
+    series = [b for b in series if b["close"] > 0 and b["high"] > 0 and b["low"] > 0]
+    if len(series) < 20:
+        out["why"] = f"insufficient daily bars ({len(series)}) to rebuild a level"
+        return out
+
+    px = _f(live_price) or series[-1]["close"]
+    closes = [b["close"] for b in series]
+    trs = []
+    for i in range(-14, 0):
+        h, lo, pc = series[i]["high"], series[i]["low"], series[i - 1]["close"]
+        trs.append(max(h - lo, abs(h - pc), abs(lo - pc)))
+    atr = round(sum(trs) / len(trs), 4) if trs else None
+    if not atr or atr <= 0:
+        out["why"] = "ATR unavailable -- refusing to place a stop without a real distance"
+        return out
+
+    win20 = series[-20:]
+    low_20 = min(b["low"] for b in win20)
+    high_20 = max(b["high"] for b in win20)
+    swing_10 = min(b["low"] for b in series[-10:]) if side_u == "LONG" else max(b["high"] for b in series[-10:])
+    ema = None
+    k = 2.0 / 21.0
+    e = None
+    for c in closes:
+        e = c if e is None else (c - e) * k + e
+    ema = e
+    sma20 = round(sum(closes[-20:]) / 20, 4) if len(closes) >= 20 else None
+    sma50 = round(sum(closes[-50:]) / 50, 4) if len(closes) >= 50 else None
+
+    old_stop = _f((plan or {}).get("tactical_stop"))
+    old_t1 = _f((plan or {}).get("target_1"))
+
+    # A stop inside one ATR is noise on this timeframe -- it gets taken out by the tape, not by
+    # being wrong. Keep the structural level only when it is at least 1 ATR away, and cap the
+    # target at the nearest real resistance rather than a stale far-away plan target.
+    min_risk = max(atr, px * 0.01)
+    if side_u == "LONG":
+        cands = [x for x in (low_20, swing_10, ema) if x and 0 < x < px]
+        support = max(cands) if cands else px - 1.5 * atr
+        stop = round(min(support - 0.25 * atr, px - min_risk), 2)
+        res = [x for x in (sma20, sma50, high_20) if x and px < x <= px + 4.0 * atr]
+        t1 = round(min(res), 2) if res else round(px + 2.0 * min_risk, 2)
+    else:
+        cands = [x for x in (high_20, swing_10, ema) if x and x > px]
+        resist = min(cands) if cands else px + 1.5 * atr
+        stop = round(max(resist + 0.25 * atr, px + min_risk), 2)
+        sup = [x for x in (sma20, sma50, low_20) if x and px - 4.0 * atr <= x < px]
+        t1 = round(max(sup), 2) if sup else round(px - 2.0 * min_risk, 2)
+
+    risk = abs(px - stop)
+    reward = (t1 - px) if side_u == "LONG" else (px - t1)
+    rr = round(reward / risk, 2) if risk > 0 else 0.0
+    floor = float(min_rr())
+
+    out.update({
+        "live_price": round(px, 2), "entry": round(px, 2), "stop": stop, "target_1": t1,
+        "rr": rr, "rr_floor": floor, "atr14": atr,
+        "support": round(low_20, 2) if side_u == "LONG" else round(high_20, 2),
+        "low_20": round(low_20, 2), "high_20": round(high_20, 2),
+        "sma20": sma20, "sma50": sma50,
+        "supersedes": {"stop": old_stop or None, "target_1": old_t1 or None},
+    })
+
+    if risk <= 0 or reward <= 0:
+        out["status"] = "NO_EDGE"
+        out["why"] = "target is not beyond entry from here -- nothing to re-arm"
+        return out
+    if rr >= floor:
+        out["status"] = "RE_ARMED"
+        out["why"] = (
+            f"{side_u} re-evaluated at ${px:.2f}: stop ${stop:.2f} under "
+            f"{'20-day low' if support == low_20 else 'recent swing low'} ${support:.2f}, "
+            f"T1 ${t1:.2f} -> {rr:.2f}R (floor {floor:.2f}). The level pays again, so the plan is "
+            f"re-armed here rather than retired."
+        )
+    else:
+        out["status"] = "WAIT_FOR_LEVEL"
+        out["why"] = (
+            f"{side_u} at ${px:.2f} only pays {rr:.2f}R to ${t1:.2f} (floor {floor:.2f}). "
+            f"Re-arm on a pullback toward ${support:.2f}; the thesis is not dead, the entry is wrong here."
+        )
+    return out
+
+
 def build_prior_plan_outcome(
     ticker: str,
     plan: Optional[Dict[str, Any]] = None,

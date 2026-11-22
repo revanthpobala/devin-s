@@ -44,7 +44,48 @@ window.AppIntraday = {
     return `<span style="color:var(--cyan-glow); font-size:11px; font-weight:800; margin-left:3px;">${this._sigSortAsc ? '▲' : '▼'}</span>`;
   },
 
+  async loadCatalyst0Dte() {
+    try {
+      const r = await fetch('/api/intraday/catalyst-0dte');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d || !d.success) return;
+      let host = document.getElementById('catalyst-0dte-watch-sheet');
+      if (!host) {
+        const anchor = document.getElementById('odte-signals-container');
+        if (!anchor || !anchor.parentNode) return;
+        host = document.createElement('div');
+        host.id = 'catalyst-0dte-watch-sheet';
+        host.style.cssText = 'margin-bottom:12px;';
+        anchor.parentNode.insertBefore(host, anchor);
+      }
+      const ms = d.macro_surprise || {};
+      const setups = d.setups || [];
+      const c1w = d.catalyst_1w || {};
+      const pills = setups.slice(0, 10).map(s => {
+        const col = s.status === 'CONFLUENCE_TRIGGERED' ? '#10b981' : (s.status === 'CONFLUENCE_ARMED' ? '#f59e0b' : '#64748b');
+        return `<span style="display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:6px; border:1px solid ${col}; font-size:11px; font-family:var(--font-mono);">
+          <b>${s.ticker}</b> <span>1W:${s.research_side}</span> · <span>5m:${s.tape_side || s.state || 'WAIT'}</span>
+          <b style="color:${col};">${s.status.replace('CONFLUENCE_', '')}</b>
+          ${s.entry ? `$${Number(s.entry).toFixed(2)} -> $${Number(s.target_1 || 0).toFixed(2)}` : ''}
+        </span>`;
+      }).join('');
+      const preEv = (c1w.pre_event || []).slice(0, 5).map(e =>
+        `<span class="pill" style="font-size:10px;">${e.ticker} T-${e.days}d · IV ${e.straddle_pct ?? 'n/a'}% vs med ${e.median_move_pct ?? 'n/a'}% (${e.read})</span>`
+      ).join(' ');
+      host.innerHTML = `<div style="padding:10px 14px; border-radius:8px; border:1px solid var(--border); background:var(--bg-surface); display:flex; flex-direction:column; gap:6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span style="font-size:12px; font-weight:800;">⚡ Catalyst &amp; Deep-Research 0DTE Confluence Sheet <span style="font-weight:500; color:var(--text-muted);">(${d.as_of || ''})</span></span>
+          <span style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted);">Macro 8:30 print: <b>${ms.active ? ms.bias : 'NONE TODAY'}</b></span>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">${pills || '<span style="font-size:11px; color:var(--text-muted);">No active 1W research / Day-0 catalyst confluence setups right now.</span>'}</div>
+        ${preEv ? `<div style="display:flex; gap:6px; flex-wrap:wrap;">${preEv}</div>` : ''}
+      </div>`;
+    } catch (e) {}
+  },
+
   async loadIntradaySignals() {
+    this.loadCatalyst0Dte();
     if (this._sigInFlight) return;
     this._sigInFlight = true;
     const container = document.getElementById('odte-signals-container');
@@ -93,6 +134,11 @@ window.AppIntraday = {
       if (f === 'entry') return this._sigSortAsc ? (a.entry_price - b.entry_price) : (b.entry_price - a.entry_price);
       if (f === 'spot') return this._sigSortAsc ? (a.spot_price - b.spot_price) : (b.spot_price - a.spot_price);
       if (f === 'pnl') return this._sigSortAsc ? (a.pnl_pct - b.pnl_pct) : (b.pnl_pct - a.pnl_pct);
+      if (f === 'r') {
+        const ra = (a.live_r === null || a.live_r === undefined) ? -Infinity : a.live_r;
+        const rb = (b.live_r === null || b.live_r === undefined) ? -Infinity : b.live_r;
+        return this._sigSortAsc ? ra - rb : rb - ra;
+      }
       if (f === 'status') {
         const sa = (a.status || '').toLowerCase();
         const sb = (b.status || '').toLowerCase();
@@ -112,6 +158,7 @@ window.AppIntraday = {
             <th onclick="AppIntraday.sortSignals('spot')" style="cursor:pointer; user-select:none;">CURRENT SPOT ${this.sigSortIndicator('spot')}</th>
             <th>TARGET 1 / STOP</th>
             <th onclick="AppIntraday.sortSignals('pnl')" style="cursor:pointer; user-select:none;">P&L % ${this.sigSortIndicator('pnl')}</th>
+            <th onclick="AppIntraday.sortSignals('r')" style="cursor:pointer; user-select:none;" title="Live R: move from entry over the plan's own risk-per-share (entry - stop)">LIVE R ${this.sigSortIndicator('r')}</th>
             <th onclick="AppIntraday.sortSignals('status')" style="cursor:pointer; user-select:none;">EXECUTION STATUS ${this.sigSortIndicator('status')}</th>
             <th style="text-align:right;">TACTICAL</th>
           </tr>
@@ -127,6 +174,14 @@ window.AppIntraday = {
             const stopStr = s.stop_price ? `$${parseFloat(s.stop_price).toFixed(2)}` : '—';
             const pnl = parseFloat(s.pnl_pct) || 0.0;
             const pnlColor = pnl >= 0 ? '#10b981' : '#ef4444';
+            const liveR = (s.live_r === null || s.live_r === undefined) ? null : parseFloat(s.live_r);
+            const rColor = liveR === null ? 'var(--text-muted)' : (liveR >= 0 ? '#10b981' : '#ef4444');
+            const rStr = liveR === null ? '—' : `${liveR >= 0 ? '+' : ''}${liveR.toFixed(2)}R`;
+            const bucket = s.bucket_stats || {};
+            const bucketTitle = bucket.text ? `Bucket expectancy: ${bucket.text}` : 'Bucket expectancy: no read yet';
+            const bucketLine = bucket.text
+              ? `<div style="font-size:9px; color:${bucket.read ? 'var(--cyan-glow)' : 'var(--text-muted)'}; margin-top:2px;" title="${bucketTitle}">${bucket.text}</div>`
+              : '';
             const compI = window.AppUtils ? AppUtils.getCompanyName(sym) : sym;
             const compTitle = (compI || sym).replace(/"/g, '&quot;');
 
@@ -152,7 +207,7 @@ window.AppIntraday = {
                   </div>
                 </td>
                 <td><span class="pill ${isLong ? 'green' : 'red'}" style="padding:1px 6px; font-size:10px; font-weight:700;">${isLong ? 'CALLS' : 'PUTS'}</span></td>
-                <td><span class="pill green" style="padding:1px 6px; font-size:10px; font-weight:700;">Grade ${s.grade || 'A'}</span></td>
+                <td><span class="pill green" style="padding:1px 6px; font-size:10px; font-weight:700;" title="${bucketTitle}">Grade ${s.grade || 'A'}</span>${bucketLine}</td>
                 <td style="font-weight:600; font-family:'JetBrains Mono', monospace;">${entryStr}</td>
                 <td style="font-weight:700; font-family:'JetBrains Mono', monospace; color:${pnl >= 0 ? '#34d399' : '#fb7185'};">${spotStr}</td>
                 <td style="font-size:11px; font-family:'JetBrains Mono', monospace;">
@@ -161,6 +216,7 @@ window.AppIntraday = {
                   <span style="color:var(--rose-light);" title="Stop Loss">Stop: ${stopStr}</span>
                 </td>
                 <td style="color:${pnlColor}; font-weight:700; font-family:'JetBrains Mono', monospace;">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}%</td>
+                <td style="color:${rColor}; font-weight:700; font-family:'JetBrains Mono', monospace;" title="Live R over plan risk${s.risk_per_share ? ` ($${parseFloat(s.risk_per_share).toFixed(2)}/share)` : ' (no valid stop denominator)'}">${rStr}</td>
                 <td><span class="pill ${statusBadge}" style="padding:2px 8px; font-size:10.5px; font-weight:700;">${statusText}</span></td>
                 <td style="text-align:right; display:flex; gap:6px; justify-content:flex-end; align-items:center;">
                   <button class="btn secondary" onclick="if(window.AppChat) { window.AppChat.askRevChat('Give me a real-time tactical evaluation on the 0DTE setup for $${sym} (Entry: ${entryStr}, Spot: ${spotStr}, Target: ${t1Str}, Stop: ${stopStr}). Should I take/hold/trim this play?'); }" style="padding:2px 7px; font-size:10.5px; font-weight:700; color:var(--blue);" title="Ask Copilot for tactical 0DTE review">💬 Query</button>

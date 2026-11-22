@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 DB_PATH = config.alerts_db_path()
 from src.tracking.db_locks import alert_db_lock as _db_lock, get_readonly_connection
 
+# Setups measured to lose money on every read; they must not consume research slots.
+SHADOW_ONLY_SETUPS = frozenset({"Research Reversal (Any Stage)"})
+
 
 def set_db_path(new_path: Path | str):
     """Override database file path dynamically for testing or alternate stores."""
@@ -549,6 +552,11 @@ def queue_for_research(
     """
     symbol = symbol.strip().upper()
     if not symbol:
+        return False
+    # Proven negative-EV intake lanes never spend a research slot. Research Reversal measured
+    # 11.5% win / -0.78R over 96 scored plans; keeping it in the queue burns GPU on a losing lane.
+    if str(setup or "").strip() in SHADOW_ONLY_SETUPS:
+        logger.info(f"[research_queue] {symbol} skipped: setup {setup!r} is SHADOW_ONLY (measured negative EV)")
         return False
 
     date_str = get_eastern_date_str(date_str)

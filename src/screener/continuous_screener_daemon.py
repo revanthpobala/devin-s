@@ -345,8 +345,11 @@ class ContinuousScreenerDaemon(threading.Thread):
             if short_picks:
                 save_short_manifest(short_picks, date_str)
 
-            # Autonomous Deep Research Dispatch (gated, capped, deduplicated)
-            dispatched_syms = self.evaluate_and_dispatch_deep_research(long_picks + short_picks, date_str)
+            # Autonomous Deep Research Dispatch (gated, capped, deduplicated).
+            # Longs always get the slot first: the 10-year verbatim run measured mechanical shorting
+            # at PF 0.74 (IS) / 0.79 (OOS) across 9,112 trades, so bear tape buys cash, not shorts.
+            dispatched_syms = self.evaluate_and_dispatch_deep_research(
+                self._dispatch_order(long_picks, short_picks), date_str)
 
             # Live re-score loop (Section B): trailing 10 sessions dossiers re-evaluated at live price
             try:
@@ -426,7 +429,8 @@ class ContinuousScreenerDaemon(threading.Thread):
                     short_data = json.load(open(short_file, "r", encoding="utf-8")) if short_file.exists() else []
                     if long_data or short_data:
                         logger.info(f"[ContinuousScreener] Evaluating {len(long_data)} existing candidates for immediate deep research...")
-                        self.evaluate_and_dispatch_deep_research(long_data + short_data, date_str)
+                        self.evaluate_and_dispatch_deep_research(
+                            self._dispatch_order(long_data, short_data), date_str)
                 except Exception as e_init_disp:
                     logger.debug(f"[ContinuousScreener] Initial dispatch notice: {e_init_disp}")
 
@@ -938,6 +942,20 @@ class ContinuousScreenerDaemon(threading.Thread):
 
         return triggered_movers
 
+    def _dispatch_order(
+        self,
+        long_picks: List[Dict[str, Any]],
+        short_picks: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Longs first, always.
+
+        Short-first ordering was removed after the 10-year verbatim run: mechanical single-stock
+        shorting measured PF 0.74 (70% IS) / 0.79 (30% OOS) across 9,112 trades with 75% stopped out
+        in 4-7 days. Bear tape buys cash, not short exposure, so short candidates are queued AFTER
+        longs and never consume a research slot ahead of a long setup.
+        """
+        return list(long_picks) + list(short_picks)
+
     def evaluate_and_dispatch_deep_research(
         self,
         candidates: List[Dict[str, Any]],
@@ -1073,7 +1091,7 @@ def start_continuous_screener_daemon(
     poll_interval: int = DEFAULT_SCAN_INTERVAL,
     top_n: int = 10,
     auto_alerts: bool = False,
-    market_hours_only: bool = False,
+    market_hours_only: Optional[bool] = None,
     auto_deep_research: Optional[bool] = None,
     max_concurrent_slots: int = 2,
 ) -> ContinuousScreenerDaemon:
@@ -1196,7 +1214,10 @@ if __name__ == "__main__":
     parser.add_argument("--max-deep", type=int, default=0, help="Max deep research runs per day (default: 0 = uncapped)")
     parser.add_argument("--max-slots", type=int, default=3, help="Max concurrent deep research slots (default 3)")
     parser.add_argument("--min-score", type=float, default=60.0, help="Minimum priority score for deep research")
-    parser.add_argument("--market-hours-only", action="store_true", help="Only scan during market hours")
+    mho = parser.add_mutually_exclusive_group()
+    mho.add_argument("--market-hours-only", dest="market_hours_only", action="store_const", const=True, help="Only scan during market hours (overrides config)")
+    mho.add_argument("--always-scan", dest="market_hours_only", action="store_const", const=False, help="Run scan cycles 24/7 including weekends (overrides config)")
+    parser.set_defaults(market_hours_only=None)
     parser.add_argument("--once", action="store_true", help="Run a single scan cycle and exit")
     parser.add_argument("--headless", action="store_true", help="Run Playwright in headless mode")
     args = parser.parse_args()

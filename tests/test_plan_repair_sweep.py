@@ -328,3 +328,29 @@ def test_sync_rejects_a_stalk_with_no_armed_level():
 
     assert count == 0
     mock_upsert.assert_not_called()
+
+
+def test_reevaluate_plan_rearms_instead_of_retiring():
+    """A stop touch must re-evaluate the plan, not kill it: rebuild levels, keep the thesis."""
+    import pandas as pd
+
+    from src.tracking.plan_outcome import reevaluate_plan
+
+    idx = pd.to_datetime([f"2026-10-{d:02d}" for d in range(1, 26)])
+    bars = pd.DataFrame({"Open": [100.0] * 25, "High": [100.0 + i + 1 for i in range(25)],
+                         "Low": [100.0 + i - 1 for i in range(25)], "Close": [100.0 + i for i in range(25)],
+                         "Volume": [1e6] * 25}, index=idx)
+    old = {"tactical_stop": 107.0, "target_1": 130.0}
+
+    armed = reevaluate_plan("QQQ", "LONG", live_price=105.0, bars=bars, plan=old)
+    assert armed["status"] == "RE_ARMED"
+    assert armed["stop"] < armed["entry"] < armed["target_1"]
+    assert armed["rr"] >= armed["rr_floor"]
+    assert armed["supersedes"]["stop"] == 107.0
+
+    late = reevaluate_plan("QQQ", "LONG", live_price=124.0, bars=bars, plan=old)
+    assert late["status"] == "WAIT_FOR_LEVEL"
+    assert "not dead" in late["why"] and late["rr"] < late["rr_floor"]
+
+    thin = reevaluate_plan("QQQ", "LONG", live_price=105.0, bars=bars.iloc[:5], plan=old)
+    assert thin["status"] == "NO_DATA" and "insufficient" in thin["why"]

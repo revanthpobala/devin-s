@@ -11,7 +11,6 @@ from src import config
 from src.tracking.sheets_tracker import SheetsTracker
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 
 class DeterministicCascade:
@@ -107,5 +106,6 @@ class DeterministicCascade:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     cascade = DeterministicCascade()
     cascade.run()

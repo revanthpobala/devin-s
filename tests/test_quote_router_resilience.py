@@ -27,7 +27,11 @@ def test_hanging_yfinance_is_bounded_and_negative_cached():
     assert time.time() - t < 0.1
 
 
-def test_stale_quote_served_when_providers_fail():
+def test_stale_quote_served_when_providers_fail(monkeypatch):
+    # Pin the research gate: effective_surveillance_ttl reads the cross-process gate file, so a
+    # research job running on this machine would raise the TTL to 90s and make the 60s-old seed
+    # below look fresh. This test is about the stale path, not about machine state.
+    monkeypatch.setattr("src.tracking.research_gate.is_research_active", lambda: False, raising=False)
     r = _router()
     r.is_market_hours = lambda: True
     r._fetch_yahoo_direct = lambda s, is_index=False: None

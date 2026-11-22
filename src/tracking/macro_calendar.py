@@ -10,7 +10,7 @@ import json
 import logging
 import urllib.request
 from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from src import config
@@ -32,7 +32,9 @@ def _cache_path():
 
 def fetch_events(now: datetime) -> List[Dict[str, Any]]:
     path = _cache_path()
-    if path.exists() and now.timestamp() - path.stat().st_mtime < CACHE_S:
+    now_et = now.astimezone(ET)
+    ttl = 120 if (now_et.weekday() < 5 and (8, 29) <= (now_et.hour, now_et.minute) <= (10, 15)) else CACHE_S
+    if path.exists() and now.timestamp() - path.stat().st_mtime < ttl:
         return json.loads(path.read_text())
     raw: List[Dict[str, Any]] = []
     for url in URLS:
@@ -44,7 +46,8 @@ def fetch_events(now: datetime) -> List[Dict[str, Any]]:
             logger.warning("macro calendar fetch failed for %s: %s", url, e)
     if not raw:
         return json.loads(path.read_text()) if path.exists() else []
-    events = [{"title": e["title"], "at": e["date"], "forecast": e.get("forecast", ""), "previous": e.get("previous", "")}
+    events = [{"title": e["title"], "at": e["date"], "forecast": e.get("forecast", ""), "previous": e.get("previous", ""),
+               "actual": e.get("actual", "")}
               for e in raw if e.get("country") == "USD" and e.get("impact") == "High"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(events))
@@ -75,6 +78,47 @@ def _option_expiry(p: Dict[str, Any]):
     try:
         return datetime.strptime(exp, "%Y-%m-%d").date()
     except ValueError:
+        return None
+
+
+def macro_surprise(now: datetime, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Post-release read: actual vs forecast on today's released USD High-Impact prints.
+
+    Direction is a documented reading guide (hot inflation -> yields up -> NDX pressure), not a
+    measured forecast: label it MIXED whenever prints disagree so it can never invent a side.
+    """
+    out: Dict[str, Any] = {"active": False, "bias": "MIXED", "releases": []}
+    today = now.astimezone(ET).date().isoformat()
+    hot = cool = 0
+    for e in events or []:
+        at = str(e.get("at") or "")
+        if at[:10] != today:
+            continue
+        a, f = _num_ev(e.get("actual")), _num_ev(e.get("forecast"))
+        if a is None or f is None or a == f:
+            continue
+        title = str(e.get("title") or "")
+        inflation = any(k in title for k in ("CPI", "PPI", "PCE", "Core"))
+        growth = any(k in title for k in ("Non-Farm", "Retail Sales", "GDP", "Unemployment"))
+        if not (inflation or growth):
+            continue
+        # Hot inflation pressures NDX; strong growth is mixed. Only inflation prints take a side.
+        if inflation:
+            if a > f:
+                hot += 1
+            else:
+                cool += 1
+        out["releases"].append({"title": title, "actual": a, "forecast": f,
+                                "surprise": round(a - f, 3), "kind": "inflation" if inflation else "growth"})
+    out["active"] = bool(out["releases"])
+    out["bias"] = "BEARISH_NDX" if hot > cool else ("BULLISH_NDX" if cool > hot else "MIXED")
+    return out
+
+
+def _num_ev(v: Any) -> Optional[float]:
+    try:
+        return float(str(v).replace("%", "").replace(",", "").strip())
+    except (TypeError, ValueError):
         return None
 
 

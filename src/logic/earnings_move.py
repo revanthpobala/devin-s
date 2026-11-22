@@ -135,7 +135,7 @@ def _ts(d: date):
 def _default_history(ticker: str, start: date, end: date):
     import yfinance as yf
 
-    h = yf.Ticker(ticker).history(start=start.isoformat(), end=end.isoformat(), auto_adjust=True)
+    h = yf.Ticker(ticker.replace('.', '-').replace('/', '-')).history(start=start.isoformat(), end=end.isoformat(), auto_adjust=True)
     if h is None or h.empty:
         return None
     h.index = h.index.tz_localize(None).normalize()

@@ -112,7 +112,22 @@
           <button class="btn" style="margin-top:9px; width:100%; font-size:10.5px; font-weight:800; justify-content:center;" onclick="AppChat.askRevChat('Give me my bat signal for right now: the posture you would take, why, and the exact per-position actions for my book.')">💬 Ask the copilot to act on this</button>
         </div>
       </div>
-    </div></div><div id="desk-macro"></div><div id="desk-deploy-plan"></div><div id="desk-alert-setups"></div><div id="desk-regime-lane"></div><div id="desk-thesis"></div>
+    </div></div><div id="desk-macro-flow">
+        <div class="station-card" style="padding:14px 18px; margin-bottom:12px; border-left:4px solid var(--cyan-glow); background:linear-gradient(90deg, rgba(6,182,212,0.06) 0%, var(--bg-surface) 60%);">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span style="font-size:20px;">🌊</span>
+              <div>
+                <span style="font-size:13.5px; font-weight:900; letter-spacing:0.7px; color:var(--text-main);">BIG 4 MACRO FLOW &amp; DEALER GAMMA (GEX)</span>
+                <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">SPY, QQQ, IWM, SMH dealer gamma walls, flip inflection &amp; options order flow.</div>
+              </div>
+            </div>
+            <button id="btn-fetch-etf-flow" class="btn btn-fetch-etf-flow" style="font-size:11px; padding:6px 16px; font-weight:800;" onclick="AppDesk.fetchEtfFlowNow(true)">
+              🔄 Fetch Live Flow &amp; GEX Now
+            </button>
+          </div>
+        </div>
+      </div><div id="desk-macro"></div><div id="desk-deploy-plan"></div><div id="desk-alert-setups"></div><div id="desk-regime-lane"></div><div id="desk-thesis"></div>
       <div class="station-card" style="padding:14px 20px; border-left:4px solid var(--cyan-glow); background:linear-gradient(180deg, rgba(6,182,212,0.06) 0%, var(--bg-surface) 100%);">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px;">
           
@@ -143,7 +158,9 @@
               <div style="font-size:11px; font-family:var(--font-mono);"><span style="color:var(--text-muted); font-weight:700;">VIX</span> <b id="desk-vix-px" style="color:var(--green);">14.72</b></div>
             </div>
 
-            <button class="btn secondary" style="font-size:11px; padding:6px 12px; font-weight:700; display:inline-flex; align-items:center; gap:5px;" onclick="AppDesk.loadToday()">
+            
+
+            <button class="btn secondary" style="font-size:11px; padding:6px 12px; font-weight:700; display:inline-flex; align-items:center; gap:5px;" onclick="AppDesk.loadToday(false, true)">
               🔄 <span>Refresh Live</span>
             </button>
           </div>
@@ -187,11 +204,17 @@
           <button id="subtab-today-coverage" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('coverage')">
             🛡️ Pipeline Coverage &amp; Deferrals (<span id="subtab-count-coverage">0</span> Deferred · <span id="subtab-count-coverage-stalking">0</span> Stalking)
           </button>
+          <button id="subtab-today-tickets" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('tickets')">
+            🎟️ Tickets (<span id="subtab-count-tickets">0</span>)
+          </button>
           <button id="subtab-today-missed" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('missed_moves')">
             📉 Missed Moves (<span id="subtab-count-missed">0</span>)
           </button>
           <button id="subtab-today-radar" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('radar')" title="Drastic movers with their cause and their impact on your book, plus your own setup performance">
             📡 Event Radar &amp; Calibration (<span id="subtab-count-radar">!</span>)
+          </button>
+          <button id="subtab-today-flow" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px; border-color:rgba(6,182,212,0.45); color:var(--cyan-light);" onclick="AppDesk.setTodaySubTab('flow')" title="Institutional Dealer Gamma Exposure (GEX) &amp; Order Flow for SPY, QQQ, IWM, SMH">
+            🌊 Big 4 Macro Flow &amp; GEX (<span id="subtab-regime-flow">LIVE</span>)
           </button>
         </div>
       </div>
@@ -262,318 +285,176 @@
             </div>
           </div>
 
-          <!-- Opportunities Grid -->
-          <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(380px, 1fr)); gap:16px;">
+          <!-- Opportunities Table: one row per setup. A click/Enter opens the deep-research dossier modal;
+               ⌘/Ctrl-click or middle-click opens the standalone /research/<ticker> page instead. -->
+          <div style="font-size:10.5px; color:var(--text-muted); margin-bottom:6px;">
+            Click a row for the deep research dossier · ⌘/Ctrl-click or middle-click opens it in a new tab
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="data-table" style="width:100%; border-collapse:collapse; font-size:12px; min-width:940px;">
+              <thead>
+                <tr style="background:var(--bg-subtle); border-bottom:1px solid var(--border);">
+                  <th style="padding:8px 10px; text-align:left;">Symbol</th>
+                  <th style="padding:8px 10px; text-align:left;">Side</th>
+                  <th style="padding:8px 10px; text-align:left;">State</th>
+                  <th style="padding:8px 10px; text-align:right;">Spot</th>
+                  <th style="padding:8px 10px; text-align:right;">Dist %</th>
+                  <th style="padding:8px 10px; text-align:right;">Entry Zone</th>
+                  <th style="padding:8px 10px; text-align:right;">Stop</th>
+                  <th style="padding:8px 10px; text-align:right;">T1</th>
+                  <th style="padding:8px 10px; text-align:right;">R:R</th>
+                  <th style="padding:8px 10px; text-align:left;">Vehicle / Plan</th>
+                  <th class="sticky-right" style="padding:8px 10px; text-align:right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
         
-              <div style="background:var(--bg-main); border:1px solid var(--border-subtle); border-radius:12px; padding:16px; display:flex; flex-direction:column; justify-content:space-between; gap:12px; box-shadow:0 4px 12px rgba(0,0,0,0.2); transition:transform 0.15s ease, border-color 0.15s ease;">
-                <div>
-                  <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:9px;">
-              <span style="display:inline-flex; align-items:center; gap:4px; background:var(--bg-subtle); border:1px solid rgba(6,182,212,0.45); border-radius:4px; padding:2px 7px; font-size:9px; font-weight:800; letter-spacing:0.3px; color:var(--cyan-glow);" title="Long 100 sh in the Schwab book">👤 ALREADY HELD</span>
-              <span style="display:inline-flex; align-items:center; gap:4px; background:var(--bg-subtle); border:1px solid rgba(245,158,11,0.45); border-radius:4px; padding:2px 7px; font-size:9px; font-weight:800; letter-spacing:0.3px; color:var(--amber);" title="1.4 below the 2.0 measured floor">⚠️ WEAK R:R</span></div>
+              <tr tabindex="0" style="cursor:pointer;" title="MSFT LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · MSFT 490/500 CALL DEBIT SPREAD · • Stage 2 markup off a defended 20 EMA. · • PB funnel is set. · Stalk Target Limit: 492.50 limit · Invalidation: Daily close below the 20 EMA"
+                  onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event)"
+                  onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event)"
+                  onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event); }">
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">MSFT</b>
+                  <span title="🔬 DEEP RESEARCH" style="font-size:11px; margin-left:3px;">🔬</span>
                   
-                  <!-- Card Header -->
-                  <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                    <div>
-                      <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="font-size:20px; font-weight:900; color:var(--cyan); cursor:pointer;" onclick="AppSwing.openReportModal('2026-10-10', 'MSFT', 'plan')">
-                          MSFT
-                        </span>
-                        <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px;">
-                          LONG
-                        </span>
-                        <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px;">
-                          🎯 IN ZONE
-                        </span>
-                        <span class="badge" style="background:rgba(16,185,129,0.15); color:#34d399; border:1px solid rgba(16,185,129,0.3); font-weight:800; font-size:9.5px;">🔬 DEEP RESEARCH</span>
-                        
-                      </div>
-                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:10.5px; color:var(--text-muted); margin-top:3px;">
-                        <span class="pill green" style="font-size:9.5px; font-weight:800; padding:1px 6px;">
-                          TODAY
-                        </span>
-                        
-                      </div>
-                    </div>
-
-                    <div style="text-align:right;">
-                      <div style="font-size:18px; font-weight:900; font-family:var(--font-mono); color:var(--text-main);">$492.10</div>
-                      <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--green);">🎯 IN ZONE</div>
-                      <div style="font-size:9px; color:var(--text-muted); font-family:var(--font-mono); margin-top:1px;">schwab</div>
-                    </div>
-                  </div>
-
-                  <!-- Tactical Geometry Grid -->
-                  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:10px; background:var(--bg-surface); padding:8px 10px; border-radius:8px; border:1px solid var(--border); font-family:var(--font-mono); font-size:11px;">
-                    <div>
-                      <div style="font-size:9.5px; color:var(--text-muted); text-transform:uppercase;">Entry Zone</div>
-                      <div style="font-weight:700; color:var(--text-main);">$488.00–$492.50</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--rose-light); text-transform:uppercase;">Stop Loss</div>
-                      <div style="font-weight:700; color:var(--rose-light);">$481.40</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--green); text-transform:uppercase;">Target 1 (50%)</div>
-                      <div style="font-weight:700; color:var(--green);">$505.00</div>
-                    </div>
-                  </div>
-
-                  <!-- Execution Vehicle Blueprint -->
-                  <div style="margin-top:10px; background:rgba(168, 85, 247, 0.08); border:1px solid rgba(168, 85, 247, 0.3); border-radius:8px; padding:10px 12px; font-size:11.5px; line-height:1.4;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                      <div style="font-size:10px; font-weight:800; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">
-                        📦 EXECUTION BLUEPRINT
-                      </div>
-                      <span class="badge" style="border-color:var(--green); color:var(--green); font-size:9.5px; font-weight:800;">
-                        R:R 2.65:1
-                      </span>
-                    </div>
-                    <div style="font-weight:700; color:var(--text-main);">MSFT 490/500 CALL DEBIT SPREAD</div>
+                  <span style="margin-left:4px; display:inline-flex; gap:2px;">
+              <span title="ALREADY HELD — Long 100 sh in the Schwab book" style="font-size:11px; cursor:help;">👤</span>
+              <span title="WEAK R:R — 1.4 below the 2.0 measured floor" style="font-size:11px; cursor:help;">⚠️</span></span>
+                  <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
+                    <span class="pill green" style="font-size:9px; font-weight:800; padding:0 5px;">TODAY</span>
                     
                   </div>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">LONG</span>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">🎯 IN ZONE</span>
+                </td>
 
-                  <!-- PM Thesis / Takeaways -->
-                  
-                  <div style="margin-top:10px; font-size:11px; color:var(--text-main); line-height:1.4; background:var(--bg-surface); border-radius:8px; padding:8px 10px; border:1px solid var(--border);">
-                    <div style="font-size:9.5px; font-weight:800; color:var(--text-muted); text-transform:uppercase; margin-bottom:4px;">⚖️ Institutional PM Directive / Thesis:</div>
-                    <div style="margin-bottom:3px;">• Stage 2 markup off a defended 20 EMA.</div><div style="margin-bottom:3px;">• PB funnel is set.</div>
-                  </div>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: schwab">
+                  $492.10
+                </td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--green); white-space:nowrap;">🎯 IN ZONE</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); white-space:nowrap;">$488.00–$492.50</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--rose-light); white-space:nowrap;">$481.40</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--green); white-space:nowrap;" title="Target 2: $512.00">$505.00</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--green); white-space:nowrap;" title="Measured R:R at the live price">R:R 2.65:1</td>
 
-                  <!-- Stalk Limit Price Target or Honest PB Note (Task f3) -->
-                  
-                  <div style="margin-top:8px; font-size:11px; color:var(--cyan); background:rgba(6,182,212,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(6,182,212,0.25); font-family:var(--font-mono); font-weight:700;">
-                    🎯 <b>Stalk Target Limit:</b> 492.50 limit <span style="font-weight:400; font-size:10px; color:var(--text-muted);">(to achieve measured R:R floor)</span>
-                  </div>
+                <td style="padding:8px 10px; max-width:340px;">
+                  <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">MSFT 490/500 CALL DEBIT SPREAD</div>
+                  <div style="font-size:10px; margin-top:2px; color:var(--cyan); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🎯 492.50 limit</div>
+                </td>
 
-                  <!-- Gate Reasons / Blocker -->
-                  
-
-                  <!-- Invalidation Rule -->
-                  
-                  <div style="margin-top:8px; font-size:10px; color:var(--rose-light); font-family:var(--font-mono); background:rgba(244,63,94,0.05); padding:6px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.2);">
-                    🛑 <b>Invalidation:</b> Daily close below the 20 EMA
-                  </div>
-
-                </div>
-
-                <!-- 1-Click Action Buttons -->
-                <div style="display:flex; gap:6px; margin-top:10px; flex-wrap:wrap;">
-                  <button class="btn" style="flex:1; min-width:110px; font-size:11px; padding:6px 10px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" onclick="AppDesk.openActionablePosition('MSFT', 'LONG', 488, 481.4, 505, 'MSFT 490/500 CALL DEBIT SPREAD')">
-                    🚀 Take Trade
+                <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
+                  <button class="btn" style="font-size:12px; padding:4px 8px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" title="Take trade at $488.00" onclick="event.stopPropagation(); AppDesk.openActionablePosition(&quot;MSFT&quot;, &quot;LONG&quot;, 488, 481.4, 505, &quot;MSFT 490/500 CALL DEBIT SPREAD&quot;)">🚀</button>
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px; color:var(--blue);" title="Ask Rev about MSFT" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt(&quot;Evaluate $MSFT right now against its plan (Entry $488.00-$492.50, Stop $481.40, T1 $505.00): should I enter shares, take the defined-risk option, or wait?&quot;, &quot;MSFT&quot;)">
+                    💬
                   </button>
-                  <button class="btn secondary" style="flex:1; min-width:90px; font-size:11px; padding:6px 8px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="AppSwing.openReportModal('2026-10-10', 'MSFT', 'plan')">
-                    📑 Dossier
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px;" title="Re-run deep research" onclick="event.stopPropagation(); AppDesk.triggerDeep(&quot;MSFT&quot;, this)">
+                    🔬
                   </button>
-                  <button class="btn secondary" style="font-size:11px; padding:6px 10px;" onclick="AppDesk.triggerDeep('MSFT', this)" title="Re-run Multi-Pass Deep Research">
-                        🔬 Research
-                      </button>
-                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=MSFT&interval=D" target="_blank" class="btn secondary" style="font-size:11px; padding:6px 10px; text-decoration:none; display:inline-flex; align-items:center; justify-content:center;" title="Open in your logged-in TradingView session with the Rev - Enhanced v2 layout">
-                    📈 TV
+                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=MSFT&interval=D" target="_blank" class="btn secondary" style="font-size:12px; padding:4px 8px; text-decoration:none; display:inline-flex;" title="Open MSFT in TradingView" onclick="event.stopPropagation();">
+                    📈
                   </a>
-                </div>
-
-              </div>
+                </td>
+              </tr>
             
-              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:12px; padding:16px; display:flex; flex-direction:column; justify-content:space-between; gap:12px; box-shadow:0 4px 12px rgba(0,0,0,0.2); transition:transform 0.15s ease, border-color 0.15s ease;">
-                <div>
+              <tr tabindex="0" style="cursor:pointer;" title="NVDA LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Structure Note: PB funnel unset — size down · Gate Blocker: R:R below the 2.0 measured floor"
+                  onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event)"
+                  onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event)"
+                  onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event); }">
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">NVDA</b>
+                  <span title="⚡ SCREENER COIL" style="font-size:11px; margin-left:3px;">⚡</span>
+                  <span title="Ran 1.2 ATR since triage — candidate needs re-triage" style="font-size:10px; margin-left:2px;">🏃</span>
                   
-                  
-                  <!-- Card Header -->
-                  <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                    <div>
-                      <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="font-size:20px; font-weight:900; color:var(--cyan); cursor:pointer;" onclick="AppSwing.openReportModal('2026-10-09', 'NVDA', 'plan')">
-                          NVDA
-                        </span>
-                        <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px;">
-                          LONG
-                        </span>
-                        <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px;">
-                          COILING
-                        </span>
-                        <span class="badge" style="background:rgba(168,85,247,0.15); color:#c084fc; border:1px solid rgba(168,85,247,0.3); font-weight:800; font-size:9.5px;">⚡ SCREENER COIL</span>
-                        <span class="badge" style="background:rgba(239,68,68,0.12); color:#f87171; border:1px solid rgba(239,68,68,0.3); font-weight:800; font-size:9.5px;" title="Price moved > 1 ATR since triage — candidate needs re-triage">🏃 1.2 ATR</span>
-                      </div>
-                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:10.5px; color:var(--text-muted); margin-top:3px;">
-                        <span class="pill cyan" style="font-size:9.5px; font-weight:800; padding:1px 6px;">
-                          1d old
-                        </span>
-                        
-                      </div>
-                    </div>
-
-                    <div style="text-align:right;">
-                      <div style="font-size:18px; font-weight:900; font-family:var(--font-mono); color:var(--text-main);">$178.90</div>
-                      <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--amber);">-2.40%</div>
-                      <div style="font-size:9px; color:var(--text-muted); font-family:var(--font-mono); margin-top:1px;">⚠️ fallback quote</div>
-                    </div>
-                  </div>
-
-                  <!-- Tactical Geometry Grid -->
-                  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:10px; background:var(--bg-surface); padding:8px 10px; border-radius:8px; border:1px solid var(--border); font-family:var(--font-mono); font-size:11px;">
-                    <div>
-                      <div style="font-size:9.5px; color:var(--text-muted); text-transform:uppercase;">Entry Zone</div>
-                      <div style="font-weight:700; color:var(--text-main);">$174.00–$176.20</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--rose-light); text-transform:uppercase;">Stop Loss</div>
-                      <div style="font-weight:700; color:var(--rose-light);">$170.10</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--green); text-transform:uppercase;">Target 1 (50%)</div>
-                      <div style="font-weight:700; color:var(--green);">$188.00</div>
-                    </div>
-                  </div>
-
-                  <!-- Execution Vehicle Blueprint -->
-                  <div style="margin-top:10px; background:rgba(56, 189, 248, 0.08); border:1px solid rgba(56, 189, 248, 0.3); border-radius:8px; padding:10px 12px; font-size:11.5px; line-height:1.4;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                      <div style="font-size:10px; font-weight:800; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">
-                        📊 EXECUTION BLUEPRINT
-                      </div>
-                      <span class="badge" style="border-color:var(--amber); color:var(--amber); font-size:9.5px; font-weight:800;">
-                        R:R 1.40:1 · below measured floor
-                      </span>
-                    </div>
-                    <div style="font-weight:700; color:var(--text-main);">Straight shares</div>
+                  <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
+                    <span class="pill cyan" style="font-size:9px; font-weight:800; padding:0 5px;">1d old</span>
                     
                   </div>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">LONG</span>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px; white-space:nowrap;">COILING</span>
+                </td>
 
-                  <!-- PM Thesis / Takeaways -->
-                  
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: yahoo_fallback">
+                  $178.90 ⚠️
+                </td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--amber); white-space:nowrap;">-2.40%</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); white-space:nowrap;">$174.00–$176.20</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--rose-light); white-space:nowrap;">$170.10</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--green); white-space:nowrap;" title="Target 2: $194.00">$188.00</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--amber); white-space:nowrap;" title="Below the 2.0 measured R:R floor">R:R 1.40:1</td>
 
-                  <!-- Stalk Limit Price Target or Honest PB Note (Task f3) -->
-                  
-                  <div style="margin-top:8px; font-size:10.5px; color:var(--amber); background:rgba(245,158,11,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(245,158,11,0.25); font-weight:700;">
-                    ⏳ <b>Structure Note:</b> PB funnel unset — size down
-                  </div>
+                <td style="padding:8px 10px; max-width:340px;">
+                  <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Straight shares</div>
+                  <div style="font-size:10px; margin-top:2px; color:var(--amber); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">⚠️ R:R below the 2.0 measured floor</div>
+                </td>
 
-                  <!-- Gate Reasons / Blocker -->
-                  
-                  <div style="margin-top:8px; font-size:10.5px; color:var(--amber); background:rgba(245,158,11,0.08); padding:6px 8px; border-radius:6px; border:1px solid rgba(245,158,11,0.25);">
-                    ⚠️ <b>Gate Blocker:</b> R:R below the 2.0 measured floor
-                  </div>
-
-                  <!-- Invalidation Rule -->
-                  
-
-                </div>
-
-                <!-- 1-Click Action Buttons -->
-                <div style="display:flex; gap:6px; margin-top:10px; flex-wrap:wrap;">
-                  <button class="btn" style="flex:1; min-width:110px; font-size:11px; padding:6px 10px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" onclick="AppDesk.openActionablePosition('NVDA', 'LONG', 174, 170.1, 188, 'Straight shares')">
-                    🚀 Take Trade
+                <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
+                  <button class="btn secondary" disabled style="font-size:12px; padding:4px 8px; opacity:0.4; cursor:not-allowed;" title="Gate blocked: R:R below the 2.0 measured floor">🔒</button>
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px; color:var(--blue);" title="Ask Rev about NVDA" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt(&quot;Evaluate $NVDA right now against its plan (Entry $174.00-$176.20, Stop $170.10, T1 $188.00): should I enter shares, take the defined-risk option, or wait?&quot;, &quot;NVDA&quot;)">
+                    💬
                   </button>
-                  <button class="btn secondary" style="flex:1; min-width:90px; font-size:11px; padding:6px 8px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="AppSwing.openReportModal('2026-10-09', 'NVDA', 'plan')">
-                    📑 Dossier
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px;" title="Dispatch into deep research" onclick="event.stopPropagation(); AppDesk.triggerDeep(&quot;NVDA&quot;, this)">
+                    🔬
                   </button>
-                  <button class="btn" style="font-size:11px; padding:6px 12px; font-weight:800; background:linear-gradient(135deg, #7c3aed 0%, #a855f7 100%); color:white;" onclick="AppDesk.triggerDeep('NVDA', this)" title="Dispatch candidate into Autonomous Deep Research">
-                        🔬 Run Deep Research
-                      </button>
-                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=NVDA&interval=D" target="_blank" class="btn secondary" style="font-size:11px; padding:6px 10px; text-decoration:none; display:inline-flex; align-items:center; justify-content:center;" title="Open in your logged-in TradingView session with the Rev - Enhanced v2 layout">
-                    📈 TV
+                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=NVDA&interval=D" target="_blank" class="btn secondary" style="font-size:12px; padding:4px 8px; text-decoration:none; display:inline-flex;" title="Open NVDA in TradingView" onclick="event.stopPropagation();">
+                    📈
                   </a>
-                </div>
-
-              </div>
+                </td>
+              </tr>
             
-              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:12px; padding:16px; display:flex; flex-direction:column; justify-content:space-between; gap:12px; box-shadow:0 4px 12px rgba(0,0,0,0.2); transition:transform 0.15s ease, border-color 0.15s ease;">
-                <div>
+              <tr tabindex="0" style="cursor:pointer;" title="AAPL LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Invalidation: Breaches $246.8"
+                  onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event)"
+                  onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event)"
+                  onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event); }">
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">AAPL</b>
+                  <span title="🔬 DEEP RESEARCH" style="font-size:11px; margin-left:3px;">🔬</span>
                   
                   
-                  <!-- Card Header -->
-                  <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                    <div>
-                      <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="font-size:20px; font-weight:900; color:var(--cyan); cursor:pointer;" onclick="AppSwing.openReportModal('2026-10-08', 'AAPL', 'plan')">
-                          AAPL
-                        </span>
-                        <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px;">
-                          LONG
-                        </span>
-                        <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px;">
-                          STALKING
-                        </span>
-                        <span class="badge" style="background:rgba(16,185,129,0.15); color:#34d399; border:1px solid rgba(16,185,129,0.3); font-weight:800; font-size:9.5px;">🔬 DEEP RESEARCH</span>
-                        
-                      </div>
-                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:10.5px; color:var(--text-muted); margin-top:3px;">
-                        <span class="pill cyan" style="font-size:9.5px; font-weight:800; padding:1px 6px;">
-                          2d old
-                        </span>
-                        
-                      </div>
-                    </div>
-
-                    <div style="text-align:right;">
-                      <div style="font-size:18px; font-weight:900; font-family:var(--font-mono); color:var(--text-main);">$261.40</div>
-                      <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--amber);">+3.80%</div>
-                      <div style="font-size:9px; color:var(--text-muted); font-family:var(--font-mono); margin-top:1px;">alpaca</div>
-                    </div>
-                  </div>
-
-                  <!-- Tactical Geometry Grid -->
-                  <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:10px; background:var(--bg-surface); padding:8px 10px; border-radius:8px; border:1px solid var(--border); font-family:var(--font-mono); font-size:11px;">
-                    <div>
-                      <div style="font-size:9.5px; color:var(--text-muted); text-transform:uppercase;">Entry Zone</div>
-                      <div style="font-weight:700; color:var(--text-main);">$252.00–$254.50</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--rose-light); text-transform:uppercase;">Stop Loss</div>
-                      <div style="font-weight:700; color:var(--rose-light);">$246.80</div>
-                    </div>
-                    <div>
-                      <div style="font-size:9.5px; color:var(--green); text-transform:uppercase;">Target 1 (50%)</div>
-                      <div style="font-weight:700; color:var(--green);">$268.00</div>
-                    </div>
-                  </div>
-
-                  <!-- Execution Vehicle Blueprint -->
-                  <div style="margin-top:10px; background:rgba(56, 189, 248, 0.08); border:1px solid rgba(56, 189, 248, 0.3); border-radius:8px; padding:10px 12px; font-size:11.5px; line-height:1.4;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                      <div style="font-size:10px; font-weight:800; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">
-                        📊 EXECUTION BLUEPRINT
-                      </div>
-                      <span class="badge" style="border-color:var(--green); color:var(--green); font-size:9.5px; font-weight:800;">
-                        –
-                      </span>
-                    </div>
-                    <div style="font-weight:700; color:var(--text-main);">Straight shares</div>
+                  <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
+                    <span class="pill cyan" style="font-size:9px; font-weight:800; padding:0 5px;">2d old</span>
                     
                   </div>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">LONG</span>
+                </td>
+                <td style="padding:8px 10px; white-space:nowrap;">
+                  <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px; white-space:nowrap;">STALKING</span>
+                </td>
 
-                  <!-- PM Thesis / Takeaways -->
-                  
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: alpaca">
+                  $261.40
+                </td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--amber); white-space:nowrap;">+3.80%</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); white-space:nowrap;">$252.00–$254.50</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--rose-light); white-space:nowrap;">$246.80</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--green); white-space:nowrap;" title="Target 2: $275.00">$268.00</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:var(--text-muted); white-space:nowrap;" title="Measured R:R at the live price">–</td>
 
-                  <!-- Stalk Limit Price Target or Honest PB Note (Task f3) -->
-                  
+                <td style="padding:8px 10px; max-width:340px;">
+                  <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Straight shares</div>
+                  <div style="font-size:10px; margin-top:2px; color:var(--rose-light); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🛑 Breaches $246.8</div>
+                </td>
 
-                  <!-- Gate Reasons / Blocker -->
-                  
-
-                  <!-- Invalidation Rule -->
-                  
-                  <div style="margin-top:8px; font-size:10px; color:var(--rose-light); font-family:var(--font-mono); background:rgba(244,63,94,0.05); padding:6px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.2);">
-                    🛑 <b>Invalidation:</b> Defended floor stop breached at $246.8
-                  </div>
-
-                </div>
-
-                <!-- 1-Click Action Buttons -->
-                <div style="display:flex; gap:6px; margin-top:10px; flex-wrap:wrap;">
-                  <button class="btn" style="flex:1; min-width:110px; font-size:11px; padding:6px 10px; font-weight:800; background:linear-gradient(135deg, #059669 0%, #10b981 100%); color:white;" onclick="AppDesk.openActionablePosition('AAPL', 'LONG', 252, 246.8, 268, 'Straight shares')">
-                    🚀 Take Trade
+                <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
+                  <button class="btn secondary" disabled style="font-size:12px; padding:4px 8px; opacity:0.4; cursor:not-allowed;" title="Not actionable yet — wait for entry zone ($252.00–$254.50) &amp; gate pass">🔒</button>
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px; color:var(--blue);" title="Ask Rev about AAPL" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt(&quot;Evaluate $AAPL right now against its plan (Entry $252.00-$254.50, Stop $246.80, T1 $268.00): should I enter shares, take the defined-risk option, or wait?&quot;, &quot;AAPL&quot;)">
+                    💬
                   </button>
-                  <button class="btn secondary" style="flex:1; min-width:90px; font-size:11px; padding:6px 8px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" onclick="AppSwing.openReportModal('2026-10-08', 'AAPL', 'plan')">
-                    📑 Dossier
+                  <button class="btn secondary" style="font-size:12px; padding:4px 8px;" title="Re-run deep research" onclick="event.stopPropagation(); AppDesk.triggerDeep(&quot;AAPL&quot;, this)">
+                    🔬
                   </button>
-                  <button class="btn secondary" style="font-size:11px; padding:6px 10px;" onclick="AppDesk.triggerDeep('AAPL', this)" title="Re-run Multi-Pass Deep Research">
-                        🔬 Research
-                      </button>
-                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=AAPL&interval=D" target="_blank" class="btn secondary" style="font-size:11px; padding:6px 10px; text-decoration:none; display:inline-flex; align-items:center; justify-content:center;" title="Open in your logged-in TradingView session with the Rev - Enhanced v2 layout">
-                    📈 TV
+                  <a href="https://www.tradingview.com/chart/jPAQSlZC/?symbol=AAPL&interval=D" target="_blank" class="btn secondary" style="font-size:12px; padding:4px 8px; text-decoration:none; display:inline-flex;" title="Open AAPL in TradingView" onclick="event.stopPropagation();">
+                    📈
                   </a>
-                </div>
-
-              </div>
-            </div></div></div>
+                </td>
+              </tr>
+            </tbody></table></div></div></div>

@@ -51,8 +51,8 @@ Your output must be formatted in clean, institutional Markdown matching this exa
 
 | Vehicle | Verdict | Actionable Setup / Structure | Conviction |
 | :--- | :--- | :--- | :--- |
-| **Equity (Shares)** | **[ENTER (Limit @ Floor) / ENTER (Breakout) / SKIP]** | [Resting Limit @ $[Floor] OR Buy Stop @ $[BreakoutTrigger]] | [X/10] |
-| **Options (Derivatives)** | **[ENTER NOW (Credit Spread) / ENTER (LEAPS) / CASH]** | [Specific structure, e.g. Sep 18 $240P/$250P Bull Put @ $1.80 credit] | [X/10] |
+| **Equity (Shares)** | **[ENTER (Limit @ Floor) / ENTER (Breakout) / STALK / SKIP (No Short Shares)]** | [Resting Buy Limit @ $[Floor] OR Buy Stop @ $[Trigger] — never uncapped short shares] | [X/10] |
+| **Options (Defined Risk)** | **[ENTER NOW (Call Spread) / ENTER NOW (Bear Put Spread) / ENTER (LEAPS Call/Put) / ENTER (Credit Spread) / CASH]** | [Exact live-priced contract, strikes, debit/credit, max loss $, BE, and R:R at T1] | [X/10] |
 
 ---
 

@@ -244,6 +244,26 @@ def validate_strike_geometry(
 # than the entry. Not a market opinion: a strike list cannot be stale and still describe the trade.
 MAX_STRIKE_SPOT_DRIFT_PCT = 15.0
 
+# Credit verticals: the short leg is the near one and the long leg caps its risk. Their geometry is
+# the mirror of a debit vertical, and the number the caller passes is the CREDIT received.
+CREDIT_VERTICALS = ("BULL_PUT", "BEAR_CALL")
+
+
+def max_short_strike_drift_pct(exp_move_pct: Optional[float] = None, target: Optional[float] = None,
+                               spot: float = 0.0) -> float:
+    """Drift band for the far (short) leg: the plan's own target and expected move, floored at 20%.
+
+    A 15% hard cap rejected every real spread whose target sat further out on a volatile name
+    (AAOI 130 short vs 112.16 spot = +15.9%). The long leg stays anchored at 15% because it must
+    sit near the entry; the short leg is the plan's target and is allowed to be as far as the plan is.
+    """
+    band = 20.0
+    if exp_move_pct:
+        band = max(band, 2.5 * float(exp_move_pct))
+    if target and spot > 0:
+        band = max(band, abs(float(target) - spot) / spot * 100.0 + 5.0)
+    return band
+
 
 def spread_intrinsic_value(
     spot_price: float,
@@ -290,17 +310,18 @@ def validate_spread_geometry(
     short_strike: Optional[float],
     debit: Optional[float],
     contract_multiplier: int = 100,
+    exp_move_pct: Optional[float] = None,
+    target: Optional[float] = None,
 ) -> Tuple[bool, List[str]]:
     """Reject verticals that cannot exist at the quoted spot.
 
     Three independent defects, any one of which makes the row unusable:
-      1. a leg more than 15% from spot -> the strikes came from a stale price;
+      1. a leg more than the drift band from spot -> the strikes came from a stale price;
       2. intrinsic > debit -> you cannot buy for less than the spread is already worth;
       3. debit >= width -> max_profit is zero or negative, so R is undefined.
 
-    Defect 2 is the expensive one: it produces a trade that is simultaneously deeply in profit and
-    scored at max loss, because the ledger marks P&L off the underlying while the position is the
-    spread (see suggested_trades_auditor.evaluate_suggested_trades).
+    Credit verticals (BULL_PUT_SPREAD / BEAR_CALL_SPREAD) mirror the ordering and carry a credit
+    instead of a debit: 0 < credit < width is the whole test, and intrinsic does not apply.
     """
     defects: List[str] = []
 
@@ -329,12 +350,12 @@ def validate_spread_geometry(
         return False, ["Missing strike(s) for vertical structure"]
 
     is_call = "CALL" in strat
+    is_credit = any(t in strat for t in CREDIT_VERTICALS)
 
     # 0. Structure type and strike ordering.
-    #    A 2-leg debit vertical is a DEBIT spread, so the short leg must be FURTHER out of the
-    #    money than the long leg: calls long-below-short, puts long-above-short. Getting this
-    #    backwards makes the position a credit spread, and every formula below then reads the
-    #    wrong sign.
+    #    A 2-leg DEBIT vertical is a DEBIT spread, so the short leg must be FURTHER out of the
+    #    money than the long leg: calls long-below-short, puts long-above-short. A credit vertical
+    #    is the mirror. Getting this backwards makes every formula below read the wrong sign.
     unsupported = [t for t in UNSUPPORTED_STRUCTURE_TERMS if t in strat]
     if unsupported:
         return False, [
@@ -345,26 +366,38 @@ def validate_spread_geometry(
         return False, [
             f"Unrecognised structure {strat!r}; cannot determine call/put, so it cannot be priced"
         ]
-    ordering_ok = (long_k < short_k) if is_call else (long_k > short_k)
+    ordering_ok = (long_k < short_k) if (is_call != is_credit) else (long_k > short_k)
     if not ordering_ok:
-        rel = "long must be BELOW short" if is_call else "long must be ABOVE short"
+        rel = ("long must be ABOVE short" if is_credit else "long must be BELOW short") if is_call \
+            else ("long must be BELOW short" if is_credit else "long must be ABOVE short")
         return False, [
             f"{strat} strike ordering is inverted: long ${long_k:.2f} vs short ${short_k:.2f}. "
-            f"For a debit {('call' if is_call else 'put')} vertical, {rel}. As given it is a "
-            f"credit spread, not the debit structure this gate prices."
+            f"For a {'credit' if is_credit else 'debit'} {('call' if is_call else 'put')} vertical, {rel}."
         ]
 
-    # 1. Strike drift vs spot
-    band = spot * (MAX_STRIKE_SPOT_DRIFT_PCT / 100.0)
-    for label, k in (("long", long_k), ("short", short_k)):
+    # 1. Strike drift vs spot. The long leg must sit near the entry; the short leg is the plan's
+    #    target and may legitimately sit further out on a volatile name.
+    long_band = spot * (MAX_STRIKE_SPOT_DRIFT_PCT / 100.0)
+    short_band = spot * (max_short_strike_drift_pct(exp_move_pct, target, spot) / 100.0)
+    for label, k, band in (("long", long_k, long_band), ("short", short_k, short_band)):
         if abs(k - spot) > band:
             drift = (k - spot) / spot * 100.0
             defects.append(
                 f"{label} strike ${k:.2f} is {drift:+.1f}% from spot ${spot:.2f} "
-                f"(>{MAX_STRIKE_SPOT_DRIFT_PCT:.0f}%). Strikes and entry are from different quotes."
+                f"(>{band / spot * 100.0:.0f}%). Strikes and entry are from different quotes."
             )
 
     width = abs(long_k - short_k)   # the ordering check above guarantees this is > 0
+
+    if is_credit:
+        # 2. A credit spread: the credit must be positive and leave real risk on the table.
+        if dbt <= 0:
+            defects.append("Missing or non-positive credit; R cannot be expressed")
+        elif dbt >= width:
+            defects.append(
+                f"Credit ${dbt:.2f} >= spread width ${width:.2f}: max_loss is zero or negative."
+            )
+        return len(defects) == 0, defects
 
     # 2. intrinsic <= debit
     intrinsic = spread_intrinsic_value(spot, long_k, short_k, is_call)

@@ -36,13 +36,22 @@ def _load_suggestions(
             ensure_suggestions_schema(conn)
             cursor = conn.cursor()
 
-            # P3: Score only verdict IN ('ENTER', 'STALK'), complete levels, kind='NEW', gate_status='PASS'
+            # Score actionable verdicts AND all Deep Research ('contract' / 'judge') rows with
+            # complete levels — including CASH_SKIP, WATCH (EVENT RISK), and REJECTED_BY_GATE —
+            # so we can measure counterfactual Veto Lift (Approved alpha minus Vetoed alpha).
             sql = """
                 SELECT * FROM suggestions
-                WHERE (verdict IS NULL OR verdict IN ('ENTER', 'STALK'))
-                  AND (kind IS NULL OR kind = 'NEW')
-                  AND (entry_low IS NOT NULL AND stop IS NOT NULL AND target_1 IS NOT NULL)
-                  AND (gate_status IS NULL OR gate_status = 'PASS' OR setup_lane = 'EARNINGS_DRIFT')
+                WHERE (kind IS NULL OR kind = 'NEW')
+                  AND entry_low IS NOT NULL AND stop IS NOT NULL
+                  AND (target_1 IS NOT NULL OR setup_lane IN ('EARNINGS_DRIFT', 'CATALYST_1W'))
+                  AND (
+                      source IN ('contract', 'judge')
+                      OR (
+                          (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')
+                          AND (gate_status IS NULL OR gate_status IN ('PASS', 'OPTIONS_DEFINED_RISK', 'SHADOW_SHORT')
+                               OR setup_lane IN ('EARNINGS_DRIFT', 'CATALYST_1W'))
+                      )
+                  )
             """
             params: List[Any] = []
             if ticker:
@@ -100,12 +109,17 @@ def score_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
         if str(idx)[:10] > date_str:
             bars_after_signal += 1
 
-    # 9. RSI2 detection by setup_lane == 'RSI2' only; pass opening_ceiling = min(stop + 2*ATR, stop/(1-0.05), target)
+    # 9. RSI2 / OVERSOLD mean-reversion: <= 2.0R T1 cap + 5-bar exit; RSI2 passes opening_ceiling
+    from src.logic.actionable_gate import MEAN_REVERSION_MAX_BARS, clamp_mean_reversion_t1
     setup_lane = row.get("setup_lane") or ""
     is_rsi2 = (setup_lane == "RSI2")
+    is_oversold = (setup_lane == "OVERSOLD")
     is_drift = (setup_lane == "EARNINGS_DRIFT")  # PEAD: next-open entry, no target, 21-bar time exit
-    holding_bars = 10 if is_rsi2 else 21 if is_drift else MAX_HOLDING_BARS
-    e_type = "NEXT_OPEN" if (is_rsi2 or is_drift) else entry_type
+    is_cat1w = (setup_lane == "CATALYST_1W")     # Day-0 catalyst: next-open entry, 5-bar time exit
+    holding_bars = MEAN_REVERSION_MAX_BARS if (is_cat1w or is_rsi2 or is_oversold) else (21 if is_drift else MAX_HOLDING_BARS)
+    if (is_rsi2 or is_oversold) and (entry_high or entry_low) and stop > 0 and target_1 > 0:
+        target_1 = clamp_mean_reversion_t1(entry_high or entry_low, stop, target_1, side)
+    e_type = "NEXT_OPEN" if (is_rsi2 or is_drift or is_cat1w) else entry_type
     strat_id = "RSI2" if is_rsi2 else None
 
     opening_ceiling = None
@@ -372,7 +386,7 @@ def _compute_stats() -> Dict[str, Any]:
                 WHERE gate_status = 'PASS'
                   AND scorer_version = 2
                   AND kind = 'NEW'
-                  AND verdict IN ('ENTER', 'STALK')
+                  AND (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')
                   AND r_net IS NOT NULL
                 """
             ).fetchall()
@@ -390,8 +404,49 @@ def _compute_stats() -> Dict[str, Any]:
             }
 
 
+def get_shadow_short_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
+    """SHADOW_SHORT lane record, kept strictly out of the long headline: side=SHORT only."""
+    if min_date is None:
+        from src import config
+
+        min_date = config.RECORD_EPOCH
+    with _db_lock:
+        try:
+            with _get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT * FROM suggestions
+                    WHERE side = 'SHORT' AND gate_status = 'SHADOW_SHORT'
+                      AND kind = 'NEW' AND date >= ? AND r_net IS NOT NULL
+                    """,
+                    (min_date,),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+    if not rows:
+        return {}
+    import statistics as _stats
+
+    r_vals = [float(r["r_net"]) for r in rows if r["r_net"] is not None]
+    if not r_vals:
+        return {}
+    wins = sum(1 for r in r_vals if r > 0)
+    return {
+        "lane": "SHADOW_SHORT",
+        "total_scored": len(r_vals),
+        "mean_r": round(_stats.mean(r_vals), 4),
+        "median_r": round(_stats.median(r_vals), 4),
+        "win_rate": round(100.0 * wins / len(r_vals), 1),
+        "min_r": round(min(r_vals), 4),
+        "max_r": round(max(r_vals), 4),
+    }
+
+
 def get_main_record_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
-    """Compute stats for main record: source=judge, gate PASS, kind NEW, the 5 lanes, date >= min_date (default RECORD_EPOCH)."""
+    """Compute stats for the main record: adjudicated sources (contract, judge, rsi2_scan),
+    gate PASS, kind NEW, actionable verdicts, the 5 measured lanes, date >= min_date.
+    An empty gated record is returned honestly -- no silent fallback to ungated history."""
     if min_date is None:
         from src import config
         min_date = config.RECORD_EPOCH
@@ -403,11 +458,11 @@ def get_main_record_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
                 rows = cursor.execute(
                     """
                     SELECT * FROM suggestions
-                    WHERE source = 'judge'
+                    WHERE source IN ('contract', 'judge', 'rsi2_scan')
                       AND gate_status = 'PASS'
                       AND scorer_version = 2
                       AND kind = 'NEW'
-                      AND verdict IN ('ENTER', 'STALK')
+                      AND (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')
                       AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2')
                       AND date >= ?
                       AND r_net IS NOT NULL
@@ -416,21 +471,6 @@ def get_main_record_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
                 ).fetchall()
         except sqlite3.OperationalError:
             return {}
-        if not rows:
-            # Fallback to all closed scored suggestions across history so user sees actual track record
-            try:
-                with _get_connection() as conn:
-                    conn.row_factory = sqlite3.Row
-                    cursor = conn.cursor()
-                    rows = cursor.execute(
-                        """
-                        SELECT * FROM suggestions
-                        WHERE r_net IS NOT NULL AND exit_date IS NOT NULL
-                        ORDER BY exit_date DESC
-                        """
-                    ).fetchall()
-            except Exception:
-                return {}
         if not rows:
             return {}
         r_vals = [float(r["r_net"]) for r in rows if r["r_net"] is not None]

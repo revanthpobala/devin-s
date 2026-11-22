@@ -594,6 +594,20 @@ def get_calibration_panel() -> Dict[str, Any]:
         logger.debug(f"Calibration panel failed: {e}")
 
     try:
+        from src.tracking.suggested_trades_auditor import get_audit_summary
+        au = (get_audit_summary(tab="ALL", page=1, page_size=1, window=0) or {}).get("summary") or {}
+        if au.get("mean_alpha_vs_spy_pct") is not None:
+            panel["benchmark_alpha"] = {
+                "mean_alpha_vs_spy_pct": au.get("mean_alpha_vs_spy_pct"),
+                "beat_spy_pct": au.get("beat_spy_pct"),
+                "alpha_sample": au.get("alpha_sample") or 0,
+                "shadow_rejected_count": au.get("shadow_rejected_count") or 0,
+                "shadow_net_r": au.get("shadow_net_r") or 0.0,
+            }
+    except Exception as e:
+        logger.debug(f"Benchmark alpha calibration failed: {e}")
+
+    try:
         from src.tracking.forward_log import get_forward_summary
         fwd = get_forward_summary() or {}
         rules = fwd.get("rules") or {}

@@ -101,6 +101,8 @@ window.AppApi = {
     if (params.page) q.set('page', params.page);
     if (params.page_size) q.set('page_size', params.page_size);
     if (params.window !== undefined) q.set('window', params.window);
+    if (params.primary_only !== undefined) q.set('primary_only', String(Boolean(params.primary_only)));
+    if (params.sort) q.set('sort', params.sort);
     const qs = q.toString() ? `?${q.toString()}` : '';
     const res = await fetch(`/api/trades/audit${qs}`);
     if (!res.ok) throw new Error(`Failed to fetch trades audit: ${res.status}`);

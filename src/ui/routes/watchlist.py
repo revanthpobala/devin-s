@@ -214,6 +214,13 @@ def get_watch_targets(refresh: bool = False):
                 raw = item.get("parsed_json") or {}
                 op = raw.get("options_plan") or {}
                 sp = raw.get("shares_plan") or {}
+                if not op or str(op.get("structure") or "NONE").upper() in ("", "NONE"):
+                    try:
+                        from src.logic.options_menu import promote_primary_option
+
+                        op = promote_primary_option(raw.get("options_menu") or {}, side=side) or op
+                    except Exception:
+                        pass
 
                 struct = op.get("structure") or item.get("options_structure") or "NONE"
                 max_prof = float(op.get("max_profit") or 0.0)
@@ -763,11 +770,11 @@ def create_watch_target_endpoint(req: CreateWatchTargetRequest):
 
 
 @router.get("/api/etf-flow")
-def api_get_etf_flow():
+def api_get_etf_flow(force: bool = False):
     """Big 4 ETF Macro & Dealer Gamma Flow Matrix (SPY, QQQ, IWM, SMH)."""
     try:
-        from src.data.etf_flow_engine import get_etf_matrix, get_etf_regime_summary
-        matrix = get_etf_matrix()
+        from src.data.etf_flow_engine import get_etf_matrix_with_fallback, get_etf_regime_summary
+        matrix = get_etf_matrix_with_fallback(force_refresh=force)
         return {
             "status": "ok",
             "matrix": matrix,

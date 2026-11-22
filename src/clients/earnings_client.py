@@ -73,7 +73,7 @@ def _yf_dates(sym: str) -> tuple[Optional[date], Optional[date]]:
     """(next future earnings date, last reported date) from yfinance."""
     import yfinance as yf
 
-    t = yf.Ticker(sym)
+    t = yf.Ticker(sym.replace(".", "-").replace("/", "-"))
     today = date.today()
     nxt = last = None
     try:
@@ -226,7 +226,7 @@ def get_next_earnings_days(
         import concurrent.futures
 
         def _fetch_yf_dates():
-            t = yf.Ticker(ticker)
+            t = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
             if is_past:
                 ed = t.get_earnings_dates(limit=12)
                 if ed is not None and not ed.empty:
@@ -329,7 +329,7 @@ def format_earnings_fact_block(ticker: str, dw: Optional[Dict[str, Any]] = None)
             import pandas as pd
             import yfinance as yf
 
-            t = yf.Ticker(ticker)
+            t = yf.Ticker(ticker.replace('.', '-').replace('/', '-'))
             ed = t.get_earnings_dates(limit=8)
             if ed is not None and not ed.empty:
                 reported = ed.dropna(subset=["Reported EPS"]).head(4)
@@ -393,23 +393,4 @@ def format_earnings_fact_block(ticker: str, dw: Optional[Dict[str, Any]] = None)
             lines.append(f"\nHistorical median 1-day earnings reaction: ±{median_move}%")
 
     return "\n".join(lines)
-
-
-def check_earnings_safety(
-    ticker: str,
-    min_days: int = 14,
-    as_of_date: Optional[Any] = None,
-) -> tuple[bool, Optional[int], str]:
-    """Check if ticker has sufficient earnings clearance.
-
-    Returns (is_safe, days_to_earnings, reason).
-    Fails closed if earnings date cannot be verified.
-    """
-    days = get_next_earnings_days(ticker, as_of_date=as_of_date)
-    sym = (ticker or "").upper()
-    if days is None:
-        return False, None, f"Earnings date unknown for {sym} — failed closed"
-    if days < min_days:
-        return False, days, f"Earnings in {days} day(s) (< {min_days} day minimum safety window for {sym})"
-    return True, days, f"Earnings clear in {days} day(s) (>= {min_days} days for {sym})"
 

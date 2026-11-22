@@ -47,6 +47,8 @@ def pytest_configure(config):
     _SESSION_DIR = tempfile.mkdtemp(prefix="stock_suite_")
     os.environ["ALERT_DB_PATH"] = os.path.join(_SESSION_DIR, "trading_alerts.db")
     os.environ["STOCK_DB_PATH"] = os.path.join(_SESSION_DIR, "research_watch.db")
+    os.environ["RESEARCH_WATCH_DB"] = os.path.join(_SESSION_DIR, "research_watch.db")
+    os.environ["STOCK_TRACKING_DIR"] = os.path.join(_SESSION_DIR, "tracking")
 
     config.addinivalue_line(
         "markers",
@@ -162,11 +164,16 @@ def isolated_databases(request, tmp_path):
     alert_target = root / "trading_alerts.db"
     watch_target = root / "research_watch.db"
 
+    tracking_target = tmp_path / "tracking"
+    tracking_target.mkdir(parents=True, exist_ok=True)
+
     saved = {
         "alert": alert_db.DB_PATH,
         "watch": watch_manager.DB_PATH,
         "env_alert": os.environ.get("ALERT_DB_PATH"),
         "env_watch": os.environ.get("STOCK_DB_PATH"),
+        "env_rw": os.environ.get("RESEARCH_WATCH_DB"),
+        "env_tracking": os.environ.get("STOCK_TRACKING_DIR"),
     }
 
     if _TEMPLATE is not None:
@@ -178,6 +185,15 @@ def isolated_databases(request, tmp_path):
     watch_manager.DB_PATH = watch_target
     os.environ["ALERT_DB_PATH"] = str(alert_target)
     os.environ["STOCK_DB_PATH"] = str(watch_target)
+    os.environ["RESEARCH_WATCH_DB"] = str(watch_target)
+    os.environ["STOCK_TRACKING_DIR"] = str(tracking_target)
+    try:
+        import src.tracking.alert_setups as _as_mod
+        _as_mod._running = False
+        _as_mod._last_try = 0.0
+        _as_mod._error = None
+    except Exception:
+        pass
 
     # Re-point anything that captured the path by value at import time.
     for mod_name, attr in _VALUE_CAPTURED:
@@ -204,6 +220,14 @@ def isolated_databases(request, tmp_path):
         os.environ.pop("STOCK_DB_PATH", None)
     else:
         os.environ["STOCK_DB_PATH"] = saved["env_watch"]
+    if saved["env_rw"] is None:
+        os.environ.pop("RESEARCH_WATCH_DB", None)
+    else:
+        os.environ["RESEARCH_WATCH_DB"] = saved["env_rw"]
+    if saved["env_tracking"] is None:
+        os.environ.pop("STOCK_TRACKING_DIR", None)
+    else:
+        os.environ["STOCK_TRACKING_DIR"] = saved["env_tracking"]
     for mod_name, attr in _VALUE_CAPTURED:
         try:
             setattr(importlib.import_module(mod_name), attr, alert_target)

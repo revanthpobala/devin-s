@@ -60,14 +60,15 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
         c_col = next((c for c in df.columns if c.lower() == "close"), None)
         h_col = next((c for c in df.columns if c.lower() == "high"), None)
         l_col = next((c for c in df.columns if c.lower() == "low"), None)
-        v_col = next((c for c in df.columns if c.lower() == "volume"), None)
 
         if not (c_col and h_col and l_col):
             return {"_monte_carlo_status": "Missing required price columns"}
 
-        closes = pd.to_numeric(df[c_col], errors="coerce").dropna()
-        highs = pd.to_numeric(df[h_col], errors="coerce").dropna()
-        lows = pd.to_numeric(df[l_col], errors="coerce").dropna()
+        # Drop NaNs across the three price columns together so OHLC stays row-aligned.
+        clean = df[[c_col, h_col, l_col]].apply(pd.to_numeric, errors="coerce").dropna()
+        closes = clean[c_col]
+        highs = clean[h_col]
+        lows = clean[l_col]
 
         if len(closes) < 20:
             return {"_monte_carlo_status": "Insufficient valid price rows"}
@@ -158,14 +159,19 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
         N = 20000
         rng = np.random.default_rng(42)
 
-        # Resolve Trade Setup Anchors (Pine / DataWindow)
-        pine_target1 = (
-            _safe_float(dw.get("Long Target"))
-            or _safe_float(dw.get("Long Target T1 Waypoint"))
-            or _safe_float(dw.get("target_1"))
-        )
-        pine_stop = _safe_float(dw.get("Long Stop Loss")) or _safe_float(dw.get("tactical_stop"))
-        has_levels = bool(pine_target1 and pine_stop and pine_stop < S0 < pine_target1)
+        # Resolve Trade Setup Anchors (Pine / DataWindow) — LONG first, symmetric SHORT fallback/side
+        req_short = str(dw.get("side") or dw.get("chosen_side") or "").strip().upper() == "SHORT"
+        long_t1 = (_safe_float(dw.get("Long Target")) or _safe_float(dw.get("Long Target T1 Waypoint"))
+                   or _safe_float(dw.get("target_1")))
+        long_st = _safe_float(dw.get("Long Stop Loss")) or _safe_float(dw.get("tactical_stop"))
+        short_t1 = _safe_float(dw.get("Short Target")) or _safe_float(dw.get("short_target"))
+        short_st = _safe_float(dw.get("Short Stop Loss")) or _safe_float(dw.get("short_stop_loss"))
+        has_long = bool(long_t1 and long_st and long_st < S0 < long_t1)
+        has_short = bool(short_t1 and short_st and short_t1 < S0 < short_st)
+        use_short = has_short and (req_short or not has_long)
+        pine_target1 = short_t1 if use_short else long_t1
+        pine_stop = short_st if use_short else long_st
+        has_levels = has_short if use_short else has_long
         pine_target2 = _safe_float(dw.get("Long Target 2")) or _safe_float(dw.get("target_2"))
 
         # Other structural barriers to test touch probability
@@ -203,8 +209,8 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
             pct: Dict[str, Optional[float]] = dict.fromkeys(
                 ("p_target_first_pct", "p_stop_first_pct", "p_neither_pct", "p_reach_target_pct", "p_reach_stop_pct"))
             if has_levels:
-                hit_target = paths >= pine_target1
-                hit_stop = paths <= pine_stop
+                hit_target = (paths <= pine_target1) if use_short else (paths >= pine_target1)
+                hit_stop = (paths >= pine_stop) if use_short else (paths <= pine_stop)
                 has_target = hit_target.any(axis=1)
                 has_stop = hit_stop.any(axis=1)
                 first_target_idx = np.where(has_target, np.argmax(hit_target, axis=1), H + 1)

@@ -322,7 +322,7 @@ def ingest_alert_fast(alert: dict, gmail: Optional[GmailClient] = None) -> bool:
         _update_routing_stage_db(alert["message_id"], "ENQUEUED")
 
     # 3. Immediate Position State & Monitor Routing
-    from src.tracking.position_monitor import _is_exit_event
+    from src.tracking.position_monitor import _is_exit_event, intraday_regime_blocks_entry
 
     raw_action = str(alert.get("action", "")).upper().strip()
     raw_side = str(alert.get("side", "")).upper().strip()
@@ -348,7 +348,16 @@ def ingest_alert_fast(alert: dict, gmail: Optional[GmailClient] = None) -> bool:
                             status="PROCESSED",
                         )
             else:
-                _position_manager.route_alert(alert)
+                regime_veto = intraday_regime_blocks_entry(raw_side, alert)
+                if regime_veto:
+                    logger.warning(f"[0dte-regime-gate] 🛡️ {symbol} {raw_side} blocked: {regime_veto}")
+                    alert["llm_decision"] = f"⛔ STAND ASIDE — {regime_veto}"
+                    alert["veto_reason"] = regime_veto
+                    from src.tracking.alert_db import update_alert_llm
+                    if alert.get("message_id"):
+                        update_alert_llm(alert["message_id"], alert["llm_decision"], regime_veto, status="PROCESSED")
+                else:
+                    _position_manager.route_alert(alert)
             if alert.get("message_id"):
                 _update_routing_stage_db(alert["message_id"], "ROUTED")
         except Exception as e:
@@ -471,11 +480,14 @@ def process_alert_enrichment(alert: dict, sheets=None):
         except Exception as e:
             logger.debug(f"Failed to fetch news for {symbol}: {e}")
 
-    # 3. Screener queueing if applicable
+    # 3. Screener queueing if applicable (includes Daily A+ Trend Short alerts in bear tide)
     date_str = get_eastern_date_str(timestamp_str)
-    if (strategy == "Daily" and alert.get("setup")) or alert.get("setup"):
+    setup_name = alert.get("setup")
+    if not setup_name and strategy == "Daily" and str(alert.get("side") or "").upper() == "SHORT":
+        setup_name = "A+ Trend Short"
+    if (strategy == "Daily" and setup_name) or setup_name:
         try:
-            _append_screener_candidate(symbol, alert.get("setup"), date_str)
+            _append_screener_candidate(symbol, setup_name, date_str)
         except Exception as e_scr:
             logger.debug(f"Screener candidate append error for {symbol}: {e_scr}")
 

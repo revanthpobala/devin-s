@@ -139,15 +139,18 @@ function test(name, fn) {
       'a desk switch must do a full (non-silent) load');
   });
 
-  await test('silent=true early-returns while a text field has focus', async () => {
-    const { loadDesk } = require('./helpers/desk_dom_harness');
+  await test('silent=true poll still runs while a text field has focus, without touching the container', async () => {
+    const { loadDesk, POLL_REQUESTS } = require('./helpers/desk_dom_harness');
     const fixture = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 'desk_loadtoday', 'happy_opps.json'), 'utf8'));
     const h = loadDesk(fixture);
     const input = { id: 'fb-notes-X', tagName: 'INPUT', value: 'half typed thought', focus() {} };
     h.documentStub.activeElement = input;
     await h.AppDesk.loadToday(true);
-    assert.deepStrictEqual(h.requests, [], 'a silent poll overwrote the field the user is typing in');
+    // The poll keeps flowing while the user types in REV CHAT / a notes field -- the typing
+    // field is safe because a silent poll only writes _patchLive zones, never the container.
+    assert.strictEqual(h.requests.length, POLL_REQUESTS.length, 'a focused text field stalled the poll');
     assert.strictEqual(h.container.writes, 0, 'a silent poll still re-rendered the desk');
+    assert.strictEqual(input.value, 'half typed thought', 'the poll clobbered the field the user is typing in');
   });
 
   await test('a poll still runs when a non-text control has focus', async () => {

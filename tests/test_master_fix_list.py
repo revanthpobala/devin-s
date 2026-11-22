@@ -234,14 +234,16 @@ def test_pipeline_gate_only_shortcut(tmp_path):
         "long_rr_at_market": 0.2,
         "signal_pack": 0,
         "fade_long": 0,
-        "action_long": 17,  # Action code 17 is hard blocked
+        # No bearish signal: the far-from-gate reason here is the R:R itself. (Action codes 17/18
+        # are now SHADOW_SHORT put candidates and deliberately bypass this shortcut.)
+        "action_long": 0,
         "Close": 100.0,
         "Long Stop Loss": 95.0,
         "Long Target": 101.0,
     }
     triage_mock = {
         "ticker": ticker,
-        "action_long": 17,
+        "action_long": 0,
         "rr_at_market": 0.2,
         "flags": [],
         "triage": "PASS",

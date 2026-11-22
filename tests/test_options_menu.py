@@ -29,7 +29,7 @@ def test_three_tiers_built_regardless_of_edge():
     assert m["tactical_spread"]["short_strike"] <= 115.0 and m["tactical_spread"]["long_strike"] <= 100.0
     assert m["leaps"]["structure"] == "LONG_CALL" and 0.7 < m["leaps"]["delta"] < 0.9
     assert m["income_or_csp"]["structure"] == "CASH_SECURED_PUT" and m["income_or_csp"]["short_strike"] <= 95.0
-    assert all("PAPER idea" in m[k]["summary"] for k in ("tactical_spread", "leaps", "income_or_csp"))
+    assert all("defined-risk" in m[k]["summary"] for k in ("tactical_spread", "leaps", "income_or_csp"))
     assert "spans earnings" in m["tactical_spread"]["summary"]
 
 
@@ -43,10 +43,19 @@ def test_no_expiry_gives_none_not_crash():
     assert m["tactical_spread"]["structure"] == "NONE"
 
 
-def test_attach_skips_short_and_keeps_menu_when_empty(monkeypatch):
-    wd = {"side": "SHORT", "options_menu": {"keep": 1}}
+def test_attach_builds_put_menu_for_short(monkeypatch):
+    from datetime import timedelta
+
+    from src.logic import options_menu as om
+
+    strikes = [100 + d for d in range(-40, 45, 5)]
+    exps = [str(date.today() + timedelta(days=35)), str(date.today() + timedelta(days=270))]
+    monkeypatch.setattr(om, "load_chain",
+                        lambda t: (exps, lambda e: (_df(strikes, 100.0), _df(strikes, 100.0, put=True))))
+    wd = {"side": "SHORT", "shares_plan": {"tactical_stop": 110.0, "target_1": 88.0}}
     attach_options_menu(wd, "X", 100.0)
-    assert wd["options_menu"] == {"keep": 1}
+    assert wd["options_menu"]["tactical_spread"]["structure"] == "BEAR_PUT_SPREAD"
+    assert wd["options_menu"]["levels_used"] == {"stop": 110.0, "t1": 88.0}
 
 
 def test_broker_grid_feeds_menu_and_beats_yfinance(monkeypatch):

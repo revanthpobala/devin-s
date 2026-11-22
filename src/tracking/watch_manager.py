@@ -309,6 +309,12 @@ def init_watch_db():
                 cursor.execute("ALTER TABLE suggested_trades_audit ADD COLUMN is_primary INTEGER DEFAULT 1")
             if "r_multiple" not in existing_audit_cols:
                 cursor.execute("ALTER TABLE suggested_trades_audit ADD COLUMN r_multiple REAL")
+            # Multi-vehicle ledger: the menu tier a row came from, and the frozen exit mark so a
+            # closed option never re-prices at a later day's chain quote.
+            for _col, _decl in (("vehicle_tier", "TEXT"), ("exit_date", "TEXT"),
+                                ("exit_option_mid", "REAL"), ("mark_provider", "TEXT")):
+                if _col not in existing_audit_cols:
+                    cursor.execute(f"ALTER TABLE suggested_trades_audit ADD COLUMN {_col} {_decl}")
 
             cursor.execute(
                 """
@@ -433,6 +439,16 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
     invalidation = data.get("invalidation", {}) or {}
 
     side = str(data.get("side") or shares_plan.get("side") or "LONG").upper()
+    # The contract writes options_menu; legacy callers write options_plan. Promote the best
+    # defined-risk tier onto the flat plan so options_structure/options_summary are never "NONE"
+    # while a real spread sits inside raw_json.
+    if not options_plan or str(options_plan.get("structure") or "NONE").upper() in ("", "NONE"):
+        try:
+            from src.logic.options_menu import promote_primary_option
+
+            options_plan = promote_primary_option(data.get("options_menu") or {}, side=side) or options_plan
+        except Exception as e_promo:
+            logger.debug(f"[{ticker}] options promotion skipped: {e_promo}")
     breakout_level = shares_plan.get("breakout_level")
     breakout_stop = shares_plan.get("breakout_stop")
 
@@ -448,10 +464,14 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
         stop = float(shares_plan.get("tactical_stop") or 0.0)
         target_1 = float(shares_plan.get("target_1") or 0.0)
         target_2 = float(shares_plan.get("target_2") or 0.0)
-        if entry_type == "NO_ENTRY" and str(data.get("kind") or "").upper() == "MANAGE":
-            # A held position stores protective levels, not an entry: real stop below a real target.
+        req_status = str(data.get("status") or "").upper()
+        if req_status == "SKIPPED_NO_PLAN":
+            geometry_reasons = []
+        elif (entry_type == "NO_ENTRY" or (entry_low <= 0 and entry_high <= 0 and float(breakout_level or 0) <= 0)) \
+                and (str(data.get("kind") or "").upper() == "MANAGE" or req_status == "LONG_TERM_WATCH"):
+            # Held positions and long-term compounders without a swing zone store protective stop < target_1.
             geometry_reasons = ([] if (stop > 0 and target_1 > stop and (not target_2 or target_2 > target_1))
-                                else ["manage plan needs stop > 0, target_1 > stop, target_2 > target_1"])
+                                else ["plan needs stop > 0, target_1 > stop, target_2 > target_1"])
         else:
             geometry_reasons = check_geometry(
                 side=side,
@@ -525,7 +545,7 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
             # Check if active unexpired thesis already exists: do not overwrite an EARLIER open thesis
             # unless force_update or new breakout_level. A same-day rerun always overwrites its own levels.
             existing = cursor.execute(
-                "SELECT date, thesis_id, expires_on, status, tactical_stop, entry_zone_low, entry_zone_high, breakout_level FROM watch_targets WHERE ticker = ?",
+                "SELECT date, thesis_id, expires_on, status, side, tactical_stop, entry_zone_low, entry_zone_high, breakout_level FROM watch_targets WHERE ticker = ?",
                 (ticker,)
             ).fetchone()
             if existing and not data.get("force_update"):
@@ -533,6 +553,10 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                 ex_thesis_id = ex_dict.get("thesis_id") or f"{ticker}_{ex_dict.get('date')}"
                 ex_expires = ex_dict.get("expires_on") or ""
                 ex_status = str(ex_dict.get("status") or "").upper()
+                ex_side = str(ex_dict.get("side") or "LONG").upper()
+                if ex_status == "IN_TRADE" and ex_side != side:
+                    logger.info(f"[watch_manager] Active IN_TRADE {ex_side} for {ticker}; skipping opposite-side ({side}) overwrite.")
+                    return
                 same_day = str(ex_dict.get("date") or "")[:10] == date_str[:10]
                 if ex_status in ("IN_TRADE", "IN_ZONE", "STALKING", "WATCH") and not same_day:
                     has_new_bo = float(breakout_level or 0.0) > 0 and float(ex_dict.get("breakout_level") or 0.0) <= 0
@@ -593,7 +617,8 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
             gate_ok, gate_fails = is_actionable(gate_in, {"side": side.lower(), "entry": e_high_val})
             is_no_entry = str(shares_plan.get("entry_type") or "").upper() == "NO_ENTRY"
             is_rejected = bool(data.get("level_gate_rejected"))
-            db_actionable = 1 if (gate_ok and not is_no_entry and not is_rejected) else 0
+            is_quarantined_lt = str(data.get("status") or "").upper() in ("LONG_TERM_WATCH", "SKIPPED_NO_PLAN")
+            db_actionable = 1 if (gate_ok and not is_no_entry and not is_rejected and not is_quarantined_lt) else 0
 
             # Store compact datawindow subset in raw_json
             raw_payload = dict(data)
@@ -631,8 +656,8 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     signal_pack, fade, action_long, ext_z, atr_at_signal, zone_rr_flags, rr_at_market_at_signal
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ticker) DO UPDATE SET
-                    date=excluded.date,
-                    verdict=excluded.verdict,
+                    date=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.date ELSE excluded.date END,
+                    verdict=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.verdict ELSE excluded.verdict END,
                     conviction=excluded.conviction,
                     actionable=excluded.actionable,
                     side=excluded.side,
@@ -694,7 +719,10 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     shares_plan.get("target_2"),
                     options_plan.get("structure", "NONE"),
                     options_plan.get("summary", ""),
-                    1 if (options_plan.get("actionable") or (options_plan.get("structure") not in ("NONE", "", None) and (options_plan.get("target_debit", 0) > 0 or options_plan.get("max_profit", 0) > 0))) else 0,
+                    1 if (options_plan.get("actionable") is True or (
+                        "actionable" not in options_plan
+                        and options_plan.get("structure") not in ("NONE", "", None)
+                        and (options_plan.get("target_debit", 0) > 0 or options_plan.get("max_profit", 0) > 0))) else 0,
                     str(options_plan.get("entry_trigger") or "AT_FLOOR_LIMIT"),
                     invalidation.get("price_level"),
                     invalidation.get("condition", "DAILY_CLOSE_BELOW"),
@@ -745,7 +773,10 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     shares_plan.get("target_2"),
                     options_plan.get("structure", "NONE"),
                     options_plan.get("summary", ""),
-                    1 if (options_plan.get("actionable") or (options_plan.get("structure") not in ("NONE", "", None) and (options_plan.get("target_debit", 0) > 0 or options_plan.get("max_profit", 0) > 0))) else 0,
+                    1 if (options_plan.get("actionable") is True or (
+                        "actionable" not in options_plan
+                        and options_plan.get("structure") not in ("NONE", "", None)
+                        and (options_plan.get("target_debit", 0) > 0 or options_plan.get("max_profit", 0) > 0))) else 0,
                     str(options_plan.get("entry_trigger") or "AT_FLOOR_LIMIT"),
                     invalidation.get("price_level"),
                     invalidation.get("condition", "DAILY_CLOSE_BELOW"),
@@ -1102,6 +1133,22 @@ def sweep_expired_watch_targets(days: int = 21, as_of_date: Optional[str] = None
                         pass
 
                 if is_expired:
+                    # A NEXT_OPEN / RSI2 setup whose order already filled in suggested_trades_audit
+                    # is IN_TRADE, not expired: promote it instead of killing a live position.
+                    filled_aud = False
+                    try:
+                        filled_aud = bool(cursor.execute(
+                            "SELECT 1 FROM suggested_trades_audit WHERE ticker = ? AND date = ? AND status = 'IN_TRADE' LIMIT 1",
+                            (ticker, r["date"]),
+                        ).fetchone())
+                    except Exception:
+                        filled_aud = False
+                    if filled_aud:
+                        cursor.execute(
+                            "UPDATE watch_targets SET status = 'IN_TRADE', expires_on = NULL, updated_at = ? WHERE ticker = ? AND date = ?",
+                            (now, ticker, r["date"]),
+                        )
+                        continue
                     cursor.execute(
                         """
                         UPDATE watch_targets 
@@ -1567,13 +1614,34 @@ def ensure_universe_prepopulated() -> int:
                     if old_st in ("IN_TRADE", "TARGET_HIT", "MISSED_RUNAWAY", "STOP_BREACHED"):
                         status = old_st
 
+                # Never insert a bare card: embed the contract payload from disk when it exists, so
+                # options_menu / shares_plan survive pre-population instead of leaving raw_json NULL.
+                raw_payload = None
+                for cand in (rep_root / date_str / f"{sym}_watch_levels.json",
+                             rep_root / date_str / f"{sym}_report.json"):
+                    if cand.exists():
+                        try:
+                            raw_payload = json.loads(cand.read_text(encoding="utf-8"))
+                            break
+                        except Exception:
+                            continue
+                raw_str = json.dumps(raw_payload, default=str) if isinstance(raw_payload, dict) else None
+                if not opt and isinstance(raw_payload, dict):
+                    try:
+                        from src.logic.options_menu import promote_primary_option
+
+                        opt = (promote_primary_option(raw_payload.get("options_menu") or {},
+                                                      side=str(raw_payload.get("side") or "LONG")).get("summary") or "")
+                    except Exception:
+                        pass
+
                 cursor.execute(
                     """
                     INSERT INTO watch_targets (
                         ticker, date, verdict, conviction, actionable, side,
                         entry_type, entry_zone_low, entry_zone_high, tactical_stop,
-                        target_1, target_2, options_summary, status, updated_at, is_active
-                    ) VALUES (?, ?, ?, ?, 1, 'LONG', 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        target_1, target_2, options_summary, status, updated_at, is_active, raw_json
+                    ) VALUES (?, ?, ?, ?, 1, 'LONG', 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     ON CONFLICT(ticker) DO UPDATE SET
                         date=excluded.date,
                         verdict=excluded.verdict,
@@ -1583,11 +1651,12 @@ def ensure_universe_prepopulated() -> int:
                         tactical_stop=COALESCE(excluded.tactical_stop, watch_targets.tactical_stop),
                         target_1=COALESCE(excluded.target_1, watch_targets.target_1),
                         target_2=COALESCE(excluded.target_2, watch_targets.target_2),
-                        options_summary=COALESCE(excluded.options_summary, watch_targets.options_summary),
+                        options_summary=COALESCE(NULLIF(excluded.options_summary, ''), watch_targets.options_summary),
                         updated_at=excluded.updated_at,
+                        raw_json=COALESCE(excluded.raw_json, watch_targets.raw_json),
                         is_active=1
                     """,
-                    (sym, date_str, verdict, conviction, ez_low, ez_high, stop, t1, t2, opt, status, res_time),
+                    (sym, date_str, verdict, conviction, ez_low, ez_high, stop, t1, t2, opt, status, res_time, raw_str),
                 )
 
             # Insert the constituents into the universe table. Nothing here touches

@@ -202,7 +202,7 @@ def test_dispatch_eligible_require_pb_flags():
     # Unmeasured mover always qualifies for deep/mid research
     ok, basis = _dispatch_eligible(unmeasured_cand, require_pb=False)
     assert ok is True
-    assert basis == "SCREENER_UNMEASURED_MOVER"
+    assert basis == "SCREENER_UNMEASURED"
 
     ok_strict, _ = _dispatch_eligible(unmeasured_cand, require_pb=True)
     assert ok_strict is True

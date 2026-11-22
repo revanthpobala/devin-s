@@ -84,8 +84,10 @@ def is_screener_busy() -> bool:
             data = json.load(f)
         if data.get("is_busy") and now < float(data.get("busy_until", 0.0)):
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        # Corrupt/unreadable gate file: stay fail-open but make it visible instead of
+        # silently reporting "not busy" and disabling cross-process throttling.
+        logger.warning("Screener gate file unreadable (%s): %s", GATE_FILE, e)
 
     return False
 

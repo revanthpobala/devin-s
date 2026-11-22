@@ -1,4 +1,6 @@
 import pytest
+
+from src.tracking.alert_db import get_eastern_date_str
 import sqlite3
 from fastapi.testclient import TestClient
 import json
@@ -45,7 +47,7 @@ def client(tmp_path, monkeypatch):
         with _get_connection() as conn:
             cursor = conn.cursor()
             from datetime import datetime
-            today = datetime.now().strftime("%Y-%m-%d")
+            today = get_eastern_date_str()
 
             cursor.execute("INSERT INTO suggestions (ticker, date, source, gate_status, setup_lane, entry_low, entry_high, stop, target_1, atr_at_signal, signal_pack, fade, action_long, ext_z) VALUES (?, ?, 'test', 'PASS', 'RR_SETUP', 100, 110, 95, 130, 5.0, 36, 0.0, 20, 0.0)", ('MSFT', today))
             cursor.execute("INSERT INTO suggestions (ticker, date, source, gate_status, setup_lane, entry_low, entry_high, stop, target_1) VALUES (?, ?, 'test', 'PASS', 'CODE20', 200, 210, 190, 240)", ('AAPL', today))
@@ -265,7 +267,9 @@ def test_get_record_gated_zero_keys(client):
     fake_conn = MagicMock()
     fake_cursor = fake_conn.__enter__.return_value.cursor.return_value
     fake_cursor.execute.return_value.fetchall.return_value = []
-    fake_cursor.execute.return_value.fetchone.return_value = None
+    # Two fetchone() calls run in order: open_gated (expects None) then the
+    # all-closed count (expects a row tuple).
+    fake_cursor.execute.return_value.fetchone.side_effect = [None, (0,)]
     with patch("src.ui.routes.desk.readonly_connection", return_value=fake_conn):
         response = client.get("/api/desk/record?from=2026-09-01&scope=gated")
     assert response.status_code == 200
@@ -308,7 +312,7 @@ def test_get_coverage(client):
 def test_coverage_intraday_alerts_not_in_local_missing(client):
     from src.tracking.alert_db import _get_connection as get_alert_conn, _db_lock as alert_lock
     from datetime import datetime
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = get_eastern_date_str()
 
     # Insert intraday alert with non-PASS/WATCH/CUT decision format
     with alert_lock:
@@ -533,7 +537,7 @@ def test_card_states_both_paths_and_both_rr(client):
     with _db_lock, _get_connection() as conn:
         cursor = conn.cursor()
         from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = get_eastern_date_str()
         # Zone 100-110 below the market, break at 125 above it, stop 95, target 130.
         cursor.execute(
             "INSERT INTO suggestions (ticker, date, source, gate_status, setup_lane, entry_low, entry_high, breakout_level, stop, target_1, atr_at_signal, signal_pack, fade, action_long, ext_z) "

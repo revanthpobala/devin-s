@@ -220,8 +220,8 @@ def resolve_triage(
     raw_dir: Path,
     deep_dir: Path,
     tdir: Path,
-) -> dict:
-    """Return the triage/verdict record, computing it from DW when absent.
+) -> tuple[dict, dict]:
+    """Return (triage_record, verdict_record), computing from DW when absent.
 
     Side-effect: writes ``{ticker}_triage.json`` to *tdir* if not present.
     """

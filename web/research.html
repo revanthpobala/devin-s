@@ -1706,6 +1706,7 @@
           <button class="tab-btn active" id="tab-arb-btn" onclick="switchTab('arb')">⚖️ PM Arbitration</button>
           <button class="tab-btn" id="tab-sum-btn" onclick="switchTab('sum')">📊 Model A (Synthesis)</button>
           <button class="tab-btn" id="tab-ind-btn" onclick="switchTab('ind')">🧭 Model B (Independent)</button>
+          <button class="tab-btn" id="tab-debate-btn" onclick="switchTab('debate')">Debate (Bull/Bear)</button>
           <button class="tab-btn" id="tab-local-btn" onclick="switchTab('local')">📑 Local Dossier</button>
           <button class="tab-btn" id="tab-plan-btn" onclick="switchTab('plan')">🎯 Trade Plan</button>
           <button class="tab-btn" id="tab-trades-btn" onclick="switchTab('trades')">💼 Prior Trades (<span id="tab-trades-count">0</span>)</button>
@@ -2506,6 +2507,13 @@
         } else {
           renderPendingState(bodyEl, 'Model B (Independent)', 'Model B independent thesis is not available for this candidate.');
         }
+      } else if (tab === 'debate') {
+        const content = data.debate_md;
+        if (content) {
+          bodyEl.innerHTML = parseMarkdown(content);
+        } else {
+          renderPendingState(bodyEl, 'Bull vs Bear Debate', 'Bull vs Bear debate transcript has not been generated yet for this candidate.');
+        }
       } else if (tab === 'local') {
         const content = data.local_dossier_md;
         if (content) {
@@ -2715,7 +2723,15 @@
               </div>
               <div>
                 <div style="font-size:11px; font-weight:700; color:var(--text-muted);">TACTICAL STOP LOSS</div>
-                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--rose);">$${sp.tactical_stop ? Number(sp.tactical_stop).toFixed(2) : '--'}</div>
+                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--rose);">${sp.tactical_stop ? '$' + Number(sp.tactical_stop).toFixed(2) : '--'}</div>
+              </div>
+              <div>
+                <div style="font-size:11px; font-weight:700; color:var(--text-muted);">TARGET 1 (SCALE 50%)</div>
+                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--emerald);">${sp.target_1 ? '$' + Number(sp.target_1).toFixed(2) : '--'}</div>
+              </div>
+              <div>
+                <div style="font-size:11px; font-weight:700; color:var(--text-muted);">TARGET 2 (RUNNER)</div>
+                <div style="font-size:14px; font-weight:800; font-family:var(--font-mono); color:var(--emerald);">${sp.target_2 ? '$' + Number(sp.target_2).toFixed(2) : '--'}</div>
               </div>
             </div>
           </div>
@@ -4744,16 +4760,19 @@
       const hasRealArb = Boolean(data.arbitration_md && !data.arbitration_md.includes('LOCAL RESEARCH DOSSIER') && !data.arbitration_md.includes('TACTICAL RADAR'));
       const hasRealSum = Boolean(data.summary_md && !data.summary_md.includes('LOCAL RESEARCH DOSSIER') && !data.summary_md.includes('TACTICAL RADAR'));
       const hasRealInd = Boolean(data.independent_md && !data.independent_md.includes('LOCAL RESEARCH DOSSIER') && !data.independent_md.includes('TACTICAL RADAR'));
+      const hasRealDebate = Boolean(data.debate_md);
       const hasLocal = Boolean(data.local_dossier_md);
 
       const arbBtn = document.getElementById('tab-arb-btn');
       const sumBtn = document.getElementById('tab-sum-btn');
       const indBtn = document.getElementById('tab-ind-btn');
+      const debateBtn = document.getElementById('tab-debate-btn');
       const localBtn = document.getElementById('tab-local-btn');
 
       if (arbBtn) arbBtn.innerHTML = `⚖️ PM Arbitration ${hasRealArb ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
       if (sumBtn) sumBtn.innerHTML = `📊 Model A (Synthesis) ${hasRealSum ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
       if (indBtn) indBtn.innerHTML = `🧭 Model B (Independent) ${hasRealInd ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
+      if (debateBtn) debateBtn.innerHTML = `Debate (Bull/Bear) ${hasRealDebate ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
       if (localBtn) localBtn.innerHTML = `📑 Local Dossier ${hasLocal ? '<span style="font-size:9.5px; color:var(--cyan); font-weight:700; padding:1px 5px; border-radius:4px; background:rgba(6,182,212,0.12); border:1px solid rgba(6,182,212,0.3);">Ready</span>' : ''}`;
     }
 
@@ -4848,7 +4867,7 @@
   <!-- Open Source TradingView Lightweight Charts (Apache 2.0) -->
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
-  <script src="/static/js/trade_level_graph.js?v=4"></script>
+  <script src="/static/js/trade_level_graph.js?v=5"></script>
   <script src="/static/js/research_report.js?v=1"></script>
   <!-- Universal TradingView Live Chart Hover Engine -->
   <script src="/static/js/tv_hover.js?v=5"></script>

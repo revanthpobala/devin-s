@@ -57,11 +57,35 @@ def spread_math(structure: str, long_k: float, short_k: float, mid_long: float, 
             return None, f"short strike {short_k:g} at or above stop {stop:.2f}"
         return {"mid_credit": round(credit, 2), "max_loss": round((width - credit) * 100, 2), "max_profit": round(credit * 100, 2),
                 "breakeven": round(short_k - credit, 2), "r_at_t1": round(credit / (width - credit), 2)}, None
+    if s == "BEAR_PUT_SPREAD":
+        debit = mid_long - mid_short
+        if not (long_k > short_k and 0 < debit < width):
+            return None, f"bad put spread: debit {debit:.2f}, width {width:.2f}"
+        if short_k < t1:
+            return None, f"short strike {short_k:g} below target {t1:.2f}"
+        pnl = min(width, max(0.0, long_k - t1)) - debit
+        return {"mid_debit": round(debit, 2), "max_loss": round(debit * 100, 2), "max_profit": round((width - debit) * 100, 2),
+                "breakeven": round(long_k - debit, 2), "r_at_t1": round(pnl / debit, 2)}, None
+    if s == "BEAR_CALL_SPREAD":
+        credit = mid_short - mid_long
+        if not (long_k > short_k and 0 < credit < width):
+            return None, f"bad call spread: credit {credit:.2f}, width {width:.2f}"
+        if credit / width < 0.25:
+            return None, f"credit/width {credit / width:.0%} below 25%"
+        if short_k <= stop:
+            return None, f"short strike {short_k:g} at or below stop {stop:.2f}"
+        return {"mid_credit": round(credit, 2), "max_loss": round((width - credit) * 100, 2), "max_profit": round(credit * 100, 2),
+                "breakeven": round(short_k + credit, 2), "r_at_t1": round(credit / (width - credit), 2)}, None
     if s == "LONG_CALL":
         if mid_long <= 0:
             return None, "no call price"
         return {"mid_debit": round(mid_long, 2), "max_loss": round(mid_long * 100, 2), "max_profit": None,
                 "breakeven": round(long_k + mid_long, 2), "r_at_t1": round((t1 - long_k - mid_long) / mid_long, 2)}, None
+    if s == "LONG_PUT":
+        if mid_long <= 0:
+            return None, "no put price"
+        return {"mid_debit": round(mid_long, 2), "max_loss": round(mid_long * 100, 2), "max_profit": None,
+                "breakeven": round(long_k - mid_long, 2), "r_at_t1": round((long_k - t1 - mid_long) / mid_long, 2)}, None
     return None, f"{s} not priced"
 
 
@@ -79,12 +103,13 @@ def price_option(ticker: str, opt: Dict[str, Any], t1: float, stop: float):
     structure = str(opt.get("structure") or "").upper()
     exp, lk, sk = str(opt.get("expiration") or ""), _f(opt.get("long_strike")), _f(opt.get("short_strike"))
     try:
-        import yfinance as yf
-
-        ch = yf.Ticker(ticker).option_chain(exp)
-    except Exception as e:
-        return None, f"no chain for {exp}: {e}"
-    side = ch.puts if structure == "BULL_PUT_SPREAD" else ch.calls
+        from src.clients.options_client import get_chain_frames
+        frames = get_chain_frames(ticker, exp)
+    except Exception:
+        frames = None
+    if not frames:
+        return None, f"no chain for {exp}"
+    side = frames[1] if structure in ("BULL_PUT_SPREAD", "BEAR_PUT_SPREAD", "LONG_PUT") else frames[0]
     ml, ms = _leg_mid(side, lk), (_leg_mid(side, sk) if sk else 0.0)
     if ml is None or ms is None:
         return None, "leg missing or quote wider than 25% of mid"
@@ -96,18 +121,18 @@ def price_option(ticker: str, opt: Dict[str, Any], t1: float, stop: float):
 
 
 def _expiries(ticker: str) -> List[str]:
-    import yfinance as yf
-
-    return list(yf.Ticker(ticker).options)
+    from src.clients.options_client import get_option_expiries
+    return get_option_expiries(ticker, 0, 800)
 
 
 def _calls(ticker: str, exp: str):
-    import yfinance as yf
+    import pandas as pd
+    from src.clients.options_client import get_chain_frames
+    frames = get_chain_frames(ticker, exp)
+    return frames[0] if frames else pd.DataFrame(columns=["strike", "bid", "ask"])
 
-    return yf.Ticker(ticker).option_chain(exp).calls
 
-
-MEASURED_SOURCES = ("pine_alert", "rsi2")
+MEASURED_SOURCES = ("pine_alert", "rsi2", "index_measured")
 EARNINGS_BLOCK_DAYS = 7
 
 
@@ -117,7 +142,12 @@ def measured_lane(dw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     ZONE_RR: in long zone, at-market R:R >= 2, fade off, not Code 18. CODE20: Action Long Code 20 with
     entry R:R >= 2. OVERSOLD: Ext Z <= -2 (no toxic suppression, measured unconditionally).
     """
-    from src.logic.actionable_gate import dw_long_levels, dw_rr_at_market, gate_inputs_from_datawindow
+    from src.logic.actionable_gate import (
+        clamp_mean_reversion_t1,
+        dw_long_levels,
+        dw_rr_at_market,
+        gate_inputs_from_datawindow,
+    )
 
     lv, g = dw_long_levels(dw), gate_inputs_from_datawindow(dw)
     close, stop, t1, entry = lv["price"], lv["stop"], lv["target"], lv["entry"]
@@ -132,6 +162,8 @@ def measured_lane(dw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         lane = "CODE20"
     elif g.get("ext_z_self") is not None and g["ext_z_self"] <= -2.0:
         lane = "OVERSOLD"
+        t1 = clamp_mean_reversion_t1(close, stop, t1, "LONG")
+        rr_mkt = (t1 - close) / (close - stop) if close > stop else 0.0
     if not lane:
         return None
     return {"lane": lane, "close": close, "stop": stop, "target": t1, "rr_at_market": round(rr_mkt, 2)}
@@ -426,6 +458,16 @@ def ticket_text(t: Dict[str, Any]) -> str:
             f"[{t['layers']['label']}]" + (f" | earnings {t['earnings_stance']}" if t.get("earnings_stance") else "")
             + f" | good til {t['good_til']}"
         )
+    side = str(t.get("side") or "BUY").upper()
+    if side in ("SELL", "SHORT"):
+        return (
+            f"{t['ticker']} {side} {t.get('order_type', 'NEXT_OPEN')} | "
+            f"stop {t['stop']} T1 {t['target_1']} | R:R {t.get('rr_at_limit') or t.get('rr_at_market')} risk ${float(t.get('risk_usd') or 0):.0f}"
+            + f" | {t.get('lane')} ({t.get('levels_source')})"
+            + (f" | opt {alt['structure']} {alt['expiration']} {alt['long_strike']:g}/{alt.get('short_strike') or 0:g} "
+               f"max loss ${alt['cost_usd']:.0f} BE {alt['breakeven']} R@T1 {alt['r_at_t1']}" if alt else "")
+            + f" | good til {t.get('good_til')}"
+        )
     return (
         f"{t['ticker']} BUY {t['qty']} {t['order_type']} {t['limit_price']} (chase cap {t['max_chase_price']}) | "
         f"stop {t['stop']} T1 {t['target_1']}" + (f" T2 {t['target_2']}" if t.get("target_2") else "")
@@ -440,7 +482,7 @@ def ticket_text(t: Dict[str, Any]) -> str:
 def persist_ticket(ticket: Dict[str, Any]) -> None:
     tk, d = ticket["ticker"], ticket["date"]
     try:
-        kind = "measured_ticket" if ticket.get("levels_source") == "pine_alert" else "ticket"
+        kind = "measured_ticket" if ticket.get("levels_source") in MEASURED_SOURCES else "ticket"
         out = config.BASE_DIR / "reports" / d / f"{tk}_{kind}.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(ticket, indent=2), encoding="utf-8")
@@ -740,6 +782,15 @@ def evaluate_ticket(t: Dict[str, Any], price: float) -> Dict[str, Any]:
     stop, t1 = float(t["stop"]), float(t["target_1"])
     risk = max(price - stop, 0.01)
     if t.get("entry_method") == "NEXT_OPEN":
+        if str(t.get("side") or "BUY").upper() in ("SELL", "SHORT"):
+            short_risk = max(stop - price, 0.01)
+            if price >= stop:
+                verdict, why = "STAND DOWN", f"open {price:.2f} at or through stop {stop:.2f}; no entry"
+            elif price <= t1:
+                verdict, why = "STAND DOWN", f"open {price:.2f} at or below target {t1:.2f}; no entry"
+            else:
+                verdict, why = "GO", f"enter bearish structure at the open {price:.2f}, inside stop {stop:.2f} / target {t1:.2f}"
+            return {"verdict": verdict, "why": why, "rr_now": round((price - t1) / short_risk, 2)}
         if price <= stop:
             verdict, why = "STAND DOWN", f"open {price:.2f} at or through stop {stop:.2f}; no entry"
         elif price >= t1:
@@ -986,9 +1037,9 @@ def run_preopen(quote_fn=None, max_measured: int = 3, now: Optional[datetime] = 
     now = now or datetime.now(ET)
     today = now.strftime("%Y-%m-%d")
     tickets = open_tickets()
-    measured = sorted((t for t in tickets if t.get("levels_source") == "pine_alert"),
+    measured = sorted((t for t in tickets if t.get("levels_source") in MEASURED_SOURCES),
                       key=lambda t: float(t.get("rr_at_market") or 0), reverse=True)[:max_measured]
-    tickets = measured + [t for t in tickets if t.get("levels_source") != "pine_alert"]
+    tickets = measured + [t for t in tickets if t.get("levels_source") not in MEASURED_SOURCES]
     names = {t["ticker"] for t in tickets}
     armed = [tk for tk in _armed_tickers(today) if tk not in names]
     syms = list(dict.fromkeys([t["ticker"] for t in tickets] + armed))
