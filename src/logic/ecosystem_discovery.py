@@ -254,6 +254,44 @@ def _finnhub_peers(anchor: str) -> List[Dict[str, Any]]:
     } for p in (peers or []) if isinstance(p, str) and p and p.upper() != anchor]
 
 
+def _google(question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from src.clients.google_grounding_client import ask_grounded
+
+        res = ask_grounded(question) or {}
+        cites = [{"title": c.get("title"), "url": c.get("url")} for c in (res.get("citations") or []) if c.get("url")]
+        return str(res.get("text") or ""), cites
+    except Exception as e:
+        logger.debug(f"Google grounded failed: {e}")
+        return "", []
+
+
+def _parallel(question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from src.clients.search_client import _search_parallel
+
+        rows = _search_parallel(question, max_results=5) or []
+    except Exception as e:
+        logger.debug(f"Parallel search failed: {e}")
+        return "", []
+    text = "\n".join(f"{r.get('title', '')}: {r.get('body', '')}" for r in rows)
+    cites = [{"title": r.get("title"), "url": r.get("url")} for r in rows if r.get("url")]
+    return text, cites
+
+
+def _ddg(question: str) -> Tuple[str, List[Dict[str, Any]]]:
+    try:
+        from src.clients.search_client import _search_ddgs
+
+        rows = _search_ddgs(question, max_results=5) or []
+    except Exception as e:
+        logger.debug(f"DuckDuckGo search failed: {e}")
+        return "", []
+    text = "\n".join(f"{r.get('title', '')}: {r.get('body', '')}" for r in rows)
+    cites = [{"title": r.get("title"), "url": r.get("url")} for r in rows if r.get("url")]
+    return text, cites
+
+
 def _brave(question: str) -> Tuple[str, List[Dict[str, Any]]]:
     try:
         from src.clients.search_client import ask_brave_answers
@@ -266,16 +304,26 @@ def _brave(question: str) -> Tuple[str, List[Dict[str, Any]]]:
         return "", []
 
 
-def _google(question: str) -> Tuple[str, List[Dict[str, Any]]]:
-    try:
-        from src.clients.google_grounding_client import ask_grounded
+# Grounded-web precedence (user-specified): Google Grounded > Parallel > DuckDuckGo > Brave (tertiary).
+# Names are resolved at call time (not frozen at import) so overrides/tests and hot reloads take effect.
+_WEB_CHAIN = (
+    ("GOOGLE_GROUNDED", "_google"),
+    ("PARALLEL_GROUNDED", "_parallel"),
+    ("DDG_GROUNDED", "_ddg"),
+    ("BRAVE_GROUNDED", "_brave"),
+)
 
-        res = ask_grounded(question) or {}
-        cites = [{"title": c.get("title"), "url": c.get("url")} for c in (res.get("citations") or []) if c.get("url")]
-        return str(res.get("text") or ""), cites
-    except Exception as e:
-        logger.debug(f"Google grounded failed: {e}")
-        return "", []
+
+def _web_answer(question: str) -> Tuple[str, List[Dict[str, Any]], str]:
+    """First non-empty grounded source in precedence order; returns (text, citations, source_type)."""
+    for src_type, fn_name in _WEB_CHAIN:
+        fn = globals().get(fn_name)
+        if fn is None:
+            continue
+        text, cites = fn(question)
+        if str(text or "").strip():
+            return text, cites, src_type
+    return "", [], ""
 
 
 def _extract_tickers(text: str, known: Set[str], anchor: str = "") -> List[str]:
@@ -394,8 +442,7 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
             pool.submit(_finnhub_peers, anchor): "fh",
         }
         for i, a in enumerate(asks[:2]):
-            futs[pool.submit(_brave, a)] = f"brave{i}"
-            futs[pool.submit(_google, a)] = f"google{i}"
+            futs[pool.submit(_web_answer, a)] = f"web{i}"
         for f in as_completed(futs):
             tag = futs[f]
             try:
@@ -405,9 +452,10 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
             if tag == "sec" or tag == "fh":
                 edges.extend(res or [])
             else:
-                text, cites = res
+                text, cites, src_type = res
+                if not src_type:
+                    continue
                 ref = (cites[0]["url"] if cites else "")
-                src_type = "BRAVE_GROUNDED" if tag.startswith("brave") else "GOOGLE_GROUNDED"
                 for tk in _extract_tickers(text, known, anchor):
                     edges.append({
                         "ticker": tk, "relation": "VALUE_CHAIN_BENEFICIARY",
@@ -415,8 +463,9 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
                         "source_type": src_type, "source_ref": ref,
                     })
 
-    # De-dupe: keep the strongest source per ticker (SEC > Finnhub > grounded web)
-    prio = {"SEC_FILING": 0, "FINNHUB_PEER": 1, "BRAVE_GROUNDED": 2, "GOOGLE_GROUNDED": 3}
+    # De-dupe: keep the strongest source per ticker (SEC > Finnhub > grounded web in precedence order)
+    prio = {"SEC_FILING": 0, "FINNHUB_PEER": 1, "GOOGLE_GROUNDED": 2, "PARALLEL_GROUNDED": 3,
+            "DDG_GROUNDED": 4, "BRAVE_GROUNDED": 5}
     best: Dict[str, Dict[str, Any]] = {}
     for e in edges:
         tk = e["ticker"]

@@ -17,8 +17,7 @@ def test_uncited_and_unknown_tickers_are_dropped(monkeypatch):
     monkeypatch.setattr(ed, "_finnhub_peers", lambda a: [
         {"ticker": "COHR", "relation": "PEER_GROUP", "role_detail": "peer", "source_type": "FINNHUB_PEER", "source_ref": "f"},
     ])
-    monkeypatch.setattr(ed, "_brave", lambda q: ("We like GLW and VRT and TSLA and AI.", [{"title": "t", "url": "http://x"}]))
-    monkeypatch.setattr(ed, "_google", lambda q: ("", []))
+    monkeypatch.setattr(ed, "_web_answer", lambda q: ("We like GLW and VRT and TSLA and AI.", [{"title": "t", "url": "http://x"}], "GOOGLE_GROUNDED"))
 
     rows = ed.discover_ecosystem("optical fiber", anchor_ticker="NVDA")
     got = {r["ticker"] for r in rows}
@@ -34,10 +33,34 @@ def test_sec_source_outranks_grounded_web(monkeypatch):
         {"ticker": "GLW", "relation": "SEC_FILING_MENTION", "role_detail": "10-K", "source_type": "SEC_FILING", "source_ref": "sec"},
     ])
     monkeypatch.setattr(ed, "_finnhub_peers", lambda a: [])
-    monkeypatch.setattr(ed, "_brave", lambda q: ("GLW", [{"url": "http://b"}]))
-    monkeypatch.setattr(ed, "_google", lambda q: ("", []))
+    monkeypatch.setattr(ed, "_web_answer", lambda q: ("GLW", [{"url": "http://b"}], "BRAVE_GROUNDED"))
     rows = ed.discover_ecosystem("optical", anchor_ticker="NVDA")
     assert rows and rows[0]["source_type"] == "SEC_FILING"
+
+
+def test_web_answer_precedence_google_then_parallel_then_ddg_then_brave(monkeypatch):
+    """Google Grounded > Parallel > DuckDuckGo > Brave (tertiary)."""
+    calls = []
+    monkeypatch.setattr(ed, "_google", lambda q: (calls.append("google"), ("", []))[1])
+    monkeypatch.setattr(ed, "_parallel", lambda q: (calls.append("parallel"), ("", []))[1])
+    monkeypatch.setattr(ed, "_ddg", lambda q: (calls.append("ddg"), ("", []))[1])
+    monkeypatch.setattr(ed, "_brave", lambda q: (calls.append("brave"), ("Brave text", [{"url": "u"}]))[1])
+
+    text, cites, src = ed._web_answer("anything")
+    assert calls == ["google", "parallel", "ddg", "brave"]
+    assert src == "BRAVE_GROUNDED" and text == "Brave text"
+
+
+def test_web_answer_stops_at_first_non_empty(monkeypatch):
+    monkeypatch.setattr(ed, "_google", lambda q: ("", []))
+    monkeypatch.setattr(ed, "_parallel", lambda q: ("Parallel hit GLW", [{"url": "p"}]))
+    called = []
+    monkeypatch.setattr(ed, "_ddg", lambda q: (called.append("ddg"), ("", []))[1])
+    monkeypatch.setattr(ed, "_brave", lambda q: (called.append("brave"), ("", []))[1])
+
+    text, cites, src = ed._web_answer("anything")
+    assert src == "PARALLEL_GROUNDED" and text == "Parallel hit GLW"
+    assert called == []
 
 
 def test_lead_lag_ranks_unmoved_stage2_coil_first(monkeypatch):
