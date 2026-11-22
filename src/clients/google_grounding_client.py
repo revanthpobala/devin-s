@@ -22,6 +22,9 @@ DEFAULT_GROUNDING_MODEL = os.getenv("GEMINI_GROUNDING_MODEL", "gemini-flash-lite
 # spike doesn't silently roll into paid overage ($14/1,000 queries).
 USAGE_FILE = config.BASE_DIR / "data" / "gemini_grounding_usage.json"
 MONTHLY_FREE_CAP = int(os.getenv("GEMINI_GROUNDING_MONTHLY_CAP", "5000"))
+# A billing-cap flag is only trusted for this long, then the API is re-probed (a rate-limit 429 must
+# never permanently disable grounding while the console still shows spend under the cap).
+CAP_RECHECK_HOURS = float(os.getenv("GEMINI_GROUNDING_CAP_RECHECK_HOURS", "6"))
 
 _SEMAPHORE = threading.BoundedSemaphore(value=2)
 _USAGE_LOCK = threading.Lock()
@@ -45,9 +48,22 @@ def _has_quota() -> bool:
         if _SPENDING_CAP_EXCEEDED:
             return False
         if usage.get("spending_cap_exceeded"):
-            _SPENDING_CAP_EXCEEDED = True
-            logger.debug(f"Gemini grounding monthly spending cap exceeded for {month_key}. Fast-failing API query.")
-            return False
+            # The sticky flag used to poison the whole month off one misread error (a 429 rate limit
+            # was being classified as a billing cap while the console showed $30.55/$100.00 spent).
+            # Re-probe after CAP_RECHECK_HOURS instead of hard-failing until month rollover.
+            try:
+                stamped = datetime.fromisoformat(str(usage.get("cap_exceeded_at") or ""))
+                if stamped.tzinfo is None:
+                    stamped = stamped.replace(tzinfo=timezone.utc)
+                age_h = (now - stamped).total_seconds() / 3600.0
+            except Exception:
+                age_h = CAP_RECHECK_HOURS + 1.0
+            if age_h < CAP_RECHECK_HOURS:
+                _SPENDING_CAP_EXCEEDED = True
+                logger.debug(f"Gemini grounding cap flagged {age_h:.1f}h ago; re-probing in {CAP_RECHECK_HOURS - age_h:.1f}h.")
+                return False
+            logger.info("Gemini grounding spending-cap flag is stale; re-probing the API.")
+            _SPENDING_CAP_EXCEEDED = False
         try:
             count = int(usage.get("count", 0))
         except (ValueError, TypeError):
@@ -72,6 +88,7 @@ def _record_spending_cap_exceeded() -> None:
                 usage = {}
         usage["month"] = month_key
         usage["spending_cap_exceeded"] = True
+        usage["cap_exceeded_at"] = now.isoformat(timespec="seconds")
         try:
             USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
             USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
@@ -152,14 +169,15 @@ def ask_grounded(question: str, model: str | None = None) -> dict[str, Any]:
                     return {"text": "", "citations": []}
             except Exception as e:
                 err_str = str(e).lower()
-                if any(x in err_str for x in ("spending cap", "spend cap", "project has exceeded")):
+                # A rate-limit 429 is NOT a billing cap: never let it poison grounding for the month.
+                is_rate_limit = any(x in err_str for x in ("429", "rate", "resourceexhausted", "too_many_requests", "quota exceeded"))
+                if not is_rate_limit and any(x in err_str for x in ("spending cap", "spend cap", "project has exceeded", "billing")):
                     logger.warning(
                         f"Gemini project monthly spending cap exceeded: {e}. "
                         "Fast-failing future grounding calls. (Manage spend cap at https://ai.studio/spend)"
                     )
                     _record_spending_cap_exceeded()
                     return {"text": "", "citations": []}
-                is_rate_limit = any(x in err_str for x in ("429", "rate", "resourceexhausted", "too_many_requests"))
                 if is_rate_limit and attempt < max_retries - 1:
                     backoff = (2 ** attempt) * 1.5 + random.uniform(0.1, 0.5)
                     logger.warning(
