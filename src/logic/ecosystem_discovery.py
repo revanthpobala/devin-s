@@ -44,11 +44,20 @@ GICS_SUB_PATH = config.BASE_DIR / "data" / "backtests" / "gics_sub_industry.json
 GICS_NAME_PATH = config.BASE_DIR / "data" / "backtests" / "gics_company_names.json"
 
 _TICKER_RE = re.compile(r"\(([A-Z]{1,5}(?:\.[A-Z])?)\)")
+_EXPLICIT_TK = re.compile(r"(?:\(|[$:]\s*|\bTicker:\s*)([A-Z]{1,5})\b")
 _UPPER_TOK = re.compile(r"\b[A-Z]{2,5}\b")
 _STOP_TOKENS = {
     "THE", "AND", "FOR", "SEC", "CEO", "CFO", "IPO", "ETF", "GDP", "USA", "USD", "AI", "EPS",
     "QOQ", "YOY", "TTM", "API", "CPU", "GPU", "TPU", "NIC", "HBM", "DRAM", "SSD", "PDU", "UPS",
     "HVAC", "AC", "DC", "ALL", "NEW", "NOW", "BUY", "SELL", "RISK", "HIGH", "LOW", "MID",
+    "NYSE", "NASD", "US", "UK", "EU", "SERDES", "DSP", "AEC", "DAC", "AOC", "PCIE", "CXL",
+}
+# Short / English-word / acronym tickers that collide with prose ("IP" = intellectual property,
+# "IT" = information technology, "ON" = preposition) — only accept in explicit ticker syntax!
+_AMBIGUOUS_PROSE_TICKERS = {
+    "IP", "IT", "ON", "SO", "OR", "AN", "BE", "DO", "GO", "ALL", "ARE", "CAN", "DAY", "FAST",
+    "FREE", "GOOD", "HAS", "KEY", "LOW", "MAN", "NET", "NEXT", "NOW", "ONE", "OPEN", "OUT",
+    "PAY", "PLUS", "REAL", "RUN", "SAVE", "SEE", "TECH", "TRUE", "TWO", "WAY", "WELL", "WORK",
 }
 _KW_STOP = {
     "which", "publicly", "traded", "companies", "company", "supply", "supplies", "supplier", "suppliers",
@@ -338,10 +347,19 @@ def _snippet_for(text: str, ticker: str, width: int = 190) -> str:
 
 
 def _extract_tickers(text: str, known: Set[str], anchor: str = "") -> List[str]:
-    """Regex-only extraction (never generation) restricted to the known tradable universe."""
+    """Regex-only extraction (never generation) restricted to the known tradable universe.
+
+    2-letter & common-word tickers (e.g. IP='intellectual property', IT='info tech', ON) require
+    explicit ticker syntax like `(IP)`, `$IP`, `NYSE: IP`, or `Ticker: IP` so prose acronyms
+    never masquerade as stocks.
+    """
+    src = text or ""
+    explicit = {m.group(1) for m in _EXPLICIT_TK.finditer(src)}
     hits: List[str] = []
-    for tok in _UPPER_TOK.findall(text or ""):
+    for tok in _UPPER_TOK.findall(src):
         if tok in _STOP_TOKENS or tok == anchor or tok not in known:
+            continue
+        if (len(tok) <= 2 or tok in _AMBIGUOUS_PROSE_TICKERS) and tok not in explicit:
             continue
         if tok not in hits:
             hits.append(tok)
@@ -370,8 +388,9 @@ def _score_one(tk: str, b: dict, sub_map: Dict[str, str], dr: Dict[str, Any]) ->
         return round((norm.iloc[-1] / norm.iloc[-1 - n] - 1.0) * 100.0, 2) if len(norm) > n and norm.iloc[-1 - n] > 0 else None
 
     ret_5d, ret_6m, ret_12_1m = _ret(5), _ret(126), (round((norm.iloc[-21] / norm.iloc[-252] - 1.0) * 100.0, 1) if len(norm) > 252 and norm.iloc[-252] > 0 else None)
-    stage2 = bool(px > s50 > s200 and s200 >= s200_prev * 0.995)
-    broken = bool(px < s200 * 0.94 and s200 < s200_prev * 0.995)
+    rising_200 = bool(s200 > 0 and s200 >= s200_prev * 0.995)
+    stage2 = bool(px > s50 > s200 and rising_200)
+    broken = bool(px < s200 * 0.94 and not rising_200)
     dd60 = round((px / hi60 - 1.0) * 100.0, 1) if hi60 > 0 else 0.0
     ver = str((dr or {}).get("verdict") or "").upper()
 
@@ -379,7 +398,7 @@ def _score_one(tk: str, b: dict, sub_map: Dict[str, str], dr: Dict[str, Any]) ->
         tag = "BROKEN_STAGE4"
     elif ret_5d is not None and ret_5d > 12.0:
         tag = "EXTENDED"
-    elif stage2 and -25.0 <= dd60 <= -7.0:
+    elif rising_200 and px >= s200 * 0.94 and (ret_12_1m or 0.0) >= 20.0 and -25.0 <= dd60 <= -7.0:
         tag = "DRAWDOWN_SALE"
     elif stage2 and px <= s50 * 1.035:
         tag = "BASING_COIL"
@@ -464,25 +483,24 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
                 edges.extend(res or [])
             else:
                 text, cites, src_type = res
-                if not src_type:
+                # Guardrail: drop uncited web answers — every web ticker must carry a real URL citation.
+                if not src_type or not cites:
                     continue
-                ref = (cites[0]["url"] if cites else "")
+                ref = cites[0]["url"]
                 for tk in _extract_tickers(text, known, anchor):
-                    if tk == anchor:
-                        continue
                     edges.append({
                         "ticker": tk, "relation": "VALUE_CHAIN_BENEFICIARY",
                         "role_detail": _snippet_for(text, tk) or f"cited in {src_type.split('_')[0].lower()} value-chain answer",
                         "source_type": src_type, "source_ref": ref,
                     })
 
-    # De-dupe: keep the strongest source per ticker (SEC > Finnhub > grounded web in precedence order)
+    # De-dupe: exclude anchor self-node across ALL sources (incl. SEC EFTS) & keep strongest citation
     prio = {"SEC_FILING": 0, "FINNHUB_PEER": 1, "GOOGLE_GROUNDED": 2, "PARALLEL_GROUNDED": 3,
             "DDG_GROUNDED": 4, "BRAVE_GROUNDED": 5}
     best: Dict[str, Dict[str, Any]] = {}
     for e in edges:
         tk = e["ticker"]
-        if tk not in known:
+        if tk == anchor or tk not in known:
             continue
         cur = best.get(tk)
         if cur is None or prio.get(e["source_type"], 9) < prio.get(cur["source_type"], 9):
@@ -514,7 +532,7 @@ def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: i
             for s in scored:
                 if len(queued) >= int(queue_top_n):
                     break
-                if s["setup_tag"] in ("BROKEN_STAGE4", "EXTENDED"):
+                if s["setup_tag"] in ("BROKEN_STAGE4", "EXTENDED") or any(k in str(s.get("dr_verdict") or "").upper() for k in ("SKIP", "CUT", "REJECT")):
                     continue
                 if queue_for_research(
                     symbol=s["ticker"], date_str=today, setup="ECOSYSTEM_THEME",

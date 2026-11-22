@@ -122,3 +122,20 @@ def test_efts_payload_parses_filing_tickers():
 def test_query_keywords_drops_filler_words():
     kws = ed._query_keywords("which publicly traded companies supply optical fiber and liquid cooling suppliers", max_kw=2)
     assert kws == ["optical", "fiber"]
+
+
+def test_prose_acronyms_and_self_node_and_uncited_web_dropped(monkeypatch):
+    """Acronyms like IP ('intellectual property') & IT, anchor self-nodes from SEC, and uncited web answers must be dropped."""
+    known = {"CRDO", "MRVL", "IP", "IT", "GLW"}
+    assert ed._extract_tickers("Credo licenses SerDes IP to IT teams and competes with MRVL.", known, anchor="CRDO") == ["MRVL"]
+    assert "IP" in ed._extract_tickers("International Paper (IP) supplies boxes.", known, anchor="CRDO")
+
+    monkeypatch.setattr(ed, "_universe", lambda: ({}, {}, known, {}))
+    monkeypatch.setattr(ed, "_cache_get", lambda k: [])
+    monkeypatch.setattr(ed, "_cache_put", lambda k, r: None)
+    monkeypatch.setattr(ed, "_sec_efts", lambda q, months=18, limit=25, anchor_name="": [
+        {"ticker": "CRDO", "relation": "SEC_FILING_MENTION", "role_detail": "self", "source_type": "SEC_FILING", "source_ref": "s"},
+    ])
+    monkeypatch.setattr(ed, "_finnhub_peers", lambda a: [])
+    monkeypatch.setattr(ed, "_web_answer", lambda q: ("Uncited mention of GLW", [], "GOOGLE_GROUNDED"))
+    assert ed.discover_ecosystem("serdes", anchor_ticker="CRDO") == []

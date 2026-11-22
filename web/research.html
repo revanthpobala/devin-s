@@ -1959,8 +1959,8 @@
         sym = pathParts[1].toUpperCase();
         if (pathParts.length >= 3) {
           const sub = pathParts[2].toLowerCase();
-          if (sub === 'trades') {
-            State.activeTab = 'trades';
+          if (sub === 'trades' || sub === 'flow' || sub === 'dp' || sub === 'eco') {
+            State.activeTab = sub;
             State.explicitTab = true;
             dt = 'latest';
           } else if (/^\d{4}-\d{2}-\d{2}$/.test(sub)) {
@@ -2468,25 +2468,36 @@
         arr.forEach((r, i) => {
           const a = (i / arr.length) * Math.PI * 2 - Math.PI / 2 + (Number(lvl) * 0.4);
           const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
+          const tkSafe = encodeURIComponent(String(r.ticker || ''));
+          const navAttr = `style="cursor:pointer;" onclick="if(event.metaKey||event.ctrlKey){window.open('/research/${tkSafe}','_blank');}else{window.location.href='/research/${tkSafe}';}"`;
           svg += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="1.1" opacity="0.5"/>`;
-          svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7" fill="${color[r.setup_tag] || '#64748b'}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="2"/>`;
-          svg += `<text x="${(x + (Math.cos(a) >= 0 ? 11 : -11)).toFixed(1)}" y="${(y + 3).toFixed(1)}" font-size="10.5" font-family="monospace" font-weight="700" fill="var(--text-main)" text-anchor="${Math.cos(a) >= 0 ? 'start' : 'end'}">${esc(r.ticker)}</text>`;
+          svg += `<g ${navAttr}><title>${esc(r.ticker)} (${esc(r.setup_tag)}) — ${esc(r.role_detail || r.relation || '')}</title>`;
+          svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7.5" fill="${color[r.setup_tag] || '#64748b'}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="2"/>`;
+          svg += `<text x="${(x + (Math.cos(a) >= 0 ? 11 : -11)).toFixed(1)}" y="${(y + 3).toFixed(1)}" font-size="10.5" font-family="monospace" font-weight="700" fill="var(--text-main)" text-anchor="${Math.cos(a) >= 0 ? 'start' : 'end'}">${esc(r.ticker)}</text></g>`;
         });
       });
       svg += `<circle cx="${cx}" cy="${cy}" r="26" fill="var(--bg-surface)" stroke="#a855f7" stroke-width="2.5"/>`;
       svg += `<text x="${cx}" y="${cy + 4}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main)" text-anchor="middle">${esc(sym)}</text>`;
 
-      const trs = rows.map(r => `<tr>
-        <td style="padding:5px 8px; font-weight:800; color:var(--cyan);">${esc(r.ticker)}</td>
-        <td style="padding:5px 8px; color:var(--text-muted); font-size:11px;">${esc((r.role_detail || r.relation || '').slice(0, 70))}</td>
+      const symSafe = sym.replace(/[^A-Z0-9._-]/g, '');
+      const trs = rows.map(r => {
+        const tkUrl = encodeURIComponent(String(r.ticker || ''));
+        const refStr = String(r.source_ref || '');
+        const srcCell = /^https?:\/\//i.test(refStr)
+          ? `<a href="${esc(refStr)}" target="_blank" rel="noopener noreferrer" style="color:var(--cyan); text-decoration:none;">${esc(r.source_type || 'link')} ↗</a>`
+          : esc(r.source_type || '');
+        return `<tr>
+        <td style="padding:5px 8px; font-weight:800;"><a href="/research/${tkUrl}" style="color:var(--cyan); text-decoration:none;">${esc(r.ticker)}</a></td>
+        <td style="padding:5px 8px; color:var(--text-muted); font-size:11px;">${esc((r.role_detail || r.relation || '').slice(0, 120))}</td>
         <td style="padding:5px 8px;"><span style="font-family:monospace; font-size:10px; font-weight:800; color:${color[r.setup_tag] || '#64748b'};">${esc(r.setup_tag)}</span></td>
         <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_5d_pct ?? '–'}</td>
         <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_6m_pct ?? '–'}</td>
         <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_12_1m_pct ?? '–'}</td>
         <td style="padding:5px 8px; text-align:right; font-family:monospace; color:${(r.pullback_60d_pct || 0) < -7 ? '#f59e0b' : 'var(--text-muted)'};">${r.pullback_60d_pct ?? '–'}%</td>
         <td style="padding:5px 8px; font-size:10px; color:${r.dr_verdict ? '#10b981' : 'var(--text-muted)'};">${esc(r.dr_verdict || 'unvetted')}</td>
-        <td style="padding:5px 8px; font-size:9.5px; color:var(--text-muted);">${esc(r.source_type || '')}</td>
-      </tr>`).join('');
+        <td style="padding:5px 8px; font-size:9.5px; color:var(--text-muted);">${srcCell}</td>
+      </tr>`;
+      }).join('');
 
       bodyEl.innerHTML = `
         <div style="padding:4px 0 12px;">
@@ -2495,7 +2506,7 @@
               <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} ECOSYSTEM · WHO SUPPLIES / BUYS / COMPETES</div>
               <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${rows.length} grounded nodes · every ticker cited by an SEC 10-K/10-Q/8-K, a grounded web source, or Finnhub peers</div>
             </div>
-            <button class="btn btn-sm" onclick="queueEcosystem(${JSON.stringify(sym)}, 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved for Mid Deep</button>
+            <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved for Mid Deep</button>
           </div>
           <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:9.5px; font-family:monospace; color:var(--text-muted);">
             <span><b style="color:#38bdf8;">●</b> SEC filing (ring 1)</span>
