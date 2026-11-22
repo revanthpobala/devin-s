@@ -772,7 +772,13 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
     Computes exact dollar PnL, ROC %, and outcome notes for each trade,
     persisting results to SQLite.
     """
-    # 1. Sync from watch targets
+    # 1. Backfill any missing report menus -> sync watch_targets -> suggested_trades_audit
+    try:
+        from src import config as _cfg
+        if str(getattr(__import__("src.tracking.watch_manager", fromlist=["DB_PATH"]), "DB_PATH", "")) == str(_cfg.research_watch_db_path()):
+            backfill_missing_report_menus()
+    except Exception as _e_sr:
+        logger.debug(f"backfill_missing_report_menus notice: {_e_sr}")
     sync_suggested_trades_from_watch_targets()
 
     # Quarantine rows that predate the creation-time spread gate, so they are not re-scored by the
@@ -854,8 +860,25 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         side = (t.get("side") or "LONG").upper()
         status = (t.get("status") or "STALKING").upper()
         if status == "INVALID_GEOMETRY":
+            if t.get("r_multiple") is not None or float(t.get("dollar_pnl") or 0.0) != 0.0:
+                updates.append(("INVALID_GEOMETRY", None, t.get("outcome_notes") or "QUARANTINED",
+                                eval_time, 0.0, None, None, None, row_id))
+            continue
+        if trade_type == "NONE":
+            if status == "NO_QUOTE":
+                updates.append(("STALKING", None, "No trade plan (CASH_SKIP / watch-only)",
+                                eval_time, 0.0, None, None, None, row_id))
             continue
         spot = float(t.get("last_price") or 0.0)
+        if spot <= 0:
+            try:
+                _b_fb = get_bars_since_date(t["ticker"], (datetime.now() - _td(days=15)).strftime("%Y-%m-%d"))
+                if _b_fb is not None and not _b_fb.empty:
+                    _c_col = next((c for c in _b_fb.columns if str(c).lower() == "close"), None)
+                    if _c_col is not None:
+                        spot = float(_b_fb[_c_col].iloc[-1] or 0.0)
+            except Exception:
+                pass
 
         entry = float(t.get("entry_price") or 0.0)
         entry_low = float(t.get("entry_zone_low") or 0.0)
@@ -990,20 +1013,21 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             else:
                 net_now, provider = _net_cached(t["ticker"], t.get("options_expiration"), long_k, short_k, struct)
                 buyback = -net_now if net_now is not None else None
-            if buyback is not None and credit > 0:
+            if not was_filled:
+                status = "STALKING" if status not in ("NOT_FILLED", "MISSED_RUNAWAY", "INVALIDATED", "GAP_STOP") else status
+                r_mult = None
+                dollar_pnl = 0.0
+                notes = f"Income {status}: awaiting underlying zone entry (never filled)"
+            elif buyback is not None and credit > 0:
                 gain = credit - buyback
                 captured = round(100.0 * gain / credit, 1) if credit else 0.0
                 if captured >= 50.0:
                     status = "TARGET_HIT"
                 elif captured <= -100.0 or status in ("STOP_BREACHED", "STOPPED", "GAP_STOP"):
                     status = "STOP_BREACHED"
-                elif status in ("STALKING", "IN_ZONE", "NOT_FILLED", "MISSED_RUNAWAY", "INVALIDATED"):
-                    status = "STALKING"
                 else:
                     status = "IN_TRADE"
                 dollar_pnl = round(gain * _MULTIPLIER, 2)
-                # Defined-risk credit spread uses contractual spread max_loss; naked CSP/CC uses 1x credit
-                # (matching the -100% / 2x-credit stop-out rule above, so +100% OTM = +1R and 2x stop = -1R).
                 if long_k > 0 and max_loss > 0:
                     risk_ps = max_loss / _MULTIPLIER
                 else:
