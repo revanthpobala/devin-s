@@ -3286,3 +3286,33 @@ def get_job_raw_log_endpoint(job_id: str):
     return get_job_logs_endpoint(job_id=job_id, raw=True)
 
 
+@router.get("/api/research/ecosystem/{ticker}")
+def get_ecosystem_endpoint(ticker: str):
+    """Grounded ecosystem / value-chain map for one ticker (SEC filings + grounded web + Finnhub peers)."""
+    try:
+        from src.logic.ecosystem_discovery import discover_and_score_theme
+
+        sym = str(ticker or "").strip().upper()
+        if not sym:
+            return {"success": False, "available": False, "error": "ticker required"}
+        out = discover_and_score_theme(f"{sym} suppliers customers and competitors", anchor_ticker=sym)
+        return {"success": True, "available": bool(out.get("candidates")), **out}
+    except Exception as e:
+        logger.error(f"Error in get_ecosystem_endpoint: {e}", exc_info=True)
+        return {"success": False, "available": False, "error": str(e)}
+
+
+@router.post("/api/research/ecosystem/{ticker}/queue")
+def queue_ecosystem_endpoint(ticker: str, top_n: int = 3):
+    """Queue the top N unmoved Stage-2 ecosystem candidates into Deep Research."""
+    try:
+        from src.logic.ecosystem_discovery import discover_and_score_theme
+
+        sym = str(ticker or "").strip().upper()
+        out = discover_and_score_theme(f"{sym} suppliers customers and competitors", anchor_ticker=sym, queue_top_n=int(top_n))
+        return {"success": True, "queued": out.get("queued") or [], "candidates": out.get("candidates") or []}
+    except Exception as e:
+        logger.error(f"Error in queue_ecosystem_endpoint: {e}", exc_info=True)
+        return {"success": False, "queued": [], "error": str(e)}
+
+

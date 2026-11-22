@@ -1714,6 +1714,7 @@
           <button class="tab-btn" id="tab-tv-btn" onclick="switchTab('tv')">📈 Live TradingView</button>
           <button class="tab-btn" id="tab-flow-btn" onclick="switchTab('flow')">🔥 Options Flow</button>
           <button class="tab-btn" id="tab-dp-btn" onclick="switchTab('dp')">🟣 Dark Pool</button>
+          <button class="tab-btn" id="tab-eco-btn" onclick="switchTab('eco')">🕸️ Ecosystem</button>
           <button class="tab-btn" id="tab-pnl-btn" onclick="switchTab('pnl')">📊 P&amp;L Map</button>
           <button class="tab-btn" id="tab-history-btn" onclick="switchTab('history')">📜 History &amp; Drift (<span id="tab-hist-count">0</span>)</button>
 
@@ -2435,6 +2436,102 @@
       loadReportBundle(State.ticker, newDate);
     }
 
+    // 🕸️ Ecosystem: grounded value-chain / peer graph for this ticker (SEC 8-K/10-K, Google/Parallel/DDG/Brave, Finnhub peers)
+    async function renderEcosystemTab(ticker, bodyEl) {
+      const sym = String(ticker || '').toUpperCase();
+      bodyEl.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">🕸️ Mapping ${esc(sym)} ecosystem (SEC filings · grounded web · peers)…</div>`;
+      let d;
+      try {
+        const r = await fetch(`/api/research/ecosystem/${encodeURIComponent(sym)}`);
+        d = await r.json();
+      } catch (e) {
+        bodyEl.innerHTML = `<div style="padding:30px; color:var(--rose-light);">Ecosystem fetch failed: ${esc(e.message)}</div>`;
+        return;
+      }
+      if (!d || !d.success || !d.available) {
+        bodyEl.innerHTML = `<div style="padding:30px; color:var(--text-muted);">No ecosystem map: ${esc((d && d.error) || d.reason || 'unknown')}</div>`;
+        return;
+      }
+      const rows = d.candidates || [];
+      const ring = { SEC_FILING: 1, GOOGLE_GROUNDED: 2, PARALLEL_GROUNDED: 2, DDG_GROUNDED: 2, BRAVE_GROUNDED: 2, FINNHUB_PEER: 3 };
+      const color = { BASING_COIL: '#10b981', RS_CORE: '#22d3ee', DRAWDOWN_SALE: '#f59e0b', WATCH: '#64748b', EXTENDED: '#a855f7', BROKEN_STAGE4: '#f43f5e' };
+      const srcColor = { SEC_FILING: '#38bdf8', GOOGLE_GROUNDED: '#facc15', PARALLEL_GROUNDED: '#facc15', DDG_GROUNDED: '#facc15', BRAVE_GROUNDED: '#f97316', FINNHUB_PEER: '#94a3b8' };
+
+      const W = 760, H = 420, cx = W / 2, cy = H / 2;
+      const groups = { 1: [], 2: [], 3: [] };
+      rows.forEach(r => (groups[ring[r.source_type] || 3]).push(r));
+      const R = { 1: 120, 2: 180, 3: 240 };
+      let svg = `<rect width="${W}" height="${H}" fill="none"/>`;
+      Object.entries(groups).forEach(([lvl, arr]) => {
+        if (!arr.length) return;
+        const rad = R[lvl];
+        arr.forEach((r, i) => {
+          const a = (i / arr.length) * Math.PI * 2 - Math.PI / 2 + (Number(lvl) * 0.4);
+          const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
+          svg += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="1.1" opacity="0.5"/>`;
+          svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7" fill="${color[r.setup_tag] || '#64748b'}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="2"/>`;
+          svg += `<text x="${(x + (Math.cos(a) >= 0 ? 11 : -11)).toFixed(1)}" y="${(y + 3).toFixed(1)}" font-size="10.5" font-family="monospace" font-weight="700" fill="var(--text-main)" text-anchor="${Math.cos(a) >= 0 ? 'start' : 'end'}">${esc(r.ticker)}</text>`;
+        });
+      });
+      svg += `<circle cx="${cx}" cy="${cy}" r="26" fill="var(--bg-surface)" stroke="#a855f7" stroke-width="2.5"/>`;
+      svg += `<text x="${cx}" y="${cy + 4}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main)" text-anchor="middle">${esc(sym)}</text>`;
+
+      const trs = rows.map(r => `<tr>
+        <td style="padding:5px 8px; font-weight:800; color:var(--cyan);">${esc(r.ticker)}</td>
+        <td style="padding:5px 8px; color:var(--text-muted); font-size:11px;">${esc((r.role_detail || r.relation || '').slice(0, 70))}</td>
+        <td style="padding:5px 8px;"><span style="font-family:monospace; font-size:10px; font-weight:800; color:${color[r.setup_tag] || '#64748b'};">${esc(r.setup_tag)}</span></td>
+        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_5d_pct ?? '–'}</td>
+        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_6m_pct ?? '–'}</td>
+        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_12_1m_pct ?? '–'}</td>
+        <td style="padding:5px 8px; text-align:right; font-family:monospace; color:${(r.pullback_60d_pct || 0) < -7 ? '#f59e0b' : 'var(--text-muted)'};">${r.pullback_60d_pct ?? '–'}%</td>
+        <td style="padding:5px 8px; font-size:10px; color:${r.dr_verdict ? '#10b981' : 'var(--text-muted)'};">${esc(r.dr_verdict || 'unvetted')}</td>
+        <td style="padding:5px 8px; font-size:9.5px; color:var(--text-muted);">${esc(r.source_type || '')}</td>
+      </tr>`).join('');
+
+      bodyEl.innerHTML = `
+        <div style="padding:4px 0 12px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <div>
+              <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} ECOSYSTEM · WHO SUPPLIES / BUYS / COMPETES</div>
+              <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${rows.length} grounded nodes · every ticker cited by an SEC 10-K/10-Q/8-K, a grounded web source, or Finnhub peers</div>
+            </div>
+            <button class="btn btn-sm" onclick="queueEcosystem(${JSON.stringify(sym)}, 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved for Mid Deep</button>
+          </div>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:9.5px; font-family:monospace; color:var(--text-muted);">
+            <span><b style="color:#38bdf8;">●</b> SEC filing (ring 1)</span>
+            <span><b style="color:#facc15;">●</b> Grounded web (ring 2)</span>
+            <span><b style="color:#94a3b8;">●</b> Peer group (ring 3)</span>
+            <span><b style="color:#10b981;">●</b> Coiling</span><span><b style="color:#22d3ee;">●</b> RS core</span>
+            <span><b style="color:#f59e0b;">●</b> Drawdown sale</span><span><b style="color:#f43f5e;">●</b> Broken</span>
+          </div>
+        </div>
+        <div style="overflow-x:auto; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:6px;">
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%; max-height:430px; display:block;">${svg}</svg>
+        </div>
+        <div style="overflow-x:auto; margin-top:12px;">
+          <table style="width:100%; border-collapse:collapse; font-size:11px;">
+            <thead><tr style="color:var(--text-muted); text-align:left; border-bottom:1px solid var(--border);">
+              <th style="padding:4px 8px;">Ticker</th><th style="padding:4px 8px;">Role (cited)</th><th style="padding:4px 8px;">Setup</th>
+              <th style="padding:4px 8px; text-align:right;">5d %</th><th style="padding:4px 8px; text-align:right;">6m %</th>
+              <th style="padding:4px 8px; text-align:right;">12-1m %</th><th style="padding:4px 8px; text-align:right;">Pullback</th>
+              <th style="padding:4px 8px;">DR</th><th style="padding:4px 8px;">Source</th>
+            </tr></thead>
+            <tbody>${trs || '<tr><td colspan="9" style="padding:14px; color:var(--text-muted);">No grounded nodes found.</td></tr>'}</tbody>
+          </table>
+        </div>`;
+    }
+
+    async function queueEcosystem(sym, n, btn) {
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ Queueing…'; }
+      try {
+        const r = await fetch(`/api/research/ecosystem/${encodeURIComponent(sym)}/queue?top_n=${n}`, { method: 'POST' });
+        const j = await r.json();
+        if (btn) btn.textContent = (j && j.queued && j.queued.length) ? `✅ Queued ${j.queued.join(', ')}` : '✅ Nothing to queue';
+      } catch (e) {
+        if (btn) { btn.disabled = false; btn.textContent = '⚠️ Retry'; }
+      }
+    }
+
     function switchTab(tab) {
       State.activeTab = tab;
       document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -2446,6 +2543,8 @@
         window.history.pushState({}, '', `/research/${State.ticker}/flow`);
       } else if (tab === 'dp') {
         window.history.pushState({}, '', `/research/${State.ticker}/dp`);
+      } else if (tab === 'eco') {
+        window.history.pushState({}, '', `/research/${State.ticker}/eco`);
       } else {
         window.history.pushState({}, '', `/research/${State.ticker}`);
       }
@@ -2457,6 +2556,8 @@
       const data = State.reportData;
       const bodyEl = document.getElementById('dossier-content');
       if (!bodyEl) return;
+
+      if (tab === 'eco') { renderEcosystemTab(State.ticker, bodyEl); return; }
 
       // Ensure tab button reflects active state
       document.querySelectorAll('.tab-btn').forEach(btn => {
