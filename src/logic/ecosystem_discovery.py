@@ -158,11 +158,15 @@ def _edge_db() -> sqlite3.Connection:
         """
         CREATE TABLE IF NOT EXISTS ecosystem_edges (
             anchor_or_theme TEXT, ticker TEXT, relation TEXT, role_detail TEXT,
-            source_type TEXT, source_ref TEXT, updated_at TEXT,
+            source_type TEXT, source_ref TEXT, updated_at TEXT, meta_json TEXT,
             PRIMARY KEY (anchor_or_theme, ticker)
         );
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(ecosystem_edges)").fetchall()}
+    if "meta_json" not in cols:
+        conn.execute("ALTER TABLE ecosystem_edges ADD COLUMN meta_json TEXT")
+        conn.commit()
     return conn
 
 
@@ -171,9 +175,19 @@ def _cache_get(key: str) -> List[Dict[str, Any]]:
     try:
         with _edge_db() as conn:
             conn.row_factory = sqlite3.Row
-            return [dict(r) for r in conn.execute(
+            out = []
+            for r in conn.execute(
                 "SELECT * FROM ecosystem_edges WHERE anchor_or_theme = ? AND updated_at >= ?", (key, cutoff)
-            ).fetchall()]
+            ).fetchall():
+                d = dict(r)
+                meta = {}
+                try:
+                    meta = json.loads(d.pop("meta_json", None) or "{}") or {}
+                except Exception:
+                    meta = {}
+                d.update(meta)
+                out.append(d)
+            return out
     except Exception as e:
         logger.debug(f"ecosystem cache read failed: {e}")
         return []
@@ -181,12 +195,15 @@ def _cache_get(key: str) -> List[Dict[str, Any]]:
 
 def _cache_put(key: str, rows: Iterable[Dict[str, Any]]) -> None:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _META_KEYS = ("direction", "dependency_pct", "dependency_disclosed", "dependency_tier",
+                  "switching_cost", "if_lost", "if_new_orders")
     try:
         with _edge_db() as conn:
             conn.executemany(
-                "INSERT OR REPLACE INTO ecosystem_edges VALUES (?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO ecosystem_edges VALUES (?,?,?,?,?,?,?,?)",
                 [(key, r["ticker"], r.get("relation") or "", r.get("role_detail") or "",
-                  r.get("source_type") or "", r.get("source_ref") or "", now) for r in rows],
+                  r.get("source_type") or "", r.get("source_ref") or "", now,
+                  json.dumps({k: r.get(k) for k in _META_KEYS if r.get(k) is not None})) for r in rows],
             )
             conn.commit()
     except Exception as e:
@@ -450,6 +467,111 @@ def score_ecosystem_candidates(tickers: Iterable[str]) -> List[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- main entry
 
+def _infer_direction_and_dep(text: str, tk: str, fallback_rel: str) -> Dict[str, Any]:
+    """Deterministic fallback classification (direction + disclosed % regex) when LLM structurer is unavailable."""
+    snip = _snippet_for(text, tk, width=320)
+    low = snip.lower()
+    # Check section headings above the ticker line as well
+    sec_ctx = ""
+    for line in str(text or "").replace("\r", "").split("\n"):
+        if line.strip().startswith("#") or "**" in line[:30]:
+            sec_ctx = line.lower()
+        if re.search(rf"(?<![A-Z]){re.escape(tk)}(?![A-Z])", line):
+            break
+    ctx = f"{sec_ctx} {low}"
+    if any(k in ctx for k in ("competitor", "rival", "competes", "alternative")) or fallback_rel == "PEER_GROUP":
+        direction = "COMPETITOR"
+    elif any(k in ctx for k in ("customer", "buyer", "hyperscaler", "client", "revenue concentration", "accounts for", "end-customer", "downstream")):
+        direction = "CUSTOMER"
+    elif any(k in ctx for k in ("supplier", "foundry", "manufactur", "wafer", "fab", "upstream", "supplies", "substrate", "packaging", "component")):
+        direction = "SUPPLIER"
+    else:
+        direction = "CUSTOMER" if any(k in low for k in ("cloud", "data center", "aws", "azure", "hyperscale")) else "SUPPLIER"
+
+    m_pct = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", snip)
+    pct = float(m_pct.group(1)) if m_pct and 0.5 <= float(m_pct.group(1)) <= 100.0 else None
+    disclosed = pct is not None
+    if pct is not None:
+        tier = "CRITICAL" if pct >= 25 else ("HIGH" if pct >= 10 else ("MODERATE" if pct >= 3 else "LOW"))
+    elif any(k in ctx for k in ("sole-source", "sole source", "primary", "largest", "dominant", "majority")):
+        tier = "CRITICAL"
+    elif any(k in ctx for k in ("major", "key", "significant", "top")):
+        tier = "HIGH"
+    else:
+        tier = "MODERATE"
+    sw = "HIGH" if any(k in ctx for k in ("sole", "foundry", "custom", "asic", "qualified", "switching")) else ("LOW" if direction == "COMPETITOR" else "MEDIUM")
+    return {
+        "direction": direction,
+        "dependency_pct": pct,
+        "dependency_disclosed": disclosed,
+        "dependency_tier": tier,
+        "switching_cost": sw,
+    }
+
+
+def _structure_edges_from_grounded(anchor: str, anchor_name: str, combined_text: str, rows: List[Dict[str, Any]]) -> None:
+    """One fast structured extraction pass (temp=0) strictly over the already-grounded text & tickers.
+
+    Never invents new tickers — only annotates the already-verified `rows` with:
+    direction (SUPPLIER|CUSTOMER|COMPETITOR), disclosed dependency_pct (null if not in text),
+    dependency_tier, switching_cost, concise role, if_lost, and if_new_orders.
+    """
+    if not rows or not combined_text.strip():
+        return
+    tks = [r["ticker"] for r in rows]
+    sys_p = (
+        "You extract structured value-chain dependency metadata strictly from the PROVIDED TEXT. "
+        "NEVER invent tickers or fabricate percentages. If a percentage is NOT stated in the text, set dependency_pct to null. "
+        "Return ONLY valid JSON: {\"edges\": [{\"ticker\": \"...\", \"direction\": \"SUPPLIER|CUSTOMER|COMPETITOR\", "
+        "\"dependency_pct\": number_or_null, \"dependency_tier\": \"CRITICAL|HIGH|MODERATE|LOW\", "
+        "\"switching_cost\": \"HIGH|MEDIUM|LOW\", \"role\": \"short <=12 word business role\", "
+        "\"if_lost\": \"1 short clause if supplier fails or customer cuts orders\", "
+        "\"if_new_orders\": \"1 short clause if orders/capex expand\"}]}"
+    )
+    user_p = (
+        f"ANCHOR COMPANY: {anchor} ({anchor_name})\n"
+        f"VERIFIED TICKERS TO ANNOTATE (annotate ONLY tickers from this list): {', '.join(tks)}\n\n"
+        f"GROUNDED TEXT:\n{combined_text[:14000]}"
+    )
+    try:
+        from src.clients.llm_client import query_local_llm
+
+        raw = query_local_llm(
+            system_prompt=sys_p, user_prompt=user_p, json_mode=True, use_openrouter=True,
+            use_tools=False, max_tokens=2048,
+        ) or ""
+        m = re.search(r"\{[\s\S]*\}", raw)
+        parsed = json.loads(m.group(0)) if m else {}
+        ann = {str(e.get("ticker") or "").upper(): e for e in (parsed.get("edges") or []) if isinstance(e, dict)}
+    except Exception as e:
+        logger.debug(f"ecosystem structured extraction fallback: {e}")
+        return
+
+    for r in rows:
+        a = ann.get(r["ticker"])
+        if not a:
+            continue
+        d = str(a.get("direction") or "").upper()
+        if d in ("SUPPLIER", "CUSTOMER", "COMPETITOR"):
+            r["direction"] = d
+        dp = a.get("dependency_pct")
+        if isinstance(dp, (int, float)) and 0.5 <= float(dp) <= 100.0:
+            r["dependency_pct"] = round(float(dp), 1)
+            r["dependency_disclosed"] = True
+        tier = str(a.get("dependency_tier") or "").upper()
+        if tier in ("CRITICAL", "HIGH", "MODERATE", "LOW"):
+            r["dependency_tier"] = tier
+        sw = str(a.get("switching_cost") or "").upper()
+        if sw in ("HIGH", "MEDIUM", "LOW"):
+            r["switching_cost"] = sw
+        if a.get("role"):
+            r["role_detail"] = str(a["role"]).strip()[:140]
+        if a.get("if_lost"):
+            r["if_lost"] = str(a["if_lost"]).strip()[:160]
+        if a.get("if_new_orders"):
+            r["if_new_orders"] = str(a["if_new_orders"]).strip()[:160]
+
+
 def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) -> List[Dict[str, Any]]:
     """Grounded multi-source ecosystem discovery. Returns citation-backed candidate edges."""
     query = str(query or "").strip()
@@ -464,12 +586,19 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
     bars, _sec, known, _names = _universe()
     anchor_name = _company_name_map().get(anchor, "") if anchor else ""
     asks = [
-        f"{query}: which publicly traded US companies supply, build, or depend on this? Name tickers and the exact component or role.",
-        (f"{anchor} ({anchor_name}) supply chain and customers: which listed companies supply {anchor} or buy from it, and for what component?" if anchor else ""),
+        (
+            f"For {anchor} ({anchor_name}), list its major publicly traded US UPSTREAM SUPPLIERS (foundry, substrates, components), "
+            f"DOWNSTREAM CUSTOMERS (include any SEC 10-K ASC 280 disclosed customer revenue concentration percentages like >10% or ~30-40%), "
+            f"and direct COMPETITORS. Give exact ticker symbols, dependency percentages if disclosed, and what happens if a key order is won or lost."
+            if anchor else
+            f"{query}: which publicly traded US companies are UPSTREAM SUPPLIERS, DOWNSTREAM CUSTOMERS, or COMPETITORS? Name tickers, roles, and any disclosed revenue/supply dependency %."
+        ),
+        (f"{query}: name listed US suppliers, customers, and bottleneck peers with ticker symbols and concentration %." if anchor else ""),
     ]
     asks = [a for a in asks if a]
 
     edges: List[Dict[str, Any]] = []
+    grounded_texts: List[str] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {
             pool.submit(_sec_efts, query, months, 25, anchor_name): "sec",
@@ -484,23 +613,30 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
             except Exception:
                 continue
             if tag == "sec" or tag == "fh":
-                edges.extend(res or [])
+                for row in (res or []):
+                    row.setdefault("direction", "COMPETITOR" if tag == "fh" else "SUPPLIER")
+                    row.setdefault("dependency_tier", "MODERATE")
+                    row.setdefault("switching_cost", "LOW" if tag == "fh" else "MEDIUM")
+                    edges.append(row)
             else:
                 text, cites, src_type = res
                 # Guardrail: drop uncited web answers — every web ticker must carry a real URL citation.
                 if not src_type or not cites:
                     continue
+                grounded_texts.append(text)
                 ref = cites[0]["url"]
                 for tk in _extract_tickers(text, known, anchor):
+                    meta = _infer_direction_and_dep(text, tk, "VALUE_CHAIN_BENEFICIARY")
                     edges.append({
-                        "ticker": tk, "relation": "VALUE_CHAIN_BENEFICIARY",
+                        "ticker": tk, "relation": meta["direction"],
                         "role_detail": _snippet_for(text, tk) or f"cited in {src_type.split('_')[0].lower()} value-chain answer",
                         "source_type": src_type, "source_ref": ref,
+                        **meta,
                     })
 
     # De-dupe: exclude anchor self-node across ALL sources (incl. SEC EFTS) & keep strongest citation
-    prio = {"SEC_FILING": 0, "FINNHUB_PEER": 1, "GOOGLE_GROUNDED": 2, "PARALLEL_GROUNDED": 3,
-            "DDG_GROUNDED": 4, "BRAVE_GROUNDED": 5}
+    prio = {"SEC_FILING": 0, "GOOGLE_GROUNDED": 1, "PARALLEL_GROUNDED": 2, "DDG_GROUNDED": 3,
+            "BRAVE_GROUNDED": 4, "FINNHUB_PEER": 5}
     best: Dict[str, Dict[str, Any]] = {}
     for e in edges:
         tk = e["ticker"]
@@ -510,6 +646,8 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
         if cur is None or prio.get(e["source_type"], 9) < prio.get(cur["source_type"], 9):
             best[tk] = e
     rows = list(best.values())
+    if rows and grounded_texts:
+        _structure_edges_from_grounded(anchor, anchor_name, "\n\n".join(grounded_texts), rows)
     if rows:
         _cache_put(key, rows)
     return rows
@@ -522,10 +660,10 @@ def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: i
     by_tk = {e["ticker"]: e for e in edges}
     for s in scored:
         e = by_tk.get(s["ticker"]) or {}
-        s["relation"] = e.get("relation")
-        s["role_detail"] = e.get("role_detail")
-        s["source_type"] = e.get("source_type")
-        s["source_ref"] = e.get("source_ref")
+        for k in ("relation", "role_detail", "source_type", "source_ref", "direction",
+                  "dependency_pct", "dependency_disclosed", "dependency_tier", "switching_cost",
+                  "if_lost", "if_new_orders"):
+            s[k] = e.get(k)
 
     queued: List[str] = []
     if queue_top_n and queue_top_n > 0:

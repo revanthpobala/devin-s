@@ -2436,10 +2436,260 @@
       loadReportBundle(State.ticker, newDate);
     }
 
-    // 🕸️ Ecosystem: grounded value-chain / peer graph for this ticker (SEC 8-K/10-K, Google/Parallel/DDG/Brave, Finnhub peers)
+    // 🕸️ Ecosystem: 3-Column Directional Supply-Chain Flow + Interactive Dependency & Shock Simulator
+    let _ecoState = null;
+
+    function _ecoDepPct(r) {
+      if (typeof r.dependency_pct === 'number' && r.dependency_pct > 0) return r.dependency_pct;
+      const tierDef = { CRITICAL: 35, HIGH: 18, MODERATE: 8, LOW: 3 };
+      return tierDef[r.dependency_tier] || 8;
+    }
+
+    function _ecoComputeShock() {
+      const st = _ecoState;
+      if (!st || !st.selected || !st.shockPct) return null;
+      const node = st.rows.find(x => x.ticker === st.selected);
+      if (!node) return null;
+      const dep = (typeof st.customDepPct === 'number') ? st.customDepPct : _ecoDepPct(node);
+      const shock = Number(st.shockPct); // e.g. -50 outage/cut, +30 new orders
+      const swMult = node.switching_cost === 'HIGH' ? 1.15 : (node.switching_cost === 'LOW' ? 0.55 : 0.85);
+      const dir = node.direction || 'SUPPLIER';
+      let revImpact = 0, epsImpact = 0, headline = '', rippleNote = '';
+      if (dir === 'SUPPLIER') {
+        if (shock < 0) {
+          // Supply disruption scales with dependency % * switching-cost bottleneck multiplier
+          revImpact = Math.max(-95, (dep / 100) * shock * swMult);
+          epsImpact = Math.max(-100, revImpact * 1.65);
+          headline = `Supplier ${node.ticker} disruption (${shock}%) hits ${st.sym} output ~${revImpact.toFixed(1)}% rev / ~${epsImpact.toFixed(1)}% EPS`;
+          rippleNote = node.if_lost || `Switching cost ${node.switching_cost || 'MEDIUM'} — downstream customers face shipment delays; direct rivals gain share.`;
+        } else {
+          // Supply expansion only lifts revenue up to constrained backlog (capped modestly)
+          revImpact = Math.min(45, (dep / 100) * shock * 0.65);
+          epsImpact = revImpact * 1.4;
+          headline = `Supplier ${node.ticker} capacity ramp (+${shock}%) unlocks ~+${revImpact.toFixed(1)}% ${st.sym} throughput / ~+${epsImpact.toFixed(1)}% EPS`;
+          rippleNote = node.if_new_orders || `Eases bottlenecks for ${st.sym} and downstream hyperscaler ramps.`;
+        }
+      } else if (dir === 'CUSTOMER') {
+        revImpact = Math.max(-95, Math.min(120, (dep / 100) * shock));
+        epsImpact = Math.max(-100, revImpact * 1.8);
+        headline = shock < 0
+          ? `Customer ${node.ticker} cuts orders (${shock}% on ${dep.toFixed(0)}% share) -> ${st.sym} ~${revImpact.toFixed(1)}% rev / ~${epsImpact.toFixed(1)}% EPS`
+          : `Customer ${node.ticker} expands orders (+${shock}% on ${dep.toFixed(0)}% share) -> ${st.sym} ~+${revImpact.toFixed(1)}% rev / ~+${epsImpact.toFixed(1)}% EPS`;
+        rippleNote = (shock < 0 ? node.if_lost : node.if_new_orders)
+          || (shock < 0 ? `Upstream suppliers see order cuts; competitors (${st.comps.slice(0,3).map(c=>c.ticker).join(', ') || 'peers'}) may capture displaced sockets.`
+                       : `Pulls through higher volume to upstream suppliers (${st.sups.slice(0,3).map(s=>s.ticker).join(', ') || 'foundry/components'}).`);
+      } else {
+        // Competitor winning (+shock) hurts anchor; competitor stumbling (-shock) helps anchor!
+        revImpact = Math.max(-60, Math.min(60, -(dep / 100) * shock * 0.75));
+        epsImpact = revImpact * 1.6;
+        headline = shock > 0
+          ? `Rival ${node.ticker} wins sockets (+${shock}%) -> ${st.sym} share pressure ~${revImpact.toFixed(1)}% rev`
+          : `Rival ${node.ticker} stumbles (${shock}%) -> ${st.sym} share gain ~+${revImpact.toFixed(1)}% rev`;
+        rippleNote = (shock > 0 ? node.if_lost : node.if_new_orders) || `Competitive share shift in ${st.sym}'s core socket market.`;
+      }
+      return { node, dep, shock, dir, revImpact, epsImpact, headline, rippleNote };
+    }
+
+    function _renderEcoView() {
+      const st = _ecoState;
+      if (!st || !st.bodyEl) return;
+      const { sym, symSafe, rows, sups, custs, comps } = st;
+      const setupCol = { BASING_COIL: '#10b981', RS_CORE: '#0ea5e9', DRAWDOWN_SALE: '#f59e0b', WATCH: '#64748b', EXTENDED: '#a855f7', BROKEN_STAGE4: '#f43f5e' };
+      const tierCol = { CRITICAL: '#ef4444', HIGH: '#f59e0b', MODERATE: '#0ea5e9', LOW: '#94a3b8' };
+      const sim = _ecoComputeShock();
+
+      // 3-Column Directional Flow SVG (Upstream Suppliers -> Anchor -> Downstream Customers + Bottom Competitors)
+      const W = 940, cardW = 205, cardH = 54, gapY = 12;
+      const maxCol = Math.max(sups.length, custs.length, 2);
+      const topH = Math.max(240, maxCol * (cardH + gapY) + 56);
+      const compH = comps.length ? 96 : 16;
+      const H = topH + compH;
+      const cx = W / 2, cy = topH / 2 + 8;
+      const leftX = 24, rightX = W - cardW - 24;
+
+      const defs = `<defs>
+        <marker id="eco-arr-sup" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0ea5e9"/></marker>
+        <marker id="eco-arr-cust" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/></marker>
+        <marker id="eco-arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/></marker>
+        <marker id="eco-arr-grn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/></marker>
+      </defs>`;
+
+      let svg = defs;
+      svg += `<text x="${leftX}" y="20" font-size="10.5" font-family="monospace" font-weight="800" fill="#0284c7" letter-spacing="0.6">⬅ UPSTREAM SUPPLIERS (${sups.length})</text>`;
+      svg += `<text x="${cx}" y="20" font-size="10.5" font-family="monospace" font-weight="800" fill="#7c3aed" text-anchor="middle" letter-spacing="0.6">FOCAL COMPANY</text>`;
+      svg += `<text x="${rightX + cardW}" y="20" font-size="10.5" font-family="monospace" font-weight="800" fill="#059669" text-anchor="end" letter-spacing="0.6">DOWNSTREAM CUSTOMERS (${custs.length}) ➡</text>`;
+
+      function drawCard(r, x, y, w, h, side) {
+        const dep = _ecoDepPct(r);
+        const isSel = st.selected === r.ticker;
+        const sc = setupCol[r.setup_tag] || '#64748b';
+        const depLbl = r.dependency_disclosed ? `${dep.toFixed(0)}% cited` : `~${dep.toFixed(0)}% est`;
+        const tkSafe = String(r.ticker || '').replace(/[^A-Z0-9._-]/g, '');
+        const r12 = r.ret_12_1m_pct != null ? `${r.ret_12_1m_pct >= 0 ? '+' : ''}${Number(r.ret_12_1m_pct).toFixed(0)}%` : '–';
+        let stroke = isSel ? '#7c3aed' : 'rgba(148,163,184,0.45)';
+        let fill = isSel ? 'rgba(124,58,237,0.09)' : 'var(--bg-surface, #ffffff)';
+        if (sim && isSel) {
+          stroke = sim.shock < 0 ? '#f43f5e' : '#10b981';
+          fill = sim.shock < 0 ? 'rgba(244,63,94,0.09)' : 'rgba(16,185,129,0.10)';
+        }
+        const roleShort = String(r.role_detail || r.relation || '').replace(/\s+/g, ' ').slice(0, 28);
+        return `<g style="cursor:pointer;" onclick="selectEcoNode('${tkSafe}')" ondblclick="window.open('/research/${encodeURIComponent(tkSafe)}','_blank')">
+          <title>${esc(r.ticker)} (${esc(r.direction || '')} · ${depLbl} · ${esc(r.setup_tag)}) — Click to model shock, double-click to open research</title>
+          <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.2 : 1.2}"/>
+          <rect x="${x}" y="${y}" width="4.5" height="${h}" rx="2" fill="${sc}"/>
+          <text x="${x + 12}" y="${y + 19}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main, #0f172a)">${esc(r.ticker)}</text>
+          <rect x="${x + w - 76}" y="${y + 7}" width="68" height="16" rx="8" fill="${r.dependency_disclosed ? 'rgba(239,68,68,0.14)' : 'rgba(100,116,139,0.12)'}"/>
+          <text x="${x + w - 42}" y="${y + 18.5}" font-size="9" font-family="monospace" font-weight="800" fill="${r.dependency_disclosed ? '#dc2626' : '#475569'}" text-anchor="middle">${esc(depLbl)}</text>
+          <text x="${x + 12}" y="${y + 34}" font-size="9.5" fill="var(--text-muted, #475569)">${esc(roleShort)}</text>
+          <text x="${x + 12}" y="${y + 47}" font-size="8.8" font-family="monospace" font-weight="700" fill="${sc}">${esc(r.setup_tag)} · 12m ${esc(r12)}</text>
+        </g>`;
+      }
+
+      const supStartY = Math.max(36, (topH - sups.length * (cardH + gapY)) / 2 + 8);
+      sups.forEach((r, i) => {
+        const y = supStartY + i * (cardH + gapY);
+        const dep = (st.selected === r.ticker && typeof st.customDepPct === 'number') ? st.customDepPct : _ecoDepPct(r);
+        const sw = Math.max(1.3, Math.min(5.5, dep / 8));
+        const activeShock = sim && (sim.node.ticker === r.ticker || (sim.dir === 'CUSTOMER' && sim.shock !== 0));
+        const col = activeShock ? (sim.revImpact < 0 ? '#f43f5e' : '#10b981') : '#0ea5e9';
+        const mk = activeShock ? (sim.revImpact < 0 ? 'url(#eco-arr-red)' : 'url(#eco-arr-grn)') : 'url(#eco-arr-sup)';
+        const x1 = leftX + cardW, y1 = y + cardH / 2, x2 = cx - 76, y2 = cy;
+        svg += `<path d="M ${x1} ${y1} C ${x1 + 65} ${y1}, ${x2 - 65} ${y2}, ${x2} ${y2}" fill="none" stroke="${col}" stroke-width="${sw.toFixed(1)}" opacity="${activeShock ? 0.95 : 0.45}" marker-end="${mk}"/>`;
+        svg += drawCard(r, leftX, y, cardW, cardH, 'sup');
+      });
+
+      const custStartY = Math.max(36, (topH - custs.length * (cardH + gapY)) / 2 + 8);
+      custs.forEach((r, i) => {
+        const y = custStartY + i * (cardH + gapY);
+        const dep = (st.selected === r.ticker && typeof st.customDepPct === 'number') ? st.customDepPct : _ecoDepPct(r);
+        const sw = Math.max(1.3, Math.min(5.5, dep / 8));
+        const activeShock = sim && (sim.node.ticker === r.ticker || (sim.dir === 'SUPPLIER' && sim.shock < 0));
+        const col = activeShock ? (sim.revImpact < 0 ? '#f43f5e' : '#10b981') : '#10b981';
+        const mk = activeShock ? (sim.revImpact < 0 ? 'url(#eco-arr-red)' : 'url(#eco-arr-grn)') : 'url(#eco-arr-cust)';
+        const x1 = cx + 76, y1 = cy, x2 = rightX, y2 = y + cardH / 2;
+        svg += `<path d="M ${x1} ${y1} C ${x1 + 65} ${y1}, ${x2 - 65} ${y2}, ${x2} ${y2}" fill="none" stroke="${col}" stroke-width="${sw.toFixed(1)}" opacity="${activeShock ? 0.95 : 0.45}" marker-end="${mk}"/>`;
+        svg += drawCard(r, rightX, y, cardW, cardH, 'cust');
+      });
+
+      // Center Anchor Hub Card (reflects live shock impact!)
+      const hubStroke = sim ? (sim.revImpact < 0 ? '#f43f5e' : '#10b981') : '#7c3aed';
+      const hubFill = sim ? (sim.revImpact < 0 ? 'rgba(244,63,94,0.08)' : 'rgba(16,185,129,0.10)') : 'var(--bg-surface, #ffffff)';
+      svg += `<rect x="${cx - 72}" y="${cy - 44}" width="144" height="88" rx="12" fill="${hubFill}" stroke="${hubStroke}" stroke-width="2.6"/>`;
+      svg += `<text x="${cx}" y="${cy - 14}" font-size="16" font-family="monospace" font-weight="900" fill="var(--text-main, #0f172a)" text-anchor="middle">${esc(sym)}</text>`;
+      if (sim) {
+        const sgn = sim.revImpact >= 0 ? '+' : '';
+        const eSgn = sim.epsImpact >= 0 ? '+' : '';
+        const ic = sim.revImpact < 0 ? '#e11d48' : '#059669';
+        svg += `<text x="${cx}" y="${cy + 8}" font-size="12" font-family="monospace" font-weight="900" fill="${ic}" text-anchor="middle">Rev ${sgn}${sim.revImpact.toFixed(1)}%</text>`;
+        svg += `<text x="${cx}" y="${cy + 25}" font-size="10.5" font-family="monospace" font-weight="700" fill="${ic}" text-anchor="middle">EPS ~${eSgn}${sim.epsImpact.toFixed(1)}%</text>`;
+      } else {
+        svg += `<text x="${cx}" y="${cy + 7}" font-size="9.5" font-family="monospace" fill="var(--text-muted, #475569)" text-anchor="middle">${sups.length} sup · ${custs.length} cust · ${comps.length} riv</text>`;
+        svg += `<text x="${cx}" y="${cy + 24}" font-size="9" fill="#7c3aed" text-anchor="middle">Click any node to shock</text>`;
+      }
+
+      // Bottom Rail: Competitors
+      if (comps.length) {
+        const railY = topH + 10;
+        svg += `<line x1="24" y1="${railY - 6}" x2="${W - 24}" y2="${railY - 6}" stroke="rgba(148,163,184,0.35)" stroke-dasharray="4 4"/>`;
+        svg += `<text x="24" y="${railY + 8}" font-size="10" font-family="monospace" font-weight="800" fill="#64748b" letter-spacing="0.5">⚔️ DIRECT COMPETITORS &amp; SHARE-SHIFT RIVALS (${comps.length})</text>`;
+        const cw = Math.min(180, (W - 48 - (comps.length - 1) * 10) / Math.max(1, comps.length));
+        comps.forEach((r, i) => {
+          const x = 24 + i * (cw + 10);
+          svg += drawCard(r, x, railY + 16, cw, 54, 'comp');
+        });
+      }
+
+      // Shock Simulator Controls Bar
+      const selNode = rows.find(x => x.ticker === st.selected) || rows[0] || null;
+      const curDep = selNode ? ((typeof st.customDepPct === 'number') ? st.customDepPct : _ecoDepPct(selNode)) : 15;
+      const optsHtml = rows.map(r => `<option value="${esc(r.ticker)}" ${r.ticker === st.selected ? 'selected' : ''}>${esc(r.ticker)} (${esc(r.direction || 'LINK')} · ${r.dependency_disclosed ? _ecoDepPct(r).toFixed(0)+'% cited' : '~'+_ecoDepPct(r).toFixed(0)+'% est'})</option>`).join('');
+
+      const simCard = sim ? `
+        <div style="margin-top:8px; padding:10px 14px; border-radius:8px; background:${sim.revImpact < 0 ? 'rgba(244,63,94,0.08)' : 'rgba(16,185,129,0.09)'}; border:1px solid ${sim.revImpact < 0 ? 'rgba(244,63,94,0.4)' : 'rgba(16,185,129,0.4)'};">
+          <div style="font-size:12.5px; font-weight:900; color:${sim.revImpact < 0 ? '#e11d48' : '#059669'};">${sim.revImpact < 0 ? '⚠️' : '🚀'} ${esc(sim.headline)}</div>
+          <div style="font-size:11px; color:var(--text-main); margin-top:4px;">${esc(sim.rippleNote)}</div>
+          <div style="font-size:9.5px; font-family:monospace; color:var(--text-muted); margin-top:4px;">Model basis: ${sim.node.dependency_disclosed ? 'Disclosed %' : 'Editable tier estimate'} (${sim.dep.toFixed(0)}%) × Shock (${sim.shock >= 0 ? '+' : ''}${sim.shock}%) · Switching cost: ${esc(sim.node.switching_cost || 'MEDIUM')} · Operating leverage ~1.65-1.8×</div>
+        </div>` : '';
+
+      const trs = rows.map(r => {
+        const tkUrl = encodeURIComponent(String(r.ticker || ''));
+        const tkSafe = String(r.ticker || '').replace(/[^A-Z0-9._-]/g, '');
+        const dep = _ecoDepPct(r);
+        const dirBadgeCol = r.direction === 'SUPPLIER' ? '#0284c7' : (r.direction === 'CUSTOMER' ? '#059669' : '#64748b');
+        const refStr = String(r.source_ref || '');
+        const srcCell = /^https?:\/\//i.test(refStr)
+          ? `<a href="${esc(refStr)}" target="_blank" rel="noopener noreferrer" style="color:var(--cyan); text-decoration:none;">${esc(r.source_type || 'link')} ↗</a>`
+          : esc(r.source_type || '');
+        return `<tr style="${st.selected === r.ticker ? 'background:rgba(124,58,237,0.07);' : ''}">
+          <td style="padding:6px 8px; font-weight:800;"><a href="/research/${tkUrl}" style="color:var(--cyan); text-decoration:none;">${esc(r.ticker)}</a></td>
+          <td style="padding:6px 8px;"><span style="font-family:monospace; font-size:9.5px; font-weight:800; color:${dirBadgeCol};">${esc(r.direction || 'LINK')}</span></td>
+          <td style="padding:6px 8px; font-family:monospace; font-size:10.5px;">
+            <b style="color:${r.dependency_disclosed ? '#dc2626' : 'var(--text-main)'};">${r.dependency_disclosed ? dep.toFixed(0)+'%' : '~'+dep.toFixed(0)+'%'}</b>
+            <span style="font-size:9px; color:var(--text-muted);">${r.dependency_disclosed ? 'cited' : 'est'} · ${esc(r.switching_cost || 'MED')}</span>
+          </td>
+          <td style="padding:6px 8px; color:var(--text-muted); font-size:11px;">${esc((r.role_detail || '').slice(0, 95))}${r.if_lost ? `<div style="font-size:9.5px; color:#e11d48; margin-top:2px;">If lost: ${esc(r.if_lost.slice(0, 95))}</div>` : ''}</td>
+          <td style="padding:6px 8px;"><span style="font-family:monospace; font-size:10px; font-weight:800; color:${setupCol[r.setup_tag] || '#64748b'};">${esc(r.setup_tag)}</span></td>
+          <td style="padding:6px 8px; text-align:right; font-family:monospace;">${r.ret_5d_pct ?? '–'}</td>
+          <td style="padding:6px 8px; text-align:right; font-family:monospace;">${r.ret_12_1m_pct ?? '–'}</td>
+          <td style="padding:6px 8px; font-size:9.5px;">${srcCell}</td>
+          <td style="padding:6px 8px;"><button onclick="selectEcoNode('${tkSafe}', -50)" style="cursor:pointer; font-size:9.5px; padding:2px 6px; border-radius:4px; border:1px solid rgba(244,63,94,0.45); background:rgba(244,63,94,0.08); color:#e11d48;">Shock</button></td>
+        </tr>`;
+      }).join('');
+
+      st.bodyEl.innerHTML = `
+        <div style="padding:2px 0 10px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <div>
+              <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} VALUE-CHAIN DEPENDENCY &amp; SHOCK SIMULATOR</div>
+              <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${sups.length} suppliers · ${custs.length} customers · ${comps.length} competitors · Line thickness = dependency % · Click node to simulate outage/orders, double-click to open research</div>
+            </div>
+            <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved</button>
+          </div>
+
+          <div style="margin-top:10px; padding:10px 12px; border-radius:8px; background:var(--bg-subtle, #f8fafc); border:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:11px;">
+            <b style="color:#7c3aed;">⚡ WHAT-IF SHOCK:</b>
+            <select onchange="selectEcoNode(this.value)" style="padding:4px 8px; border-radius:6px; border:1px solid var(--border); font-family:monospace; font-size:11px; background:var(--bg-surface); color:var(--text-main);">${optsHtml}</select>
+            <button onclick="setEcoShock(-50)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-50?'#f43f5e':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-50?'#fff':'#e11d48'}; font-weight:700; font-size:10.5px;">🔴 Outage / Cut (-50%)</button>
+            <button onclick="setEcoShock(-100)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-100?'#be123c':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-100?'#fff':'#be123c'}; font-weight:700; font-size:10.5px;">💥 Lost 100%</button>
+            <button onclick="setEcoShock(35)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(16,185,129,0.45); background:${st.shockPct===35?'#10b981':'rgba(16,185,129,0.08)'}; color:${st.shockPct===35?'#fff':'#059669'}; font-weight:700; font-size:10.5px;">🟢 New Orders (+35%)</button>
+            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Dep %: <input type="range" min="2" max="100" value="${Math.round(curDep)}" oninput="setEcoDep(this.value)" style="width:72px;"/><b>${Math.round(curDep)}%</b></label>
+            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Shock: <input type="range" min="-100" max="100" step="5" value="${st.shockPct || 0}" oninput="setEcoShock(this.value)" style="width:78px;"/><b>${(st.shockPct||0)>=0?'+':''}${st.shockPct||0}%</b></label>
+            ${st.shockPct ? `<button onclick="setEcoShock(0)" style="cursor:pointer; padding:3px 7px; border-radius:5px; border:1px solid var(--border); background:transparent; color:var(--text-muted); font-size:10px;">Reset</button>` : ''}
+          </div>
+          ${simCard}
+        </div>
+
+        <div style="overflow-x:auto; background:var(--bg-subtle, #f8fafc); border:1px solid var(--border); border-radius:10px; padding:10px 6px;">
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%; min-width:720px; display:block;">${svg}</svg>
+        </div>
+
+        <div style="overflow-x:auto; margin-top:12px;">
+          <table style="width:100%; border-collapse:collapse; font-size:11px;">
+            <thead><tr style="color:var(--text-muted); text-align:left; border-bottom:1px solid var(--border);">
+              <th style="padding:5px 8px;">Ticker</th><th style="padding:5px 8px;">Link</th><th style="padding:5px 8px;">Dependency %</th>
+              <th style="padding:5px 8px;">Role &amp; Downside Risk (cited)</th><th style="padding:5px 8px;">Setup</th>
+              <th style="padding:5px 8px; text-align:right;">5d %</th><th style="padding:5px 8px; text-align:right;">12-1m %</th>
+              <th style="padding:5px 8px;">Source</th><th style="padding:5px 8px;">Model</th>
+            </tr></thead>
+            <tbody>${trs || '<tr><td colspan="9" style="padding:14px; color:var(--text-muted);">No grounded nodes found.</td></tr>'}</tbody>
+          </table>
+        </div>`;
+    }
+
+    function selectEcoNode(tk, presetShock) {
+      if (!_ecoState) return;
+      _ecoState.selected = tk;
+      _ecoState.customDepPct = null;
+      if (typeof presetShock === 'number') _ecoState.shockPct = presetShock;
+      else if (!_ecoState.shockPct) _ecoState.shockPct = -50;
+      _renderEcoView();
+    }
+    function setEcoShock(val) { if (!_ecoState) return; _ecoState.shockPct = Number(val) || 0; _renderEcoView(); }
+    function setEcoDep(val) { if (!_ecoState) return; _ecoState.customDepPct = Number(val) || 10; _renderEcoView(); }
+
     async function renderEcosystemTab(ticker, bodyEl) {
       const sym = String(ticker || '').toUpperCase();
-      bodyEl.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">🕸️ Mapping ${esc(sym)} ecosystem (SEC filings · grounded web · peers)…</div>`;
+      bodyEl.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">🕸️ Mapping ${esc(sym)} upstream suppliers, customer % concentration &amp; competitors…</div>`;
       let d;
       try {
         const r = await fetch(`/api/research/ecosystem/${encodeURIComponent(sym)}`);
@@ -2453,83 +2703,15 @@
         return;
       }
       const rows = d.candidates || [];
-      const ring = { SEC_FILING: 1, GOOGLE_GROUNDED: 2, PARALLEL_GROUNDED: 2, DDG_GROUNDED: 2, BRAVE_GROUNDED: 2, FINNHUB_PEER: 3 };
-      const color = { BASING_COIL: '#10b981', RS_CORE: '#22d3ee', DRAWDOWN_SALE: '#f59e0b', WATCH: '#64748b', EXTENDED: '#a855f7', BROKEN_STAGE4: '#f43f5e' };
-      const srcColor = { SEC_FILING: '#38bdf8', GOOGLE_GROUNDED: '#facc15', PARALLEL_GROUNDED: '#facc15', DDG_GROUNDED: '#facc15', BRAVE_GROUNDED: '#f97316', FINNHUB_PEER: '#94a3b8' };
-
-      const W = 760, H = 420, cx = W / 2, cy = H / 2;
-      const groups = { 1: [], 2: [], 3: [] };
-      rows.forEach(r => (groups[ring[r.source_type] || 3]).push(r));
-      const R = { 1: 120, 2: 180, 3: 240 };
-      let svg = `<rect width="${W}" height="${H}" fill="none"/>`;
-      Object.entries(groups).forEach(([lvl, arr]) => {
-        if (!arr.length) return;
-        const rad = R[lvl];
-        arr.forEach((r, i) => {
-          const a = (i / arr.length) * Math.PI * 2 - Math.PI / 2 + (Number(lvl) * 0.4);
-          const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
-          const tkSafe = encodeURIComponent(String(r.ticker || ''));
-          const navAttr = `style="cursor:pointer;" onclick="if(event.metaKey||event.ctrlKey){window.open('/research/${tkSafe}','_blank');}else{window.location.href='/research/${tkSafe}';}"`;
-          svg += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="1.1" opacity="0.5"/>`;
-          svg += `<g ${navAttr}><title>${esc(r.ticker)} (${esc(r.setup_tag)}) — ${esc(r.role_detail || r.relation || '')}</title>`;
-          svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7.5" fill="${color[r.setup_tag] || '#64748b'}" stroke="${srcColor[r.source_type] || '#475569'}" stroke-width="2"/>`;
-          svg += `<text x="${(x + (Math.cos(a) >= 0 ? 11 : -11)).toFixed(1)}" y="${(y + 3).toFixed(1)}" font-size="10.5" font-family="monospace" font-weight="700" fill="var(--text-main)" text-anchor="${Math.cos(a) >= 0 ? 'start' : 'end'}">${esc(r.ticker)}</text></g>`;
-        });
-      });
-      svg += `<circle cx="${cx}" cy="${cy}" r="26" fill="var(--bg-surface)" stroke="#a855f7" stroke-width="2.5"/>`;
-      svg += `<text x="${cx}" y="${cy + 4}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main)" text-anchor="middle">${esc(sym)}</text>`;
-
-      const symSafe = sym.replace(/[^A-Z0-9._-]/g, '');
-      const trs = rows.map(r => {
-        const tkUrl = encodeURIComponent(String(r.ticker || ''));
-        const refStr = String(r.source_ref || '');
-        const srcCell = /^https?:\/\//i.test(refStr)
-          ? `<a href="${esc(refStr)}" target="_blank" rel="noopener noreferrer" style="color:var(--cyan); text-decoration:none;">${esc(r.source_type || 'link')} ↗</a>`
-          : esc(r.source_type || '');
-        return `<tr>
-        <td style="padding:5px 8px; font-weight:800;"><a href="/research/${tkUrl}" style="color:var(--cyan); text-decoration:none;">${esc(r.ticker)}</a></td>
-        <td style="padding:5px 8px; color:var(--text-muted); font-size:11px;">${esc((r.role_detail || r.relation || '').slice(0, 120))}</td>
-        <td style="padding:5px 8px;"><span style="font-family:monospace; font-size:10px; font-weight:800; color:${color[r.setup_tag] || '#64748b'};">${esc(r.setup_tag)}</span></td>
-        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_5d_pct ?? '–'}</td>
-        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_6m_pct ?? '–'}</td>
-        <td style="padding:5px 8px; text-align:right; font-family:monospace;">${r.ret_12_1m_pct ?? '–'}</td>
-        <td style="padding:5px 8px; text-align:right; font-family:monospace; color:${(r.pullback_60d_pct || 0) < -7 ? '#f59e0b' : 'var(--text-muted)'};">${r.pullback_60d_pct ?? '–'}%</td>
-        <td style="padding:5px 8px; font-size:10px; color:${r.dr_verdict ? '#10b981' : 'var(--text-muted)'};">${esc(r.dr_verdict || 'unvetted')}</td>
-        <td style="padding:5px 8px; font-size:9.5px; color:var(--text-muted);">${srcCell}</td>
-      </tr>`;
-      }).join('');
-
-      bodyEl.innerHTML = `
-        <div style="padding:4px 0 12px;">
-          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
-            <div>
-              <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} ECOSYSTEM · WHO SUPPLIES / BUYS / COMPETES</div>
-              <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${rows.length} grounded nodes · every ticker cited by an SEC 10-K/10-Q/8-K, a grounded web source, or Finnhub peers</div>
-            </div>
-            <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved for Mid Deep</button>
-          </div>
-          <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:9.5px; font-family:monospace; color:var(--text-muted);">
-            <span><b style="color:#38bdf8;">●</b> SEC filing (ring 1)</span>
-            <span><b style="color:#facc15;">●</b> Grounded web (ring 2)</span>
-            <span><b style="color:#94a3b8;">●</b> Peer group (ring 3)</span>
-            <span><b style="color:#10b981;">●</b> Coiling</span><span><b style="color:#22d3ee;">●</b> RS core</span>
-            <span><b style="color:#f59e0b;">●</b> Drawdown sale</span><span><b style="color:#f43f5e;">●</b> Broken</span>
-          </div>
-        </div>
-        <div style="overflow-x:auto; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:6px;">
-          <svg viewBox="0 0 ${W} ${H}" style="width:100%; max-height:430px; display:block;">${svg}</svg>
-        </div>
-        <div style="overflow-x:auto; margin-top:12px;">
-          <table style="width:100%; border-collapse:collapse; font-size:11px;">
-            <thead><tr style="color:var(--text-muted); text-align:left; border-bottom:1px solid var(--border);">
-              <th style="padding:4px 8px;">Ticker</th><th style="padding:4px 8px;">Role (cited)</th><th style="padding:4px 8px;">Setup</th>
-              <th style="padding:4px 8px; text-align:right;">5d %</th><th style="padding:4px 8px; text-align:right;">6m %</th>
-              <th style="padding:4px 8px; text-align:right;">12-1m %</th><th style="padding:4px 8px; text-align:right;">Pullback</th>
-              <th style="padding:4px 8px;">DR</th><th style="padding:4px 8px;">Source</th>
-            </tr></thead>
-            <tbody>${trs || '<tr><td colspan="9" style="padding:14px; color:var(--text-muted);">No grounded nodes found.</td></tr>'}</tbody>
-          </table>
-        </div>`;
+      const sups = rows.filter(r => r.direction === 'SUPPLIER');
+      const custs = rows.filter(r => r.direction === 'CUSTOMER');
+      const comps = rows.filter(r => r.direction !== 'SUPPLIER' && r.direction !== 'CUSTOMER');
+      const firstSel = (custs[0] || sups[0] || comps[0] || {}).ticker || null;
+      _ecoState = {
+        sym, symSafe: sym.replace(/[^A-Z0-9._-]/g, ''), bodyEl, rows, sups, custs, comps,
+        selected: firstSel, shockPct: 0, customDepPct: null,
+      };
+      _renderEcoView();
     }
 
     async function queueEcosystem(sym, n, btn) {

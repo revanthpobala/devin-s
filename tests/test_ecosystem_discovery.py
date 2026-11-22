@@ -139,3 +139,20 @@ def test_prose_acronyms_and_self_node_and_uncited_web_dropped(monkeypatch):
     monkeypatch.setattr(ed, "_finnhub_peers", lambda a: [])
     monkeypatch.setattr(ed, "_web_answer", lambda q: ("Uncited mention of GLW", [], "GOOGLE_GROUNDED"))
     assert ed.discover_ecosystem("serdes", anchor_ticker="CRDO") == []
+
+
+def test_direction_and_disclosed_dependency_pct_extraction():
+    txt = (
+        "### Upstream Suppliers\n"
+        "* **TSM** is the sole-source wafer foundry supplying 100% of dies.\n"
+        "### Downstream Customers\n"
+        "* **MSFT** is the largest customer accounting for 42% of FY25 revenue.\n"
+        "### Competitors\n"
+        "* **MRVL** competes directly in optical DSPs.\n"
+    )
+    m_sup = ed._infer_direction_and_dep(txt, "TSM", "VALUE_CHAIN_BENEFICIARY")
+    m_cust = ed._infer_direction_and_dep(txt, "MSFT", "VALUE_CHAIN_BENEFICIARY")
+    m_comp = ed._infer_direction_and_dep(txt, "MRVL", "VALUE_CHAIN_BENEFICIARY")
+    assert m_sup["direction"] == "SUPPLIER" and m_sup["dependency_pct"] == 100.0 and m_sup["switching_cost"] == "HIGH"
+    assert m_cust["direction"] == "CUSTOMER" and m_cust["dependency_pct"] == 42.0 and m_cust["dependency_tier"] == "CRITICAL"
+    assert m_comp["direction"] == "COMPETITOR" and m_comp["dependency_pct"] is None and not m_comp["dependency_disclosed"]
