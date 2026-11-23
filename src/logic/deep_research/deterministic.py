@@ -481,7 +481,7 @@ daily highs/lows) and write the reasoning. Output one JSON object and nothing el
  "risks": ["external, dated events and exposures (macro prints, legal, financing), 3-5 lines"],
  "wrong_if": "the single clearest falsifier of this thesis, 1-2 lines",
  "vs_alternatives": "versus doing nothing or holding SPY, weighing the quant base rates, 1-2 lines",
- "fundamentals": ["reported actuals, 4-6 lines, every figure cited to an SEC XBRL, SEC 8-K or Broker fundamentals section: revenue and earnings growth, margins, free cash flow (OCF minus capex), balance sheet, P/E and EPS; analyst targets, ratings, guidance commentary and insider flow go in market_context"],
+ "fundamentals": ["reported actuals, 4-6 lines, every figure cited ONLY to sections titled 'SEC ...' or 'Broker fundamentals' (NEVER cite a general 'Fundamentals' summary section): revenue and earnings growth, margins, free cash flow (OCF minus capex), balance sheet, P/E and EPS; analyst targets, ratings, guidance commentary and insider flow go in market_context"],
  "thesis": ["the case FOR the trade, 3-5 lines, weighing fundamentals and news together with the technicals"], "case_against": ["the argument that this thesis is wrong: interpretation, positioning and valuation, 3-5 lines; never restate a figure already given in `risks`"],
  "news_synthesis": ["dated company, sector and macro news that moves the stock, 4-8 lines, each with an ISO date"],
  "concurrence": ["what Report A and Report B agree on, 1-2 lines"],
@@ -2199,6 +2199,7 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
                     for i, c in enumerate(_dedupe_sources([c for c in source_links or []
                                           if str(c.get("url") or "").lower().startswith(("https://", "http://"))]), 1)],
         "audit": {"checks_passed": not fails, "fails": [esc(f) for f in fails], "adversary": adversary,
+                  "adversary_reason": esc(watch.get("adversary_reason") or ""),
                   "withheld": [esc(w) for w in (res.get("withheld") or [])],
                   "transmission_withheld": [esc(w) for w in (res.get("transmission_withheld") or [])],
                   "unverified_fields": res.get("unverified_fields") or [],
@@ -2464,8 +2465,9 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         adversary = adversary_verdict(adv_text)
         if adversary != "PASS":
             if adversary_has_verdict(adv_text):
-                fails.append("adversarial pass: FAIL")
-                watch["adversary_reason"] = adversary_reason(adv_text)
+                adv_why = adversary_reason(adv_text)
+                watch["adversary_reason"] = adv_why
+                fails.append(f"adversarial pass: FAIL — {adv_why}" if adv_why else "adversarial pass: FAIL")
             else:
                 fails.append("adversarial pass: reviewer returned no verdict")
                 watch["adversary_reason"] = "the reviewer model returned no PASS/FAIL verdict; the plan is unreviewed"

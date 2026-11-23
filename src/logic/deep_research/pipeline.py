@@ -922,6 +922,7 @@ def run_deep_research(
                     tool_calls=stats_a.get("tool_calls", 0),
                     tokens=stats_a.get("tokens", 0),
                     tier=chosen_tier, job_id=job_id,
+                    details="" if p2.response else "MODEL_A_FAILED (empty response)",
                 )
 
                 if not skip_b and p2.ind_response:
@@ -936,7 +937,8 @@ def run_deep_research(
                 else:
                     record_research_timing(
                         ticker=ticker, target_date=date_str, stage="MODEL_B",
-                        seconds=0.0, tier=chosen_tier, job_id=job_id, details=f"Skipped in {chosen_tier}",
+                        seconds=0.0, tier=chosen_tier, job_id=job_id,
+                        details=f"Skipped via SKIP_MODEL_B" if skip_b else "MODEL_B_FAILED (empty response)",
                     )
 
                 clean_response, _ = save_model_a_report(

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.clients.llm_client import API_URL, query_local_llm
-from src.logic.deep_research.pass2 import _gpu_guard
+from src.logic.deep_research.pass2 import _LOCAL_GPU_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,9 @@ def _run_agent(
             else user_prompt
         )
         local_max_toks = min(max_tokens, 1536)
-        with _gpu_guard():
+        # Serialize Bull/Bear on local llama-server so each gets full batch speed (~238 vs 47 tok/s)
+        # AND reuses the shared debate_payload KV prefix at ~99% similarity instead of splitting -b 32.
+        with _LOCAL_GPU_LOCK:
             res = query_local_llm(
                 system_prompt=sys_prompt,
                 user_prompt=local_prompt,
