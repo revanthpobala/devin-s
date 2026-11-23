@@ -156,3 +156,42 @@ def test_direction_and_disclosed_dependency_pct_extraction():
     assert m_sup["direction"] == "SUPPLIER" and m_sup["dependency_pct"] == 100.0 and m_sup["switching_cost"] == "HIGH"
     assert m_cust["direction"] == "CUSTOMER" and m_cust["dependency_pct"] == 42.0 and m_cust["dependency_tier"] == "CRITICAL"
     assert m_comp["direction"] == "COMPETITOR" and m_comp["dependency_pct"] is None and not m_comp["dependency_disclosed"]
+
+
+def test_ahp_includes_anti_sycophancy_and_hedge_integrity():
+    from src.logic.anti_hallucination import ANTI_HALLUCINATION_DIRECTIVE, ensure_anti_hallucination_directive
+
+    out = ensure_anti_hallucination_directive("Base prompt")
+    assert "ANTI-SYCOPHANCY & VETO PERSISTENCE" in out
+    assert "MULTI-LEG HEDGE INTEGRITY" in out
+    assert ANTI_HALLUCINATION_DIRECTIVE in out
+
+
+def test_true_market_block_decodes_dw_and_omits_pead_for_portfolio():
+    from src.logic.deep_research.context_builder import build_true_market_and_pead_block
+
+    dw = {
+        "SPY Above 20 EMA (Swing Gate)": 0,
+        "SPY 52w Drawdown Pct": -11.5,
+        "SPY Drawdown Tranche (0-3)": 2,
+        "SPY RV20 Ann Pct": 26.3,
+        "SPY Vol Scale (Core)": 0.50,
+        "PEAD Drift Active": 1,
+        "PEAD Bars Since Gap": 4,
+        "PEAD Reaction Low": 142.50,
+    }
+    blk_tk = build_true_market_and_pead_block("CRDO", dw, cache_only=True)
+    assert "PAUSED" in blk_tk and "Tranche: 2/3" in blk_tk and "ACTIVE (Day 4/21" in blk_tk and "$142.50" in blk_tk
+
+    blk_pf = build_true_market_and_pead_block("", dw, cache_only=True)
+    assert "Tranche: 2/3" in blk_pf and "PEAD Earnings-Drift" not in blk_pf
+
+
+def test_ecosystem_per_ticker_locks_isolate_distinct_tickers():
+    from src.ui.routes import research as rr
+
+    with rr._ECO_LOCKS_GUARD:
+        l1 = rr._ECO_LOCKS.setdefault("CRDO", __import__("threading").Lock())
+        l2 = rr._ECO_LOCKS.setdefault("AMZN", __import__("threading").Lock())
+        l1_again = rr._ECO_LOCKS.setdefault("CRDO", __import__("threading").Lock())
+    assert l1 is l1_again and l1 is not l2

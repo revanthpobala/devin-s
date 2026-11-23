@@ -130,6 +130,15 @@ def create_app() -> FastAPI:
         rehydrate_active_jobs()
         dispatch_next_queued_job()
         start_all_daemons()
+        # Warm RS-Core cache in background so Chat's cache_only=True regime block is populated from turn 1.
+        import threading as _th
+        def _warm_rs():
+            try:
+                from src.screener.rs_core_engine import compute_rs_core_portfolio
+                compute_rs_core_portfolio()
+            except Exception:
+                pass
+        _th.Thread(target=_warm_rs, daemon=True, name="WarmRSCore").start()
 
     @app.on_event("shutdown")
     def on_shutdown():
