@@ -933,6 +933,11 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         # A defined-risk vertical's loss is capped by its strikes, not by the underlying's intraday
         # wick: 56% of stopped equity longs bounced straight back. Score it on the daily close and on
         # the spread's own max loss. Swing shares get the measured two-stage exit (50% at +1.5R).
+        is_leaps = bool(
+            is_options
+            and ("LEAPS" in str(t.get("trade_structure") or "").upper()
+                 or str(t.get("vehicle_tier") or "").lower() == "leaps")
+        )
         is_dr_vertical = bool(
             is_options and long_k > 0 and short_k > 0 and max_loss > 0
             and struct in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD",
@@ -951,10 +956,10 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             target_2=float(t.get("target_2") or 0.0),
             live_price=spot,
             current_status=status,
-            max_holding_bars=hold_bars,
+            max_holding_bars=90 if is_leaps else hold_bars,
             skip_setup_bar=True,
             setup_lane=s_lane or None,
-            close_only_stop=is_dr_vertical,
+            close_only_stop=(is_dr_vertical or is_leaps),
             scale_at_r=None if (is_options or is_income or s_lane in MEAN_REVERSION_LANES) else 1.5,
         )
         status = eval_res["status"]
@@ -971,7 +976,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             risk_amt = None
 
         was_filled = bool(eval_res.get("was_filled"))
-        if was_filled and status in ("IN_TRADE", "IN_ZONE") and not is_dr_vertical and not is_income and spot > 0:
+        if was_filled and status in ("IN_TRADE", "IN_ZONE") and not is_dr_vertical and not is_leaps and not is_income and spot > 0:
             if stop > 0 and ((side == "LONG" and spot <= stop) or (side == "SHORT" and spot >= stop)):
                 status = "STOP_BREACHED"
                 eval_res["exit_price"] = stop

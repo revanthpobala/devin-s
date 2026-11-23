@@ -91,7 +91,7 @@ def test_absent_packs_stay_unmeasured_not_false():
 
 def _onset(**kw):
     base = dict(
-        ticker="TEST", date="2026-09-30", close=100.0, stop=95.0, target=115.0, atr=5.0,
+        ticker="TEST", date="2026-09-30", close=100.0, stop=92.5, target=120.0, atr=5.0,
         long_in_zone=True, long_rr_valid=True, fade_long=False, pb_funnel=True,
         packs_present=True,
     )
@@ -176,15 +176,15 @@ def test_rr_is_not_computed_when_price_is_at_or_below_stop():
 # --- lane assignment and priors -------------------------------------------------------------------
 
 def test_lane_is_assigned_by_rr_tier():
-    assert _onset(target=112.0).lane == "rr_at_market_lane"          # RR 2.4
-    assert _onset(target=115.0).lane == "rr_at_market_lane_strong"   # RR 3.0
-    assert _onset(target=125.0).lane == "rr_at_market_lane_strong"   # RR 5.0
-    assert _onset(target=108.0).lane == "rr_at_market_lane_marginal" # RR 1.6
-    assert _onset(target=106.0).lane is None                         # RR 1.2 (< min_rr 1.5)
+    assert _onset(target=118.0).lane == "rr_at_market_lane"          # RR 2.4
+    assert _onset(target=122.5).lane == "rr_at_market_lane_strong"   # RR 3.0
+    assert _onset(target=137.5).lane == "rr_at_market_lane_strong"   # RR 5.0
+    assert _onset(target=112.0).lane == "rr_at_market_lane_marginal" # RR 1.6
+    assert _onset(target=109.0).lane is None                         # RR 1.2 (< min_rr 1.5)
 
 
 def test_pb_split_prior_is_attached():
-    o = _onset(target=125.0, pb_funnel=True)
+    o = _onset(target=137.5, pb_funnel=True)
     assert (o.lane_prior_win, o.lane_prior_ev) == LANE_PRIORS_PB[("rr_at_market_lane_strong", True)]
 
     no_pb = _onset(target=125.0, pb_funnel=False)
@@ -210,8 +210,8 @@ def test_stop_inside_noise_is_flagged():
     assert tight.rr_at_market > 50
     assert "inside noise" in entry_body(tight)
 
-    sane = _onset(close=100.0, stop=96.5, target=120.0, atr=5.0)
-    assert sane.stop_width_atr == pytest.approx(0.7)
+    sane = _onset(close=100.0, stop=93.75, target=120.0, atr=5.0)
+    assert sane.stop_width_atr == pytest.approx(1.25)
     assert sane.stop_tight is False
     assert "inside noise" not in entry_body(sane)
 
@@ -366,7 +366,7 @@ def test_body_carries_the_prior_and_the_base_rate_line():
 
 def test_body_quotes_the_measured_stop_width():
     body = entry_body(_onset(atr=5.0))
-    assert "1.00 ATR" in body
+    assert "1.50 ATR" in body
 
 
 # --- never-push list ----------------------------------------------------------------------------
@@ -612,11 +612,11 @@ def test_risk_event_carries_the_stop_width(monkeypatch, tmp_path):
 
 def test_risk_body_flags_a_wide_stop_as_unremarkable(monkeypatch, tmp_path):
     sent = _risk_capture(monkeypatch, tmp_path)
-    # close 90.00 vs stop 95.00 on a 5.0 ATR name -> a 1.00 ATR stop, at the corpus median.
-    fire_risk(evaluate_risk("GLW", 95.0, 90.0, prev_close=99.0, date="2026-09-28", atr=5.0))
+    # close 87.50 vs stop 95.00 on a 5.0 ATR name -> a 1.50 ATR stop, above the 1.25 ATR floor.
+    fire_risk(evaluate_risk("GLW", 95.0, 87.50, prev_close=99.0, date="2026-09-28", atr=5.0))
     body = sent[0]
-    assert "1.00 ATR" in body
-    assert "inside noise" not in body, "a stop at the median is not an artifact"
+    assert "1.50 ATR" in body
+    assert "inside noise" not in body, "a wide stop above the floor is not an artifact"
 
 
 def test_risk_body_says_unknown_rather_than_guessing(monkeypatch, tmp_path):

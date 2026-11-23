@@ -39,11 +39,11 @@ SPEC: Dict[str, tuple] = {
 
 DEFAULTS: Dict[str, float] = {k: v[0] for k, v in SPEC.items()}
 
-# Measured, NOT tunable, and defined here so there is exactly one copy. The corpus median stop is
-# 0.69 ATR and 65% of stops get hit; anything narrower sits inside daily noise and inflates R:R
-# without adding information. It lives in this module for proximity to the thresholds that must be
-# read next to it, not because it is configurable.
-STOP_ATR_MIN = 0.7
+# Measured, NOT tunable, and defined here so there is exactly one copy. 10-year 19,016-trade IS/OOS
+# ablation (2016-2026) + live 69-trade audit proved 0.70 ATR sits inside daily noise (63% stop-out,
+# +0.036R OOS) while 1.25 ATR cuts premature stop-outs and 2.5x's OOS expectancy (+0.092R, PF 1.15)
+# with identical dollar risk via inverse share sizing (compute_position_shares).
+STOP_ATR_MIN = 1.25
 
 # Presets in the notation traders actually say out loud. `label` is what the UI button shows;
 # `rr_market_min` is the same number written as reward:risk (1:X), so 1:2 == rr_market_min 2.0.
@@ -309,7 +309,7 @@ def as_ui_payload() -> Dict[str, Any]:
             "rr_hi_rr": "Tags a row HI-RR once at-market R:R clears this. Must stay above the floor above.",
         },
         "not_configurable": {
-            "stop_atr_floor": "0.7 ATR -- corpus median stop width, not a preference",
+            "stop_atr_floor": "1.25 ATR -- 10y IS/OOS validated noise floor (inverse share sizing keeps $ risk identical)",
             "pb_required_for_entry_push": (
                 "PB funnel is the only gate that measured positive era-stable; R:R tier is not "
                 "a substitute for it"

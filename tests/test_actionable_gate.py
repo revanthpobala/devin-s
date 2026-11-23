@@ -23,7 +23,7 @@ def _dw(**overrides):
     base = {
         "long_in_zone": 1.0,
         "long_rr_at_market": 2.5,
-        "long_stop_loss": 95.0,
+        "long_stop_loss": 92.5,
         "atr14": 5.0,
         "price": 100.0,
         "signal_pack": 36.0,   # bit2 (fade off) + bit5 (PB)
@@ -55,8 +55,8 @@ class TestGatePasses:
         assert fails == []
 
     def test_stop_width_exactly_at_floor(self):
-        """(entry - stop) / ATR == 0.7 is the floor, not below it."""
-        dw = _dw(long_stop_loss=96.5, atr14=5.0)
+        """(entry - stop) / ATR == 1.25 is the floor, not below it."""
+        dw = _dw(long_stop_loss=93.75, atr14=5.0)
         plan = _plan(entry=100.0)
         ok, fails = is_actionable(dw, plan)
         assert ok is True
@@ -187,7 +187,7 @@ class TestGateFails:
 
     def test_short_passes_in_bearish_tide_and_fails_in_bullish_tide(self):
         from src.logic.actionable_gate import clamp_mean_reversion_t1
-        short_plan = {"side": "short", "entry": 100.0, "stop": 105.0, "t1": 88.0, "atr": 5.0, "in_zone": 1.0}
+        short_plan = {"side": "short", "entry": 100.0, "stop": 107.0, "t1": 85.0, "atr": 5.0, "in_zone": 1.0}
         ok_bear, fails_bear = is_actionable({}, {**short_plan, "spy_above_ema20": False})
         assert ok_bear is True and fails_bear == []
         ok_bull, fails_bull = is_actionable({}, {**short_plan, "spy_above_ema20": True})
@@ -320,8 +320,8 @@ class TestStopWidthPrecision:
         assert any("0.69" in f for f in fails), fails
 
     def test_width_0_70_passes(self):
-        """0.70 ATR == floor: passes."""
-        dw = _dw(long_stop_loss=96.5, atr14=5.0)
+        """1.25 ATR == floor: passes."""
+        dw = _dw(long_stop_loss=93.75, atr14=5.0)
         plan = _plan(entry=100.0)
         ok, fails = is_actionable(dw, plan)
         assert ok is True

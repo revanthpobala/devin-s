@@ -267,7 +267,6 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
             and pine_st <= floor_st
             and pine_st >= round(base_px - 2.5 * atr, 2)
             and pine_st >= round(base_px * 0.75, 2)
-            and (has_pine_zone or (pine_st >= round(base_px - 1.5 * atr, 2)))
         )
         reg["ATR_FLOOR_STOP"] = ({"price": pine_st, "source": f"PINE_STOP (already {STOP_ATR_MIN:g} ATR below {base_name})"}
                                  if pine_valid else

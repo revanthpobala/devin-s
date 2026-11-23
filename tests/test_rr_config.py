@@ -213,7 +213,7 @@ def test_stop_atr_floor_has_exactly_one_definition():
     """It was 0.7 in three places; a measured constant with several copies is a drift risk."""
     from src.tracking import entry_risk_alerts
 
-    assert rc.STOP_ATR_MIN == 0.7
+    assert rc.STOP_ATR_MIN == 1.25
     assert entry_risk_alerts.STOP_ATR_MIN == rc.STOP_ATR_MIN
     assert desk_mod.STOP_ATR_NOISE_FLOOR == rc.STOP_ATR_MIN
 
@@ -235,7 +235,7 @@ def test_the_triage_step_reads_the_same_thresholds():
 def test_stop_atr_floor_is_not_tunable():
     from src.tracking.entry_risk_alerts import STOP_ATR_MIN
 
-    assert STOP_ATR_MIN == 0.7
+    assert STOP_ATR_MIN == 1.25
     with pytest.raises(ValueError):
         rc.set_rr_config(stop_atr_floor=0.2)
     # A 0.2-ATR stop stays flagged no matter where the R:R floor sits.
