@@ -170,6 +170,16 @@ def _edge_db() -> sqlite3.Connection:
             source_type TEXT, source_ref TEXT, updated_at TEXT, meta_json TEXT,
             PRIMARY KEY (anchor_or_theme, ticker)
         );
+        CREATE TABLE IF NOT EXISTS ecosystem_profiles (
+            cache_key TEXT PRIMARY KEY,
+            anchor_ticker TEXT,
+            summary TEXT,
+            concentration_note TEXT,
+            bottlenecks_json TEXT,
+            catalysts_json TEXT,
+            citations_json TEXT,
+            updated_at TEXT
+        );
         """
     )
     cols = {r[1] for r in conn.execute("PRAGMA table_info(ecosystem_edges)").fetchall()}
@@ -177,6 +187,88 @@ def _edge_db() -> sqlite3.Connection:
         conn.execute("ALTER TABLE ecosystem_edges ADD COLUMN meta_json TEXT")
         conn.commit()
     return conn
+
+
+def _canonical_cache_key(query: str, anchor: str) -> str:
+    """Normalize generic company supply-chain queries to `ANCHOR:<SYM>` so /research/{sym}/eco,
+    Chat queries, and bellwether_ripple share one 14-day cache instead of re-querying Google."""
+    q_low = str(query or "").strip().lower()
+    if anchor and (not q_low or any(k in q_low for k in ("suppliers", "customers", "competitors", "supply chain", "ecosystem", "value chain")) and len(q_low.split()) <= 8):
+        return f"ANCHOR:{anchor}"
+    return f"{anchor}|{query}"[:180]
+
+
+def _profile_get(key: str) -> Dict[str, Any]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=EDGE_TTL_DAYS)).isoformat()
+    try:
+        with _edge_db() as conn:
+            conn.row_factory = sqlite3.Row
+            r = conn.execute(
+                "SELECT * FROM ecosystem_profiles WHERE cache_key = ? AND updated_at >= ?", (key, cutoff)
+            ).fetchone()
+            if not r:
+                return {}
+            return {
+                "summary": r["summary"] or "",
+                "concentration_note": r["concentration_note"] or "",
+                "bottlenecks": json.loads(r["bottlenecks_json"] or "[]"),
+                "catalysts": json.loads(r["catalysts_json"] or "[]"),
+                "citations": json.loads(r["citations_json"] or "[]"),
+                "cached_at": r["updated_at"],
+            }
+    except Exception:
+        return {}
+
+
+def _profile_put(key: str, anchor: str, prof: Dict[str, Any]) -> None:
+    if not prof:
+        return
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        with _edge_db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO ecosystem_profiles VALUES (?,?,?,?,?,?,?,?)",
+                (key, anchor, str(prof.get("summary") or "")[:600], str(prof.get("concentration_note") or "")[:360],
+                 json.dumps(prof.get("bottlenecks") or []), json.dumps(prof.get("catalysts") or []),
+                 json.dumps((prof.get("citations") or [])[:12]), now),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.debug(f"ecosystem profile cache write failed: {e}")
+
+
+def _reverse_cached_edges(anchor: str) -> List[Dict[str, Any]]:
+    """Reuse already-cached relationships where another company named `anchor` as its supplier/customer."""
+    if not anchor:
+        return []
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=EDGE_TTL_DAYS)).isoformat()
+    flip = {"SUPPLIER": "CUSTOMER", "CUSTOMER": "SUPPLIER", "COMPETITOR": "COMPETITOR"}
+    out: List[Dict[str, Any]] = []
+    try:
+        with _edge_db() as conn:
+            conn.row_factory = sqlite3.Row
+            for r in conn.execute(
+                "SELECT * FROM ecosystem_edges WHERE ticker = ? AND anchor_or_theme LIKE 'ANCHOR:%' AND updated_at >= ?",
+                (anchor, cutoff),
+            ).fetchall():
+                other = str(r["anchor_or_theme"]).split(":", 1)[1].upper()
+                if not other or other == anchor:
+                    continue
+                meta = {}
+                try:
+                    meta = json.loads(r["meta_json"] or "{}") or {}
+                except Exception:
+                    pass
+                rev_dir = flip.get(str(meta.get("direction") or "").upper(), "COMPETITOR")
+                out.append({
+                    "ticker": other, "relation": rev_dir, "direction": rev_dir,
+                    "role_detail": f"Linked via {other}'s cached map ({r['role_detail'][:80]})",
+                    "source_type": r["source_type"] or "CACHED_GRAPH", "source_ref": r["source_ref"] or "",
+                    "dependency_tier": "MODERATE", "switching_cost": "MEDIUM",
+                })
+    except Exception:
+        pass
+    return out
 
 
 def _cache_get(key: str) -> List[Dict[str, Any]]:
@@ -528,43 +620,51 @@ def _infer_direction_and_dep(text: str, tk: str, fallback_rel: str) -> Dict[str,
     }
 
 
-def _structure_edges_from_grounded(anchor: str, anchor_name: str, combined_text: str, rows: List[Dict[str, Any]]) -> None:
-    """One fast structured extraction pass (temp=0) strictly over the already-grounded text & tickers.
+def _structure_edges_from_grounded(
+    anchor: str, anchor_name: str, combined_text: str, rows: List[Dict[str, Any]], all_cites: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """One fast structured extraction pass (low reasoning, 4096 tok) strictly over the retrieved grounded text.
 
-    Never invents new tickers — only annotates the already-verified `rows` with:
-    direction (SUPPLIER|CUSTOMER|COMPETITOR), disclosed dependency_pct (null if not in text),
-    dependency_tier, switching_cost, concise role, if_lost, and if_new_orders.
+    Extracts BOTH:
+      1. Per-ticker dependency metadata (direction, disclosed %, tier, switching_cost, concise role, if_lost, if_new_orders)
+      2. High-value company brief (summary, 10-K concentration note, top bottlenecks, top order catalysts)
+    Never invents new tickers or fabricates percentages.
     """
     if not rows or not combined_text.strip():
-        return
+        return {}
     tks = [r["ticker"] for r in rows]
     sys_p = (
-        "You extract structured value-chain dependency metadata strictly from the PROVIDED TEXT. "
+        "You extract structured value-chain intelligence strictly from the PROVIDED TEXT. "
         "NEVER invent tickers or fabricate percentages. If a percentage is NOT stated in the text, set dependency_pct to null. "
-        "Return ONLY valid JSON: {\"edges\": [{\"ticker\": \"...\", \"direction\": \"SUPPLIER|CUSTOMER|COMPETITOR\", "
-        "\"dependency_pct\": number_or_null, \"dependency_tier\": \"CRITICAL|HIGH|MODERATE|LOW\", "
-        "\"switching_cost\": \"HIGH|MEDIUM|LOW\", \"role\": \"short <=12 word business role\", "
-        "\"if_lost\": \"1 short clause if supplier fails or customer cuts orders\", "
-        "\"if_new_orders\": \"1 short clause if orders/capex expand\"}]}"
+        "Return ONLY valid JSON with this exact shape:\n"
+        '{"summary": "2-sentence overview of how this company sits in the supply chain and its core dependency risk",'
+        ' "concentration_note": "1-sentence summary of disclosed customer/supplier concentration % (e.g. top 3 customers = 86% rev) or Undisclosed",'
+        ' "bottlenecks": ["short bottleneck risk 1", "short bottleneck risk 2", "short bottleneck risk 3"],'
+        ' "catalysts": ["short new-order/capex upside driver 1", "short driver 2", "short driver 3"],'
+        ' "edges": [{"ticker": "...", "direction": "SUPPLIER|CUSTOMER|COMPETITOR", '
+        '"dependency_pct": number_or_null, "dependency_tier": "CRITICAL|HIGH|MODERATE|LOW", '
+        '"switching_cost": "HIGH|MEDIUM|LOW", "role": "concise 5-12 word role", '
+        '"if_lost": "1 short clause if supplier fails or customer cuts orders", '
+        '"if_new_orders": "1 short clause if orders/capex expand"}]}'
     )
     user_p = (
         f"ANCHOR COMPANY: {anchor} ({anchor_name})\n"
-        f"VERIFIED TICKERS TO ANNOTATE (annotate ONLY tickers from this list): {', '.join(tks)}\n\n"
-        f"GROUNDED TEXT:\n{combined_text[:14000]}"
+        f"VERIFIED TICKERS TO ANNOTATE (ONLY annotate tickers from this list): {', '.join(tks)}\n\n"
+        f"GROUNDED TEXT:\n{combined_text[:12000]}"
     )
     try:
         from src.clients.llm_client import query_local_llm
 
         raw = query_local_llm(
-            system_prompt=sys_p, user_prompt=user_p, json_mode=True, use_openrouter=True,
-            use_tools=False, max_tokens=2048,
+            system_prompt=sys_p, user_prompt=user_p, json_mode=False, use_openrouter=True,
+            use_tools=False, max_tokens=4096, reasoning_effort="low",
         ) or ""
         m = re.search(r"\{[\s\S]*\}", raw)
         parsed = json.loads(m.group(0)) if m else {}
         ann = {str(e.get("ticker") or "").upper(): e for e in (parsed.get("edges") or []) if isinstance(e, dict)}
     except Exception as e:
         logger.debug(f"ecosystem structured extraction fallback: {e}")
-        return
+        return {}
 
     for r in rows:
         a = ann.get(r["ticker"])
@@ -590,14 +690,22 @@ def _structure_edges_from_grounded(anchor: str, anchor_name: str, combined_text:
         if a.get("if_new_orders"):
             r["if_new_orders"] = str(a["if_new_orders"]).strip()[:160]
 
+    return {
+        "summary": str(parsed.get("summary") or "").strip(),
+        "concentration_note": str(parsed.get("concentration_note") or "").strip(),
+        "bottlenecks": [str(x).strip() for x in (parsed.get("bottlenecks") or []) if str(x).strip()][:4],
+        "catalysts": [str(x).strip() for x in (parsed.get("catalysts") or []) if str(x).strip()][:4],
+        "citations": all_cites[:10],
+    }
+
 
 def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) -> List[Dict[str, Any]]:
-    """Grounded multi-source ecosystem discovery. Returns citation-backed candidate edges."""
+    """Grounded multi-source ecosystem discovery. Returns citation-backed candidate edges (14-day SQLite cached)."""
     query = str(query or "").strip()
     anchor = str(anchor_ticker or "").strip().upper()
     if not query and not anchor:
         return []
-    key = f"{anchor}|{query}"[:180]
+    key = _canonical_cache_key(query, anchor)
     cached = _cache_get(key)
     if cached:
         return cached
@@ -606,18 +714,20 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
     anchor_name = _company_name_map().get(anchor, "") if anchor else ""
     asks = [
         (
-            f"For {anchor} ({anchor_name}), list its major publicly traded US UPSTREAM SUPPLIERS (foundry, substrates, components), "
-            f"DOWNSTREAM CUSTOMERS (include any SEC 10-K ASC 280 disclosed customer revenue concentration percentages like >10% or ~30-40%), "
-            f"and direct COMPETITORS. Give exact ticker symbols, dependency percentages if disclosed, and what happens if a key order is won or lost."
+            f"For {anchor} ({anchor_name}), list its major publicly traded US UPSTREAM SUPPLIERS (foundry, OSAT, substrates, components), "
+            f"DOWNSTREAM CUSTOMERS (include SEC 10-K customer revenue concentration % like 'Customer A / MSFT ~35%' or 'top 3 = 85%'), "
+            f"and direct COMPETITORS. Also state top single-point supply bottlenecks and biggest upcoming order/capex catalysts."
             if anchor else
-            f"{query}: which publicly traded US companies are UPSTREAM SUPPLIERS, DOWNSTREAM CUSTOMERS, or COMPETITORS? Name tickers, roles, and any disclosed revenue/supply dependency %."
+            f"{query}: which publicly traded US companies are UPSTREAM SUPPLIERS, DOWNSTREAM CUSTOMERS, or COMPETITORS? Name tickers, roles, disclosed dependency %, bottlenecks, and order catalysts."
         ),
         (f"{query}: name listed US suppliers, customers, and bottleneck peers with ticker symbols and concentration %." if anchor else ""),
     ]
     asks = [a for a in asks if a]
 
-    edges: List[Dict[str, Any]] = []
+    edges: List[Dict[str, Any]] = _reverse_cached_edges(anchor)
     grounded_texts: List[str] = []
+    all_cites: List[Dict[str, Any]] = []
+    seen_urls: Set[str] = set()
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {
             pool.submit(_sec_efts, query, months, 25, anchor_name): "sec",
@@ -643,6 +753,11 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
                 if not src_type or not cites:
                     continue
                 grounded_texts.append(text)
+                for c in cites:
+                    u = c.get("url")
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        all_cites.append(c)
                 ref = cites[0]["url"]
                 for tk in _extract_tickers(text, known, anchor):
                     meta = _infer_direction_and_dep(text, tk, "VALUE_CHAIN_BENEFICIARY")
@@ -655,7 +770,7 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
 
     # De-dupe: exclude anchor self-node across ALL sources (incl. SEC EFTS) & keep strongest citation
     prio = {"SEC_FILING": 0, "GOOGLE_GROUNDED": 1, "PARALLEL_GROUNDED": 2, "DDG_GROUNDED": 3,
-            "BRAVE_GROUNDED": 4, "FINNHUB_PEER": 5}
+            "BRAVE_GROUNDED": 4, "FINNHUB_PEER": 5, "CACHED_GRAPH": 6}
     best: Dict[str, Dict[str, Any]] = {}
     for e in edges:
         tk = e["ticker"]
@@ -666,15 +781,20 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
             best[tk] = e
     rows = list(best.values())
     if rows and grounded_texts:
-        _structure_edges_from_grounded(anchor, anchor_name, "\n\n".join(grounded_texts), rows)
+        prof = _structure_edges_from_grounded(anchor, anchor_name, "\n\n".join(grounded_texts), rows, all_cites)
+        if prof:
+            _profile_put(key, anchor, prof)
     if rows:
         _cache_put(key, rows)
     return rows
 
 
 def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: int = 0) -> Dict[str, Any]:
-    """Freeform theme / supply-chain question -> citation-grounded, RS-scored, optionally queued."""
-    edges = discover_ecosystem(query, anchor_ticker)
+    """Freeform theme / supply-chain question -> citation-grounded, RS-scored, cached profile + optionally queued."""
+    anchor_u = str(anchor_ticker or "").strip().upper()
+    key = _canonical_cache_key(query, anchor_u)
+    edges = discover_ecosystem(query, anchor_u)
+    profile = _profile_get(key)
     scored = score_ecosystem_candidates([e["ticker"] for e in edges])
     by_tk = {e["ticker"]: e for e in edges}
     for s in scored:
@@ -704,8 +824,8 @@ def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: i
         except Exception as e:
             logger.debug(f"ecosystem queue failed: {e}")
 
-    return {"query": query, "anchor_ticker": anchor_ticker or None, "candidates": scored, "queued": queued,
-            "edges_found": len(edges)}
+    return {"query": query, "anchor_ticker": anchor_u or None, "cache_key": key, "profile": profile,
+            "candidates": scored, "queued": queued, "edges_found": len(edges)}
 
 
 # ---------------------------------------------------------------- stealth sub-industry clusters

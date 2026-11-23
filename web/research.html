@@ -2520,17 +2520,18 @@
       svg += `<text x="${rightX + cardW}" y="20" font-size="10.5" font-family="monospace" font-weight="800" fill="#059669" text-anchor="end" letter-spacing="0.6">DOWNSTREAM CUSTOMERS (${custs.length}) ➡</text>`;
 
       function drawCard(r, x, y, w, h, side) {
-        const dep = _ecoDepPct(r);
         const isSel = st.selected === r.ticker;
+        const hasCustom = isSel && typeof st.customDepPct === 'number';
+        const dep = hasCustom ? st.customDepPct : _ecoDepPct(r);
         const sc = setupCol[r.setup_tag] || '#64748b';
-        const depLbl = r.dependency_disclosed ? `${dep.toFixed(0)}% cited` : `~${dep.toFixed(0)}% est`;
+        const depLbl = hasCustom ? `${dep.toFixed(0)}% custom` : (r.dependency_disclosed ? `${dep.toFixed(0)}% cited` : `~${dep.toFixed(0)}% est`);
         const tkSafe = String(r.ticker || '').replace(/[^A-Z0-9._-]/g, '');
         const r12 = r.ret_12_1m_pct != null ? `${r.ret_12_1m_pct >= 0 ? '+' : ''}${Number(r.ret_12_1m_pct).toFixed(0)}%` : '–';
         let stroke = isSel ? '#7c3aed' : 'rgba(148,163,184,0.45)';
         let fill = isSel ? 'rgba(124,58,237,0.09)' : 'var(--bg-surface, #ffffff)';
         if (sim && isSel) {
-          stroke = sim.shock < 0 ? '#f43f5e' : '#10b981';
-          fill = sim.shock < 0 ? 'rgba(244,63,94,0.09)' : 'rgba(16,185,129,0.10)';
+          stroke = sim.revImpact < 0 ? '#f43f5e' : '#10b981';
+          fill = sim.revImpact < 0 ? 'rgba(244,63,94,0.09)' : 'rgba(16,185,129,0.10)';
         }
         const roleShort = String(r.role_detail || r.relation || '').replace(/\s+/g, ' ').slice(0, 28);
         return `<g style="cursor:pointer;" onclick="selectEcoNode('${tkSafe}')" ondblclick="window.open('/research/${encodeURIComponent(tkSafe)}','_blank')">
@@ -2538,8 +2539,8 @@
           <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.2 : 1.2}"/>
           <rect x="${x}" y="${y}" width="4.5" height="${h}" rx="2" fill="${sc}"/>
           <text x="${x + 12}" y="${y + 19}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main, #0f172a)">${esc(r.ticker)}</text>
-          <rect x="${x + w - 76}" y="${y + 7}" width="68" height="16" rx="8" fill="${r.dependency_disclosed ? 'rgba(239,68,68,0.14)' : 'rgba(100,116,139,0.12)'}"/>
-          <text x="${x + w - 42}" y="${y + 18.5}" font-size="9" font-family="monospace" font-weight="800" fill="${r.dependency_disclosed ? '#dc2626' : '#475569'}" text-anchor="middle">${esc(depLbl)}</text>
+          <rect x="${x + w - 76}" y="${y + 7}" width="68" height="16" rx="8" fill="${hasCustom ? 'rgba(124,58,237,0.14)' : (r.dependency_disclosed ? 'rgba(239,68,68,0.14)' : 'rgba(100,116,139,0.12)')}"/>
+          <text x="${x + w - 42}" y="${y + 18.5}" font-size="8.8" font-family="monospace" font-weight="800" fill="${hasCustom ? '#7c3aed' : (r.dependency_disclosed ? '#dc2626' : '#475569')}" text-anchor="middle">${esc(depLbl)}</text>
           <text x="${x + 12}" y="${y + 34}" font-size="9.5" fill="var(--text-muted, #475569)">${esc(roleShort)}</text>
           <text x="${x + 12}" y="${y + 47}" font-size="8.8" font-family="monospace" font-weight="700" fill="${sc}">${esc(r.setup_tag)} · 12m ${esc(r12)}</text>
         </g>`;
@@ -2636,24 +2637,45 @@
         </tr>`;
       }).join('');
 
+      // Grounded Supply-Chain Intelligence Brief (extracted from the same Google/SEC search — 14d cached!)
+      const prof = st.profile || {};
+      const briefHtml = (prof.summary || prof.concentration_note || (prof.bottlenecks || []).length || (prof.catalysts || []).length) ? `
+        <div style="margin-top:8px; padding:10px 14px; border-radius:8px; background:var(--bg-surface, #ffffff); border:1px solid var(--border); font-size:11px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+            <b style="color:var(--text-main);">📋 GROUNDED VALUE-CHAIN BRIEF</b>
+            ${prof.cached_at ? `<span style="font-family:monospace; font-size:9.5px; color:var(--text-muted);">14d SQLite cache · ${esc(String(prof.cached_at).slice(0, 10))}</span>` : ''}
+          </div>
+          ${prof.summary ? `<div style="margin-top:4px; color:var(--text-main); line-height:1.45;">${esc(prof.summary)}</div>` : ''}
+          ${prof.concentration_note ? `<div style="margin-top:4px; font-family:monospace; font-size:10.5px; color:#dc2626;"><b>Concentration:</b> ${esc(prof.concentration_note)}</div>` : ''}
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:10px; margin-top:6px;">
+            ${(prof.bottlenecks || []).length ? `<div><b style="font-size:10px; color:#e11d48;">⚠️ KEY BOTTLENECKS / RISKS</b><ul style="margin:3px 0 0 16px; padding:0; color:var(--text-muted);">${prof.bottlenecks.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+            ${(prof.catalysts || []).length ? `<div><b style="font-size:10px; color:#059669;">🚀 NEW-ORDER / CAPEX CATALYSTS</b><ul style="margin:3px 0 0 16px; padding:0; color:var(--text-muted);">${prof.catalysts.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+          </div>
+        </div>` : '';
+
+      const isCompSel = selNode && selNode.direction === 'COMPETITOR';
+      const btnA = isCompSel ? '🟢 Rival Stumbles (-50%)' : '🔴 Outage / Cut (-50%)';
+      const btnB = isCompSel ? '💥 Rival Exits (-100%)' : '💥 Lost 100%';
+      const btnC = isCompSel ? '🔴 Rival Wins Socket (+35%)' : '🟢 New Orders (+35%)';
+
       st.bodyEl.innerHTML = `
         <div style="padding:2px 0 10px;">
           <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
             <div>
               <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} VALUE-CHAIN DEPENDENCY &amp; SHOCK SIMULATOR</div>
-              <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${sups.length} suppliers · ${custs.length} customers · ${comps.length} competitors · Line thickness = dependency % · Click node to simulate outage/orders, double-click to open research</div>
+              <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${sups.length} suppliers · ${custs.length} customers · ${comps.length} competitors · Line thickness = dependency % · Click node to model shock, double-click to open research</div>
             </div>
             <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved</button>
           </div>
-
-          <div style="margin-top:10px; padding:10px 12px; border-radius:8px; background:var(--bg-subtle, #f8fafc); border:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:11px;">
+          ${briefHtml}
+          <div style="margin-top:8px; padding:10px 12px; border-radius:8px; background:var(--bg-subtle, #f8fafc); border:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:11px;">
             <b style="color:#7c3aed;">⚡ WHAT-IF SHOCK:</b>
             <select onchange="selectEcoNode(this.value)" style="padding:4px 8px; border-radius:6px; border:1px solid var(--border); font-family:monospace; font-size:11px; background:var(--bg-surface); color:var(--text-main);">${optsHtml}</select>
-            <button onclick="setEcoShock(-50)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-50?'#f43f5e':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-50?'#fff':'#e11d48'}; font-weight:700; font-size:10.5px;">🔴 Outage / Cut (-50%)</button>
-            <button onclick="setEcoShock(-100)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-100?'#be123c':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-100?'#fff':'#be123c'}; font-weight:700; font-size:10.5px;">💥 Lost 100%</button>
-            <button onclick="setEcoShock(35)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(16,185,129,0.45); background:${st.shockPct===35?'#10b981':'rgba(16,185,129,0.08)'}; color:${st.shockPct===35?'#fff':'#059669'}; font-weight:700; font-size:10.5px;">🟢 New Orders (+35%)</button>
-            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Dep %: <input type="range" min="2" max="100" value="${Math.round(curDep)}" oninput="setEcoDep(this.value)" style="width:72px;"/><b>${Math.round(curDep)}%</b></label>
-            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Shock: <input type="range" min="-100" max="100" step="5" value="${st.shockPct || 0}" oninput="setEcoShock(this.value)" style="width:78px;"/><b>${(st.shockPct||0)>=0?'+':''}${st.shockPct||0}%</b></label>
+            <button onclick="setEcoShock(-50)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-50?'#f43f5e':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-50?'#fff':'#e11d48'}; font-weight:700; font-size:10.5px;">${btnA}</button>
+            <button onclick="setEcoShock(-100)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.45); background:${st.shockPct===-100?'#be123c':'rgba(244,63,94,0.08)'}; color:${st.shockPct===-100?'#fff':'#be123c'}; font-weight:700; font-size:10.5px;">${btnB}</button>
+            <button onclick="setEcoShock(35)" style="cursor:pointer; padding:4px 8px; border-radius:6px; border:1px solid rgba(16,185,129,0.45); background:${st.shockPct===35?'#10b981':'rgba(16,185,129,0.08)'}; color:${st.shockPct===35?'#fff':'#059669'}; font-weight:700; font-size:10.5px;">${btnC}</button>
+            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Dep %: <input type="range" min="2" max="100" value="${Math.round(curDep)}" oninput="document.getElementById('eco-dep-lbl').textContent=this.value+'%'" onchange="setEcoDep(this.value)" style="width:72px;"/><b id="eco-dep-lbl">${Math.round(curDep)}%</b></label>
+            <label style="font-family:monospace; font-size:10px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">Shock: <input type="range" min="-100" max="100" step="5" value="${st.shockPct || 0}" oninput="document.getElementById('eco-shk-lbl').textContent=(this.value>=0?'+':'')+this.value+'%'" onchange="setEcoShock(this.value)" style="width:78px;"/><b id="eco-shk-lbl">${(st.shockPct||0)>=0?'+':''}${st.shockPct||0}%</b></label>
             ${st.shockPct ? `<button onclick="setEcoShock(0)" style="cursor:pointer; padding:3px 7px; border-radius:5px; border:1px solid var(--border); background:transparent; color:var(--text-muted); font-size:10px;">Reset</button>` : ''}
           </div>
           ${simCard}
@@ -2698,6 +2720,7 @@
         bodyEl.innerHTML = `<div style="padding:30px; color:var(--rose-light);">Ecosystem fetch failed: ${esc(e.message)}</div>`;
         return;
       }
+      if (State.activeTab !== 'eco') return;
       if (!d || !d.success || !d.available) {
         bodyEl.innerHTML = `<div style="padding:30px; color:var(--text-muted);">No ecosystem map: ${esc((d && d.error) || d.reason || 'unknown')}</div>`;
         return;
@@ -2709,6 +2732,7 @@
       const firstSel = (custs[0] || sups[0] || comps[0] || {}).ticker || null;
       _ecoState = {
         sym, symSafe: sym.replace(/[^A-Z0-9._-]/g, ''), bodyEl, rows, sups, custs, comps,
+        profile: d.profile || {},
         selected: firstSel, shockPct: 0, customDepPct: null,
       };
       _renderEcoView();
