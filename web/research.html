@@ -2731,7 +2731,7 @@
         bodyEl.innerHTML = `<div style="padding:30px; color:var(--rose-light);">Ecosystem fetch failed: ${esc(e.message)}</div>`;
         return;
       }
-      if (State.activeTab !== 'eco') return;
+      if (State.activeTab !== 'eco' || State.ticker !== sym) return;
       if (d && d.needs_run) {
         bodyEl.innerHTML = `
           <div style="padding:56px 24px; text-align:center;">
@@ -3116,6 +3116,7 @@
         const url = `/api/darkpool/${encodeURIComponent(sym)}${forceRefresh ? '?force=true' : ''}`;
         const res = await fetch(url);
         const dp = await res.json();
+        if (State.activeTab !== 'dp' || State.ticker !== sym) return;
         window._lastDarkPoolData = dp;
 
         if (!res.ok || dp.status !== 'ok') {
@@ -3612,6 +3613,7 @@
         const url = `/api/options-flow/${encodeURIComponent(sym)}${forceRefresh ? '?refresh=true' : ''}`;
         const res = await fetch(url);
         const flow = await res.json();
+        if (State.activeTab !== 'flow' || State.ticker !== sym) return;
         window._lastOptionsFlowData = flow;
 
         if (!res.ok || flow.status === 'error') {

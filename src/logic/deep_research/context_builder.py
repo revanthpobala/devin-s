@@ -227,11 +227,11 @@ def build_daily_alerts_block(ticker: str, raw_dir: Path) -> tuple[str, list[str]
 # Pine Script benchmark block
 # ---------------------------------------------------------------------------
 
-def build_true_market_and_pead_block(ticker: str, dw_dict: dict) -> str:
+def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: bool = False) -> str:
     """Codified True-Market SPY Regime + PEAD Drift block (replaces any on-chart HUD text).
 
     Reads the invisible Data Window exports from revanth-volume-profile.pine first, falling back
-    to rs_core_engine.compute_rs_core_portfolio() when an older scrape lacks those columns.
+    to rs_core_engine.compute_rs_core_portfolio() (or its warm cache when `cache_only=True`).
     """
     dw = dw_dict or {}
     def _num(k):
@@ -249,10 +249,16 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict) -> str:
 
     if spy_abv is None or spy_dd is None:
         try:
-            from src.screener.rs_core_engine import compute_rs_core_portfolio
-            rc = compute_rs_core_portfolio()
+            from src.screener import rs_core_engine as _rce
+            rc = None
+            if cache_only:
+                c_ent = _rce._CORE_CACHE.get((_rce.TOP_K_CORE, _rce.MAX_PER_SECTOR, _rce.TARGET_VOL_ANNUAL))
+                if c_ent:
+                    rc = c_ent[1]
+            else:
+                rc = _rce.compute_rs_core_portfolio()
             rg = (rc or {}).get("regime") or {}
-            if rc.get("available"):
+            if (rc or {}).get("available"):
                 spy_abv = 1.0 if rg.get("spy_above_ema20") else 0.0
                 spy_dd = rg.get("spy_dd_52w_pct")
                 spy_tr = rg.get("dd_tranche_level")
@@ -276,16 +282,18 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict) -> str:
         if spy_rv is not None and spy_vs is not None:
             lines.append(f"- SPY 20d Realized Vol (RV20): {spy_rv:.1f}% -> RS-Core Vol-Target Scale: {round(spy_vs * 100)}%")
 
-    pead_act = _num("PEAD Drift Active")
-    pead_days = _num("PEAD Bars Since Gap")
-    pead_low = _num("PEAD Reaction Low")
-    if pead_act is not None and pead_act >= 0.5 and pead_low:
-        lines.append(
-            f"- PEAD Earnings-Drift ({ticker}): ACTIVE (Day {int(pead_days or 0)}/21, gap >=5% & RVOL >=2x holding reaction-day low ${pead_low:.2f}; proven +0.95% aEW IS/OOS — do NOT fade as overextended)"
-        )
-    else:
-        lines.append(f"- PEAD Earnings-Drift ({ticker}): INACTIVE")
-    return "\n".join(lines) + "\n"
+    tk_clean = str(ticker or "").strip().upper()
+    if tk_clean and tk_clean not in ("PORTFOLIO", "GENERAL", "MARKET", "NONE"):
+        pead_act = _num("PEAD Drift Active")
+        pead_days = _num("PEAD Bars Since Gap")
+        pead_low = _num("PEAD Reaction Low")
+        if pead_act is not None and pead_act >= 0.5 and pead_low:
+            lines.append(
+                f"- PEAD Earnings-Drift ({tk_clean}): ACTIVE (Day {int(pead_days or 0)}/21, gap >=5% & RVOL >=2x holding reaction-day low ${pead_low:.2f}; proven +0.95% aEW IS/OOS — do NOT fade as overextended)"
+            )
+        else:
+            lines.append(f"- PEAD Earnings-Drift ({tk_clean}): INACTIVE")
+    return ("\n".join(lines) + "\n") if len(lines) > 1 else ""
 
 
 def build_pine_benchmark_block(ticker: str, dw_dict: dict) -> str:

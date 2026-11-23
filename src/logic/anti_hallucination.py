@@ -27,6 +27,8 @@ ANTI_HALLUCINATION_DIRECTIVE = """
    - Options Chains: Must call `fetch_options_chain`.
 4. CITATION & PROVENANCE: Every key quantitative claim or historical observation must cite an exact source token: `[S<n>]`, `[DW:<field>]`, or `[TOOL:<name>]`. If a fact is ungrounded or absent, state "Data unavailable" or "Unverified" rather than guessing.
 5. GEOMETRY & ANTI-CHASE INVARIANTS: Trade levels must satisfy Tactical Stop < Entry Low <= Entry High < Target 1 (for Long). If spot price is extended beyond the entry ceiling such that R:R < 2.0:1, you MUST enforce the anti-chase discipline: state NO ENTRY AT MARKET / WAIT FOR PULLBACK.
+6. ANTI-SYCOPHANCY & VETO PERSISTENCE: NEVER flip an AVOID, CASH_SKIP, or SPY<=20EMA swing veto into approval ("good fill target", "reasonable entry") just because the user says they placed or want to place an order. Repeat the veto plainly, recommend cancelling/standing aside, and state the hard invalidation level if they keep the order anyway.
+7. MULTI-LEG HEDGE INTEGRITY: On defined-risk multi-leg spreads (Iron Condor, Strangle, Collar) ahead of a Tier-1 binary catalyst (NVDA, FOMC, CPI, earnings), NEVER recommend closing only the winning protective wing while leaving the threatened short wing unhedged — recommend closing the full structure or rolling/hedging the threatened wing.
 """.strip()
 
 _CITE_S_REGEX = re.compile(r"\[S(\d+)\]")

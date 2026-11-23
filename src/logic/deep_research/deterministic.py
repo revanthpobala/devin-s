@@ -2333,8 +2333,14 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         pos_line = (f"POSITION HELD: {_f(pos.get('quantity')) or 0:g} {pos.get('side', 'LONG')} @ ${(_f(pos.get('average_price')) or 0):,.2f} basis"
                     + (f"; option legs: {legs}" if legs else "")
                     + "\n") if pos.get("has_position") else ""
+        verdict_rule = (
+            f"ALLOWED VERDICTS FOR THIS STATE: ARMED, WATCH, or CASH_SKIP (ENTER is FORBIDDEN while Pine state is {ts['state']}).\n"
+            if (side == SIDE_LONG and ts["state"] != "ACTIONABLE" and not rsi2_ready)
+            else ""
+        )
         user_p = (f"STATE: {ts['state']} ({ts['label']})\nBAR: {'FORMING (not closed)' if forming else 'CLOSED'}\n"
-                  f"RSI2 ORDER PENDING: {'yes' if rsi2_ready else 'no'}\n"
+                  + verdict_rule
+                  + f"RSI2 ORDER PENDING: {'yes' if rsi2_ready else 'no'}\n"
                   + (f"HAS_ENTRY_PLAN: {'yes' if has_entry_plan else 'no'}\n" if manage else "")
                   + pos_line
                   + (f"EARNINGS: reported {reported}, already printed; the event has passed, next date unknown\n"
@@ -2367,6 +2373,32 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         res, fails = _check(obj)
         if first and (res.get("withheld") or fails):
             note = "\n".join(f"- {x}" for x in [*fails, *(res.get("withheld") or [])])
+            # The writer cannot compute the 0.7 ATR floor from prose, so hand it the exact numbers: the
+            # stop width is a code-owned number and a retry that only restates the violation never lands.
+            if atr and any("tighter than" in f for f in fails):
+                from src.logic.scenario_plans import _rr_floor as _floor_of
+                from src.tracking.trade_rules import STOP_ATR_MIN as _SAM
+
+                stop_lv = str((obj or {}).get("stop") or "")
+                s_px = (reg.get(stop_lv) or {}).get("price")
+                t1_px = (reg.get(str((obj or {}).get("target_1") or "")) or {}).get("price")
+                if s_px:
+                    need = round(s_px + _SAM * atr, 2) if side == SIDE_SHORT else round(s_px - _SAM * atr, 2)
+                    rr = None
+                    if t1_px:
+                        den = (need - s_px) if side == SIDE_SHORT else (s_px - need)
+                        num = (s_px - t1_px) if side == SIDE_SHORT else (t1_px - s_px)
+                        if den > 0:
+                            rr = round(num / den, 2)
+                    note += (
+                        f"\n\nSTOP WIDTH FIX (code-computed): the stop must sit at least {_SAM:g} ATR from the fill, "
+                        f"so with '{stop_lv}' (${s_px:.2f}) as the fill the stop has to be "
+                        f"{'at or above' if side == SIDE_SHORT else 'at or below'} ${need:.2f}. Either (a) set "
+                        f"entry.low and entry.high to '{stop_lv}' and the stop to a ladder level "
+                        f"{'at or above' if side == SIDE_SHORT else 'at or below'} ${need:.2f}"
+                        + (f" (R:R at that fill is {rr:.2f} vs floor {_floor_of():g})" if rr is not None else "")
+                        + ", or (b) return CASH_SKIP with veto NONE, entry.kind NONE and no levels."
+                    )
             obj2 = parse_json(_writer(sys_p, user_p + f"\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS:\n{note}\n"
                                       "Output the full JSON again. Fix each by citing the section that really contains the number "
                                       "(check the [S<n>] index), or drop the number.", ticker, sections, max_rounds=1))

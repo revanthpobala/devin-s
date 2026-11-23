@@ -3286,9 +3286,17 @@ def get_job_raw_log_endpoint(job_id: str):
     return get_job_logs_endpoint(job_id=job_id, raw=True)
 
 
+_ECO_LOCKS_GUARD = threading.Lock()
+_ECO_LOCKS: dict[str, threading.Lock] = {}
+
+
 @router.get("/api/research/ecosystem/{ticker}")
 def get_ecosystem_endpoint(ticker: str, run: bool = False, refresh: bool = False):
-    """On-demand ecosystem map: serves 14d SQLite cache immediately; ONLY runs grounded search when `run=1`."""
+    """On-demand ecosystem map: serves 14d SQLite cache immediately; ONLY runs grounded search when `run=1`.
+
+    Uses a per-ticker lock so concurrent clicks on the same ticker deduplicate onto SQLite cache
+    while distinct tickers run in parallel.
+    """
     try:
         from src.logic.ecosystem_discovery import discover_and_score_theme
 
@@ -3296,13 +3304,16 @@ def get_ecosystem_endpoint(ticker: str, run: bool = False, refresh: bool = False
         if not sym:
             return {"success": False, "available": False, "error": "ticker required"}
         cache_only = not bool(run or refresh)
-        out = discover_and_score_theme(
-            f"{sym} suppliers customers and competitors",
-            anchor_ticker=sym,
-            allow_web=True,
-            cache_only=cache_only,
-            force_refresh=bool(refresh),
-        )
+        with _ECO_LOCKS_GUARD:
+            tk_lock = _ECO_LOCKS.setdefault(sym, threading.Lock())
+        with tk_lock:
+            out = discover_and_score_theme(
+                f"{sym} suppliers customers and competitors",
+                anchor_ticker=sym,
+                allow_web=True,
+                cache_only=cache_only,
+                force_refresh=bool(refresh),
+            )
         avail = bool(out.get("candidates"))
         return {"success": True, "available": avail, "needs_run": bool(cache_only and not avail), **out}
     except Exception as e:

@@ -3232,10 +3232,19 @@ No fluff or vague commentary. Every recommendation is anchored in exact figures 
         logger.debug(f"Economic release context unavailable: {_e}")
         macro_release_block = ""
 
+    true_mkt_block = ""
+    try:
+        from src.logic.deep_research.context_builder import build_true_market_and_pead_block
+        true_mkt_block = build_true_market_and_pead_block(
+            "" if is_portfolio_chat else (primary_ticker or ""), {}, cache_only=True
+        )
+    except Exception:
+        true_mkt_block = ""
+
     market_context_block = f"""---
 
 {macro_release_block}
-
+{true_mkt_block}
 ### ACTIVE REAL-TIME MARKET CONTEXT:
 • CURRENT SYSTEM TIME: {now_str} ({now_et_str})
 • CALENDAR TODAY: {calendar_today}
