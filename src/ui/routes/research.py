@@ -3287,16 +3287,24 @@ def get_job_raw_log_endpoint(job_id: str):
 
 
 @router.get("/api/research/ecosystem/{ticker}")
-def get_ecosystem_endpoint(ticker: str):
-    """Grounded ecosystem / value-chain map for one ticker (SEC filings + grounded web + Finnhub peers)."""
+def get_ecosystem_endpoint(ticker: str, run: bool = False, refresh: bool = False):
+    """On-demand ecosystem map: serves 14d SQLite cache immediately; ONLY runs grounded search when `run=1`."""
     try:
         from src.logic.ecosystem_discovery import discover_and_score_theme
 
         sym = str(ticker or "").strip().upper()
         if not sym:
             return {"success": False, "available": False, "error": "ticker required"}
-        out = discover_and_score_theme(f"{sym} suppliers customers and competitors", anchor_ticker=sym)
-        return {"success": True, "available": bool(out.get("candidates")), **out}
+        cache_only = not bool(run or refresh)
+        out = discover_and_score_theme(
+            f"{sym} suppliers customers and competitors",
+            anchor_ticker=sym,
+            allow_web=True,
+            cache_only=cache_only,
+            force_refresh=bool(refresh),
+        )
+        avail = bool(out.get("candidates"))
+        return {"success": True, "available": avail, "needs_run": bool(cache_only and not avail), **out}
     except Exception as e:
         logger.error(f"Error in get_ecosystem_endpoint: {e}", exc_info=True)
         return {"success": False, "available": False, "error": str(e)}

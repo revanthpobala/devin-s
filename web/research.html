@@ -2498,11 +2498,13 @@
       const tierCol = { CRITICAL: '#ef4444', HIGH: '#f59e0b', MODERATE: '#0ea5e9', LOW: '#94a3b8' };
       const sim = _ecoComputeShock();
 
-      // 3-Column Directional Flow SVG (Upstream Suppliers -> Anchor -> Downstream Customers + Bottom Competitors)
+      // 3-Column Directional Flow SVG (Upstream Suppliers -> Anchor -> Downstream Customers + Multi-Row Competitor Grid)
       const W = 940, cardW = 205, cardH = 54, gapY = 12;
+      const compCols = 5, compCardW = Math.floor((W - 48 - (compCols - 1) * 10) / compCols); // 170px min — never squishes!
+      const compRows = comps.length ? Math.ceil(comps.length / compCols) : 0;
       const maxCol = Math.max(sups.length, custs.length, 2);
       const topH = Math.max(240, maxCol * (cardH + gapY) + 56);
-      const compH = comps.length ? 96 : 16;
+      const compH = compRows ? (28 + compRows * (cardH + 10) + 12) : 16;
       const H = topH + compH;
       const cx = W / 2, cy = topH / 2 + 8;
       const leftX = 24, rightX = W - cardW - 24;
@@ -2533,16 +2535,19 @@
           stroke = sim.revImpact < 0 ? '#f43f5e' : '#10b981';
           fill = sim.revImpact < 0 ? 'rgba(244,63,94,0.09)' : 'rgba(16,185,129,0.10)';
         }
-        const roleShort = String(r.role_detail || r.relation || '').replace(/\s+/g, ' ').slice(0, 28);
+        const maxChars = Math.max(14, Math.floor((w - 22) / 6.2));
+        const roleShort = String(r.role_detail || r.relation || '').replace(/\s+/g, ' ').slice(0, maxChars);
+        const badgeW = w < 180 ? 58 : 68;
+        const badgeTxt = w < 180 ? (hasCustom ? `${dep.toFixed(0)}%` : (r.dependency_disclosed ? `${dep.toFixed(0)}%` : `~${dep.toFixed(0)}%`)) : depLbl;
         return `<g style="cursor:pointer;" onclick="selectEcoNode('${tkSafe}')" ondblclick="window.open('/research/${encodeURIComponent(tkSafe)}','_blank')">
           <title>${esc(r.ticker)} (${esc(r.direction || '')} · ${depLbl} · ${esc(r.setup_tag)}) — Click to model shock, double-click to open research</title>
           <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.2 : 1.2}"/>
           <rect x="${x}" y="${y}" width="4.5" height="${h}" rx="2" fill="${sc}"/>
           <text x="${x + 12}" y="${y + 19}" font-size="12" font-family="monospace" font-weight="900" fill="var(--text-main, #0f172a)">${esc(r.ticker)}</text>
-          <rect x="${x + w - 76}" y="${y + 7}" width="68" height="16" rx="8" fill="${hasCustom ? 'rgba(124,58,237,0.14)' : (r.dependency_disclosed ? 'rgba(239,68,68,0.14)' : 'rgba(100,116,139,0.12)')}"/>
-          <text x="${x + w - 42}" y="${y + 18.5}" font-size="8.8" font-family="monospace" font-weight="800" fill="${hasCustom ? '#7c3aed' : (r.dependency_disclosed ? '#dc2626' : '#475569')}" text-anchor="middle">${esc(depLbl)}</text>
+          <rect x="${x + w - badgeW - 8}" y="${y + 7}" width="${badgeW}" height="16" rx="8" fill="${hasCustom ? 'rgba(124,58,237,0.14)' : (r.dependency_disclosed ? 'rgba(239,68,68,0.14)' : 'rgba(100,116,139,0.12)')}"/>
+          <text x="${x + w - badgeW / 2 - 8}" y="${y + 18.5}" font-size="8.8" font-family="monospace" font-weight="800" fill="${hasCustom ? '#7c3aed' : (r.dependency_disclosed ? '#dc2626' : '#475569')}" text-anchor="middle">${esc(badgeTxt)}</text>
           <text x="${x + 12}" y="${y + 34}" font-size="9.5" fill="var(--text-muted, #475569)">${esc(roleShort)}</text>
-          <text x="${x + 12}" y="${y + 47}" font-size="8.8" font-family="monospace" font-weight="700" fill="${sc}">${esc(r.setup_tag)} · 12m ${esc(r12)}</text>
+          <text x="${x + 12}" y="${y + 47}" font-size="8.5" font-family="monospace" font-weight="700" fill="${sc}">${esc(r.setup_tag)} · ${esc(r12)}</text>
         </g>`;
       }
 
@@ -2588,15 +2593,16 @@
         svg += `<text x="${cx}" y="${cy + 24}" font-size="9" fill="#7c3aed" text-anchor="middle">Click any node to shock</text>`;
       }
 
-      // Bottom Rail: Competitors
+      // Bottom Rail: Competitors (clean 5-column multi-row grid — never overlaps even with 15+ rivals!)
       if (comps.length) {
         const railY = topH + 10;
         svg += `<line x1="24" y1="${railY - 6}" x2="${W - 24}" y2="${railY - 6}" stroke="rgba(148,163,184,0.35)" stroke-dasharray="4 4"/>`;
         svg += `<text x="24" y="${railY + 8}" font-size="10" font-family="monospace" font-weight="800" fill="#64748b" letter-spacing="0.5">⚔️ DIRECT COMPETITORS &amp; SHARE-SHIFT RIVALS (${comps.length})</text>`;
-        const cw = Math.min(180, (W - 48 - (comps.length - 1) * 10) / Math.max(1, comps.length));
         comps.forEach((r, i) => {
-          const x = 24 + i * (cw + 10);
-          svg += drawCard(r, x, railY + 16, cw, 54, 'comp');
+          const col = i % compCols, row = Math.floor(i / compCols);
+          const x = 24 + col * (compCardW + 10);
+          const y = railY + 18 + row * (cardH + 10);
+          svg += drawCard(r, x, y, compCardW, cardH, 'comp');
         });
       }
 
@@ -2665,7 +2671,10 @@
               <div style="font-size:15px; font-weight:900; color:var(--text-main);">🕸️ ${esc(sym)} VALUE-CHAIN DEPENDENCY &amp; SHOCK SIMULATOR</div>
               <div style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">${sups.length} suppliers · ${custs.length} customers · ${comps.length} competitors · Line thickness = dependency % · Click node to model shock, double-click to open research</div>
             </div>
-            <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved</button>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button class="btn btn-sm" onclick="renderEcosystemTab('${symSafe}', document.getElementById('dossier-content'), true, true)" title="Force fresh grounded search" style="font-size:10.5px; font-weight:700; background:transparent; color:var(--text-muted); border:1px solid var(--border);">🔄 Refresh</button>
+              <button class="btn btn-sm" onclick="queueEcosystem('${symSafe}', 3, this)" style="font-size:11px; font-weight:800;">🔬 Queue top 3 unmoved</button>
+            </div>
           </div>
           ${briefHtml}
           <div style="margin-top:8px; padding:10px 12px; border-radius:8px; background:var(--bg-subtle, #f8fafc); border:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:11px;">
@@ -2709,18 +2718,32 @@
     function setEcoShock(val) { if (!_ecoState) return; _ecoState.shockPct = Number(val) || 0; _renderEcoView(); }
     function setEcoDep(val) { if (!_ecoState) return; _ecoState.customDepPct = Number(val) || 10; _renderEcoView(); }
 
-    async function renderEcosystemTab(ticker, bodyEl) {
+    async function renderEcosystemTab(ticker, bodyEl, forceRun = false, forceRefresh = false) {
       const sym = String(ticker || '').toUpperCase();
-      bodyEl.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">🕸️ Mapping ${esc(sym)} upstream suppliers, customer % concentration &amp; competitors…</div>`;
+      const symSafe = sym.replace(/[^A-Z0-9._-]/g, '');
+      bodyEl.innerHTML = `<div style="padding:40px; text-align:center; color:var(--text-muted);">🕸️ ${forceRun ? `Running on-demand grounded value-chain map for ${esc(sym)}…` : `Checking cached ecosystem map for ${esc(sym)}…`}</div>`;
       let d;
       try {
-        const r = await fetch(`/api/research/ecosystem/${encodeURIComponent(sym)}`);
+        const qs = forceRefresh ? '?run=1&refresh=1' : (forceRun ? '?run=1' : '');
+        const r = await fetch(`/api/research/ecosystem/${encodeURIComponent(sym)}${qs}`);
         d = await r.json();
       } catch (e) {
         bodyEl.innerHTML = `<div style="padding:30px; color:var(--rose-light);">Ecosystem fetch failed: ${esc(e.message)}</div>`;
         return;
       }
       if (State.activeTab !== 'eco') return;
+      if (d && d.needs_run) {
+        bodyEl.innerHTML = `
+          <div style="padding:56px 24px; text-align:center;">
+            <div style="font-size:28px; margin-bottom:8px;">🕸️</div>
+            <div style="font-size:15px; font-weight:800; color:var(--text-main);">On-Demand Ecosystem &amp; Dependency Map for $${esc(sym)}</div>
+            <div style="font-size:11.5px; color:var(--text-muted); max-width:520px; margin:8px auto 18px; line-height:1.5;">
+              Not cached yet — grounded search is strictly on-demand so browsing tabs never wastes quota. Click below to map upstream suppliers, customer concentration %, competitors, and what-if shock risks (cached 14 days in SQLite).
+            </div>
+            <button class="btn" onclick="renderEcosystemTab('${symSafe}', document.getElementById('dossier-content'), true, false)" style="padding:9px 18px; font-size:12px; font-weight:800; background:#7c3aed; color:#fff; border:none; border-radius:8px; cursor:pointer;">🕸️ Map ${esc(sym)} Ecosystem (On-Demand)</button>
+          </div>`;
+        return;
+      }
       if (!d || !d.success || !d.available) {
         bodyEl.innerHTML = `<div style="padding:30px; color:var(--text-muted);">No ecosystem map: ${esc((d && d.error) || d.reason || 'unknown')}</div>`;
         return;

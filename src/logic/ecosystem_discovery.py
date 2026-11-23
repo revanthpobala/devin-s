@@ -699,42 +699,53 @@ def _structure_edges_from_grounded(
     }
 
 
-def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) -> List[Dict[str, Any]]:
-    """Grounded multi-source ecosystem discovery. Returns citation-backed candidate edges (14-day SQLite cached)."""
+def discover_ecosystem(
+    query: str,
+    anchor_ticker: str = "",
+    months: int = 18,
+    allow_web: bool = True,
+    cache_only: bool = False,
+    force_refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    """Grounded multi-source ecosystem discovery (14-day SQLite cached).
+
+    - `cache_only=True`: return cached edges only (0 API/grounded calls; used by UI initial tab load).
+    - `allow_web=False`: free SEC EFTS + Finnhub peers + local cache only (0 Google/Brave quota; used by background jobs).
+    - `allow_web=True` (on-demand only): fires 1 focused grounded-web call (Google > Parallel > DDG > Brave).
+    """
     query = str(query or "").strip()
     anchor = str(anchor_ticker or "").strip().upper()
     if not query and not anchor:
         return []
     key = _canonical_cache_key(query, anchor)
-    cached = _cache_get(key)
-    if cached:
-        return cached
+    if not force_refresh:
+        cached = _cache_get(key)
+        if cached:
+            return cached
+    if cache_only:
+        return []
 
     bars, _sec, known, _names = _universe()
     anchor_name = _company_name_map().get(anchor, "") if anchor else ""
-    asks = [
-        (
-            f"For {anchor} ({anchor_name}), list its major publicly traded US UPSTREAM SUPPLIERS (foundry, OSAT, substrates, components), "
-            f"DOWNSTREAM CUSTOMERS (include SEC 10-K customer revenue concentration % like 'Customer A / MSFT ~35%' or 'top 3 = 85%'), "
-            f"and direct COMPETITORS. Also state top single-point supply bottlenecks and biggest upcoming order/capex catalysts."
-            if anchor else
-            f"{query}: which publicly traded US companies are UPSTREAM SUPPLIERS, DOWNSTREAM CUSTOMERS, or COMPETITORS? Name tickers, roles, disclosed dependency %, bottlenecks, and order catalysts."
-        ),
-        (f"{query}: name listed US suppliers, customers, and bottleneck peers with ticker symbols and concentration %." if anchor else ""),
-    ]
-    asks = [a for a in asks if a]
+    ask_one = (
+        f"For {anchor} ({anchor_name}), list its major publicly traded US UPSTREAM SUPPLIERS (foundry, OSAT, substrates, components), "
+        f"DOWNSTREAM CUSTOMERS (include SEC 10-K customer revenue concentration % like 'Customer A / MSFT ~35%' or 'top 3 = 85%'), "
+        f"and direct COMPETITORS. Also state top single-point supply bottlenecks and biggest upcoming order/capex catalysts."
+        if anchor else
+        f"{query}: which publicly traded US companies are UPSTREAM SUPPLIERS, DOWNSTREAM CUSTOMERS, or COMPETITORS? Name tickers, roles, disclosed dependency %, bottlenecks, and order catalysts."
+    )
 
     edges: List[Dict[str, Any]] = _reverse_cached_edges(anchor)
     grounded_texts: List[str] = []
     all_cites: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futs = {
             pool.submit(_sec_efts, query, months, 25, anchor_name): "sec",
             pool.submit(_finnhub_peers, anchor): "fh",
         }
-        for i, a in enumerate(asks[:2]):
-            futs[pool.submit(_web_answer, a)] = f"web{i}"
+        if allow_web and ask_one:
+            futs[pool.submit(_web_answer, ask_one)] = "web0"
         for f in as_completed(futs):
             tag = futs[f]
             try:
@@ -789,11 +800,18 @@ def discover_ecosystem(query: str, anchor_ticker: str = "", months: int = 18) ->
     return rows
 
 
-def discover_and_score_theme(query: str, anchor_ticker: str = "", queue_top_n: int = 0) -> Dict[str, Any]:
+def discover_and_score_theme(
+    query: str,
+    anchor_ticker: str = "",
+    queue_top_n: int = 0,
+    allow_web: bool = True,
+    cache_only: bool = False,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
     """Freeform theme / supply-chain question -> citation-grounded, RS-scored, cached profile + optionally queued."""
     anchor_u = str(anchor_ticker or "").strip().upper()
     key = _canonical_cache_key(query, anchor_u)
-    edges = discover_ecosystem(query, anchor_u)
+    edges = discover_ecosystem(query, anchor_u, allow_web=allow_web, cache_only=cache_only, force_refresh=force_refresh)
     profile = _profile_get(key)
     scored = score_ecosystem_candidates([e["ticker"] for e in edges])
     by_tk = {e["ticker"]: e for e in edges}
@@ -896,7 +914,8 @@ def bellwether_ripple(today: str, max_queue: int = 2) -> Dict[str, Any]:
         if bell in seen:
             continue
         seen.add(bell)
-        edges = discover_ecosystem(f"{bell} suppliers and customers", anchor_ticker=bell)
+        # Background nightly job: NEVER burn paid grounded-search quota — use free SEC EFTS + Finnhub + local cache only!
+        edges = discover_ecosystem(f"{bell} suppliers and customers", anchor_ticker=bell, allow_web=False)
         for s in score_ecosystem_candidates([e["ticker"] for e in edges]):
             if len(queued) >= max_queue:
                 break
