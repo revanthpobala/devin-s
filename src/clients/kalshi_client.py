@@ -96,6 +96,21 @@ def _event_sort_key(e: dict) -> str:
     return f"9999-{tk}"
 
 
+def _kalshi_event_markets(ev_tk: str, max_pages: int = 4) -> list[dict]:
+    """Fetch ALL strikes for a single Kalshi event_ticker using cursor pagination (handles 300+ strike gap days)."""
+    out: list[dict] = []
+    cursor = ""
+    for _ in range(max_pages):
+        q = f"/markets?event_ticker={ev_tk}&limit=200" + (f"&cursor={cursor}" if cursor else "")
+        d = _kalshi_get(q)
+        ms = d.get("markets") or []
+        out.extend(ms)
+        cursor = str(d.get("cursor") or "")
+        if not cursor or len(ms) < 200:
+            break
+    return out
+
+
 def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
     """Read-only Kalshi crowd-implied probability ladder for SPX/SPY or NDX/QQQ (0DTE context).
 
@@ -112,10 +127,10 @@ def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
     for ser in series_list:
         evs = _kalshi_get(f"/events?series_ticker={ser}&status=open&limit=15").get("events") or []
         if evs:
-            # Fetch all strikes for the nearest upcoming settlement event (chronological, not alphabetical!)
+            # Fetch all strikes for the nearest upcoming settlement event (chronological, cursor-paginated)
             evs_sorted = sorted(evs, key=_event_sort_key)
             ev_tk = evs_sorted[0].get("event_ticker")
-            ms = _kalshi_get(f"/markets?event_ticker={ev_tk}&limit=200").get("markets") or []
+            ms = _kalshi_event_markets(str(ev_tk))
             if ms:
                 raw_mkts = ms
                 chosen_series = ser
