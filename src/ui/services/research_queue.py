@@ -213,7 +213,7 @@ def rehydrate_active_jobs():
 MAX_CONCURRENT_FULL = 1
 MAX_CONCURRENT_MID = 1
 MAX_CONCURRENT_LOCAL = 1
-LLM_SLOTS = 3
+LLM_SLOTS = 2
 
 
 def is_cloud_chat_enabled() -> bool:
@@ -228,10 +228,17 @@ def is_cloud_chat_enabled() -> bool:
 
 
 def chat_reserve_count() -> int:
-    """If chat uses OpenRouter in the cloud, 0 local GPU slots need to be reserved for chat.
-    If chat relies on the local llama.cpp server, reserve 1 slot so chat is never starved.
+    """Reserve a local GPU slot for chat only while a chat message is actually waiting.
+
+    Cloud chat needs no local slot. With local chat idle the spare slot is free for research/triage;
+    the moment a chat message queues, the copilot route sets the cross-process `chat_priority` flag,
+    which re-arms this reservation and makes `llm_client._wait_for_spare_slot` hold new research calls.
     """
-    return 0 if is_cloud_chat_enabled() else 1
+    if is_cloud_chat_enabled():
+        return 0
+    from src.utils import chat_priority
+
+    return 1 if chat_priority.is_waiting() else 0
 
 
 # Kept for backward compatibility
@@ -249,7 +256,9 @@ def local_slot_cap(has_queued_deep: bool = False) -> int:
     idle = LLM_SLOTS - chat_reserve_count() - get_active_deep_research_count()
     profiles_count = len(signed_in_profiles()) if signed_in_profiles() else 1
     return max(0, min(idle, profiles_count))
-MAX_CONCURRENT_DEEP = MAX_CONCURRENT_FULL + MAX_CONCURRENT_MID
+# Serialize Deep Research to 1 job at a time (108k+ Vision context) so llama-server can keep
+# CUDA Graphs ON + large batch sizes (~35+ t/s decode, 5x faster prefill) with zero VRAM OOM.
+MAX_CONCURRENT_DEEP = 1
 
 
 def get_active_full_research_count() -> int:
@@ -585,6 +594,7 @@ def dispatch_next_queued_job():
             active_local = get_active_local_research_count()
             cap = local_slot_cap(has_queued_deep=(remaining_deep_queued > 0))
             local_slots_available = min(
+                MAX_CONCURRENT_LOCAL - active_local,
                 cap - active_local,
                 max(0, LLM_SLOTS - chat_reserve_count() - active_deep - active_local)
             )

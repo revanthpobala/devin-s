@@ -135,7 +135,7 @@ def test_tier_aware_slot_constants_and_counts(tmp_path, monkeypatch):
     assert MAX_CONCURRENT_FULL == 1
     assert MAX_CONCURRENT_MID == 1
     assert MAX_CONCURRENT_LOCAL == 1
-    assert MAX_CONCURRENT_DEEP == 2
+    assert MAX_CONCURRENT_DEEP == 1
 
 
 def test_score_and_sort_queued_jobs(tmp_path, monkeypatch):
