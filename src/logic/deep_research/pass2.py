@@ -87,7 +87,10 @@ def _call_model(
             resp = None
 
     if not resp:
-        with _gpu_guard():
+        # Serialize multimodal (mmproj Vision) requests on llama-server — concurrent image encodes
+        # can OOM/crash llama-server — while text-only calls still share --parallel slots.
+        lock_ctx = _LOCAL_GPU_LOCK if image_paths else _gpu_guard()
+        with lock_ctx:
             logger.info(f"[{ticker}] Executing {label} with Local GPU LLM Server (max_tokens={max_tokens})...")
             resp = query_local_llm(
                 system_prompt=system_prompt,
