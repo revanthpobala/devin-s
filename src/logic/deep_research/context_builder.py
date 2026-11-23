@@ -227,6 +227,67 @@ def build_daily_alerts_block(ticker: str, raw_dir: Path) -> tuple[str, list[str]
 # Pine Script benchmark block
 # ---------------------------------------------------------------------------
 
+def build_true_market_and_pead_block(ticker: str, dw_dict: dict) -> str:
+    """Codified True-Market SPY Regime + PEAD Drift block (replaces any on-chart HUD text).
+
+    Reads the invisible Data Window exports from revanth-volume-profile.pine first, falling back
+    to rs_core_engine.compute_rs_core_portfolio() when an older scrape lacks those columns.
+    """
+    dw = dw_dict or {}
+    def _num(k):
+        v = dw.get(k)
+        try:
+            return float(v) if v not in (None, "", "N/A", "NaN") else None
+        except (TypeError, ValueError):
+            return None
+
+    spy_abv = _num("SPY Above 20 EMA (Swing Gate)")
+    spy_dd = _num("SPY 52w Drawdown Pct")
+    spy_tr = _num("SPY Drawdown Tranche (0-3)")
+    spy_rv = _num("SPY RV20 Ann Pct")
+    spy_vs = _num("SPY Vol Scale (Core)")
+
+    if spy_abv is None or spy_dd is None:
+        try:
+            from src.screener.rs_core_engine import compute_rs_core_portfolio
+            rc = compute_rs_core_portfolio()
+            rg = (rc or {}).get("regime") or {}
+            if rc.get("available"):
+                spy_abv = 1.0 if rg.get("spy_above_ema20") else 0.0
+                spy_dd = rg.get("spy_dd_52w_pct")
+                spy_tr = rg.get("dd_tranche_level")
+                spy_rv = rg.get("spy_rv20_pct")
+                spy_vs = rg.get("vol_scale")
+        except Exception:
+            pass
+
+    lines = ["--- TRUE-MARKET TAPE REGIME & PEAD CONTEXT (codified; zero chart-HUD clutter) ---"]
+    if spy_abv is not None:
+        swing_open = bool(spy_abv >= 0.5)
+        tr_i = int(spy_tr or 0)
+        lines.append(
+            f"- Short-Term Tight-Stop Swing Gate (SPY > 20 EMA): {'OPEN (swings permitted)' if swing_open else 'PAUSED (SPY <= 20 EMA — do NOT take tight-stop swings)'}"
+        )
+        if spy_dd is not None:
+            lines.append(
+                f"- SPY 52w Drawdown: {spy_dd:+.1f}% | Long-Term Drawdown Tranche: {tr_i}/3 "
+                f"({'staged no-tight-stop accumulation unlocked for broad index ETFs / rising-200SMA leaders' if tr_i > 0 else 'normal uptrend'})"
+            )
+        if spy_rv is not None and spy_vs is not None:
+            lines.append(f"- SPY 20d Realized Vol (RV20): {spy_rv:.1f}% -> RS-Core Vol-Target Scale: {round(spy_vs * 100)}%")
+
+    pead_act = _num("PEAD Drift Active")
+    pead_days = _num("PEAD Bars Since Gap")
+    pead_low = _num("PEAD Reaction Low")
+    if pead_act is not None and pead_act >= 0.5 and pead_low:
+        lines.append(
+            f"- PEAD Earnings-Drift ({ticker}): ACTIVE (Day {int(pead_days or 0)}/21, gap >=5% & RVOL >=2x holding reaction-day low ${pead_low:.2f}; proven +0.95% aEW IS/OOS — do NOT fade as overextended)"
+        )
+    else:
+        lines.append(f"- PEAD Earnings-Drift ({ticker}): INACTIVE")
+    return "\n".join(lines) + "\n"
+
+
 def build_pine_benchmark_block(ticker: str, dw_dict: dict) -> str:
     pine_entry_bot = float(dw_dict.get("Long Entry Zone Bot") or 0.0)
     pine_entry_top = float(dw_dict.get("Long Entry Zone Top") or 0.0)
@@ -237,9 +298,10 @@ def build_pine_benchmark_block(ticker: str, dw_dict: dict) -> str:
     pine_rr = dw_dict.get("RR To Target", "N/A")
     pine_rr_at_mkt = dw_dict.get("Long RR At Market") or dw_dict.get("long_rr_at_market") or dw_dict.get("rr_at_market")
     mkt_rr_str = f"{float(pine_rr_at_mkt):.2f}:1" if pine_rr_at_mkt not in (None, "", "N/A") else "N/A"
+    tape_pead = build_true_market_and_pead_block(ticker, dw_dict)
 
     if pine_entry_bot > 0 and pine_entry_top > 0 and pine_stop > 0:
-        return f"""--- 🎯 PINE SCRIPT TRADE BENCHMARK (GROUND TRUTH SETUP) ---
+        return tape_pead + "\n" + f"""--- 🎯 PINE SCRIPT TRADE BENCHMARK (GROUND TRUTH SETUP) ---
 The TradingView Pine Script quantitative engine has mathematically computed the following structural setup:
 - Pine Script Buy Zone: [${pine_entry_bot:.2f} – ${pine_entry_top:.2f}]
 - Pine Script Tactical Stop Loss: ${pine_stop:.2f}
@@ -253,7 +315,7 @@ Do NOT invent arbitrary prices or random numbers. Evaluate the exact mathematica
 2. {ticker} reaches Pine Script Profit Target 1 of ${pine_target1:.2f} before Stop Loss within 30 days.
 3. {ticker} closes below Pine Script Tactical Stop Loss of ${pine_stop:.2f} before Target within 45 days.
 """
-    return ""
+    return tape_pead
 
 
 # ---------------------------------------------------------------------------

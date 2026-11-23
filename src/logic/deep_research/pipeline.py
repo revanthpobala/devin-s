@@ -120,6 +120,7 @@ def run_deep_research(
         build_debate_payload,
         build_independent_user_prompt,
         build_pine_benchmark_block,
+        build_true_market_and_pead_block,
         build_preloaded_block,
         build_user_prompt,
         format_engine_math_block,
@@ -979,6 +980,7 @@ def run_deep_research(
                     ("Prefetched facts", preloaded_block), ("Prior plan outcome", prior_plan_outcome_block),
                     *(ctx.market_events_sections or []),
                     ("Market tape (code)", ctx.market_tape_block),
+                    ("True-Market Regime & PEAD (code/DW)", build_true_market_and_pead_block(ticker, dw_dict)),
                 ]
                 inputs_text = (
                     f"REPORT A\n{clean_response}"
