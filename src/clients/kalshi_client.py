@@ -16,7 +16,157 @@ from src.clients.llm_client import query_local_llm
 
 logger = logging.getLogger(__name__)
 
-KALSHI_API_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
+# Production public read-only market API (demo sandbox had no real liquidity/odds).
+KALSHI_API_URL = os.getenv("KALSHI_API_URL", "https://api.elections.kalshi.com/trade-api/v2").rstrip("/")
+_PUBLIC_HEADERS = {"Accept": "application/json", "User-Agent": "stock-research/1.0"}
+_KALSHI_CACHE: dict[str, tuple[float, object]] = {}
+_KALSHI_TTL_S = 60.0
+
+_SERIES_BY_TOPIC = {
+    "spx": ("KXINXU", "KXINX"),
+    "spy": ("KXINXU", "KXINX"),
+    "s&p": ("KXINXU", "KXINX"),
+    "ndx": ("KXNASDAQ100U", "KXNASDAQ100"),
+    "qqq": ("KXNASDAQ100U", "KXNASDAQ100"),
+    "nasdaq": ("KXNASDAQ100U", "KXNASDAQ100"),
+    "fed": ("KXFED",),
+    "rate": ("KXFED",),
+    "fomc": ("KXFED",),
+    "cpi": ("KXCPI",),
+    "inflation": ("KXCPI",),
+    "gdp": ("KXGDP",),
+    "recession": ("KXRECESS",),
+}
+
+
+def _kalshi_get(path: str, timeout: float = 8.0) -> dict:
+    """Cached read-only GET against production Kalshi (public endpoints need no RSA auth)."""
+    now = time.time()
+    hit = _KALSHI_CACHE.get(path)
+    if hit and (now - hit[0]) < _KALSHI_TTL_S:
+        return hit[1]  # type: ignore[return-value]
+    try:
+        res = requests.get(f"{KALSHI_API_URL}{path}", headers=_PUBLIC_HEADERS, timeout=timeout)
+        if res.status_code == 200:
+            data = res.json()
+            _KALSHI_CACHE[path] = (now, data)
+            return data
+        logger.debug(f"Kalshi GET {path} -> HTTP {res.status_code}")
+    except Exception as e:
+        logger.debug(f"Kalshi GET {path} error: {e}")
+    return {}
+
+
+def _mid_prob_pct(m: dict) -> float | None:
+    """Compute implied probability (%) from live bid/ask dollars, falling back to last_price."""
+    def _f(k: str) -> float:
+        try:
+            return float(m.get(k) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    bid, ask, last = _f("yes_bid_dollars"), _f("yes_ask_dollars"), _f("last_price_dollars")
+    if bid > 0 and ask > 0 and (ask - bid) <= 0.35:
+        return round(((bid + ask) / 2.0) * 100.0, 1)
+    if last > 0:
+        return round(last * 100.0, 1)
+    if bid > 0 and ask > 0:
+        return round(((bid + ask) / 2.0) * 100.0, 1)
+    return None
+
+
+def _vol_num(m: dict) -> float:
+    try:
+        return float(m.get("volume_fp") or m.get("volume") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
+    """Read-only Kalshi crowd-implied probability ladder for SPX/SPY or NDX/QQQ (0DTE context).
+
+    Picks the nearest upcoming settlement window (`close_time`), extracts active above-strike
+    contracts (`floor_strike`), and estimates crowd-implied p50 median and p25-p75 range.
+    Never places orders; purely descriptive context alongside Dealer GEX.
+    """
+    sym_u = str(symbol or "SPX").upper()
+    series_list = ("KXNASDAQ100U", "KXNASDAQ100") if sym_u in ("QQQ", "NDX", "NDXP", "NQ") else ("KXINXU", "KXINX")
+    idx_label = "Nasdaq-100" if sym_u in ("QQQ", "NDX", "NDXP", "NQ") else "S&P 500"
+
+    raw_mkts: list[dict] = []
+    chosen_series = ""
+    for ser in series_list:
+        data = _kalshi_get(f"/markets?series_ticker={ser}&status=open&limit=200")
+        ms = data.get("markets") or []
+        if ms:
+            raw_mkts = ms
+            chosen_series = ser
+            break
+    if not raw_mkts:
+        return {"available": False, "index": idx_label}
+
+    # Group by nearest close_time (next intraday/EOD settlement window)
+    by_close: dict[str, list[dict]] = {}
+    for m in raw_mkts:
+        ct = str(m.get("close_time") or "")
+        if ct and m.get("floor_strike") is not None and "above" in str(m.get("title") or "").lower():
+            by_close.setdefault(ct, []).append(m)
+    if not by_close:
+        return {"available": False, "index": idx_label}
+
+    nearest_ct = sorted(by_close.keys())[0]
+    ladder = []
+    for m in by_close[nearest_ct]:
+        prob = _mid_prob_pct(m)
+        if prob is None:
+            continue
+        try:
+            k = float(m["floor_strike"])
+        except (TypeError, ValueError):
+            continue
+        ladder.append({
+            "ticker": m.get("ticker"),
+            "strike": k,
+            "prob_above_pct": prob,
+            "bid": float(m.get("yes_bid_dollars") or 0.0),
+            "ask": float(m.get("yes_ask_dollars") or 0.0),
+            "volume": _vol_num(m),
+        })
+    ladder.sort(key=lambda x: x["strike"])
+    if not ladder:
+        return {"available": False, "index": idx_label}
+
+    # Focus on the active strikes bracketing 15%..85% probability (around the money)
+    atm = [x for x in ladder if 10.0 <= x["prob_above_pct"] <= 90.0] or ladder
+    p50_row = min(atm, key=lambda x: abs(x["prob_above_pct"] - 50.0))
+    p75_row = min(atm, key=lambda x: abs(x["prob_above_pct"] - 75.0))
+    p25_row = min(atm, key=lambda x: abs(x["prob_above_pct"] - 25.0))
+    atm_sorted = sorted(atm, key=lambda x: abs(x["prob_above_pct"] - 50.0))[:6]
+    atm_sorted.sort(key=lambda x: x["strike"])
+
+    return {
+        "available": True,
+        "index": idx_label,
+        "series": chosen_series,
+        "close_time_utc": nearest_ct,
+        "implied_median": p50_row["strike"],
+        "implied_p25_p75": [p75_row["strike"], p25_row["strike"]],
+        "ladder": atm_sorted,
+        "total_volume": round(sum(x["volume"] for x in ladder), 1),
+    }
+
+
+def format_index_odds_block(symbol: str = "SPX") -> str:
+    """Compact 3-line read-only Kalshi implied probability block for 0DTE / Copilot context."""
+    d = fetch_index_intraday_odds(symbol)
+    if not d.get("available"):
+        return ""
+    lo, hi = d["implied_p25_p75"]
+    rungs = " | ".join(f">{r['strike']:g}: {r['prob_above_pct']:.0f}%" for r in d["ladder"][:5])
+    return (
+        f"--- KALSHI CROWD-IMPLIED {d['index'].upper()} ODDS ({d['series']}, settles {d['close_time_utc'][:16]}Z; read-only context) ---\n"
+        f"- Implied Median: {d['implied_median']:,.0f} | 50%-CI Range (p75–p25): {lo:,.0f}–{hi:,.0f} | Vol: {d['total_volume']:,.0f}\n"
+        f"- Key Strikes: {rungs}\n"
+    )
 
 def _get_auth_headers(method: str, path: str) -> dict:
     key_id = os.getenv("KALSHI_API_KEY_ID")
@@ -56,147 +206,89 @@ def _get_auth_headers(method: str, path: str) -> dict:
         return {}
 
 def fetch_prediction_market(query: str) -> str:
-    """
-    Queries Kalshi active markets matching the keyword and returns the implied probability (odds).
-    Returns a formatted string for the LLM.
-    """
+    """Queries production Kalshi active markets matching `query` and returns implied probabilities (read-only)."""
     logger.info(f"Kalshi search query: {query}")
-    headers = _get_auth_headers("GET", "/trade-api/v2/events?status=open&limit=100")
-    if not headers:
-        return "Kalshi API authentication failed."
-        
+    q_low = str(query or "").lower()
+    # Direct fast-path for SPX / SPY / NDX / QQQ intraday ladders (0DTE context)
+    for idx_kw, idx_sym in (("spx", "SPX"), ("spy", "SPY"), ("s&p", "SPX"), ("ndx", "NDX"), ("qqq", "QQQ"), ("nasdaq", "NDX")):
+        if re.search(rf"\b{re.escape(idx_kw)}\b", q_low) or (idx_kw == "s&p" and "s&p" in q_low):
+            blk = format_index_odds_block(idx_sym)
+            if blk:
+                return blk
+
     try:
-        # Step 1: Fetch active events
-        res = requests.get(f"{KALSHI_API_URL}/events?status=open&limit=100", headers=headers, timeout=10)
-        if res.status_code != 200:
-            return f"Kalshi API Error: {res.status_code} {res.text}"
-            
-        events = res.json().get("events", [])
-        
-        # Step 2: Word-boundary keyword matching on the event title
-        query_terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if t]
-        matched_events = []
-        for e in events:
-            title = e.get("title", "").lower()
-            if any(re.search(rf"\b{re.escape(term)}\b", title) for term in query_terms):
-                matched_events.append(e)
-                
-        if not matched_events:
-            return f"No active Kalshi markets found matching '{query}'."
-            
-        # Limit to top 3 matches to avoid giant context payload
-        matched_events = matched_events[:3]
-        
-        # Step 3: Fetch the markets for the matched events to get probabilities
-        results = []
-        for event in matched_events:
-            series_ticker = event.get("series_ticker")
-            market_path = f"/markets?event_ticker={event.get('event_ticker')}"
-            m_headers = _get_auth_headers("GET", f"/trade-api/v2{market_path}")
-            
-            m_res = requests.get(f"{KALSHI_API_URL}{market_path}", headers=m_headers, timeout=5)
-            if m_res.status_code == 200:
-                markets = m_res.json().get("markets", [])
-                for m in markets[:2]: # Top 2 sub-markets per event
-                    title = m.get("title", event.get("title"))
-                    yes_ask = m.get("yes_ask_dollars", 0.0)
-                    yes_bid = m.get("yes_bid_dollars", 0.0)
-                    
-                    # Convert to percentage
-                    try:
-                        prob = (float(yes_ask) + float(yes_bid)) / 2 * 100
-                    except (ValueError, TypeError):
-                        prob = 0.0
-                        
-                    results.append(f"Market: {title} | Implied Probability: {prob:.1f}%")
-            else:
-                logger.error(f"Failed to fetch market odds: {m_res.status_code} {m_res.text}")
+        # Step 1: Check targeted live series first (KXFED, KXCPI, KXGDP, etc.) — avoids 2035-2037 tail clutter
+        series_hits: list[str] = []
+        for kw, s_tup in _SERIES_BY_TOPIC.items():
+            if kw in q_low:
+                for ser in s_tup:
+                    if ser not in series_hits:
+                        series_hits.append(ser)
+
+        results: list[str] = []
+        for ser in series_hits[:2]:
+            ms = _kalshi_get(f"/markets?series_ticker={ser}&status=open&limit=100").get("markets") or []
+            # Prefer nearest expiry & highest-volume strikes near 10%..90%
+            scored = []
+            for m in ms:
+                prob = _mid_prob_pct(m)
+                if prob is None:
+                    continue
+                vol = _vol_num(m)
+                ct = str(m.get("close_time") or "9999")
+                scored.append((ct[:10], -vol, abs(prob - 50.0), m, prob, vol))
+            scored.sort(key=lambda x: (x[0], x[1], x[2]))
+            for _, _, _, m, prob, vol in scored[:4]:
+                results.append(f"Market: {m.get('title')} | Implied Probability: {prob:.1f}% | Vol: {vol:,.0f}")
+
+        # Step 2: General keyword scan across active production events if needed
+        if not results:
+            events = _kalshi_get("/events?status=open&limit=200").get("events") or []
+            query_terms = [t for t in re.findall(r"[a-z0-9]+", q_low) if len(t) >= 2]
+            matched = [e for e in events if any(re.search(rf"\b{re.escape(t)}\b", (e.get("title") or "").lower()) for t in query_terms)]
+            for event in matched[:3]:
+                ms = _kalshi_get(f"/markets?event_ticker={event.get('event_ticker')}&limit=10").get("markets") or []
+                for m in sorted(ms, key=_vol_num, reverse=True)[:2]:
+                    prob = _mid_prob_pct(m)
+                    if prob is None:
+                        continue
+                    results.append(f"Market: {m.get('title', event.get('title'))} | Implied Probability: {prob:.1f}% | Vol: {_vol_num(m):,.0f}")
 
         if not results:
-            return "Found events but couldn't load specific market odds."
-            
-        return "KALSHI PREDICTION MARKETS:\n" + "\n".join(results)
-        
+            return f"No active Kalshi production markets found matching '{query}'."
+        return "KALSHI PREDICTION MARKETS (production, read-only):\n" + "\n".join(results[:8])
     except Exception as e:
         logger.error(f"Kalshi API exception: {e}")
         return f"Error querying Kalshi: {str(e)}"
 
+
 def get_llm_summarized_macro_odds() -> str:
-    """
-    Fetches broad macroeconomic prediction markets and uses the local LLM to
-    summarize the consensus in 2-3 bullet points.
-    """
-    logger.info("Fetching top macro prediction markets for LLM summarization...")
-    headers = _get_auth_headers("GET", "/trade-api/v2/events?status=open&limit=200")
-    if not headers:
-        return ""
-        
+    """Fetches near-term production Kalshi macro odds (Fed, CPI, SPX) and summarizes concisely."""
+    logger.info("Fetching production Kalshi macro prediction markets...")
     try:
-        res = requests.get(f"{KALSHI_API_URL}/events?status=open&limit=200", headers=headers, timeout=10)
-        if res.status_code != 200:
-            return ""
-            
-        events = res.json().get("events", [])
-        macro_terms = ["fed", "rate", "inflation", "cpi", "gdp", "recession", "economy"]
-        
-        matched_events = []
-        for e in events:
-            title = e.get("title", "").lower()
-            if any(term in title for term in macro_terms):
-                matched_events.append(e)
-                
-        # Limit to 6 matches to give LLM enough context but not overflow context window
-        matched_events = matched_events[:6]
-        if not matched_events:
-            return ""
-            
-        results = []
-        for event in matched_events:
-            market_path = f"/markets?event_ticker={event.get('event_ticker')}"
-            m_headers = _get_auth_headers("GET", f"/trade-api/v2{market_path}")
-            
-            m_res = requests.get(f"{KALSHI_API_URL}{market_path}", headers=m_headers, timeout=5)
-            if m_res.status_code == 200:
-                markets = m_res.json().get("markets", [])
-                for m in markets[:2]: # Top 2 sub-markets per event
-                    title = m.get("title", event.get("title"))
-                    yes_ask = m.get("yes_ask_dollars", 0.0)
-                    yes_bid = m.get("yes_bid_dollars", 0.0)
-                    try:
-                        prob = (float(yes_ask) + float(yes_bid)) / 2 * 100
-                    except (ValueError, TypeError):
-                        prob = 0.0
-                    results.append(f"- {title} (Implied Probability: {prob:.1f}%)")
-                    
+        results: list[str] = []
+        for ser in ("KXFED", "KXCPI", "KXGDP"):
+            ms = _kalshi_get(f"/markets?series_ticker={ser}&status=open&limit=80").get("markets") or []
+            scored = []
+            for m in ms:
+                prob = _mid_prob_pct(m)
+                if prob is None or prob <= 2.0 or prob >= 98.0:
+                    continue
+                scored.append((str(m.get("close_time") or "9999")[:10], -_vol_num(m), m, prob))
+            scored.sort(key=lambda x: (x[0], x[1]))
+            for _, _, m, prob in scored[:2]:
+                results.append(f"- {m.get('title')} (Implied Probability: {prob:.1f}%, Vol: {_vol_num(m):,.0f})")
+
+        spx_blk = format_index_odds_block("SPX")
+        if spx_blk:
+            results.append(spx_blk.strip())
         if not results:
             return ""
-            
         raw_odds = "\n".join(results)
-        logger.info(f"Routing {len(results)} Kalshi markets to Local LLM for summarization...")
-        
-        sys_prompt = (
-            "You are a macroeconomic analyst. Review these active Kalshi prediction markets "
-            "and their implied probabilities. Summarize the market consensus regarding the economy "
-            "(rates, inflation, growth) in exactly 2 to 3 concise, punchy bullet points. "
-            "Focus only on the most important directional takeaways. Do not hallucinate."
-        )
-        
-        summary = query_local_llm(
-            system_prompt=sys_prompt,
-            user_prompt=f"KALSHI MACRO ODDS:\n{raw_odds}",
-            use_openrouter=False,
-            use_tools=False,
-            disable_thinking=True,
-            max_tokens=300
-        )
-        
-        if summary and not summary.startswith("Error"):
-            return "Kalshi Macro Consensus (LLM Summarized):\n" + summary.strip()
-            
-        return ""
-        
+        # Skip burning a slow local LLM call when 4-6 clean bullets are already compact & exact.
+        return "Kalshi Macro & Index Implied Odds (Production, Read-Only):\n" + raw_odds
     except Exception as e:
-        logger.warning(f"Failed to generate LLM Kalshi summary: {e}")
+        logger.warning(f"Failed to fetch Kalshi macro odds: {e}")
         return ""
 
 if __name__ == "__main__":

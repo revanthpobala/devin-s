@@ -3241,10 +3241,19 @@ No fluff or vague commentary. Every recommendation is anchored in exact figures 
     except Exception:
         true_mkt_block = ""
 
+    kalshi_idx_block = ""
+    if not is_portfolio_chat and (primary_ticker or "").upper() in ("SPY", "SPX", "QQQ", "NDX", "NDXP"):
+        try:
+            from src.clients.kalshi_client import format_index_odds_block
+            kalshi_idx_block = format_index_odds_block(primary_ticker or "SPX")
+        except Exception:
+            kalshi_idx_block = ""
+
     market_context_block = f"""---
 
 {macro_release_block}
 {true_mkt_block}
+{kalshi_idx_block}
 ### ACTIVE REAL-TIME MARKET CONTEXT:
 • CURRENT SYSTEM TIME: {now_str} ({now_et_str})
 • CALENDAR TODAY: {calendar_today}
