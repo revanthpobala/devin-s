@@ -1225,176 +1225,12 @@ def backfill_missing_report_menus() -> int:
     rep_root = config.BASE_DIR / "reports"
     fixed = 0
     ingested = 0
+    # 1) Snapshot current DB keys under a brief read lock, then release before touching disk.
     with _db_lock:
         with _get_connection() as conn:
             cursor = conn.cursor()
             rows = [dict(r) for r in cursor.execute(
                 "SELECT ticker, date, raw_json, options_structure FROM watch_targets").fetchall()]
-            known = {(r["ticker"] or "").upper() for r in rows}
-            for t in rows:
-                ticker, date_str = t["ticker"], (t.get("date") or "")[:10]
-                try:
-                    raw = json.loads(t.get("raw_json") or "{}")
-                except Exception:
-                    raw = {}
-                if not isinstance(raw, dict):
-                    raw = {}
-                has_menu = bool(raw.get("options_menu"))
-                struct = str(t.get("options_structure") or "NONE").upper()
-                if has_menu and struct not in ("", "NONE"):
-                    continue
-                payload = None
-                for cand in (rep_root / date_str / f"{ticker}_watch_levels.json",
-                             rep_root / date_str / f"{ticker}_report.json"):
-                    if cand.exists():
-                        try:
-                            payload = json.loads(cand.read_text(encoding="utf-8"))
-                            break
-                        except Exception:
-                            continue
-                if not isinstance(payload, dict):
-                    continue
-                menu = payload.get("options_menu") or {}
-                if not menu:
-                    continue
-                if not payload.get("shares_plan") and isinstance(payload.get("plan"), dict):
-                    payload["shares_plan"] = payload["plan"]
-                try:
-                    from src.logic.options_menu import promote_primary_option
-
-                    plan = promote_primary_option(menu, side=str(payload.get("side") or "LONG"))
-                except Exception:
-                    plan = {}
-                merged = {**payload, **{k: v for k, v in raw.items() if v}}
-                merged["options_menu"] = menu
-                cursor.execute(
-                    "UPDATE watch_targets SET raw_json = ?, options_structure = ?, options_summary = ? WHERE ticker = ?",
-                    (json.dumps(merged, default=str), plan.get("structure") or "NONE",
-                     plan.get("summary") or "", ticker),
-                )
-                fixed += 1
-
-            known_dates = {(r["ticker"] or "").upper(): (r.get("date") or "")[:10] for r in rows}
-            # Ingest report dossiers that never reached SQLite or have a newer report date than watch_targets.
-            for rep in sorted(rep_root.glob("*/*_report.json")):
-                tk = rep.name.replace("_report.json", "").upper()
-                rep_d = rep.parent.name[:10]
-                if tk in known_dates and rep_d <= known_dates[tk]:
-                    continue
-                try:
-                    payload = json.loads(rep.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                wl_f = rep.parent / f"{tk}_watch_levels.json"
-                if wl_f.exists():
-                    try:
-                        wl_j = json.loads(wl_f.read_text(encoding="utf-8"))
-                        payload = {**payload, **{k: v for k, v in wl_j.items() if v is not None}}
-                    except Exception:
-                        pass
-                hz = payload.get("horizons") or {}
-                long_fav = any((hz.get(k) or {}).get("stance") == "FAVORABLE" for k in ("1Y", "MULTI_YEAR"))
-                plan = payload.get("shares_plan") or payload.get("plan") or {}
-                stop = float(plan.get("tactical_stop") or 0.0)
-                ver_u = str(payload.get("verdict") or "CASH_SKIP").upper()
-                has_valid_plan = stop > 0 and bool(plan.get("target_1")) and not any(x in ver_u for x in ("SKIP", "CUT", "REJECT"))
-                status = "STALKING" if has_valid_plan else ("LONG_TERM_WATCH" if (long_fav and stop > 0) else "SKIPPED_NO_PLAN")
-                known_dates[tk] = rep_d
-                menu = payload.get("options_menu") or {}
-                opt = {}
-                try:
-                    from src.logic.options_menu import promote_primary_option
-
-                    opt = promote_primary_option(menu, side=str(payload.get("side") or "LONG")) or {}
-                except Exception:
-                    opt = {}
-                cursor.execute(
-                    "INSERT OR REPLACE INTO watch_targets (ticker, date, verdict, side, entry_type, "
-                    "entry_zone_low, entry_zone_high, tactical_stop, target_1, target_2, status, actionable, "
-                    "options_structure, options_summary, options_actionable, updated_at, is_active, raw_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 1, ?)",
-                    (tk, rep.parent.name, str(payload.get("verdict") or "CASH_SKIP"), str(payload.get("side") or "LONG"),
-                     str(plan.get("entry_type") or "LIMIT"), plan.get("entry_zone_low"), plan.get("entry_zone_high"),
-                     stop or None, plan.get("target_1"), plan.get("target_2"), status,
-                     opt.get("structure") or "NONE", opt.get("summary") or "", _now_iso(),
-                     json.dumps({"report_ingested": True, "options_menu": menu, "shares_plan": plan}, default=str)),
-                )
-                ingested += 1
-
-            # Track validated Deep-Research bear calls (1M=UNFAVORABLE or Stage-4 + DI-) as SHADOW_SHORT
-            # Bear Put Spreads (is_primary=0, never touching the long primary record) so shadow shorts
-            # accumulate live R and dollar marks in the Audit modal instead of reading 0.
-            from datetime import timedelta as _td
-            for rep in sorted(rep_root.glob("*/*_report.json")):
-                tk = rep.name.replace("_report.json", "").upper()
-                d_rep = rep.parent.name[:10]
-                try:
-                    payload = json.loads(rep.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                hz = payload.get("horizons") or {}
-                st_1m = (hz.get("1M") or {}).get("stance")
-                ca_txt = " ".join(str(x) for x in (payload.get("case_against") or [])).lower()
-                st4_di = (("stage 4" in ca_txt or "stage-4" in ca_txt or "declining stage" in ca_txt)
-                          and ("di-" in ca_txt or "di minus" in ca_txt))
-                if not (st_1m == "UNFAVORABLE" or st4_di):
-                    continue
-                asof = payload.get("as_of") or {}
-                spot_r = float(asof.get("live_price") or asof.get("close") or 0.0)
-                if spot_r < 5.0:
-                    continue
-                step = 1.0 if spot_r < 50 else (2.5 if spot_r < 150 else (5.0 if spot_r < 400 else 10.0))
-                lk = round(round(spot_r / step) * step, 2)
-                sk = round(min(lk - step, round((spot_r * 0.92) / step) * step), 2)
-                if not (0 < sk < lk):
-                    continue
-                width = round(lk - sk, 2)
-                # Price backfilled spreads from the stock's own HV20 via Black-Scholes put-call parity
-                # instead of a flat 0.35x width (which overstated R on high-HV names like IREN/OKLO).
-                from src.logic.options_menu import _bs_call
-                hv_pct = float((payload.get("quant") or {}).get("hv20") or 38.0)
-                iv_est = max(0.22, min(2.0, hv_pct / 100.0))
-                yrs = 35.0 / 365.0
-                bs_deb = (_bs_call(spot_r, lk, iv_est, yrs) + lk) - (_bs_call(spot_r, sk, iv_est, yrs) + sk)
-                deb = round(min(width * 0.85, max(0.10, bs_deb)), 2)
-                try:
-                    exp_d = (datetime.strptime(d_rep, "%Y-%m-%d") + _td(days=35)).strftime("%Y-%m-%d")
-                except Exception:
-                    continue
-                s_stop = round(spot_r * 1.04, 2)
-                lbl = f"BEAR PUT SPREAD ({lk:g}/{sk:g}) [SHADOW_SHORT · BS HV20 {hv_pct:.0f}%]"
-                cursor.execute(
-                    """
-                    INSERT INTO suggested_trades_audit (
-                        ticker, date, side, trade_type, trade_structure, trade_label, entry_type,
-                        entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
-                        options_expiration, long_strike, short_strike, target_debit,
-                        max_profit, max_loss, last_price, status, is_primary, vehicle_tier, created_at
-                    ) VALUES (?, ?, 'SHORT', 'OPTIONS', 'BEAR_PUT_SPREAD', ?, 'NEXT_OPEN',
-                              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STALKING', 0, 'shadow_short', ?)
-                    ON CONFLICT(ticker, date, trade_type, trade_structure) DO UPDATE SET
-                        trade_label = excluded.trade_label,
-                        target_debit = excluded.target_debit,
-                        max_profit = excluded.max_profit,
-                        max_loss = excluded.max_loss,
-                        exit_option_mid = NULL
-                    """,
-                    (tk, d_rep, lbl, spot_r, spot_r, round(spot_r * 1.01, 2), s_stop, sk,
-                     exp_d, lk, sk, deb, round((width - deb) * 100.0, 2), round(deb * 100.0, 2),
-                     spot_r, _now_iso()),
-                )
-
-            # Complete (ticker, date) history rule: watch_targets is keyed on ticker ONLY, so multi-date
-            # reruns (e.g. AMZN across 5 November dates, or October _arbitration.md reports) were overwritten
-            # before sync. Ensure every (ticker, date) Deep-Research artifact is in BOTH suggestions and audit.
-            dr_pairs: Dict[tuple, Path] = {}
-            for pat, suf in (("*/*_watch_levels.json", "_watch_levels.json"),
-                             ("*/*_report.json", "_report.json"),
-                             ("*/*_arbitration.md", "_arbitration.md")):
-                for fp in sorted(rep_root.glob(pat)):
-                    key_td = (fp.name.replace(suf, "").upper(), fp.parent.name[:10])
-                    dr_pairs.setdefault(key_td, fp)
-
             have_aud = {(r[0].upper(), str(r[1])[:10]) for r in cursor.execute(
                 "SELECT DISTINCT ticker, date FROM suggested_trades_audit WHERE ticker IS NOT NULL AND date IS NOT NULL")}
             try:
@@ -1403,63 +1239,251 @@ def backfill_missing_report_menus() -> int:
             except sqlite3.OperationalError:
                 have_sug = None
 
-            known_td = {((r["ticker"] or "").upper(), (r.get("date") or "")[:10]) for r in rows}
-            for (tk, d_str), fp in sorted(dr_pairs.items()):
-                if (tk, d_str) in known_td:
-                    continue
-                if (tk, d_str) in have_aud and (have_sug is None or (tk, d_str) in have_sug):
-                    continue
-                doc: Dict[str, Any] = {}
+    # 2) Perform ALL disk globbing, JSON parsing, and Black-Scholes math completely UNLOCKED.
+    menu_updates: List[tuple] = []
+    wt_upserts: List[tuple] = []
+    shadow_upserts: List[tuple] = []
+    sug_inserts: List[tuple] = []
+    aud_sh_inserts: List[tuple] = []
+    aud_ph_inserts: List[tuple] = []
+
+    for t in rows:
+        ticker, date_str = t["ticker"], (t.get("date") or "")[:10]
+        try:
+            raw = json.loads(t.get("raw_json") or "{}")
+        except Exception:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        has_menu = bool(raw.get("options_menu"))
+        struct = str(t.get("options_structure") or "NONE").upper()
+        if has_menu and struct not in ("", "NONE"):
+            continue
+        payload = None
+        for cand in (rep_root / date_str / f"{ticker}_watch_levels.json",
+                     rep_root / date_str / f"{ticker}_report.json"):
+            if cand.exists():
                 try:
-                    if fp.name.endswith(".json"):
-                        doc = json.loads(fp.read_text(encoding="utf-8")) or {}
-                    else:
-                        from src.logic.report_level_extractor import extract_watch_levels_from_report
-                        doc = extract_watch_levels_from_report(tk, d_str) or {}
+                    payload = json.loads(cand.read_text(encoding="utf-8"))
+                    break
                 except Exception:
-                    doc = {}
-                sp = doc.get("shares_plan") or doc.get("plan") or {}
-                side_d = str(doc.get("side") or sp.get("side") or "LONG").upper()
-                verd_d = str(doc.get("verdict") or "CASH_SKIP")
-                zl = float(sp.get("entry_zone_low") or 0.0) or None
-                zh = float(sp.get("entry_zone_high") or 0.0) or None
-                st_p = float(sp.get("tactical_stop") or 0.0) or None
-                t1_p = float(sp.get("target_1") or 0.0) or None
-                t2_p = float(sp.get("target_2") or 0.0) or None
-                spot_d = float(((doc.get("as_of") or {}).get("live_price"))
-                               or ((doc.get("as_of") or {}).get("close")) or zh or zl or 0.0) or None
-                if have_sug is not None and (tk, d_str) not in have_sug:
-                    gs = "REJECTED_BY_GATE" if (verd_d.upper() == "CASH_SKIP" or doc.get("level_gate_rejected")) else "WATCH_SHADOW"
-                    cursor.execute(
+                    continue
+        if not isinstance(payload, dict):
+            continue
+        menu = payload.get("options_menu") or {}
+        if not menu:
+            continue
+        if not payload.get("shares_plan") and isinstance(payload.get("plan"), dict):
+            payload["shares_plan"] = payload["plan"]
+        try:
+            from src.logic.options_menu import promote_primary_option
+            plan = promote_primary_option(menu, side=str(payload.get("side") or "LONG"))
+        except Exception:
+            plan = {}
+        merged = {**payload, **{k: v for k, v in raw.items() if v}}
+        merged["options_menu"] = menu
+        menu_updates.append((json.dumps(merged, default=str), plan.get("structure") or "NONE",
+                             plan.get("summary") or "", ticker))
+        fixed += 1
+
+    known_dates = {(r["ticker"] or "").upper(): (r.get("date") or "")[:10] for r in rows}
+    all_reports = sorted(rep_root.glob("*/*_report.json"))
+    for rep in all_reports:
+        tk = rep.name.replace("_report.json", "").upper()
+        rep_d = rep.parent.name[:10]
+        if tk in known_dates and rep_d <= known_dates[tk]:
+            continue
+        try:
+            payload = json.loads(rep.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        wl_f = rep.parent / f"{tk}_watch_levels.json"
+        if wl_f.exists():
+            try:
+                wl_j = json.loads(wl_f.read_text(encoding="utf-8"))
+                payload = {**payload, **{k: v for k, v in wl_j.items() if v is not None}}
+            except Exception:
+                pass
+        hz = payload.get("horizons") or {}
+        long_fav = any((hz.get(k) or {}).get("stance") == "FAVORABLE" for k in ("1Y", "MULTI_YEAR"))
+        plan = payload.get("shares_plan") or payload.get("plan") or {}
+        stop = float(plan.get("tactical_stop") or 0.0)
+        ver_u = str(payload.get("verdict") or "CASH_SKIP").upper()
+        has_valid_plan = stop > 0 and bool(plan.get("target_1")) and not any(x in ver_u for x in ("SKIP", "CUT", "REJECT"))
+        status = "STALKING" if has_valid_plan else ("LONG_TERM_WATCH" if (long_fav and stop > 0) else "SKIPPED_NO_PLAN")
+        known_dates[tk] = rep_d
+        menu = payload.get("options_menu") or {}
+        opt = {}
+        try:
+            from src.logic.options_menu import promote_primary_option
+            opt = promote_primary_option(menu, side=str(payload.get("side") or "LONG")) or {}
+        except Exception:
+            opt = {}
+        wt_upserts.append((
+            tk, rep.parent.name, str(payload.get("verdict") or "CASH_SKIP"), str(payload.get("side") or "LONG"),
+            str(plan.get("entry_type") or "LIMIT"), plan.get("entry_zone_low"), plan.get("entry_zone_high"),
+            stop or None, plan.get("target_1"), plan.get("target_2"), status,
+            opt.get("structure") or "NONE", opt.get("summary") or "", _now_iso(),
+            json.dumps({"report_ingested": True, "options_menu": menu, "shares_plan": plan}, default=str),
+        ))
+        ingested += 1
+
+    from datetime import timedelta as _td
+    from src.logic.options_menu import _bs_call
+    for rep in all_reports:
+        tk = rep.name.replace("_report.json", "").upper()
+        d_rep = rep.parent.name[:10]
+        try:
+            payload = json.loads(rep.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        hz = payload.get("horizons") or {}
+        st_1m = (hz.get("1M") or {}).get("stance")
+        ca_txt = " ".join(str(x) for x in (payload.get("case_against") or [])).lower()
+        st4_di = (("stage 4" in ca_txt or "stage-4" in ca_txt or "declining stage" in ca_txt)
+                  and ("di-" in ca_txt or "di minus" in ca_txt))
+        if not (st_1m == "UNFAVORABLE" or st4_di):
+            continue
+        asof = payload.get("as_of") or {}
+        spot_r = float(asof.get("live_price") or asof.get("close") or 0.0)
+        if spot_r < 5.0:
+            continue
+        step = 1.0 if spot_r < 50 else (2.5 if spot_r < 150 else (5.0 if spot_r < 400 else 10.0))
+        lk = round(round(spot_r / step) * step, 2)
+        sk = round(min(lk - step, round((spot_r * 0.92) / step) * step), 2)
+        if not (0 < sk < lk):
+            continue
+        width = round(lk - sk, 2)
+        hv_pct = float((payload.get("quant") or {}).get("hv20") or 38.0)
+        iv_est = max(0.22, min(2.0, hv_pct / 100.0))
+        yrs = 35.0 / 365.0
+        bs_deb = (_bs_call(spot_r, lk, iv_est, yrs) + lk) - (_bs_call(spot_r, sk, iv_est, yrs) + sk)
+        deb = round(min(width * 0.85, max(0.10, bs_deb)), 2)
+        try:
+            exp_d = (datetime.strptime(d_rep, "%Y-%m-%d") + _td(days=35)).strftime("%Y-%m-%d")
+        except Exception:
+            continue
+        s_stop = round(spot_r * 1.04, 2)
+        lbl = f"BEAR PUT SPREAD ({lk:g}/{sk:g}) [SHADOW_SHORT · BS HV20 {hv_pct:.0f}%]"
+        shadow_upserts.append((
+            tk, d_rep, lbl, spot_r, spot_r, round(spot_r * 1.01, 2), s_stop, sk,
+            exp_d, lk, sk, deb, round((width - deb) * 100.0, 2), round(deb * 100.0, 2),
+            spot_r, _now_iso(),
+        ))
+
+    dr_pairs: Dict[tuple, Path] = {}
+    for pat, suf in (("*/*_watch_levels.json", "_watch_levels.json"),
+                     ("*/*_report.json", "_report.json"),
+                     ("*/*_arbitration.md", "_arbitration.md")):
+        for fp in sorted(rep_root.glob(pat)):
+            key_td = (fp.name.replace(suf, "").upper(), fp.parent.name[:10])
+            dr_pairs.setdefault(key_td, fp)
+
+    known_td = {((r["ticker"] or "").upper(), (r.get("date") or "")[:10]) for r in rows}
+    for (tk, d_str), fp in sorted(dr_pairs.items()):
+        if (tk, d_str) in known_td:
+            continue
+        if (tk, d_str) in have_aud and (have_sug is None or (tk, d_str) in have_sug):
+            continue
+        doc: Dict[str, Any] = {}
+        try:
+            if fp.name.endswith(".json"):
+                doc = json.loads(fp.read_text(encoding="utf-8")) or {}
+            else:
+                from src.logic.report_level_extractor import extract_watch_levels_from_report
+                doc = extract_watch_levels_from_report(tk, d_str) or {}
+        except Exception:
+            doc = {}
+        sp = doc.get("shares_plan") or doc.get("plan") or {}
+        side_d = str(doc.get("side") or sp.get("side") or "LONG").upper()
+        verd_d = str(doc.get("verdict") or "CASH_SKIP")
+        zl = float(sp.get("entry_zone_low") or 0.0) or None
+        zh = float(sp.get("entry_zone_high") or 0.0) or None
+        st_p = float(sp.get("tactical_stop") or 0.0) or None
+        t1_p = float(sp.get("target_1") or 0.0) or None
+        t2_p = float(sp.get("target_2") or 0.0) or None
+        spot_d = float(((doc.get("as_of") or {}).get("live_price"))
+                       or ((doc.get("as_of") or {}).get("close")) or zh or zl or 0.0) or None
+        if have_sug is not None and (tk, d_str) not in have_sug:
+            gs = "REJECTED_BY_GATE" if (verd_d.upper() == "CASH_SKIP" or doc.get("level_gate_rejected")) else "WATCH_SHADOW"
+            sug_inserts.append((
+                tk, d_str, side_d, str(sp.get("entry_type") or "LIMIT"), zl, zh, st_p, t1_p, t2_p,
+                verd_d, gs, spot_d, "historical dossier backfill", _now_iso(),
+            ))
+        if (tk, d_str) not in have_aud:
+            valid_sh = bool(st_p and t1_p and (zl or zh) and ((side_d == "LONG" and st_p < (zh or zl) < t1_p)
+                                                              or (side_d == "SHORT" and t1_p < (zl or zh) < st_p)))
+            if valid_sh:
+                ep = round(((zl or zh) + (zh or zl)) / 2.0, 2)
+                aud_sh_inserts.append((
+                    tk, d_str, side_d, str(sp.get("entry_type") or "LIMIT"), ep, zl, zh, st_p, t1_p, t2_p,
+                    spot_d, _now_iso(),
+                ))
+            else:
+                aud_ph_inserts.append((tk, d_str, side_d, st_p, t1_p, spot_d, _now_iso()))
+            ingested += 1
+
+    # 3) Commit all computed changes in ONE fast write transaction (<50ms lock hold).
+    if menu_updates or wt_upserts or shadow_upserts or sug_inserts or aud_sh_inserts or aud_ph_inserts:
+        with _db_lock:
+            with _get_connection() as conn:
+                cursor = conn.cursor()
+                if menu_updates:
+                    cursor.executemany(
+                        "UPDATE watch_targets SET raw_json = ?, options_structure = ?, options_summary = ? WHERE ticker = ?",
+                        menu_updates,
+                    )
+                if wt_upserts:
+                    cursor.executemany(
+                        "INSERT OR REPLACE INTO watch_targets (ticker, date, verdict, side, entry_type, "
+                        "entry_zone_low, entry_zone_high, tactical_stop, target_1, target_2, status, actionable, "
+                        "options_structure, options_summary, options_actionable, updated_at, is_active, raw_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 1, ?)",
+                        wt_upserts,
+                    )
+                if shadow_upserts:
+                    cursor.executemany(
+                        """
+                        INSERT INTO suggested_trades_audit (
+                            ticker, date, side, trade_type, trade_structure, trade_label, entry_type,
+                            entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                            options_expiration, long_strike, short_strike, target_debit,
+                            max_profit, max_loss, last_price, status, is_primary, vehicle_tier, created_at
+                        ) VALUES (?, ?, 'SHORT', 'OPTIONS', 'BEAR_PUT_SPREAD', ?, 'NEXT_OPEN',
+                                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STALKING', 0, 'shadow_short', ?)
+                        ON CONFLICT(ticker, date, trade_type, trade_structure) DO UPDATE SET
+                            trade_label = excluded.trade_label,
+                            target_debit = excluded.target_debit,
+                            max_profit = excluded.max_profit,
+                            max_loss = excluded.max_loss,
+                            exit_option_mid = NULL
+                        """,
+                        shadow_upserts,
+                    )
+                if sug_inserts:
+                    cursor.executemany(
                         "INSERT INTO suggestions (ticker, date, source, side, entry_type, entry_low, entry_high, "
                         "stop, target_1, target_2, verdict, gate_status, kind, spot_at_signal, notes, created_at) "
                         "VALUES (?, ?, 'contract', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?)",
-                        (tk, d_str, side_d, str(sp.get("entry_type") or "LIMIT"), zl, zh, st_p, t1_p, t2_p,
-                         verd_d, gs, spot_d, "historical dossier backfill", _now_iso()),
+                        sug_inserts,
                     )
-                if (tk, d_str) not in have_aud:
-                    valid_sh = bool(st_p and t1_p and (zl or zh) and ((side_d == "LONG" and st_p < (zh or zl) < t1_p)
-                                                                      or (side_d == "SHORT" and t1_p < (zl or zh) < st_p)))
-                    if valid_sh:
-                        ep = round(((zl or zh) + (zh or zl)) / 2.0, 2)
-                        cursor.execute(
-                            "INSERT OR IGNORE INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, "
-                            "trade_label, entry_type, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1, "
-                            "target_2, last_price, status, is_primary, created_at) "
-                            "VALUES (?, ?, ?, 'EQUITY', 'SHARES', 'EQUITY SHARES', ?, ?, ?, ?, ?, ?, ?, ?, 'STALKING', 1, ?)",
-                            (tk, d_str, side_d, str(sp.get("entry_type") or "LIMIT"), ep, zl, zh, st_p, t1_p, t2_p,
-                             spot_d, _now_iso()),
-                        )
-                    else:
-                        cursor.execute(
-                            "INSERT OR IGNORE INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, "
-                            "trade_label, entry_type, tactical_stop, target_1, last_price, status, is_primary, outcome_notes, created_at) "
-                            "VALUES (?, ?, ?, 'NONE', 'NO_PLAN', 'No tracked vehicle', 'NO_ENTRY', ?, ?, ?, 'NOT_FILLED', 1, "
-                            "'audit placeholder: historical skip/no geometry', ?)",
-                            (tk, d_str, side_d, st_p, t1_p, spot_d, _now_iso()),
-                        )
-                    ingested += 1
-            conn.commit()
+                if aud_sh_inserts:
+                    cursor.executemany(
+                        "INSERT OR IGNORE INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, "
+                        "trade_label, entry_type, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1, "
+                        "target_2, last_price, status, is_primary, created_at) "
+                        "VALUES (?, ?, ?, 'EQUITY', 'SHARES', 'EQUITY SHARES', ?, ?, ?, ?, ?, ?, ?, ?, 'STALKING', 1, ?)",
+                        aud_sh_inserts,
+                    )
+                if aud_ph_inserts:
+                    cursor.executemany(
+                        "INSERT OR IGNORE INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, "
+                        "trade_label, entry_type, tactical_stop, target_1, last_price, status, is_primary, outcome_notes, created_at) "
+                        "VALUES (?, ?, ?, 'NONE', 'NO_PLAN', 'No tracked vehicle', 'NO_ENTRY', ?, ?, ?, 'NOT_FILLED', 1, "
+                        "'audit placeholder: historical skip/no geometry', ?)",
+                        aud_ph_inserts,
+                    )
+                conn.commit()
     if fixed:
         logger.info("backfilled %d watch_targets option menu(s) from report artifacts", fixed)
     if ingested:

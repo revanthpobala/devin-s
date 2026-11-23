@@ -36,6 +36,11 @@ def db_path():
 
 
 def _init(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+    except Exception:
+        pass
     conn.execute("CREATE TABLE IF NOT EXISTS catalyst (ticker TEXT, kind TEXT, date TEXT, first_seen TEXT, last_seen TEXT,"
                  " PRIMARY KEY (ticker, kind, date))")
     conn.execute("CREATE TABLE IF NOT EXISTS mover (ticker TEXT, date TEXT, dir TEXT, move_pct REAL, gap_pct REAL, gap_driven INTEGER,"
@@ -253,25 +258,29 @@ def log_movers(today: str, tickers: Iterable[str], bars_for=None) -> int:
                 cats.setdefault(t, []).append({"kind": k, "date": d})
     n = 0
     missing = 0
+    # Fetch all bars & classify BEFORE opening the SQLite write connection (never hold DB lock during HTTP calls).
+    pending_rows = []
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    for t in names:
+        try:
+            bars = bars_for(t)
+        except Exception as e:
+            logger.warning("mover bars %s failed: %s", t, e)
+            bars = []
+        if not bars:
+            missing += 1
+            continue
+        m = classify_move(bars)
+        if not m:
+            continue
+        tracked = any(p["date"] < m["start"] for p in plans.get(t, []))
+        known = sorted({c["kind"] for c in cats.get(t, []) if m["start"] <= c["date"] <= m["end"]})
+        pending_rows.append((t, m["end"], m["dir"], m["move_pct"], m["gap_pct"], m["gap_driven"], int(tracked),
+                             ",".join(known), now_iso))
     with sqlite3.connect(str(db_path()), timeout=30) as conn:
         _init(conn)
-        for t in names:
-            try:
-                bars = bars_for(t)
-            except Exception as e:
-                logger.warning("mover bars %s failed: %s", t, e)
-                bars = []
-            if not bars:
-                missing += 1
-                continue
-            m = classify_move(bars)
-            if not m:
-                continue
-            tracked = any(p["date"] < m["start"] for p in plans.get(t, []))
-            known = sorted({c["kind"] for c in cats.get(t, []) if m["start"] <= c["date"] <= m["end"]})
-            cur = conn.execute("INSERT OR IGNORE INTO mover VALUES (?,?,?,?,?,?,?,?,?)",
-                               (t, m["end"], m["dir"], m["move_pct"], m["gap_pct"], m["gap_driven"], int(tracked),
-                                ",".join(known), datetime.now().isoformat(timespec="seconds")))
+        for row in pending_rows:
+            cur = conn.execute("INSERT OR IGNORE INTO mover VALUES (?,?,?,?,?,?,?,?,?)", row)
             n += cur.rowcount
     if missing:
         logger.warning("mover scan: no bars for %d of %d names, %d new movers", missing, len(names), n)

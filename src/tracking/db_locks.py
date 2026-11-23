@@ -47,6 +47,8 @@ class InstrumentedLock:
                 self.total_acquisitions += 1
                 try:
                     caller = sys._getframe(1)
+                    if caller.f_code.co_name == "__enter__" and caller.f_back is not None:
+                        caller = caller.f_back
                     file_name = Path(caller.f_code.co_filename).name
                     self.holder_info = f"{file_name}:{caller.f_lineno} in {caller.f_code.co_name}()"
                 except Exception:

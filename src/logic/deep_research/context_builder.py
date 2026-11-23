@@ -193,7 +193,8 @@ def build_daily_alerts_block(ticker: str, raw_dir: Path) -> tuple[str, list[str]
     try:
         watch_db = config.research_watch_db_path()
         if watch_db.exists():
-            with sqlite3.connect(str(watch_db)) as wconn:
+            from src.tracking.db_locks import readonly_connection
+            with readonly_connection(watch_db, timeout=15.0) as wconn:
                 wcur = wconn.cursor()
                 wrows = wcur.execute(
                     "SELECT date, trigger_type, message, spot_price, triggered_at "

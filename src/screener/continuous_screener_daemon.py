@@ -567,8 +567,8 @@ class ContinuousScreenerDaemon(threading.Thread):
         db_path = config.research_watch_db_path()
         if db_path.exists():
             try:
-                import sqlite3
-                with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+                from src.tracking.db_locks import readonly_connection
+                with readonly_connection(db_path, timeout=15.0) as conn:
                     row = conn.execute(
                         "SELECT COUNT(*) FROM active_research_jobs WHERE status IN ('RUNNING', 'QUEUED')"
                     ).fetchone()

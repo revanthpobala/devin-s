@@ -162,7 +162,11 @@ def _universe() -> Tuple[Dict[str, dict], Dict[str, str], Set[str], Dict[str, st
 
 def _edge_db() -> sqlite3.Connection:
     p = config.research_watch_db_path()
-    conn = sqlite3.connect(str(p), timeout=20)
+    conn = sqlite3.connect(str(p), timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+    except Exception:
+        pass
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS ecosystem_edges (
