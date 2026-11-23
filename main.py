@@ -110,6 +110,15 @@ def query_local_llm_for_trade(
         logger.warning(f"macro_client failed: {e}")
         macro_context = "Macro context: unavailable"
 
+    kalshi_0dte_context = ""
+    if str(symbol or "").upper() in ("SPY", "SPX", "QQQ", "NDX", "NDXP"):
+        try:
+            from src.clients.kalshi_client import format_index_odds_block
+
+            kalshi_0dte_context = format_index_odds_block(symbol)
+        except Exception as e_k:
+            logger.debug(f"kalshi_client 0dte context notice: {e_k}")
+
     # 3. Build clean alert payload — strip internal plumbing keys
     skip_keys = {"body", "subject", "email_id", "timestamp", "strategy", "symbol"}
     alert_payload = {k: v for k, v in alert_data.items() if k not in skip_keys}
@@ -137,7 +146,7 @@ def query_local_llm_for_trade(
 - Action: {action_val}
 
 {macro_context}
-
+{kalshi_0dte_context}
 Live News Context (last ~2 days, from Alpaca/Finnhub):
 - News Sentiment: {news_data.get("sentiment", "NEUTRAL") if news_data else "NEUTRAL"}
 - News Catalyst: {news_data.get("catalyst", "none") if news_data else "none"}

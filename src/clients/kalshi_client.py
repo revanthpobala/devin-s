@@ -166,15 +166,21 @@ def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
 
 
 def format_index_odds_block(symbol: str = "SPX") -> str:
-    """Compact 3-line read-only Kalshi implied probability block for 0DTE / Copilot context."""
-    d = fetch_index_intraday_odds(symbol)
+    """Compact 3-line read-only Kalshi implied probability block for 0DTE / Copilot context.
+
+    Because SPX and SPY track ~10:1, includes the approximate SPY/10 equivalent when `symbol == 'SPY'`.
+    """
+    sym_u = str(symbol or "SPX").upper()
+    d = fetch_index_intraday_odds(sym_u)
     if not d.get("available"):
         return ""
     lo, hi = d["implied_p25_p75"]
+    med = d["implied_median"]
+    spy_eq = f" (~SPY ${med/10:.2f}, range ${lo/10:.2f}–${hi/10:.2f})" if sym_u == "SPY" else ""
     rungs = " | ".join(f">{r['strike']:g}: {r['prob_above_pct']:.0f}%" for r in d["ladder"][:5])
     return (
         f"--- KALSHI CROWD-IMPLIED {d['index'].upper()} ODDS ({d['series']}, settles {d['close_time_utc'][:16]}Z; read-only context) ---\n"
-        f"- Implied Median: {d['implied_median']:,.0f} | 50%-CI Range (p75–p25): {lo:,.0f}–{hi:,.0f} | Vol: {d['total_volume']:,.0f}\n"
+        f"- Implied Median: {med:,.0f} | 50%-CI Range (p75–p25): {lo:,.0f}–{hi:,.0f}{spy_eq} | Vol: {d['total_volume']:,.0f}\n"
         f"- Key Strikes: {rungs}\n"
     )
 

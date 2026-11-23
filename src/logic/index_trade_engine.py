@@ -589,6 +589,17 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     day_open0 = st.get("day_open")
     em_used_pct = (round(abs(spot - day_open0) / float(em["dollar"]) * 100, 0)
                    if em.get("priced") and day_open0 and em.get("dollar") else None)
+    import os as _os
+    kalshi_odds = None
+    if sym.upper() in ("SPY", "SPX", "QQQ", "NDX", "NDXP") and not _os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            from src.clients.kalshi_client import fetch_index_intraday_odds
+
+            ko = fetch_index_intraday_odds(sym)
+            if ko.get("available"):
+                kalshi_odds = ko
+        except Exception:
+            kalshi_odds = None
     base: Dict[str, Any] = {
         "rule": "INDEX_INTRADAY_STRUCT", "horizon": "0-2 DTE", "measured": measured,
         "verdict": "MEASURED" if measured else "UNMEASURED",
@@ -597,6 +608,7 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
         "rvol": st.get("rvol"), "time_box": "Flat by 15:45 ET",
         "gex_bias": gx["bias"], "gamma_flip": gx["gamma_flip"],
         "call_wall": gx["call_wall"], "put_wall": gx["put_wall"],
+        "kalshi_odds": kalshi_odds,
         "flip_dist_pct": gx["flip_dist_pct"], "em_used_pct": em_used_pct,
     }
     if not gate["allowed"]:
