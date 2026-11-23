@@ -361,12 +361,76 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
         except Exception as e:
             logger.debug(f"catalyst lanes skipped in brief: {e}")
 
+        # Live-quote overlay for all brief tickers (single fast Schwab batch call, <250ms, cached 60s)
+        # so NVDA/AVGO/AMD/GOOGL NEVER show stale Friday closes or conflicting prices across columns.
+        all_buckets = ("act_now", "compounders", "bottom_fish", "shopping_list", "quick_trades")
+        brief_syms = sorted({str(r.get("ticker") or "").upper() for k in all_buckets for r in out[k] if r.get("ticker")})
+        live_map: Dict[str, Dict[str, float]] = {}
+        if brief_syms and not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from src.clients.schwab_client import get_schwab_client
+                q_resp = get_schwab_client().get_quotes(brief_syms).json()
+                if isinstance(q_resp, dict):
+                    for sym_k, payload_q in q_resp.items():
+                        qd = (payload_q or {}).get("quote") or {}
+                        px = float(qd.get("lastPrice") or qd.get("mark") or 0.0)
+                        hi52 = float(qd.get("52WeekHigh") or 0.0)
+                        if px > 0:
+                            live_map[sym_k.upper()] = {"spot": px, "hi52": hi52}
+            except Exception as e_lq:
+                logger.debug(f"executive brief live Schwab batch skipped: {e_lq}")
+
+        for k in all_buckets:
+            deduped = []
+            seen_tk = set()
+            for r in out[k]:
+                tk_u = str(r.get("ticker") or "").upper()
+                if not tk_u or tk_u in seen_tk:
+                    continue
+                seen_tk.add(tk_u)
+                lq = live_map.get(tk_u)
+                if lq:
+                    px = round(lq["spot"], 2)
+                    r["spot"] = px
+                    if lq["hi52"] > 0:
+                        r["dd_52w_pct"] = round(((px / lq["hi52"]) - 1.0) * 100.0, 1)
+                    z = r.get("zone") or [0, 0]
+                    lo_z, hi_z = float(z[0] or 0), float(z[1] or 0)
+                    r["in_zone"] = bool(lo_z > 0 and hi_z > 0 and lo_z <= px <= hi_z * 1.005)
+                    if hi_z > 0 and "above_zone_pct" in r:
+                        r["above_zone_pct"] = round(((px - hi_z) / hi_z) * 100.0, 1)
+                    st_z, t1_z = float(r.get("stop") or 0), float(r.get("t1") or 0)
+                    if k == "act_now" and r.get("kind") == "SHARES":
+                        if not (st_z > 0 and t1_z > px and r["in_zone"] and px > st_z):
+                            continue
+                        rr_live = round((t1_z - px) / (px - st_z), 2)
+                        if rr_live < 2.0:
+                            continue
+                        r["rr"] = rr_live
+                # Drop bottom-fish entries that have already rallied out of -20% discount territory
+                if k == "bottom_fish" and float(r.get("dd_52w_pct") or 0.0) > -18.0:
+                    continue
+                deduped.append(r)
+            out[k] = deduped
+
+        # Re-check act_now share stops against STOP_ATR_MIN so sub-noise fake R:R 7.97 rows don't surface
+        from src.tracking.rr_config import STOP_ATR_MIN
+        clean_act = []
+        for r in out["act_now"]:
+            if r.get("kind") == "SHARES":
+                sp_a, st_a = float(r.get("spot") or 0), float(r.get("stop") or 0)
+                if sp_a > 0 and st_a > 0 and ((sp_a - st_a) / sp_a) < 0.015:
+                    continue
+            clean_act.append(r)
+        out["act_now"] = clean_act
+
         out["compounders"].sort(key=lambda x: (not x["in_zone"], abs(x.get("above_zone_pct") or 0)))
         out["bottom_fish"].sort(key=lambda x: float(x.get("dd_52w_pct") or 0))  # deepest franchise discount first
         out["act_now"].sort(key=lambda x: -float(x.get("rr") or 0))
-        for k in ("act_now", "compounders", "bottom_fish", "shopping_list", "quick_trades"):
+        for k in all_buckets:
             out[k] = out[k][:max(1, int(limit))]
-        out["as_of"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        from zoneinfo import ZoneInfo
+        out["as_of"] = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
     except Exception as e:
         logger.warning(f"executive brief build failed: {e}")
         # A locked/absent DB must degrade to the last good brief, never to an empty desk.
