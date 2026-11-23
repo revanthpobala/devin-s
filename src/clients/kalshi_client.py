@@ -95,6 +95,16 @@ def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
     raw_mkts: list[dict] = []
     chosen_series = ""
     for ser in series_list:
+        evs = _kalshi_get(f"/events?series_ticker={ser}&status=open&limit=15").get("events") or []
+        if evs:
+            # Fetch all strikes for the nearest upcoming settlement event (avoids 200-market truncation across hours)
+            evs_sorted = sorted(evs, key=lambda e: str(e.get("event_ticker") or ""))
+            ev_tk = evs_sorted[0].get("event_ticker")
+            ms = _kalshi_get(f"/markets?event_ticker={ev_tk}&limit=200").get("markets") or []
+            if ms:
+                raw_mkts = ms
+                chosen_series = ser
+                break
         data = _kalshi_get(f"/markets?series_ticker={ser}&status=open&limit=200")
         ms = data.get("markets") or []
         if ms:
