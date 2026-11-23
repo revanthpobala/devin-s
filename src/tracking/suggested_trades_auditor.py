@@ -1183,10 +1183,12 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             if is_options and debit > 0:
                 notes += " | R from spread value, not the underlying"
 
-        # The contractual risk unit for a defined-risk vertical is its max loss, not the debit or
-        # the underlying's stop distance.
+        # The contractual risk unit for a defined-risk vertical is its max loss, and for a long LEAP
+        # is its premium paid (debit * 100), not the underlying's tight swing stop distance.
         if is_dr_vertical and was_filled and dollar_pnl is not None and max_loss > 0:
             r_mult = round(dollar_pnl / max_loss, 2)
+        elif is_leaps and was_filled and dollar_pnl is not None and debit > 0:
+            r_mult = round(dollar_pnl / (debit * _MULTIPLIER), 2)
 
         updates.append((status, r_mult, notes, eval_time, dollar_pnl, exit_date, exit_mid,
                         mark_provider, row_id))

@@ -15,10 +15,10 @@ def test_stx_registry_outlier_stop_protection():
     }
     reg = det.registry(dw, 54.53)
     
-    # 0.7 ATR below 460.99 is 422.82
-    expected_floor = round(460.99 - 0.7 * 54.53, 2)
+    from src.tracking.rr_config import STOP_ATR_MIN
+    expected_floor = round(460.99 - STOP_ATR_MIN * 54.53, 2)
     assert reg["ATR_FLOOR_STOP"]["price"] == expected_floor
-    assert reg["ATR_FLOOR_STOP"]["source"] == "computed: CLOSE - 0.7 x ATR14"
+    assert reg["ATR_FLOOR_STOP"]["source"] == f"computed: CLOSE - {STOP_ATR_MIN:g} x ATR14"
     # Ensure it did NOT take 296.37
     assert reg["ATR_FLOOR_STOP"]["price"] != 296.37
 
@@ -54,7 +54,7 @@ def test_level_validation_ignores_phantom_pine_stop():
         "spot": 461.23,
         "entry_zone_low": 452.0,
         "entry_zone_high": 466.0,
-        "tactical_stop": 412.0,
+        "tactical_stop": 380.0,
         "target_1": 555.0,
         "target_2": 634.94,
         "breakout_level": 0.0,

@@ -81,6 +81,21 @@ def _vol_num(m: dict) -> float:
         return 0.0
 
 
+def _event_sort_key(e: dict) -> str:
+    """Chronological sort key for Kalshi events (prevents alphabetical '26DEC01' < '26NOV23' rollover bug)."""
+    sd = str(e.get("strike_date") or "")
+    if sd:
+        return sd
+    tk = str(e.get("event_ticker") or "")
+    m = re.search(r"-(\d{2})([A-Z]{3})(\d{2})(?:H(\d{4}))?", tk)
+    if m:
+        months = {"JAN": "01", "FEB": "02", "MAR": "03", "APR": "04", "MAY": "05", "JUN": "06",
+                  "JUL": "07", "AUG": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12"}
+        mm = months.get(m.group(2), "99")
+        return f"20{m.group(1)}-{mm}-{m.group(3)}T{m.group(4) or '2359'}"
+    return f"9999-{tk}"
+
+
 def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
     """Read-only Kalshi crowd-implied probability ladder for SPX/SPY or NDX/QQQ (0DTE context).
 
@@ -97,8 +112,8 @@ def fetch_index_intraday_odds(symbol: str = "SPX") -> dict:
     for ser in series_list:
         evs = _kalshi_get(f"/events?series_ticker={ser}&status=open&limit=15").get("events") or []
         if evs:
-            # Fetch all strikes for the nearest upcoming settlement event (avoids 200-market truncation across hours)
-            evs_sorted = sorted(evs, key=lambda e: str(e.get("event_ticker") or ""))
+            # Fetch all strikes for the nearest upcoming settlement event (chronological, not alphabetical!)
+            evs_sorted = sorted(evs, key=_event_sort_key)
             ev_tk = evs_sorted[0].get("event_ticker")
             ms = _kalshi_get(f"/markets?event_ticker={ev_tk}&limit=200").get("markets") or []
             if ms:
