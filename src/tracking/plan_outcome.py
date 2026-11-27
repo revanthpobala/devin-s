@@ -40,11 +40,13 @@ logger = logging.getLogger(__name__)
 
 from src.tracking.level_engine import (  # noqa: E402
     KIND_BREAKOUT,
+    KIND_CATASTROPHIC_STOP,
     KIND_HIGH_20D,
     KIND_INVALIDATION,
     KIND_STOP,
     KIND_T1,
     KIND_T2,
+    KIND_ZONE_LOW,
     KIND_ZONE_TOP,
     build_armed_levels,
 )
@@ -188,6 +190,30 @@ def _intraday_series(ticker: str, lookback_bars: int = 78) -> List[Dict[str, Any
 
 
 
+def _outcome_direction(kind: str, plan: Dict[str, Any], side: str) -> str:
+    """Direction in which this level is meaningful for the stored trade.
+
+    The live alert engine stores a direction on each ArmedLevel, but zone directions
+    there are trigger-engine conventions, not outcome semantics. For outcome review:
+    targets/breakouts move in the profit direction, stops/invalidations move in the
+    adverse direction, and a LIMIT entry zone is approached counter-directionally
+    (a long pullback downward, a short fade upward).
+    """
+    is_long = str(side or "LONG").upper() != "SHORT"
+    profit = "UP" if is_long else "DOWN"
+    adverse = "DOWN" if is_long else "UP"
+    if kind == KIND_HIGH_20D:
+        return "UP"
+    if kind in (KIND_T1, KIND_T2, KIND_BREAKOUT):
+        return profit
+    if kind in (KIND_STOP, KIND_INVALIDATION, KIND_CATASTROPHIC_STOP):
+        return adverse
+    if kind in (KIND_ZONE_LOW, KIND_ZONE_TOP):
+        entry_type = str((plan or {}).get("entry_type") or "LIMIT").upper()
+        return profit if entry_type == "BREAKOUT" else adverse
+    return "UP" if kind in _UP_KINDS else adverse
+
+
 def _level_outcome(
     kind: str,
     level: float,
@@ -195,13 +221,14 @@ def _level_outcome(
     intraday: List[Dict[str, Any]],
     zone_low: float = 0.0,
     zone_high: float = 0.0,
+    direction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Per-level outcome from the daily and intraday highs/lows since the plan date."""
     if level <= 0:
         return {"kind": kind, "level": level, "outcome": OUT_NOT_TRIGGERED, "crossed": False,
                 "first_cross": None, "held_on_close": None, "detail": "no level stored"}
 
-    is_up = kind in _UP_KINDS
+    is_up = (str(direction).upper() == "UP") if direction else kind in _UP_KINDS
     window = [b for b in daily if b["close"] > 0 or b["high"] > 0]
 
     # Daily: first bar that traded through, and whether the last close held.
@@ -235,23 +262,35 @@ def _level_outcome(
             break
 
     crossed = first_daily_cross is not None or first_intraday_cross is not None
+    if not crossed:
+        held_on_close = None
+    if first_daily_cross and first_intraday_cross:
+        # Intraday bars cover only the latest session: use their precise timestamp when
+        # they belong to the first crossed day, but never let a later session overwrite
+        # an earlier daily cross.
+        first_cross = (first_intraday_cross if str(first_intraday_cross)[:10] <= first_daily_cross
+                       else first_daily_cross)
+    else:
+        first_cross = first_intraday_cross or first_daily_cross
 
     if not crossed:
         outcome, detail = OUT_NOT_TRIGGERED, "price never traded through this level since the plan"
     elif kind == KIND_STOP:
         outcome = OUT_STOPPED if held_on_close else OUT_NOT_TRIGGERED
-        detail = f"stop crossed on {first_daily_cross or first_intraday_cross}; close {'below' if held_on_close else 'back above'} the stop"
+        held_txt = "above" if is_up else "below"
+        back_txt = "back below" if is_up else "back above"
+        detail = f"stop crossed on {first_cross}; close {held_txt if held_on_close else back_txt} the stop"
     elif kind == KIND_INVALIDATION:
         outcome = OUT_INVALIDATED if held_on_close else OUT_NOT_TRIGGERED
-        detail = f"invalidation crossed on {first_daily_cross or first_intraday_cross}"
+        detail = f"invalidation crossed on {first_cross}"
     elif kind in (KIND_T1, KIND_T2):
         outcome = OUT_TARGET_REACHED
-        detail = f"target crossed on {first_daily_cross or first_intraday_cross}"
+        detail = f"target crossed on {first_cross}"
     elif kind == KIND_ZONE_TOP and zone_low > 0 and zone_high > 0 and last_close <= level and last_close >= zone_low:
         # Ran out of the zone and came back to re-test the entry.
         outcome = OUT_RETEST_ENTRY
         detail = (
-            f"crossed the zone top {level:.2f} on {first_daily_cross or first_intraday_cross}, then "
+            f"crossed the zone top {level:.2f} on {first_cross}, then "
             f"pulled back to ${last_close:.2f} — re-testing the entry zone"
         )
     else:
@@ -259,13 +298,13 @@ def _level_outcome(
         if held_on_close:
             outcome = OUT_BROKE_AND_HOLDING
             detail = (
-                f"broke {level:.2f} on {first_daily_cross or first_intraday_cross} and the close "
+                f"broke {level:.2f} on {first_cross} and the close "
                 f"${last_close:.2f} held {'above' if is_up else 'below'} it"
             )
         else:
             outcome = OUT_FAILED_BREAKOUT
             detail = (
-                f"traded through {level:.2f} on {first_daily_cross or first_intraday_cross} but the close "
+                f"traded through {level:.2f} on {first_cross} but the close "
                 f"${last_close:.2f} fell back {'below' if is_up else 'above'} it"
             )
             if wick_only_bars:
@@ -274,9 +313,10 @@ def _level_outcome(
     return {
         "kind": kind,
         "level": round(level, 4),
+        "direction": "UP" if is_up else "DOWN",
         "outcome": outcome,
         "crossed": crossed,
-        "first_cross": first_intraday_cross or first_daily_cross,
+        "first_cross": first_cross,
         "first_cross_daily": first_daily_cross,
         "first_cross_intraday": first_intraday_cross,
         "held_on_close": held_on_close,
@@ -290,7 +330,7 @@ def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG")
 
     Reports in-zone / above / below, R:R at market to T1 and T2 (the best of the two is
     what the floor rule sees), and the at-market outcome: RUNNING_ACTIONABLE when the
-    stop is a real level below price and the best R:R clears the floor, otherwise
+    stop is a real level on the correct side of price and the best R:R clears the floor, otherwise
     RUNNING_NO_ROOM — said plainly, never collapsed to a bare STALK.
     """
     try:
@@ -305,13 +345,21 @@ def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG")
     zone_low = _f(pv.get("entry_zone_low"))
     zone_high = _f(pv.get("entry_zone_high"))
     px = _f(live_price)
+    side_u = str(side or pv.get("side") or "LONG").upper()
+    is_long = side_u != "SHORT"
 
     rr_t1 = rr_t2 = None
-    if px > stop > 0:
-        if t1 > px:
-            rr_t1 = round((t1 - px) / (px - stop), 4)
-        if t2 > px:
-            rr_t2 = round((t2 - px) / (px - stop), 4)
+    if is_long:
+        if px > stop > 0:
+            if t1 > px:
+                rr_t1 = round((t1 - px) / (px - stop), 4)
+            if t2 > px:
+                rr_t2 = round((t2 - px) / (px - stop), 4)
+    elif stop > px > 0:
+        if 0 < t1 < px:
+            rr_t1 = round((px - t1) / (stop - px), 4)
+        if 0 < t2 < px:
+            rr_t2 = round((px - t2) / (stop - px), 4)
     best_rr = max([r for r in (rr_t1, rr_t2) if r is not None], default=None)
 
     in_zone = bool(zone_low > 0 and zone_high > 0 and zone_low <= px <= zone_high)
@@ -325,25 +373,27 @@ def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG")
         position = "NO_ZONE_STORED"
 
     floor = min_rr()
-    stop_is_real = 0 < stop < px
+    stop_is_real = (0 < stop < px) if is_long else (stop > px > 0)
+    stop_side = "below" if is_long else "above"
     actionable = bool(stop_is_real and best_rr is not None and best_rr >= floor)
     outcome = "RUNNING_ACTIONABLE" if actionable else "RUNNING_NO_ROOM"
 
     if actionable:
         verdict = (
-            f"At market ${px:.2f} the stop ${stop:.2f} is a real level below price and R:R to the "
+            f"At market ${px:.2f} the stop ${stop:.2f} is a real level {stop_side} price and R:R to the "
             f"plan targets is {best_rr:.2f} (>= {floor:.2f} floor) — RUNNING_ACTIONABLE."
         )
     elif not stop_is_real:
         verdict = (
-            f"At market ${px:.2f} there is no usable stop below price (stop ${stop:.2f}) — "
+            f"At market ${px:.2f} there is no usable stop {stop_side} price (stop ${stop:.2f}) — "
             f"RUNNING_NO_ROOM, and the level stays armed."
         )
     else:
+        wait_txt = "pullback to the zone" if is_long else "rally into the zone"
         verdict = (
             f"At market ${px:.2f} the best R:R to the plan targets is "
             f"{best_rr if best_rr is not None else 0:.2f} against the {floor:.2f} floor — "
-            f"RUNNING_NO_ROOM; wait for a pullback to the zone or a new level."
+            f"RUNNING_NO_ROOM; wait for a {wait_txt} or a new level."
         )
 
     return {
@@ -488,7 +538,7 @@ def build_prior_plan_outcome(
     plan: Optional[Dict[str, Any]] = None,
     plan_date: Optional[str] = None,
     live_price: Optional[float] = None,
-    side: str = "LONG",
+    side: Optional[str] = None,
     as_of: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The full prior-plan outcome: per-level history + the live-price judgment.
@@ -505,6 +555,7 @@ def build_prior_plan_outcome(
         plan = loaded["plan"]
         plan_date = plan_date or loaded["plan_date"]
         side = side or loaded["side"]
+    side = str(side or (plan or {}).get("side") or "LONG").upper()
 
     plan_date = str(plan_date or "")[:10]
     high_20d = None
@@ -540,6 +591,7 @@ def build_prior_plan_outcome(
             intraday,
             zone_low=_f(plan.get("entry_zone_low")),
             zone_high=_f(plan.get("entry_zone_high")),
+            direction=_outcome_direction(lv.kind, plan, side),
         )
         for lv in levels
     ]

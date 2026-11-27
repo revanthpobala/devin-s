@@ -28,7 +28,7 @@ from src.clients.quote_router import QuoteData
 from src.tracking import level_engine, watch_manager
 import run_watch_alerts
 from run_watch_alerts import evaluate_watch_cycle
-from src.tracking.plan_outcome import build_prior_plan_outcome, judge_at_market, plan_outcome_markdown
+from src.tracking.plan_outcome import _level_outcome, build_prior_plan_outcome, judge_at_market, plan_outcome_markdown
 
 GOOGL_PLAN = {
     "ticker": "GOOGL",
@@ -360,6 +360,19 @@ def test_printed_verdict_labels_a_stalk_with_no_armed_level_unarmed():
 # ---------------------------------------------------------------------------
 # 5. The prior plan outcome block
 # ---------------------------------------------------------------------------
+def test_level_outcome_first_cross_prefers_the_earlier_daily_cross():
+    """Latest-session intraday bars add precision for today's cross; they must not
+    rewrite a cross that first happened on an earlier day."""
+    daily = [
+        {"date": "2026-11-25", "open": 40.0, "high": 50.0, "low": 39.0, "close": 48.0, "volume": 1},
+        {"date": "2026-11-26", "open": 48.0, "high": 49.0, "low": 47.0, "close": 48.5, "volume": 1},
+    ]
+    intraday = [{"ts": "2026-11-27T15:15", "high": 50.5, "low": 48.0, "close": 49.5, "volume": 1}]
+    r = _level_outcome("BREAKOUT", 49.91, daily, intraday, direction="UP")
+    assert r["first_cross"] == "2026-11-25"
+    assert r["first_cross_intraday"] == "2026-11-27T15:15"
+
+
 def test_prior_plan_outcome_block_states_crossed_when_and_held():
     watch_manager.upsert_watch_target(dict(GOOGL_PLAN))
     bars = _synthetic_daily_bars()
@@ -413,6 +426,72 @@ def test_prior_plan_outcome_uses_the_stored_plan_when_none_given():
     assert by_kind["T1"] == pytest.approx(357.3803)
     assert by_kind["T2"] == pytest.approx(363.971)
     assert by_kind["STOP"] == 344.0
+
+
+def test_short_prior_plan_outcome_uses_stored_side_and_short_geometry():
+    """AAOI 2026-11-27 regression: a stored SHORT fade plan must not have its stop,
+    targets and entry zone evaluated with LONG directions. Price never came anywhere
+    near the $49.91 short zone, the $60.57 stop, or the $26.56/$23.92 downside targets."""
+    import pandas as pd
+
+    aaoi_plan = {
+        "ticker": "AAOI",
+        "date": "2026-11-24",
+        "verdict": "STALK",
+        "conviction": 5,
+        "actionable": True,
+        "side": "SHORT",
+        "shares_plan": {
+            "entry_type": "LIMIT",
+            "side": "SHORT",
+            "entry_zone_low": 49.91,
+            "entry_zone_high": 49.91,
+            "breakout_level": 0.0,
+            "tactical_stop": 60.57,
+            "target_1": 26.56,
+            "target_2": 23.92,
+        },
+        "invalidation": {"condition": "DAILY_CLOSE_ABOVE", "price_level": 60.57, "rationale": "MA150"},
+        "status": "STALKING",
+    }
+    # The current write gate refuses new short-share rows; this regression is about
+    # correctly reading the SHORT rows that already exist in the watch store.
+    with patch("src.logic.level_validation.check_geometry", return_value=[]):
+        watch_manager.upsert_watch_target(aaoi_plan)
+
+    bars = pd.DataFrame(
+        {
+            "Open": [38.52, 38.10],
+            "High": [42.65, 41.50],
+            "Low": [36.80, 37.00],
+            "Close": [39.40, 38.00],
+            "Volume": [2_000_000, 1_500_000],
+        },
+        index=["2026-11-25", "2026-11-26"],
+    )
+    intraday = [
+        {"datetime": int(datetime(2026, 11, 27, 15, 15).timestamp() * 1000),
+         "high": 40.73, "low": 37.50, "close": 39.40, "volume": 100_000}
+    ]
+
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=bars), \
+         patch("src.clients.schwab_client.get_intraday_candles", return_value=intraday), \
+         patch("src.tracking.level_engine.bars_high_20d_and_adv20", return_value=(83.31, 1_000_000)), \
+         patch("src.clients.price_client.get_current_price", return_value=39.40):
+        outcome = build_prior_plan_outcome("AAOI", live_price=39.40, as_of="2026-11-27")
+
+    assert outcome["side"] == "SHORT"
+    by_kind = {lv["kind"]: lv for lv in outcome["levels"]}
+    for kind in ("ZONE_LOW", "ZONE_TOP", "HIGH_20D", "STOP", "T1", "T2"):
+        assert by_kind[kind]["outcome"] == "not_triggered", (kind, by_kind[kind])
+        assert by_kind[kind]["crossed"] is False
+        assert by_kind[kind]["held_on_close"] is None
+
+    j = outcome["judgment"]
+    assert j["position"] == "BELOW_ZONE"
+    assert j["rr_at_market_to_t1"] == pytest.approx(0.606, abs=0.005)
+    assert j["outcome"] == "RUNNING_NO_ROOM"
+    assert "no usable stop" not in j["verdict"]
 
 
 def test_prior_plan_outcome_absent_means_absent():
