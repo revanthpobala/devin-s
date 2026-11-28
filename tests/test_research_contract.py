@@ -567,5 +567,77 @@ def test_adversary_revision_rebuilds_watch_and_stamps_1m_conflict(tmp_path, monk
     assert w.get("horizon_1m_conflict") is True
 
 
+def test_sequencing_invariants_no_bogus_retry_post_snap_vs_alt_and_no_1m_badge_on_fail(tmp_path, monkeypatch):
+    import json as _json
+
+    # 1. Post-snap _stop_ref_bad: vs_alternatives citing pre-snap PINE_STOP must be withheld once stop snaps to ATR_FLOOR_STOP
+    dw_snap = {**DW, "Long Stop Loss": 92.90, "RSI2 ATR14": ATR}
+    reg_snap = c.registry(dw_snap, ATR)
+    o_vs = _obj(stop="PINE_STOP", vs_alternatives="better than peers using stop PINE_STOP [L:PINE_STOP]")
+    res_vs, fails_vs = _check(o_vs, reg=reg_snap, dw=dw_snap)
+    assert fails_vs == [] and o_vs["stop"] != "PINE_STOP"
+    assert o_vs["vs_alternatives"] == ""
+    assert any("vs_alternatives withheld" in w for w in res_vs["withheld"])
+
+    # 2. ENTER -> ARMED rescue must NOT mutate verdict when a hard non-drift failure (earnings block) already fired
+    res_eb, fails_eb = _check(_obj(verdict="ENTER"), earnings_days=3)
+    assert res_eb["verdict"] == "ENTER"
+    assert any("block 7" in f for f in fails_eb)
+
+    # 3. Mechanically rescued plan (fails == []) must NOT trigger a bogus second _writer call
+    #    AND a failed plan with 1M=UNFAVORABLE must NOT stamp horizon_1m_conflict on CASH_SKIP
+    dw_r = {**dw_snap, "close": 100.0, "Long In Zone": 0, "Long RR At Market": 1.5,
+            "Signal Pack": 36, "Action Long Code": 1, "Ext Z Self Relative": 0.2}
+    _hz_reasons = {"1W": "near term pullback", "1M": "swing trend intact", "3M": "quarter momentum",
+                   "6M": "half year base", "1Y": "annual compounding", "MULTI_YEAR": "secular leader"}
+    snapped_obj = {
+        "side": "LONG", "verdict": "ENTER", "veto": "NONE", "veto_fact": "",
+        "entry": {"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "PINE_ZONE_HIGH"},
+        "stop": "PINE_STOP", "target_1": "PINE_TARGET", "target_2": "VP_VAH", "scenarios": [],
+        "earnings_stance": "NONE", "earnings_rationale": "", "thesis": ["trend intact"],
+        "case_against": ["sector risk"],
+        "horizons": {k: {"stance": "FAVORABLE", "why": _hz_reasons[k]} for k in c.HORIZON_KEYS},
+    }
+    writer_n = {"n": 0}
+    def _one_writer(*a, **kw):
+        writer_n["n"] += 1
+        return _json.dumps(snapped_obj)
+    monkeypatch.setattr(c, "_writer", _one_writer)
+    monkeypatch.setattr(c, "_llm", lambda *a, **kw: "PASS")
+    monkeypatch.setattr("src.tracking.watch_manager.upsert_watch_target", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.sync_suggested_trades_from_watch_targets", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.options_menu.attach_options_menu", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.scenario_plans.cancel_unfilled", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.order_ticket.void_ticket", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.log_rejected_plan", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.append_suggestion", lambda *a, **kw: None)
+    monkeypatch.setattr(c, "atr_from_bars", lambda *a, **kw: ATR)
+    monkeypatch.setattr("src.clients.earnings_client.resolve_next_earnings_date", lambda *a, **kw: (None, None))
+    monkeypatch.setattr("src.clients.earnings_client.trading_days_to_earnings", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr("src.logic.level_validation.validate_levels", lambda *a, **kw: (True, []))
+
+    c._run_contract(
+        "SNAP1", "2026-11-02", dw_r, side="LONG", setup_lane="RR_SETUP", kind="SWING",
+        captured_at=datetime(2026, 11, 2, 17, 0), inputs_md="", sources=[], position_block="",
+        tdir=tmp_path / "t1", raw_dir=tmp_path / "r1", reports_dir=tmp_path / "rep1",
+    )
+    assert writer_n["n"] == 1  # mechanical stop snap + ENTER->ARMED must NOT trigger a retry
+    w1 = _json.loads((tmp_path / "rep1" / "SNAP1_watch_levels.json").read_text(encoding="utf-8"))
+    assert w1["verdict"] == "STALK" and not w1.get("contract_failures")
+
+    # 4. Failed plan (adversary rejects with no usable revision) must NOT carry horizon_1m_conflict
+    fail_obj = {**snapped_obj, "horizons": {**snapped_obj["horizons"], "1M": {"stance": "UNFAVORABLE", "why": "chop"}}}
+    monkeypatch.setattr(c, "_writer", lambda *a, **kw: _json.dumps(fail_obj))
+    monkeypatch.setattr(c, "_llm", lambda *a, **kw: "FAIL: broken thesis [S0]")
+    c._run_contract(
+        "FAIL1", "2026-11-02", dw_r, side="LONG", setup_lane="RR_SETUP", kind="SWING",
+        captured_at=datetime(2026, 11, 2, 17, 0), inputs_md="", sources=[], position_block="",
+        tdir=tmp_path / "t2", raw_dir=tmp_path / "r2", reports_dir=tmp_path / "rep2",
+    )
+    w2 = _json.loads((tmp_path / "rep2" / "FAIL1_watch_levels.json").read_text(encoding="utf-8"))
+    assert w2["verdict"] == "CASH_SKIP" and not w2.get("horizon_1m_conflict")
+
+
+
 
 
