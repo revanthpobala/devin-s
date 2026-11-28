@@ -180,9 +180,12 @@ class TestGateFails:
         assert ok is False
         assert any("not a long plan" in f for f in fails), fails
 
-    def test_long_gated_when_spy_below_ema20(self):
+    def test_long_gated_when_spy_below_ema20(self, monkeypatch):
         # 4-phase regime: waterfall / secular-bear (or unavailable regime data — fail closed) gates
-        # longs; REBOUND_RECOVERY leaves the swing gate open for RS leaders.
+        # longs; REBOUND_RECOVERY leaves the swing gate open for RS leaders. spy_regime must be
+        # patched: the test host may carry live bars in data/, where the gate is genuinely open.
+        import src.screener.rs_core_engine as rce
+        monkeypatch.setattr(rce, "spy_regime", lambda: {"phase": "ACTIVE_WATERFALL", "swing_gate_open": False})
         ok, fails = is_actionable(_dw(), {**_plan(entry=100.0), "spy_above_ema20": False})
         assert ok is False
         assert any("SPY tide gate closed" in f for f in fails), fails
