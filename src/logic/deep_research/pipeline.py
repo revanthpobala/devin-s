@@ -696,7 +696,7 @@ def run_deep_research(
 
         scenario_block = format_scenario_block(scenarios)
         state_response_block = format_state_response_block(f_parsed, scenarios)
-        unmasked_recency_block = format_unmasked_recency_block(dw_dict)
+        unmasked_recency_block = format_unmasked_recency_block(dw_dict, setup_lane=(triage_record.get("setup_lane") if isinstance(triage_record, dict) else None))
 
         # ------------------------------------------------------------------
         # Stage 1: PREFETCH

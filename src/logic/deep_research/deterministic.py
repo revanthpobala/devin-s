@@ -395,13 +395,25 @@ def bar_is_forming(bar_date: Any, captured_at: datetime, close_hm: Tuple[int, in
     return str(bar_date or "")[:10] == captured_at.date().isoformat() and (captured_at.hour, captured_at.minute) < close_hm
 
 
-def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float]) -> str:
+def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float], pine_target: Optional[float] = None) -> str:
     close = reg.get("CLOSE", {}).get("price")
+    atr_floor_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price")
     rows = []
     for name, v in sorted(reg.items(), key=lambda kv: -kv[1]["price"]):
         rel = (f"{(v['price'] - close) / atr:+.2f} ATR, {100 * (v['price'] - close) / close:+.2f}% vs close"
                if close and atr and name != "CLOSE" else "close")
-        rows.append(f"{name} {v['price']:.2f} ({rel}; {v['source']})")
+        tags = ""
+        # Contract rule 3: a legal long stop is DYNAMIC_STRUCTURAL_STOP or any level at/below ATR_FLOOR_STOP.
+        # Tagging it here is what keeps the writer off the 28x/month "stop inside noise" failure mode.
+        if name != "CLOSE" and close and v["price"] < close:
+            if name == "DYNAMIC_STRUCTURAL_STOP" or (atr_floor_px and v["price"] <= atr_floor_px + 1e-9):
+                tags += " [LEGAL LONG STOP]"
+                if pine_target and pine_target > close and v["price"] < close:
+                    rr = (pine_target - close) / (close - v["price"])
+                    tags += f" (R:R from close {rr:.2f})"
+            elif atr and close - v["price"] < 0.7 * atr:
+                tags += " [ENTRY/SUPPORT ONLY — inside noise as a stop]"
+        rows.append(f"{name} {v['price']:.2f} ({rel}; {v['source']}){tags}")
     return "\n".join(rows)
 
 
@@ -433,7 +445,7 @@ def annotate(text: str, allowed: List[float]) -> Tuple[str, int]:
 
 def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional[float], forming: bool,
                e_date: Optional[str], e_days: Optional[int], ts: Dict[str, Any],
-               bars: Optional[List[Dict[str, Any]]] = None) -> str:
+               bars: Optional[List[Dict[str, Any]]] = None, setup_lane: Optional[str] = None) -> str:
     """Section S0: numbers code computed or read from the export. Citable like any source."""
     keys = ("Exp Move Pct 21b", "Energy IV Rank Pct", "Ext Z Self Relative", "Ext Pct vs MA200", "Long RR At Market",
             "Action Long Code", "Stage")
@@ -451,7 +463,14 @@ def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional
     lines += [f"Earnings {ev.get('date')}: EPS {ev.get('eps_reported')} vs est {ev.get('eps_estimate')}, surprise "
               f"{ev.get('surprise_pct')}%, gap {ev.get('gap_pct')}%, day {ev.get('day_ret_pct')}%" for ev in rx[-4:]]
     lines += chart_truth(dw, reg, atr, bars or [], forming)
-    return "\n".join(lines) + "\n\nLEVEL LADDER (high to low)\n" + ladder(reg, atr)
+    try:
+        from src.logic.deep_research.context_builder import format_decoded_pine_telemetry
+        _tel = format_decoded_pine_telemetry(dw, setup_lane=setup_lane)
+        if _tel:
+            lines.append(_tel)
+    except Exception:
+        pass
+    return "\n".join(lines) + "\n\nLEVEL LADDER (high to low)\n" + ladder(reg, atr, pine_target=(reg.get("PINE_TARGET") or {}).get("price"))
 
 
 def chart_truth(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional[float],
@@ -1141,10 +1160,29 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         dyn_mid_s = 0.5 * (fill_low + fill_high)
         min_s_ok = max(dyn_s_lvl, round(dyn_mid_s + _dyn_k * atr, 2)) if (used_dyn_s and atr) else round(fill_high + STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] < min_s_ok - PRICE_TOL:
-            fails.append(
-                f"stop {p['stop']} tighter than {(_dyn_k if used_dyn_s else STOP_ATR_MIN):g} ATR above the "
-                f"{'entry zone midpoint' if used_dyn_s else 'highest fill'} {(round(dyn_mid_s, 2) if used_dyn_s else fill_high)}"
-            )
+            _snapped_s = False
+            if min_s_ok - p["stop"] <= 0.35 * atr + PRICE_TOL and fill_low and p.get("target_1"):
+                _atr_ceil_px = (reg.get("ATR_CEILING_STOP") or {}).get("price") or 0.0
+                _cands_s = []
+                for _nm, _lvl in reg.items():
+                    _px = (_lvl or {}).get("price")
+                    if not _px or _px <= p["stop"] + PRICE_TOL or _px < min_s_ok - PRICE_TOL:
+                        continue
+                    if _nm == "DYNAMIC_SHORT_STRUCTURAL_STOP" or (_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL):
+                        _cands_s.append((_px, _nm, _lvl))
+                for _px, _nm, _lvl in sorted(_cands_s):
+                    if _px > fill_low and (fill_low - p["target_1"]) / (_px - fill_low) >= floor - 1e-9:
+                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                                        f"({p['stop']:.2f} -> {_px:.2f}): inside the noise floor by {min_s_ok - p['stop']:.2f}; R:R still clears {floor:g}")
+                        L["stop"] = dict(_lvl, level=_nm)
+                        p["stop"] = _px
+                        _snapped_s = True
+                        break
+            if not _snapped_s:
+                fails.append(
+                    f"stop {p['stop']} tighter than {(_dyn_k if used_dyn_s else STOP_ATR_MIN):g} ATR above the "
+                    f"{'entry zone midpoint' if used_dyn_s else 'highest fill'} {(round(dyn_mid_s, 2) if used_dyn_s else fill_high)}"
+                )
         if fill_low < p["stop"] and kind != "NEXT_OPEN":
             rr = (fill_low - p["target_1"]) / (p["stop"] - fill_low)
             res["rr_at_entry"] = round(rr, 2)
@@ -1186,10 +1224,33 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         dyn_mid_l = 0.5 * (fill_low + fill_high)
         max_st_ok = min(dyn_st_lvl, round(dyn_mid_l - _dyn_k * atr, 2)) if (used_dyn and atr) else round(fill_low - STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] > max_st_ok + PRICE_TOL:
-            fails.append(
-                f"stop {p['stop']} tighter than {(_dyn_k if used_dyn else STOP_ATR_MIN):g} ATR below the "
-                f"{'entry zone midpoint' if used_dyn else 'lowest fill'} {(round(dyn_mid_l, 2) if used_dyn else fill_low)}"
-            )
+            # Mechanical snap: a stop inside the noise floor by <= 0.35 ATR moves to the best legal
+            # ladder stop at-or-below the cap when R:R at the entry high still clears the floor —
+            # a $0.21 drift discarded EHC's otherwise-valid dossier on 2026-11-27.
+            _snapped = False
+            if p["stop"] - max_st_ok <= 0.35 * atr + PRICE_TOL and fill_high and p.get("target_1"):
+                _atr_flr_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price") or 0.0
+                _cands = []
+                for _nm, _lvl in reg.items():
+                    _px = (_lvl or {}).get("price")
+                    if not _px or _px >= p["stop"] - PRICE_TOL or _px > max_st_ok + PRICE_TOL:
+                        continue
+                    if _nm == "DYNAMIC_STRUCTURAL_STOP" or (_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL):
+                        _cands.append((_px, _nm, _lvl))
+                for _px, _nm, _lvl in sorted(_cands, reverse=True):
+                    if fill_high > _px and (p["target_1"] - fill_high) / (fill_high - _px) >= floor - 1e-9:
+                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                                        f"({p['stop']:.2f} -> {_px:.2f}): inside the {_dyn_k if used_dyn else STOP_ATR_MIN:g} ATR noise floor by "
+                                        f"{p['stop'] - max_st_ok:.2f}; R:R at the entry high still clears {floor:g}")
+                        L["stop"] = dict(_lvl, level=_nm)
+                        p["stop"] = _px
+                        _snapped = True
+                        break
+            if not _snapped:
+                fails.append(
+                    f"stop {p['stop']} tighter than {(_dyn_k if used_dyn else STOP_ATR_MIN):g} ATR below the "
+                    f"{'entry zone midpoint' if used_dyn else 'lowest fill'} {(round(dyn_mid_l, 2) if used_dyn else fill_low)}"
+                )
         if fill_high > p["stop"] and kind != "NEXT_OPEN":
             rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
             res["rr_at_entry"] = round(rr, 2)
@@ -1256,6 +1317,18 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         if live and p.get("stop") and p.get("target_1") and not p["stop"] < live < p["target_1"]:
             fails.append(f"live quote {live} outside stop {p['stop']} / target_1 {p['target_1']}: the bar's levels are stale")
 
+    if (verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
+        # ENTER -> ARMED drift rescue: spot drifting above the zone during a 20-minute research pass
+        # demotes the plan to a resting limit instead of discarding the dossier (5x in Nov, several +2R shadows).
+        _zlo, _zhi = p.get("entry_low"), p.get("entry_high")
+        if (_zlo and _zhi and p.get("stop") and p.get("target_1")
+                and p["stop"] < _zlo <= _zhi < p["target_1"]
+                and close and close > _zhi + PRICE_TOL
+                and fill_high and fill_high > p["stop"]
+                and (p["target_1"] - fill_high) / (fill_high - p["stop"]) >= floor - 1e-9):
+            obj["verdict"] = verdict = res["verdict"] = "ARMED"
+            withheld.append(f"ENTER downgraded to ARMED resting limit: close {close} is above the entry zone "
+                            f"{_zlo}-{_zhi}; the thesis and levels stand, the fill waits for the pullback")
     if verdict == "ENTER":
         if kind not in ("ZONE", "LIMIT", "NEXT_OPEN"):
             fails.append(f"ENTER with entry kind {kind}")
@@ -1331,8 +1404,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         drift = [k for k in ("trigger", "stop", "target", "zone_low")
                  if flat.get(k) and abs(float(sc[k]) - float(flat[k])) > PRICE_TOL]
         if sc.get("notes") or drift:
-            fails.append(f"scenarios[{i}]: would need repair ({'; '.join(sc.get('notes') or []) or ', '.join(drift)})")
-            continue
+            # normalize() only returns scenarios that still clear the R:R floor and geometry rules,
+            # so a repaired scenario is adopted with the adjustment recorded rather than dropped.
+            withheld.append(f"scenarios[{i}]: normalized ({'; '.join(sc.get('notes') or []) or ', '.join(drift)})")
         sc["provenance"] = flat["provenance"]
         res["scenarios"].append(sc)
     withheld += [f"scenario dropped ({f})" for f in fails]
@@ -2591,7 +2665,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     facts["position_obj"] = position if isinstance(position, dict) and position.get("has_position") else None
     dw_dump = "\n".join(f"{k}: {v}" for k, v in dw.items()
                          if not str(k).startswith("_") and v not in (None, "") and len(str(v)) < 400)
-    sections = [("Code facts and level ladder", code_facts(dw, reg, atr, forming, e_date, e_days, ts, bars)),
+    sections = [("Code facts and level ladder", code_facts(dw, reg, atr, forming, e_date, e_days, ts, bars, setup_lane=setup_lane)),
                 ("Data Window export (every field)", dw_dump),
                 *(([("Quant facts (code)", quant_text)] if quant_text else [])),
                 *[(t, b) for t, b in sources if str(b or "").strip()]]

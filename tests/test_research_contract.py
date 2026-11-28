@@ -104,8 +104,19 @@ def test_tight_stop_fails_not_repaired():
 
 
 def test_enter_on_forming_bar_and_wrong_state_fail():
-    _, fails = _check(_obj(verdict="ENTER"), forming=True)
+    # close inside the zone: no drift rescue — forming-bar and wrong-state ENTERs still fail
+    dw = {**DW, "close": 96.0}
+    _, fails = _check(_obj(verdict="ENTER"), reg=c.registry(dw, ATR), dw=dw, forming=True)
     assert any("forming" in f for f in fails) and any("Pine state is ARMED" in f for f in fails)
+
+
+def test_enter_above_zone_downgrades_to_armed():
+    # close 100 drifted above the 95-97 zone: the plan demotes to a resting ARMED limit
+    # instead of dying as CASH_SKIP (the approved rescue for mid-research price drift).
+    res, fails = _check(_obj(verdict="ENTER"), forming=True)
+    assert res["verdict"] == "ARMED"
+    assert not any("Pine state" in f or "outside the entry" in f or "forming" in f for f in fails)
+    assert any("downgraded to ARMED" in w for w in res["withheld"])
 
 
 def test_earnings_inside_block_requires_event_risk_and_stance():

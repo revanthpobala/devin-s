@@ -117,7 +117,83 @@ def format_state_response_block(f_parsed: dict, scenarios: list) -> str:
     return ""
 
 
-def format_unmasked_recency_block(dw_dict: dict) -> str:
+def format_decoded_pine_telemetry(dw_dict: dict, f: dict | None = None, setup_lane: str | None = None) -> str:
+    """Pre-decode every custom Pine bitpack/level into plain text so no model ever does bit math.
+
+    Reuses data_window_filter.parse_data_window + decode_recency (the same decoders the
+    deterministic gate uses) — raw mask integers are meaningless to an LLM, the decoded
+    names are the actual signal.
+    """
+    if not isinstance(dw_dict, dict) or not dw_dict:
+        return ""
+    try:
+        from src.logic.data_window_filter import decode_recency, parse_data_window
+    except Exception:
+        return ""
+    if not isinstance(f, dict) or not f:
+        try:
+            f = parse_data_window(dw_dict)
+        except Exception:
+            return ""
+    lines = ["--- 1b-ii. DECODED PINE TELEMETRY (pre-decoded bitpacks — never do bit math on the raw integers) ---"]
+    out = []
+
+    if f.get("signal_pack") is not None:
+        bits = []
+        bits.append(f"PB_FUNNEL={'YES' if f.get('pb_funnel') == 1.0 else 'no'}")
+        bits.append(f"fade_active={'YES (do not chase)' if f.get('fade_long') == 1.0 else 'no'}")
+        if f.get("strong_buy") == 1.0:
+            bits.append("strong_buy=YES")
+        if f.get("strong_sell") == 1.0:
+            bits.append("strong_sell=YES")
+        if f.get("is_topping") == 1.0:
+            bits.append("isTopping=YES")
+        if f.get("is_bottoming") == 1.0:
+            bits.append("isBottoming=YES")
+        out.append("  Signal Pack decoded: " + " | ".join(bits))
+
+    try:
+        rec = decode_recency(f)
+    except Exception:
+        rec = {}
+    if rec.get("reversals_fresh"):
+        out.append(f"  Reversal patterns FRESH: {', '.join(rec['reversals_fresh'])}"
+                   + (f" (age {rec.get('reversals_age')} bars)" if rec.get("reversals_age") is not None else ""))
+    if rec.get("warnings_fresh"):
+        out.append(f"  Bear warnings FRESH: {', '.join(rec['warnings_fresh'])}"
+                   + (f" (age {rec.get('warnings_age')} bars)" if rec.get("warnings_age") is not None else ""))
+    if rec.get("weak_levels"):
+        out.append(f"  Weak levels FRESH: {', '.join(rec['weak_levels'])}"
+                   + (f" (age {rec.get('weak_levels_age')} bars)" if rec.get("weak_levels_age") is not None else ""))
+
+    if f.get("mtf_long") is not None:
+        out.append(f"  MTF long aligned (0-3): {f['mtf_long']:g}")
+    if f.get("rev_l") is not None or f.get("rev_s") is not None:
+        out.append(f"  Rev zone long {f.get('rev_l')} | short {f.get('rev_s')}")
+    if f.get("buy_sigma_evidence") is not None or f.get("sell_sigma_evidence") is not None:
+        out.append(f"  Sigma evidence: buy {f.get('buy_sigma_evidence')} / sell {f.get('sell_sigma_evidence')}")
+
+    vp = [x for x in (f.get("vp_poc"), f.get("vp_vah"), f.get("vp_val")) if x is not None]
+    if vp:
+        out.append(f"  Volume Profile: POC {f.get('vp_poc')} | VAH {f.get('vp_vah')} | VAL {f.get('vp_val')}"
+                   + (f" | HVN above {f.get('vp_hvn_above')}" if f.get("vp_hvn_above") is not None else "")
+                   + (f" | HVN below {f.get('vp_hvn_below')}" if f.get("vp_hvn_below") is not None else ""))
+    if f.get("avwap_support") is not None or f.get("avwap_resistance") is not None:
+        out.append(f"  AVWAP: support {f.get('avwap_support')} | resistance {f.get('avwap_resistance')}")
+
+    if setup_lane:
+        try:
+            from src.tracking.forward_log import lane_label
+            out.append(f"  Setup lane: {setup_lane} [{lane_label(setup_lane)}]")
+        except Exception:
+            out.append(f"  Setup lane: {setup_lane}")
+
+    if not out:
+        return ""
+    return "\n".join(lines + out)
+
+
+def format_unmasked_recency_block(dw_dict: dict, setup_lane: str | None = None) -> str:
     if not isinstance(dw_dict, dict):
         return ""
     mask_keys = {
@@ -143,6 +219,10 @@ def format_unmasked_recency_block(dw_dict: dict) -> str:
             found = True
         except (TypeError, ValueError):
             pass
+    decoded = format_decoded_pine_telemetry(dw_dict, setup_lane=setup_lane)
+    if decoded:
+        lines.append(decoded)
+        found = True
     if not found:
         return ""
     return "\n".join(lines)
