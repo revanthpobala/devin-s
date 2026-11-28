@@ -756,6 +756,8 @@ def get_suggested_trades_endpoint():
                     pass
             t["shares_plan"] = raw.get("shares_plan") or {}
             t["invalidation"] = raw.get("invalidation") or {}
+            if raw.get("horizon_1m_conflict"):
+                t["horizon_1m_conflict"] = True
 
             rep_path = rep_root / d_str / f"{sym}_summary.md"
             arb_path = rep_root / d_str / f"{sym}_arbitration.md"

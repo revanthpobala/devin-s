@@ -117,7 +117,83 @@ def format_state_response_block(f_parsed: dict, scenarios: list) -> str:
     return ""
 
 
-def format_unmasked_recency_block(dw_dict: dict) -> str:
+def format_decoded_pine_telemetry(dw_dict: dict, f: dict | None = None, setup_lane: str | None = None) -> str:
+    """Pre-decode every custom Pine bitpack/level into plain text so no model ever does bit math.
+
+    Reuses data_window_filter.parse_data_window + decode_recency (the same decoders the
+    deterministic gate uses) — raw mask integers are meaningless to an LLM, the decoded
+    names are the actual signal.
+    """
+    if not isinstance(dw_dict, dict) or not dw_dict:
+        return ""
+    try:
+        from src.logic.data_window_filter import decode_recency, parse_data_window
+    except Exception:
+        return ""
+    if not isinstance(f, dict) or not f:
+        try:
+            f = parse_data_window(dw_dict)
+        except Exception:
+            return ""
+    lines = ["--- 1b-ii. DECODED PINE TELEMETRY (pre-decoded bitpacks — never do bit math on the raw integers) ---"]
+    out = []
+
+    if f.get("signal_pack") is not None:
+        bits = []
+        bits.append(f"PB_FUNNEL={'YES' if f.get('pb_funnel') == 1.0 else 'no'}")
+        bits.append(f"fade_active={'YES (do not chase)' if f.get('fade_long') == 1.0 else 'no'}")
+        if f.get("strong_buy") == 1.0:
+            bits.append("strong_buy=YES")
+        if f.get("strong_sell") == 1.0:
+            bits.append("strong_sell=YES")
+        if f.get("is_topping") == 1.0:
+            bits.append("isTopping=YES")
+        if f.get("is_bottoming") == 1.0:
+            bits.append("isBottoming=YES")
+        out.append("  Signal Pack decoded: " + " | ".join(bits))
+
+    try:
+        rec = decode_recency(f)
+    except Exception:
+        rec = {}
+    if rec.get("reversals_fresh"):
+        out.append(f"  Reversal patterns FRESH: {', '.join(rec['reversals_fresh'])}"
+                   + (f" (age {rec.get('reversals_age')} bars)" if rec.get("reversals_age") is not None else ""))
+    if rec.get("warnings_fresh"):
+        out.append(f"  Bear warnings FRESH: {', '.join(rec['warnings_fresh'])}"
+                   + (f" (age {rec.get('warnings_age')} bars)" if rec.get("warnings_age") is not None else ""))
+    if rec.get("weak_levels"):
+        out.append(f"  Weak levels FRESH: {', '.join(rec['weak_levels'])}"
+                   + (f" (age {rec.get('weak_levels_age')} bars)" if rec.get("weak_levels_age") is not None else ""))
+
+    if f.get("mtf_long") is not None:
+        out.append(f"  MTF long aligned (0-3): {f['mtf_long']:g}")
+    if f.get("rev_l") is not None or f.get("rev_s") is not None:
+        out.append(f"  Rev zone long {f.get('rev_l')} | short {f.get('rev_s')}")
+    if f.get("buy_sigma_evidence") is not None or f.get("sell_sigma_evidence") is not None:
+        out.append(f"  Sigma evidence: buy {f.get('buy_sigma_evidence')} / sell {f.get('sell_sigma_evidence')}")
+
+    vp = [x for x in (f.get("vp_poc"), f.get("vp_vah"), f.get("vp_val")) if x is not None]
+    if vp:
+        out.append(f"  Volume Profile: POC {f.get('vp_poc')} | VAH {f.get('vp_vah')} | VAL {f.get('vp_val')}"
+                   + (f" | HVN above {f.get('vp_hvn_above')}" if f.get("vp_hvn_above") is not None else "")
+                   + (f" | HVN below {f.get('vp_hvn_below')}" if f.get("vp_hvn_below") is not None else ""))
+    if f.get("avwap_support") is not None or f.get("avwap_resistance") is not None:
+        out.append(f"  AVWAP: support {f.get('avwap_support')} | resistance {f.get('avwap_resistance')}")
+
+    if setup_lane:
+        try:
+            from src.tracking.forward_log import lane_label
+            out.append(f"  Setup lane: {setup_lane} [{lane_label(setup_lane)}]")
+        except Exception:
+            out.append(f"  Setup lane: {setup_lane}")
+
+    if not out:
+        return ""
+    return "\n".join(lines + out)
+
+
+def format_unmasked_recency_block(dw_dict: dict, setup_lane: str | None = None) -> str:
     if not isinstance(dw_dict, dict):
         return ""
     mask_keys = {
@@ -143,6 +219,10 @@ def format_unmasked_recency_block(dw_dict: dict) -> str:
             found = True
         except (TypeError, ValueError):
             pass
+    decoded = format_decoded_pine_telemetry(dw_dict, setup_lane=setup_lane)
+    if decoded:
+        lines.append(decoded)
+        found = True
     if not found:
         return ""
     return "\n".join(lines)
@@ -269,12 +349,33 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: boo
             pass
 
     lines = ["--- TRUE-MARKET TAPE REGIME & PEAD CONTEXT (codified; zero chart-HUD clutter) ---"]
-    if spy_abv is not None:
-        swing_open = bool(spy_abv >= 0.5)
+    try:
+        from src.screener.rs_core_engine import spy_regime as _spy_regime_fn
+        _spy_reg = _spy_regime_fn() or {}
+    except Exception:
+        _spy_reg = {}
+    _phase = _spy_reg.get("phase")
+    if spy_abv is not None or _phase:
+        # 4-phase tape model (10y replay): a binary SPY <= 20 EMA gate misreads V-rebounds.
+        # REBOUND_RECOVERY (200 SMA rising, SPY > 5 EMA, >= +2% off the 10d low) is the strongest
+        # RS-leader phase (+2.31%/21d, 64.9% win) — the swing gate is OPEN. What stays paused in
+        # ACTIVE_WATERFALL is only the tight-stop market-order CHASE; resting ARMED pullback limits
+        # (RR_SETUP +PB), RSI2 ceiling limits, PEAD, defined-risk options, and QUALITY_BOTTOM_FISH
+        # (>= 1.25 ATR daily-close structural stops) are permitted in every non-SECULAR_BEAR phase.
+        swing_open = bool(spy_abv >= 0.5) if spy_abv is not None else False
+        if _phase:
+            swing_open = bool(_spy_reg.get("swing_gate_open"))
         tr_i = int(spy_tr or 0)
-        lines.append(
-            f"- Short-Term Tight-Stop Swing Gate (SPY > 20 EMA): {'OPEN (swings permitted)' if swing_open else 'PAUSED (SPY <= 20 EMA — do NOT take tight-stop swings)'}"
-        )
+        if swing_open:
+            gate_txt = f"OPEN ({_phase or 'SPY > 20 EMA'} — swings permitted)"
+        elif _phase == "ACTIVE_WATERFALL":
+            gate_txt = ("CHASE-PAUSED (ACTIVE_WATERFALL — no tight-stop market-order chasing; resting ARMED pullback "
+                        "limits, RSI2, PEAD, defined-risk options, and QUALITY_BOTTOM_FISH remain permitted)")
+        elif _phase == "SECULAR_BEAR":
+            gate_txt = "PAUSED (SECULAR_BEAR — falling 200 SMA; long tight-stop swings gated, bear-defense posture)"
+        else:
+            gate_txt = "PAUSED (SPY <= 20 EMA — do NOT take tight-stop swings)"
+        lines.append(f"- Short-Term Tight-Stop Swing Gate: {gate_txt}")
         if spy_dd is not None:
             lines.append(
                 f"- SPY 52w Drawdown: {spy_dd:+.1f}% | Long-Term Drawdown Tranche: {tr_i}/3 "

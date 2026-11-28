@@ -153,6 +153,8 @@ def get_watch_targets(refresh: bool = False):
                     item["rev_zone_long"] = pj.get("rev_zone_long")
                 if not item.get("thesis") and pj.get("thesis"):
                     item["thesis"] = pj.get("thesis")
+                if pj.get("horizon_1m_conflict"):
+                    item["horizon_1m_conflict"] = True
                 if not item.get("entry_max") and pj.get("shares_plan", {}).get("entry_max"):
                     item["entry_max"] = pj["shares_plan"]["entry_max"]
 

@@ -1631,7 +1631,10 @@ def deep_research_sort_key(
         is_stage4_put = (rec.get("setup_lane") == "STAGE4_BEAR_PUT" or rec.get("reason") == "stage4_bear_put_lane")
         regime_prio = 2 if (is_stage4_put and spy_bull is False) else (1 if is_stage4_put else 0)
     else:
-        if (ret10_f is not None and ret10_f < -3.0) or (ext_f is not None and ext_f < -10.0) or (rel10_f is not None and rel10_f <= -0.05):
+        # QUALITY_BOTTOM_FISH is oversold by design (measured +5.74%/63d across all eras): the
+        # falling-knife penalty would exactly cancel the lane's edge.
+        qbf = str(rec.get("setup_lane") or "").upper() == "QUALITY_BOTTOM_FISH"
+        if not qbf and ((ret10_f is not None and ret10_f < -3.0) or (ext_f is not None and ext_f < -10.0) or (rel10_f is not None and rel10_f <= -0.05)):
             regime_prio = -2 if (ret10_f is not None and ret10_f < -10.0) or (ext_f is not None and ext_f < -10.0) else -1
         else:
             alpha_pts = 0

@@ -49,6 +49,27 @@ Find actionable opportunities from the screener's candidates by combining price 
 18. **COVERED CALLS INTO EARNINGS:** When earnings fall before expiry, the short call strike sits at or above spot × (1 + `Exp Move Pct 21b`), preferably ≥ 1.25×; otherwise sell the call after the print. `Energy IV Rank Pct` is a historical-volatility proxy: call premium "rich" only on observed option IV rank > 80.
 16. **DERIVATIVES & SPREAD GROUNDING (NO OPTION PRICING HALLUCINATIONS):** All options spread pricing, strikes, max profit, max loss, and breakevens under Plan B MUST be quoted directly from live `scrape_tradingview_options_finder` or `fetch_options_chain` results.
 
+### MEASURED LANE & REGIME RULES (from the system's own scored trades)
+
+- **Lane base rates (measured, not vibes):** `RR_SETUP` with PB funnel is the proven positive lane
+  (+6.86R over 50 scored); `RSI2` is positive on limit execution; `COIL` is MEASURED NEGATIVE
+  (n=403, -0.31R) — never recommend a fresh COIL long as an edge; non-PB R:R rows are flat.
+- **4-phase SPY tape (daily closes):** `BULL_UPTREND` (SPY > 20 EMA) — swings open.
+  `REBOUND_RECOVERY` (SPY <= 20 EMA but 200 SMA rising, SPY > 5 EMA and >= +2% off the 10d low) —
+  the strongest RS-leader phase in the 10y replay (+2.31%/21d, 64.9% win); swings are OPEN for
+  Stage-2 leaders and RR_SETUPs. `ACTIVE_WATERFALL` (SPY <= 5 EMA still falling) — no market-order
+  chasing; resting ARMED pullback limits, RSI2, PEAD, defined-risk options and QUALITY_BOTTOM_FISH
+  remain valid. `SECULAR_BEAR` (falling 200 SMA) — bear defense only.
+- **QUALITY_BOTTOM_FISH vs falling knife:** an oversold leader with a RISING 200 SMA, 1Y/MULTI_YEAR
+  FAVORABLE fundamentals, price >= 0.90 x MA200, in a market-wide flush (not a ticker-specific
+  guidance cut) is the measured quality bottom-fish (+5.74%/63d, +1.01% vs SPY across all eras):
+  structure a 3-tranche inverse-pyramid share plan or LEAPS/call spread with a daily-close
+  DYNAMIC_STRUCTURAL_STOP (never a tight intraday stop). A Stage-4 breakdown, falling 200 SMA, or
+  ticker-specific guidance cut is a falling knife — CASH_SKIP or defined-risk BEAR_PUT_SPREAD.
+- **1M horizon honesty:** when your own 1M horizon reads UNFAVORABLE but you still arm a swing long,
+  say exactly why the swing horizon overrides the 1M read — the system flags the conflict and
+  measures it (VICR, ORCL, SWKS, ALNY all stopped out at -1R with 1M UNFAVORABLE).
+
 ### POSTURE LOCK TABLE (Deterministic Mapping)
 
 Apply the verdict to its named strategy and verified inputs; preserve hard data/risk blocks. Do not require one indicator's entry signal for every opportunity, and identify separately supported research theses explicitly.

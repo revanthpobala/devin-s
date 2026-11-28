@@ -395,13 +395,25 @@ def bar_is_forming(bar_date: Any, captured_at: datetime, close_hm: Tuple[int, in
     return str(bar_date or "")[:10] == captured_at.date().isoformat() and (captured_at.hour, captured_at.minute) < close_hm
 
 
-def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float]) -> str:
+def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float], pine_target: Optional[float] = None) -> str:
     close = reg.get("CLOSE", {}).get("price")
+    atr_floor_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price")
     rows = []
     for name, v in sorted(reg.items(), key=lambda kv: -kv[1]["price"]):
         rel = (f"{(v['price'] - close) / atr:+.2f} ATR, {100 * (v['price'] - close) / close:+.2f}% vs close"
                if close and atr and name != "CLOSE" else "close")
-        rows.append(f"{name} {v['price']:.2f} ({rel}; {v['source']})")
+        tags = ""
+        # Contract rule 3: a legal long stop is DYNAMIC_STRUCTURAL_STOP or any level at/below ATR_FLOOR_STOP.
+        # Tagging it here is what keeps the writer off the 28x/month "stop inside noise" failure mode.
+        if name != "CLOSE" and close and v["price"] < close:
+            if name == "DYNAMIC_STRUCTURAL_STOP" or (atr_floor_px and v["price"] <= atr_floor_px + 1e-9):
+                tags += " [LEGAL LONG STOP]"
+                if pine_target and pine_target > close and v["price"] < close:
+                    rr = (pine_target - close) / (close - v["price"])
+                    tags += f" (R:R from close {rr:.2f})"
+            elif atr and close - v["price"] < 0.7 * atr:
+                tags += " [ENTRY/SUPPORT ONLY — inside noise as a stop]"
+        rows.append(f"{name} {v['price']:.2f} ({rel}; {v['source']}){tags}")
     return "\n".join(rows)
 
 
@@ -433,7 +445,7 @@ def annotate(text: str, allowed: List[float]) -> Tuple[str, int]:
 
 def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional[float], forming: bool,
                e_date: Optional[str], e_days: Optional[int], ts: Dict[str, Any],
-               bars: Optional[List[Dict[str, Any]]] = None) -> str:
+               bars: Optional[List[Dict[str, Any]]] = None, setup_lane: Optional[str] = None) -> str:
     """Section S0: numbers code computed or read from the export. Citable like any source."""
     keys = ("Exp Move Pct 21b", "Energy IV Rank Pct", "Ext Z Self Relative", "Ext Pct vs MA200", "Long RR At Market",
             "Action Long Code", "Stage")
@@ -451,7 +463,14 @@ def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional
     lines += [f"Earnings {ev.get('date')}: EPS {ev.get('eps_reported')} vs est {ev.get('eps_estimate')}, surprise "
               f"{ev.get('surprise_pct')}%, gap {ev.get('gap_pct')}%, day {ev.get('day_ret_pct')}%" for ev in rx[-4:]]
     lines += chart_truth(dw, reg, atr, bars or [], forming)
-    return "\n".join(lines) + "\n\nLEVEL LADDER (high to low)\n" + ladder(reg, atr)
+    try:
+        from src.logic.deep_research.context_builder import format_decoded_pine_telemetry
+        _tel = format_decoded_pine_telemetry(dw, setup_lane=setup_lane)
+        if _tel:
+            lines.append(_tel)
+    except Exception:
+        pass
+    return "\n".join(lines) + "\n\nLEVEL LADDER (high to low)\n" + ladder(reg, atr, pine_target=(reg.get("PINE_TARGET") or {}).get("price"))
 
 
 def chart_truth(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional[float],
@@ -604,7 +623,11 @@ ADVERSARY_SYS = (
     "You audit a trade plan for {ticker}. Read the SOURCES and the PLAN. Answer FAIL if any source fact contradicts the "
     "thesis, if a material dated event inside the hold (earnings, offering, guidance cut, investigation, ruling, deal) is "
     "ignored, or if the verdict is not supported by the sources. Otherwise answer PASS. Reply with the single word PASS, or with "
-    "FAIL: followed by one plain sentence naming the source fact [S<n>] that breaks the plan."
+    "FAIL: followed by one plain sentence naming the source fact [S<n>] that breaks the plan. "
+    "Tape-regime note: a CHASE-PAUSED or SPY <= 20 EMA swing gate restricts tight-stop market-order chasing only - it never "
+    "contradicts an ARMED resting pullback limit, an RSI2 ceiling order, a PEAD continuation, a QUALITY_BOTTOM_FISH tranche "
+    "plan with a >= 1.25 ATR daily-close structural stop, or a defined-risk options structure; only a SECULAR_BEAR tape "
+    "(falling 200 SMA) contradicts new long swing entries. Never FAIL a plan solely for being ARMED instead of ENTER."
 )
 
 
@@ -1137,10 +1160,29 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         dyn_mid_s = 0.5 * (fill_low + fill_high)
         min_s_ok = max(dyn_s_lvl, round(dyn_mid_s + _dyn_k * atr, 2)) if (used_dyn_s and atr) else round(fill_high + STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] < min_s_ok - PRICE_TOL:
-            fails.append(
-                f"stop {p['stop']} tighter than {(_dyn_k if used_dyn_s else STOP_ATR_MIN):g} ATR above the "
-                f"{'entry zone midpoint' if used_dyn_s else 'highest fill'} {(round(dyn_mid_s, 2) if used_dyn_s else fill_high)}"
-            )
+            _snapped_s = False
+            if min_s_ok - p["stop"] <= 0.35 * atr + PRICE_TOL and fill_low and p.get("target_1"):
+                _atr_ceil_px = (reg.get("ATR_CEILING_STOP") or {}).get("price") or 0.0
+                _cands_s = []
+                for _nm, _lvl in reg.items():
+                    _px = (_lvl or {}).get("price")
+                    if not _px or _px <= p["stop"] + PRICE_TOL or _px < min_s_ok - PRICE_TOL:
+                        continue
+                    if _nm == "DYNAMIC_SHORT_STRUCTURAL_STOP" or (_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL):
+                        _cands_s.append((_px, _nm, _lvl))
+                for _px, _nm, _lvl in sorted(_cands_s):
+                    if _px > fill_low and (fill_low - p["target_1"]) / (_px - fill_low) >= floor - 1e-9:
+                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                                        f"({p['stop']:.2f} -> {_px:.2f}): inside the noise floor by {min_s_ok - p['stop']:.2f}; R:R still clears {floor:g}")
+                        L["stop"] = dict(_lvl, level=_nm)
+                        p["stop"] = _px
+                        _snapped_s = True
+                        break
+            if not _snapped_s:
+                fails.append(
+                    f"stop {p['stop']} tighter than {(_dyn_k if used_dyn_s else STOP_ATR_MIN):g} ATR above the "
+                    f"{'entry zone midpoint' if used_dyn_s else 'highest fill'} {(round(dyn_mid_s, 2) if used_dyn_s else fill_high)}"
+                )
         if fill_low < p["stop"] and kind != "NEXT_OPEN":
             rr = (fill_low - p["target_1"]) / (p["stop"] - fill_low)
             res["rr_at_entry"] = round(rr, 2)
@@ -1182,10 +1224,33 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         dyn_mid_l = 0.5 * (fill_low + fill_high)
         max_st_ok = min(dyn_st_lvl, round(dyn_mid_l - _dyn_k * atr, 2)) if (used_dyn and atr) else round(fill_low - STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] > max_st_ok + PRICE_TOL:
-            fails.append(
-                f"stop {p['stop']} tighter than {(_dyn_k if used_dyn else STOP_ATR_MIN):g} ATR below the "
-                f"{'entry zone midpoint' if used_dyn else 'lowest fill'} {(round(dyn_mid_l, 2) if used_dyn else fill_low)}"
-            )
+            # Mechanical snap: a stop inside the noise floor by <= 0.35 ATR moves to the best legal
+            # ladder stop at-or-below the cap when R:R at the entry high still clears the floor —
+            # a $0.21 drift discarded EHC's otherwise-valid dossier on 2026-11-27.
+            _snapped = False
+            if p["stop"] - max_st_ok <= 0.35 * atr + PRICE_TOL and fill_high and p.get("target_1"):
+                _atr_flr_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price") or 0.0
+                _cands = []
+                for _nm, _lvl in reg.items():
+                    _px = (_lvl or {}).get("price")
+                    if not _px or _px >= p["stop"] - PRICE_TOL or _px > max_st_ok + PRICE_TOL:
+                        continue
+                    if _nm == "DYNAMIC_STRUCTURAL_STOP" or (_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL):
+                        _cands.append((_px, _nm, _lvl))
+                for _px, _nm, _lvl in sorted(_cands, reverse=True):
+                    if fill_high > _px and (p["target_1"] - fill_high) / (fill_high - _px) >= floor - 1e-9:
+                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                                        f"({p['stop']:.2f} -> {_px:.2f}): inside the {_dyn_k if used_dyn else STOP_ATR_MIN:g} ATR noise floor by "
+                                        f"{p['stop'] - max_st_ok:.2f}; R:R at the entry high still clears {floor:g}")
+                        L["stop"] = dict(_lvl, level=_nm)
+                        p["stop"] = _px
+                        _snapped = True
+                        break
+            if not _snapped:
+                fails.append(
+                    f"stop {p['stop']} tighter than {(_dyn_k if used_dyn else STOP_ATR_MIN):g} ATR below the "
+                    f"{'entry zone midpoint' if used_dyn else 'lowest fill'} {(round(dyn_mid_l, 2) if used_dyn else fill_low)}"
+                )
         if fill_high > p["stop"] and kind != "NEXT_OPEN":
             rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
             res["rr_at_entry"] = round(rr, 2)
@@ -1252,6 +1317,18 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         if live and p.get("stop") and p.get("target_1") and not p["stop"] < live < p["target_1"]:
             fails.append(f"live quote {live} outside stop {p['stop']} / target_1 {p['target_1']}: the bar's levels are stale")
 
+    if (verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
+        # ENTER -> ARMED drift rescue: spot drifting above the zone during a 20-minute research pass
+        # demotes the plan to a resting limit instead of discarding the dossier (5x in Nov, several +2R shadows).
+        _zlo, _zhi = p.get("entry_low"), p.get("entry_high")
+        if (_zlo and _zhi and p.get("stop") and p.get("target_1")
+                and p["stop"] < _zlo <= _zhi < p["target_1"]
+                and close and close > _zhi + PRICE_TOL
+                and fill_high and fill_high > p["stop"]
+                and (p["target_1"] - fill_high) / (fill_high - p["stop"]) >= floor - 1e-9):
+            obj["verdict"] = verdict = res["verdict"] = "ARMED"
+            withheld.append(f"ENTER downgraded to ARMED resting limit: close {close} is above the entry zone "
+                            f"{_zlo}-{_zhi}; the thesis and levels stand, the fill waits for the pullback")
     if verdict == "ENTER":
         if kind not in ("ZONE", "LIMIT", "NEXT_OPEN"):
             fails.append(f"ENTER with entry kind {kind}")
@@ -1327,8 +1404,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         drift = [k for k in ("trigger", "stop", "target", "zone_low")
                  if flat.get(k) and abs(float(sc[k]) - float(flat[k])) > PRICE_TOL]
         if sc.get("notes") or drift:
-            fails.append(f"scenarios[{i}]: would need repair ({'; '.join(sc.get('notes') or []) or ', '.join(drift)})")
-            continue
+            # normalize() only returns scenarios that still clear the R:R floor and geometry rules,
+            # so a repaired scenario is adopted with the adjustment recorded rather than dropped.
+            withheld.append(f"scenarios[{i}]: normalized ({'; '.join(sc.get('notes') or []) or ', '.join(drift)})")
         sc["provenance"] = flat["provenance"]
         res["scenarios"].append(sc)
     withheld += [f"scenario dropped ({f})" for f in fails]
@@ -2587,7 +2665,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     facts["position_obj"] = position if isinstance(position, dict) and position.get("has_position") else None
     dw_dump = "\n".join(f"{k}: {v}" for k, v in dw.items()
                          if not str(k).startswith("_") and v not in (None, "") and len(str(v)) < 400)
-    sections = [("Code facts and level ladder", code_facts(dw, reg, atr, forming, e_date, e_days, ts, bars)),
+    sections = [("Code facts and level ladder", code_facts(dw, reg, atr, forming, e_date, e_days, ts, bars, setup_lane=setup_lane)),
                 ("Data Window export (every field)", dw_dump),
                 *(([("Quant facts (code)", quant_text)] if quant_text else [])),
                 *[(t, b) for t, b in sources if str(b or "").strip()]]
@@ -2751,28 +2829,64 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         if changed:
             fails.append(f"level gate would repair {', '.join(changed)}")
     if side is not None and not fails:
-        plan_md = render(ticker, date_str, side, {**watch, "verdict": res.get("verdict")}, res, [], "pending", facts, obj,
-                         quant=quant, source_links=source_links, include_transmission=False)
         sources_md = "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
-        adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
         adv_reasoning = os.getenv("ADVERSARY_REASONING")
-        adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user, "ADVERSARY_MODEL", False, 8000,
-                        reasoning=adv_reasoning if adv_reasoning is not None else "low")
-        if not adversary_has_verdict(adv_text):
-            # A reasoning model can spend the whole budget thinking and return its thoughts as content.
-            logger.warning(f"[{ticker}] adversary gave no verdict ({len(adv_text)} chars); retrying")
-            adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user + "\n\nYour reply must be exactly PASS, or FAIL: plus one sentence. No other text.",
-                            "ADVERSARY_MODEL", False, 16000, reasoning=adv_reasoning if adv_reasoning is not None else "low")
-        adversary = adversary_verdict(adv_text)
-        if adversary != "PASS":
+        adv_revised = False
+        while True:
+            plan_md = render(ticker, date_str, side, {**watch, "verdict": res.get("verdict")}, res, [], "pending", facts, obj,
+                             quant=quant, source_links=source_links, include_transmission=False)
+            adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
+            adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user, "ADVERSARY_MODEL", False, 8000,
+                            reasoning=adv_reasoning if adv_reasoning is not None else "low")
+            if not adversary_has_verdict(adv_text):
+                # A reasoning model can spend the whole budget thinking and return its thoughts as content.
+                logger.warning(f"[{ticker}] adversary gave no verdict ({len(adv_text)} chars); retrying")
+                adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user + "\n\nYour reply must be exactly PASS, or FAIL: plus one sentence. No other text.",
+                                "ADVERSARY_MODEL", False, 16000, reasoning=adv_reasoning if adv_reasoning is not None else "low")
+            adversary = adversary_verdict(adv_text)
+            if adversary == "PASS":
+                break
+            adv_why = adversary_reason(adv_text) if adversary_has_verdict(adv_text) else ""
+            # 1-round writer revision: a contract-valid plan rejected on a ticker-specific fact gets
+            # one targeted rewrite (veto, wider stop, ENTER->ARMED) before the dossier is discarded.
+            # 50/339 Nov runs died here with zero retry - several later printed +2R as shadow trades.
+            if adv_why and not adv_revised:
+                adv_revised = True
+                watch["adversary_first_fail"] = adv_why
+                rev_user = (user_p
+                            + "\n\nYOUR PREVIOUS PLAN PASSED the deterministic contract but the senior reviewer rejected it:\n"
+                            + adv_why
+                            + "\n\nAddress the critique directly - adjust verdict, veto, entry or stop within the same HARD RULES "
+                              "(e.g. veto EVENT_RISK, widen the stop to a legal ladder level, or downgrade ENTER to an ARMED resting "
+                              "limit). If the critique is factually wrong per the SOURCES, keep the plan and rebut it in wrong_if. "
+                              "Output ONLY the revised JSON object.")
+                raw_rev = _writer(sys_p, rev_user, ticker, sections, max_rounds=1, reasoning=w_reas, max_tokens_cap=w_toks)
+                obj_rev = parse_json(raw_rev)
+                if obj_rev:
+                    res_rev, fails_rev = _check(obj_rev)
+                    if not fails_rev:
+                        obj, res = obj_rev, res_rev
+                        watch["adversary_revised"] = True
+                        continue
+                logger.info(f"[{ticker}] adversary revision unusable; original rejection stands")
             if adversary_has_verdict(adv_text):
-                adv_why = adversary_reason(adv_text)
                 watch["adversary_reason"] = adv_why
                 fails.append(f"adversarial pass: FAIL — {adv_why}" if adv_why else "adversarial pass: FAIL")
             else:
                 fails.append("adversarial pass: reviewer returned no verdict")
                 watch["adversary_reason"] = "the reviewer model returned no PASS/FAIL verdict; the plan is unreviewed"
+            break
     watch.update(contract_failures=fails, adversary=adversary)
+
+    # Non-blocking measurement flag: the writer's own 1M horizon reads UNFAVORABLE on a long swing
+    # entry. VICR/ORCL/SWKS/ALNY all stopped out in this state — keep the trade measurable, flag it.
+    try:
+        _hz1m = ((res.get("horizons") or {}).get("1M") or {}).get("stance")
+        if (not short_doc and str(res.get("verdict") or "").upper() in ("ENTER", "ARMED")
+                and str(_hz1m or "").upper() == "UNFAVORABLE"):
+            watch["horizon_1m_conflict"] = True
+    except Exception:
+        pass
 
     extra = ""
     if fails:

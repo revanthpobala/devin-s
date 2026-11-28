@@ -388,7 +388,17 @@ def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> 
         fails.append(f"ext_z_self {ext_z} >= 2.5")
 
     if spy_above_ema20 is False:
-        fails.append("SPY below 20 EMA (bearish tide — long dip-buys gated)")
+        # 10y replay: SPY <= 20 EMA splits into REBOUND_RECOVERY (200 SMA rising, SPY > 5 EMA,
+        # >= +2% off the 10d low — Stage-2 RS leaders +2.31%/21d at 64.9% win) vs ACTIVE_WATERFALL /
+        # SECULAR_BEAR (55.3% / 47.1% win). Only the waterfall/bear phases gate long dip-buys.
+        try:
+            from src.screener.rs_core_engine import spy_regime
+            _reg = spy_regime() or {}
+        except Exception:
+            _reg = {}
+        if not _reg.get("swing_gate_open"):
+            _ph = _reg.get("phase") or "SPY <= 20 EMA"
+            fails.append(f"SPY tide gate closed ({_ph} — long dip-buys gated)")
 
     # Relative-strength floor: buying a pullback in a name already losing to SPY is a falling knife.
     # research_scorecard: run_bucket FELL (10d rel <= -5%) = -0.547R on limits (n=279) vs +0.006R for

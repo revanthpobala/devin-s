@@ -583,10 +583,13 @@ def run_deep_research(
             _stage = int(round(float((triage_record or {}).get("stage") or 0))) if isinstance(triage_record, dict) else 0
         except (TypeError, ValueError):
             _stage = 0
+        # _pine_short is excluded: TradingView exports Short Stop/Target structure lines on ~95%
+        # of charts (even Stage-2 bull stocks), so it disabled GATE_ONLY on almost every long and
+        # routed 18 non-bearish tickers into SHADOW_SHORT in Nov. Structural short levels do not
+        # make a short candidate — an actual short signal or Stage-3/4 does.
         short_candidate = bool(
             not is_held and (
-                _pine_short(dw_dict)
-                or _chosen == "short"
+                _chosen == "short"
                 or f_parsed.get("action_long") in (17, 18)
                 or _stage in (3, 4)
             )
@@ -696,7 +699,7 @@ def run_deep_research(
 
         scenario_block = format_scenario_block(scenarios)
         state_response_block = format_state_response_block(f_parsed, scenarios)
-        unmasked_recency_block = format_unmasked_recency_block(dw_dict)
+        unmasked_recency_block = format_unmasked_recency_block(dw_dict, setup_lane=(triage_record.get("setup_lane") if isinstance(triage_record, dict) else None))
 
         # ------------------------------------------------------------------
         # Stage 1: PREFETCH

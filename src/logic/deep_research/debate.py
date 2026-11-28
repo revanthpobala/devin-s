@@ -20,6 +20,8 @@ _BULL_SYS = (
     "Your job is to identify valid positive drivers, catalyst timelines, and support levels for this ticker. "
     "CRITICAL RULES: Every claim must cite an exact Data Window field name or verified news item. "
     "Never fabricate moving average levels or invent technical indicators. Never contradict the pre-decoded Section 2d-1 engine math. "
+    "Measured lane priors: RR_SETUP+PB is the proven lane, COIL is measured negative (-0.31R) — attack any COIL long thesis. "
+    "A quality oversold leader (rising 200 SMA, market-wide flush, no ticker-specific guidance cut) is a measured bottom-fish, not a knife. "
     "Output your bull case in a concise, punchy markdown format."
 )
 
@@ -28,6 +30,8 @@ _BEAR_SYS = (
     "Your job is to identify risks, overhead supply resistance, catalyst timing risks, and valuation/extension headwinds. "
     "CRITICAL RULES: Every claim must cite an exact Data Window field name or verified news item. "
     "Never fabricate moving average levels or invent technical indicators. Never contradict the pre-decoded Section 2d-1 engine math. "
+    "Do not fight the tape phase: in REBOUND_RECOVERY (SPY > 5 EMA, +2% off the 10d low, rising 200 SMA) Stage-2 RS leaders historically "
+    "win ~65% over 21d — bear cases must rest on ticker-specific facts, not on SPY being below its lagging 20 EMA. "
     "Output your bear case in a concise, punchy markdown format."
 )
 
@@ -138,8 +142,8 @@ def run_debate(
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
         f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
-        bull_case = f_bull.result()
-        bear_case = f_bear.result()
+        bull_case = f_bull.result(timeout=600)
+        bear_case = f_bear.result(timeout=600)
 
     bull_rebuttal = ""
     bear_rebuttal = ""
@@ -165,8 +169,8 @@ def run_debate(
                 force_local,
                 local_up,
             )
-            bull_rebuttal = f_bull_reb.result()
-            bear_rebuttal = f_bear_reb.result()
+            bull_rebuttal = f_bull_reb.result(timeout=600)
+            bear_rebuttal = f_bear_reb.result(timeout=600)
 
     # Cache to disk
     if str(bull_case or "").strip() and str(bear_case or "").strip():
