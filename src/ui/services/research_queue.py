@@ -601,11 +601,28 @@ def backfill_idle_gpu_queue(
         has_dw = d.exists() and ((d / f"{sym}_datawindow.json").exists() or (d / f"{sym}_datawindow.csv").exists())
         return "deep_only" if has_dw else "full"
 
+    def _fresh_report_within(sym: str, days: int) -> bool:
+        # ponytail: date-only throttle — the price-cross refinement is deferred until the
+        # measured benefit of the simpler rule is known.
+        try:
+            from datetime import date as _date, timedelta as _td
+            cutoff = (_date.today() - _td(days=days)).isoformat()
+            rep_root = config.BASE_DIR / "reports"
+            for d in sorted(rep_root.iterdir(), reverse=True):
+                if not d.is_dir() or d.name < cutoff:
+                    break
+                if (d / f"{sym}_summary.md").exists():
+                    return True
+        except Exception:
+            pass
+        return False
+
     # Priority 1: Today's READY_FOR_RESEARCH PASS / force candidates already scraped on disk
     triage_dir = config.BASE_DIR / "data" / "triage" / today_str
     for sub in ("force", "_DEEP_RESEARCH"):
         sub_p = triage_dir / sub
         if sub_p.exists():
+            ranked = []
             for item in sorted(sub_p.iterdir()):
                 if not item.is_dir():
                     continue
@@ -614,16 +631,30 @@ def backfill_idle_gpu_queue(
                     continue
                 has_dw = (item / f"{sym}_datawindow.json").exists() or (item / f"{sym}_datawindow.csv").exists() or _mode_for(sym) == "deep_only"
                 th_f = item / f"{sym}_thesis.json"
+                rec = {}
                 if th_f.exists():
                     try:
-                        tv = ((json.loads(th_f.read_text(encoding="utf-8")).get("triage") or {}).get("triage") or "")
+                        th = json.loads(th_f.read_text(encoding="utf-8"))
+                        tv = ((th.get("triage") or {}).get("triage") or "")
                         if str(tv).upper() == "CUT":
+                            continue
+                        rec = th.get("triage") or {}
+                        # COIL is measured negative (n=403, -0.31R): never burn a GPU slot on it.
+                        if str(rec.get("setup_lane") or "").upper() == "COIL":
                             continue
                     except Exception:
                         pass
                 if has_dw:
-                    seen.add(sym)
-                    candidates.append((sym, "deep_only", f"Idle-GPU backfill: {sub} PASS candidate"))
+                    try:
+                        from src.logic.data_window_filter import deep_research_sort_key
+                        key = deep_research_sort_key(rec)
+                    except Exception:
+                        key = (0,)
+                    ranked.append((key, sym))
+            # Alpha-first ordering (was alphabetical: AAOI..EHC starved R-Z in-zone RR_SETUPs).
+            for _key, sym in sorted(ranked, key=lambda kv: kv[0], reverse=True):
+                seen.add(sym)
+                candidates.append((sym, "deep_only", f"Idle-GPU backfill: {sub} PASS candidate"))
 
     # Priority 2: Held Schwab equity positions lacking today's report (skip mutual funds / money market / index ETFs)
     pos_path = config.BASE_DIR / "data" / "schwab_positions_last.json"
@@ -641,7 +672,7 @@ def backfill_idle_gpu_queue(
                     if s and s not in skip_syms and float(p.get("quantity") or 0) > 0:
                         held_map[s] = held_map.get(s, 0.0) + mv
             for sym, _mv in sorted(held_map.items(), key=lambda kv: -kv[1]):
-                if sym in seen or _has_report_today(sym):
+                if sym in seen or _has_report_today(sym) or _fresh_report_within(sym, 5):
                     continue
                 seen.add(sym)
                 candidates.append((sym, _mode_for(sym), "Idle-GPU backfill: Schwab core holding refresh"))
@@ -656,6 +687,7 @@ def backfill_idle_gpu_queue(
                 wrows = wconn.cursor().execute(
                     "SELECT ticker, date, ABS(COALESCE(distance_to_entry_pct, 999.0)) AS dist "
                     "FROM watch_targets WHERE COALESCE(is_active, 1) = 1 "
+                    "AND ABS(COALESCE(distance_to_entry_pct, 999.0)) <= 5.0 "
                     "AND COALESCE(status, '') NOT IN ('EXPIRED', 'TARGET_HIT', 'COMPLETED', 'SKIPPED_NO_PLAN') "
                     "AND COALESCE(date, '') < ? ORDER BY dist ASC LIMIT 40",
                     (stale_cut,),

@@ -63,7 +63,10 @@ window.AppWatchlist = {
     const a = t.action;
     if (!a) return this.agentLineHtml(t, small) || null;
     const c = { green: '#10b981', yellow: '#facc15', orange: '#f97316', amber: '#f59e0b', cyan: '#06b6d4', red: '#f43f5e', muted: 'var(--text-muted)' }[a.tone] || 'var(--text-muted)';
-    return `<span class="pill" style="font-size:${small ? 10 : 11}px; padding:2px 8px; font-weight:900; letter-spacing:0.4px; color:${c}; border:1px solid ${c};" title="${String(a.why || '').replace(/"/g, '&quot;')}">${a.label}</span>` +
+    const unfav = t.horizon_1m_conflict
+      ? ` <span class="pill" style="font-size:9px; padding:1px 6px; font-weight:900; color:#f59e0b; border:1px solid #f59e0b;" title="The writer's own 1M horizon reads UNFAVORABLE on this long swing entry. Non-blocking warning — measured cohort (VICR, ORCL, SWKS, ALNY) stopped out at -1R.">1M UNFAV</span>`
+      : '';
+    return `<span class="pill" style="font-size:${small ? 10 : 11}px; padding:2px 8px; font-weight:900; letter-spacing:0.4px; color:${c}; border:1px solid ${c};" title="${String(a.why || '').replace(/"/g, '&quot;')}">${a.label}</span>${unfav}` +
       (small ? '' : `<div style="margin-top:3px; font-size:10px; line-height:1.3; max-width:210px; white-space:normal; color:var(--text-muted);">${a.why || ''}</div>`) +
       this.agentLineHtml(t, small);
   },

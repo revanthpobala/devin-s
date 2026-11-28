@@ -2878,6 +2878,16 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             break
     watch.update(contract_failures=fails, adversary=adversary)
 
+    # Non-blocking measurement flag: the writer's own 1M horizon reads UNFAVORABLE on a long swing
+    # entry. VICR/ORCL/SWKS/ALNY all stopped out in this state — keep the trade measurable, flag it.
+    try:
+        _hz1m = ((res.get("horizons") or {}).get("1M") or {}).get("stance")
+        if (not short_doc and str(res.get("verdict") or "").upper() in ("ENTER", "ARMED")
+                and str(_hz1m or "").upper() == "UNFAVORABLE"):
+            watch["horizon_1m_conflict"] = True
+    except Exception:
+        pass
+
     extra = ""
     if fails:
         watch.update(verdict="HOLD" if manage else "CASH_SKIP", level_gate_rejected=True, gate_reasons=fails, actionable=0, scenarios=[])
