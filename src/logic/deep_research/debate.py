@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,12 +139,26 @@ def run_debate(
     local_up = _local_server_up()
     if os.getenv("_DR_ACTIVE_TIER") == "MID":
         max_tokens = int(os.getenv("MID_DEBATE_MAX_TOKENS", "1536"))
+    def _await_pair(f1, f2, label: str, timeout_s: float = 600.0) -> tuple[str, str]:
+        deadline = time.monotonic() + timeout_s
+        vals = []
+        for tag, fut in (("Bull", f1), ("Bear", f2)):
+            rem = max(0.1, deadline - time.monotonic())
+            try:
+                vals.append(fut.result(timeout=rem))
+            except concurrent.futures.TimeoutError:
+                logger.warning(f"[{ticker}] {label} {tag} agent timed out after {timeout_s:.0f}s; continuing without it")
+                vals.append("")
+        return vals[0], vals[1]
+
     logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2, max_tokens={max_tokens})...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    try:
         f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
         f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
-        bull_case = f_bull.result(timeout=600)
-        bear_case = f_bear.result(timeout=600)
+        bull_case, bear_case = _await_pair(f_bull, f_bear, "Debate Round 1", 600.0)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     bull_rebuttal = ""
     bear_rebuttal = ""
@@ -152,8 +167,9 @@ def run_debate(
         logger.info(f"[{ticker}] ⚡ Wrap-up requested — skipping Round 2 rebuttals and advancing directly to Pass 2.")
     elif str(bull_case or "").strip() and str(bear_case or "").strip():
         logger.info(f"[{ticker}] Running Rebuttal Agents (workers=2)...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            f_bull_reb = executor.submit(
+        executor_r = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        try:
+            f_bull_reb = executor_r.submit(
                 _run_agent,
                 _BULL_SYS + " You are now in the rebuttal phase. Read the Bear Case below and systematically destroy their arguments.",
                 f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BEAR CASE ---\n{bear_case}",
@@ -161,7 +177,7 @@ def run_debate(
                 force_local,
                 local_up,
             )
-            f_bear_reb = executor.submit(
+            f_bear_reb = executor_r.submit(
                 _run_agent,
                 _BEAR_SYS + " You are now in the rebuttal phase. Read the Bull Case below and systematically destroy their arguments.",
                 f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}\n\n--- THE BULL CASE ---\n{bull_case}",
@@ -169,8 +185,9 @@ def run_debate(
                 force_local,
                 local_up,
             )
-            bull_rebuttal = f_bull_reb.result(timeout=600)
-            bear_rebuttal = f_bear_reb.result(timeout=600)
+            bull_rebuttal, bear_rebuttal = _await_pair(f_bull_reb, f_bear_reb, "Debate Round 2", 600.0)
+        finally:
+            executor_r.shutdown(wait=False, cancel_futures=True)
 
     # Cache to disk
     if str(bull_case or "").strip() and str(bear_case or "").strip():

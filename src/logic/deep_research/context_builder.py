@@ -117,7 +117,12 @@ def format_state_response_block(f_parsed: dict, scenarios: list) -> str:
     return ""
 
 
-def format_decoded_pine_telemetry(dw_dict: dict, f: dict | None = None, setup_lane: str | None = None) -> str:
+def format_decoded_pine_telemetry(
+    dw_dict: dict,
+    f: dict | None = None,
+    setup_lane: str | None = None,
+    header: str = "--- 1b-ii. DECODED PINE TELEMETRY (pre-decoded bitpacks — never do bit math on the raw integers) ---",
+) -> str:
     """Pre-decode every custom Pine bitpack/level into plain text so no model ever does bit math.
 
     Reuses data_window_filter.parse_data_window + decode_recency (the same decoders the
@@ -135,13 +140,26 @@ def format_decoded_pine_telemetry(dw_dict: dict, f: dict | None = None, setup_la
             f = parse_data_window(dw_dict)
         except Exception:
             return ""
-    lines = ["--- 1b-ii. DECODED PINE TELEMETRY (pre-decoded bitpacks — never do bit math on the raw integers) ---"]
+    def _f2(val) -> str:
+        try:
+            return f"{float(val):.2f}"
+        except (TypeError, ValueError):
+            return str(val)
+
+    def _fg(val) -> str:
+        try:
+            return f"{float(val):g}"
+        except (TypeError, ValueError):
+            return str(val)
+
+    lines = [header]
     out = []
 
     if f.get("signal_pack") is not None:
-        bits = []
-        bits.append(f"PB_FUNNEL={'YES' if f.get('pb_funnel') == 1.0 else 'no'}")
-        bits.append(f"fade_active={'YES (do not chase)' if f.get('fade_long') == 1.0 else 'no'}")
+        bits = [
+            f"PB_FUNNEL={'YES' if f.get('pb_funnel') == 1.0 else 'no'}",
+            f"fade_active={'YES (do not chase)' if f.get('fade_long') == 1.0 else 'no'}",
+        ]
         if f.get("strong_buy") == 1.0:
             bits.append("strong_buy=YES")
         if f.get("strong_sell") == 1.0:
@@ -167,19 +185,25 @@ def format_decoded_pine_telemetry(dw_dict: dict, f: dict | None = None, setup_la
                    + (f" (age {rec.get('weak_levels_age')} bars)" if rec.get("weak_levels_age") is not None else ""))
 
     if f.get("mtf_long") is not None:
-        out.append(f"  MTF long aligned (0-3): {f['mtf_long']:g}")
-    if f.get("rev_l") is not None or f.get("rev_s") is not None:
-        out.append(f"  Rev zone long {f.get('rev_l')} | short {f.get('rev_s')}")
-    if f.get("buy_sigma_evidence") is not None or f.get("sell_sigma_evidence") is not None:
-        out.append(f"  Sigma evidence: buy {f.get('buy_sigma_evidence')} / sell {f.get('sell_sigma_evidence')}")
+        out.append(f"  MTF long aligned (0-3): {_fg(f['mtf_long'])}")
+    rev_parts = [f"{lbl} {_fg(f[k])}" for lbl, k in (("long", "rev_l"), ("short", "rev_s")) if f.get(k) is not None]
+    if rev_parts:
+        out.append("  Rev zone: " + " | ".join(rev_parts))
+    sig_parts = [f"{lbl} {_f2(f[k])}" for lbl, k in (("buy", "buy_sigma_evidence"), ("sell", "sell_sigma_evidence")) if f.get(k) is not None]
+    if sig_parts:
+        out.append("  Sigma evidence: " + " / ".join(sig_parts))
 
-    vp = [x for x in (f.get("vp_poc"), f.get("vp_vah"), f.get("vp_val")) if x is not None]
-    if vp:
-        out.append(f"  Volume Profile: POC {f.get('vp_poc')} | VAH {f.get('vp_vah')} | VAL {f.get('vp_val')}"
-                   + (f" | HVN above {f.get('vp_hvn_above')}" if f.get("vp_hvn_above") is not None else "")
-                   + (f" | HVN below {f.get('vp_hvn_below')}" if f.get("vp_hvn_below") is not None else ""))
-    if f.get("avwap_support") is not None or f.get("avwap_resistance") is not None:
-        out.append(f"  AVWAP: support {f.get('avwap_support')} | resistance {f.get('avwap_resistance')}")
+    vp_parts = [
+        f"{lbl} {_f2(f[k])}"
+        for lbl, k in (("POC", "vp_poc"), ("VAH", "vp_vah"), ("VAL", "vp_val"),
+                       ("HVN above", "vp_hvn_above"), ("HVN below", "vp_hvn_below"))
+        if f.get(k) is not None
+    ]
+    if vp_parts:
+        out.append("  Volume Profile: " + " | ".join(vp_parts))
+    av_parts = [f"{lbl} {_f2(f[k])}" for lbl, k in (("support", "avwap_support"), ("resistance", "avwap_resistance")) if f.get(k) is not None]
+    if av_parts:
+        out.append("  AVWAP: " + " | ".join(av_parts))
 
     if setup_lane:
         try:
@@ -333,9 +357,9 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: boo
             from src.screener import rs_core_engine as _rce
             rc = None
             if cache_only:
-                c_ent = _rce._CORE_CACHE.get((_rce.TOP_K_CORE, _rce.MAX_PER_SECTOR, _rce.TARGET_VOL_ANNUAL))
-                if c_ent:
-                    rc = c_ent[1]
+                _ck = (_rce.TOP_K_CORE, _rce.MAX_PER_SECTOR, round(float(_rce.TARGET_VOL_ANNUAL), 4))
+                if isinstance(_rce._CORE_CACHE, tuple) and len(_rce._CORE_CACHE) >= 3 and _rce._CORE_CACHE[0] == _ck:
+                    rc = _rce._CORE_CACHE[2]
             else:
                 rc = _rce.compute_rs_core_portfolio()
             rg = (rc or {}).get("regime") or {}
@@ -351,7 +375,7 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: boo
     lines = ["--- TRUE-MARKET TAPE REGIME & PEAD CONTEXT (codified; zero chart-HUD clutter) ---"]
     try:
         from src.screener.rs_core_engine import spy_regime as _spy_regime_fn
-        _spy_reg = _spy_regime_fn() or {}
+        _spy_reg = _spy_regime_fn(cache_only=cache_only) or {}
     except Exception:
         _spy_reg = {}
     _phase = _spy_reg.get("phase")

@@ -50,15 +50,21 @@ _CORE_CACHE_TTL = 120.0
 # ponytail: daily-close bars only, intraday rebounds read one session late — acceptable for
 # daily-swing systems (no intraday edge), upgrade path is merging the live quote in.
 
-_REGIME_MEMO: Dict[str, Any] = {"date": None, "out": None}
+_REGIME_MEMO: Dict[str, Any] = {"ts": 0.0, "date": None, "out": None}
 
 
-def spy_regime() -> Optional[Dict[str, Any]]:
+def spy_regime(cache_only: bool = False) -> Optional[Dict[str, Any]]:
     """4-phase SPY regime from merged daily bars. None when history is unavailable.
 
     Returns keys: phase, swing_gate_open, spy, ema5, ema10, ema20, sma200,
     sma200_rising, bounce_10d_pct, as_of.
     """
+    memo = _REGIME_MEMO
+    now = time.time()
+    if memo["out"] is not None and (cache_only or (now - memo["ts"]) < _CORE_CACHE_TTL):
+        return memo["out"]
+    if cache_only:
+        return None
     try:
         bars, _ = _load_merged_bars_and_sectors()
     except Exception:
@@ -68,18 +74,21 @@ def spy_regime() -> Optional[Dict[str, Any]]:
     dates_raw = spy.get("date") or []
     if len(closes_raw) < 220:
         return None
-    key = str(dates_raw[-1])[:10]
-    memo = _REGIME_MEMO
-    if memo["date"] == key and memo["out"] is not None:
-        return memo["out"]
     spy_c = pd.Series([float(x) for x in closes_raw], index=[str(x)[:10] for x in dates_raw])
-    spy_c = spy_c[~spy_c.index.duplicated(keep="last")]
+    spy_c = spy_c[~spy_c.index.duplicated(keep="last")].sort_index()
+    if len(spy_c) < 220:
+        return None
+    key = str(spy_c.index[-1])[:10]
+    if memo["date"] == key and memo["out"] is not None:
+        memo["ts"] = now
+        return memo["out"]
     px = float(spy_c.iloc[-1])
     ema5 = float(spy_c.ewm(span=5, adjust=False).mean().iloc[-1])
     ema10 = float(spy_c.ewm(span=10, adjust=False).mean().iloc[-1])
     ema20 = float(spy_c.ewm(span=20, adjust=False).mean().iloc[-1])
-    sma200 = float(spy_c.rolling(200).mean().iloc[-1])
-    sma200_prev = float(spy_c.rolling(200).mean().iloc[-21]) if len(spy_c) > 221 else sma200
+    sma200_s = spy_c.rolling(200).mean()
+    sma200 = float(sma200_s.iloc[-1])
+    sma200_prev = float(sma200_s.iloc[-21]) if len(sma200_s) >= 220 and pd.notna(sma200_s.iloc[-21]) else sma200
     sma200_rising = sma200 >= sma200_prev * 0.998
     lo10 = float(spy_c.tail(10).min())
     bounce_10d_pct = (px / lo10 - 1.0) * 100.0 if lo10 > 0 else 0.0
@@ -104,9 +113,9 @@ def spy_regime() -> Optional[Dict[str, Any]]:
         "sma200": round(sma200, 2),
         "sma200_rising": bool(sma200_rising),
         "bounce_10d_pct": round(bounce_10d_pct, 2),
-        "as_of": str(spy_c.index[-1])[:10],
+        "as_of": key,
     }
-    memo["date"], memo["out"] = key, out
+    memo["ts"], memo["date"], memo["out"] = now, key, out
     return out
 
 
@@ -354,12 +363,13 @@ def compute_rs_core_portfolio(
     core_invested_pct = round(core_eff_budget * 100.0, 1)
     cash_reserve_pct = round(max(0.0, 100.0 - core_invested_pct - tact_invested_pct - dd_accum_pct), 1)
 
+    _sreg = spy_regime() or {}
     res = {
         "available": True,
         "as_of_date": str(spy_c.index[-1]),
         "regime": {
-            "spy_regime_phase": (spy_regime() or {}).get("phase"),
-            "swing_gate_open": (spy_regime() or {}).get("swing_gate_open"),
+            "spy_regime_phase": _sreg.get("phase"),
+            "swing_gate_open": _sreg.get("swing_gate_open"),
             "spy_price": round(spy_px, 2),
             "spy_52w_high": round(spy_hi252, 2),
             "spy_dd_52w_pct": round(spy_dd_52w, 2),
