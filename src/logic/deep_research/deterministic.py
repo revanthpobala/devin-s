@@ -396,6 +396,8 @@ def bar_is_forming(bar_date: Any, captured_at: datetime, close_hm: Tuple[int, in
 
 
 def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float], pine_target: Optional[float] = None) -> str:
+    from src.tracking.trade_rules import STOP_ATR_MIN as _LADDER_STOP_MIN
+
     close = reg.get("CLOSE", {}).get("price")
     atr_floor_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price")
     rows = []
@@ -408,10 +410,10 @@ def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float], pine_target: Op
         if name != "CLOSE" and close and v["price"] < close:
             if name == "DYNAMIC_STRUCTURAL_STOP" or (atr_floor_px and v["price"] <= atr_floor_px + 1e-9):
                 tags += " [LEGAL LONG STOP]"
-                if pine_target and pine_target > close and v["price"] < close:
+                if pine_target and pine_target > close:
                     rr = (pine_target - close) / (close - v["price"])
                     tags += f" (R:R from close {rr:.2f})"
-            elif atr and close - v["price"] < 0.7 * atr:
+            elif (atr_floor_px and v["price"] > atr_floor_px + 1e-9) or (atr and close - v["price"] < _LADDER_STOP_MIN * atr):
                 tags += " [ENTRY/SUPPORT ONLY — inside noise as a stop]"
         rows.append(f"{name} {v['price']:.2f} ({rel}; {v['source']}){tags}")
     return "\n".join(rows)
@@ -465,7 +467,9 @@ def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional
     lines += chart_truth(dw, reg, atr, bars or [], forming)
     try:
         from src.logic.deep_research.context_builder import format_decoded_pine_telemetry
-        _tel = format_decoded_pine_telemetry(dw, setup_lane=setup_lane)
+        _tel = format_decoded_pine_telemetry(
+            dw, setup_lane=setup_lane, header="DECODED PINE TELEMETRY (pre-decoded bitpacks)",
+        )
         if _tel:
             lines.append(_tel)
     except Exception:
@@ -1161,14 +1165,21 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         min_s_ok = max(dyn_s_lvl, round(dyn_mid_s + _dyn_k * atr, 2)) if (used_dyn_s and atr) else round(fill_high + STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] < min_s_ok - PRICE_TOL:
             _snapped_s = False
-            if min_s_ok - p["stop"] <= 0.35 * atr + PRICE_TOL and fill_low and p.get("target_1"):
+            if fill_low and p.get("target_1"):
                 _atr_ceil_px = (reg.get("ATR_CEILING_STOP") or {}).get("price") or 0.0
+                _std_min_s = round(fill_high + STOP_ATR_MIN * atr, 2)
+                _dyn_min_s = round(dyn_mid_s + _dyn_k * atr, 2)
                 _cands_s = []
                 for _nm, _lvl in reg.items():
                     _px = (_lvl or {}).get("price")
-                    if not _px or _px <= p["stop"] + PRICE_TOL or _px < min_s_ok - PRICE_TOL:
+                    if not _px or _px <= p["stop"] + PRICE_TOL or _px <= fill_high + PRICE_TOL:
                         continue
-                    if _nm == "DYNAMIC_SHORT_STRUCTURAL_STOP" or (_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL):
+                    _is_dyn_c = (_nm == "DYNAMIC_SHORT_STRUCTURAL_STOP" and _px >= _dyn_min_s - PRICE_TOL)
+                    _is_std_c = bool(_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL and _px >= _std_min_s - PRICE_TOL)
+                    if not (_is_dyn_c or _is_std_c):
+                        continue
+                    _gap_s = min(min_s_ok - p["stop"], _px - p["stop"])
+                    if _gap_s <= 0.35 * atr + PRICE_TOL:
                         _cands_s.append((_px, _nm, _lvl))
                 for _px, _nm, _lvl in sorted(_cands_s):
                     if _px > fill_low and (fill_low - p["target_1"]) / (_px - fill_low) >= floor - 1e-9:
@@ -1176,6 +1187,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                                         f"({p['stop']:.2f} -> {_px:.2f}): inside the noise floor by {min_s_ok - p['stop']:.2f}; R:R still clears {floor:g}")
                         L["stop"] = dict(_lvl, level=_nm)
                         p["stop"] = _px
+                        obj["stop"] = _nm
                         _snapped_s = True
                         break
             if not _snapped_s:
@@ -1225,17 +1237,24 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         max_st_ok = min(dyn_st_lvl, round(dyn_mid_l - _dyn_k * atr, 2)) if (used_dyn and atr) else round(fill_low - STOP_ATR_MIN * (atr or 0), 2)
         if atr and kind != "NEXT_OPEN" and p["stop"] > max_st_ok + PRICE_TOL:
             # Mechanical snap: a stop inside the noise floor by <= 0.35 ATR moves to the best legal
-            # ladder stop at-or-below the cap when R:R at the entry high still clears the floor —
-            # a $0.21 drift discarded EHC's otherwise-valid dossier on 2026-11-27.
+            # ladder stop (DYNAMIC_STRUCTURAL_STOP or <= ATR_FLOOR_STOP) when R:R at the entry high
+            # still clears the floor — a $0.21 drift discarded EHC's otherwise-valid dossier on 2026-11-27.
             _snapped = False
-            if p["stop"] - max_st_ok <= 0.35 * atr + PRICE_TOL and fill_high and p.get("target_1"):
+            if fill_high and p.get("target_1"):
                 _atr_flr_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price") or 0.0
+                _std_max_l = round(fill_low - STOP_ATR_MIN * atr, 2)
+                _dyn_max_l = round(dyn_mid_l - _dyn_k * atr, 2)
                 _cands = []
                 for _nm, _lvl in reg.items():
                     _px = (_lvl or {}).get("price")
-                    if not _px or _px >= p["stop"] - PRICE_TOL or _px > max_st_ok + PRICE_TOL:
+                    if not _px or _px >= p["stop"] - PRICE_TOL or _px >= fill_low - PRICE_TOL:
                         continue
-                    if _nm == "DYNAMIC_STRUCTURAL_STOP" or (_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL):
+                    _is_dyn_c = (_nm == "DYNAMIC_STRUCTURAL_STOP" and _px <= _dyn_max_l + PRICE_TOL)
+                    _is_std_c = bool(_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL and _px <= _std_max_l + PRICE_TOL)
+                    if not (_is_dyn_c or _is_std_c):
+                        continue
+                    _gap_l = min(p["stop"] - max_st_ok, p["stop"] - _px)
+                    if _gap_l <= 0.35 * atr + PRICE_TOL:
                         _cands.append((_px, _nm, _lvl))
                 for _px, _nm, _lvl in sorted(_cands, reverse=True):
                     if fill_high > _px and (p["target_1"] - fill_high) / (fill_high - _px) >= floor - 1e-9:
@@ -1244,6 +1263,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                                         f"{p['stop'] - max_st_ok:.2f}; R:R at the entry high still clears {floor:g}")
                         L["stop"] = dict(_lvl, level=_nm)
                         p["stop"] = _px
+                        obj["stop"] = _nm
                         _snapped = True
                         break
             if not _snapped:
@@ -1320,10 +1340,12 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     if (verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
         # ENTER -> ARMED drift rescue: spot drifting above the zone during a 20-minute research pass
         # demotes the plan to a resting limit instead of discarding the dossier (5x in Nov, several +2R shadows).
+        # Must stay strictly resting below both close and live so we never emit an ARMED limit above live spot.
         _zlo, _zhi = p.get("entry_low"), p.get("entry_high")
         if (_zlo and _zhi and p.get("stop") and p.get("target_1")
                 and p["stop"] < _zlo <= _zhi < p["target_1"]
                 and close and close > _zhi + PRICE_TOL
+                and (not live or live > _zhi + PRICE_TOL)
                 and fill_high and fill_high > p["stop"]
                 and (p["target_1"] - fill_high) / (fill_high - p["stop"]) >= floor - 1e-9):
             obj["verdict"] = verdict = res["verdict"] = "ARMED"
@@ -2781,53 +2803,63 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         fails.append(f"position held but kind {kind} (expected MANAGE): document closed rather than publish a new-entry plan")
     if not fails and not manage and not short_doc:
         _rescue_lazy_cash_skip(res, reg, ts, facts, e_days, block)
-    lv = res.get("levels") or {}
-    price = lambda k: (lv.get(k) or {}).get("price") or 0.0
     doc_side = SIDE_SHORT if short_doc else SIDE_LONG
-    _nxt_el = 0.0
-    if res.get("entry_kind") == "NEXT_OPEN" and price("stop") > 0:
-        _eh_no = price("entry_high") or float(facts.get("close") or 0.0)
-        _st_no = price("stop")
-        _buf_no = max(float(atr or 0.0) * 1.0, (_eh_no or _st_no) * 0.02)
-        _nxt_el = round(min(_eh_no, max(_st_no + _buf_no, _eh_no * 0.985)), 2) if _eh_no > _st_no else round(_st_no + _buf_no, 2)
-    used_dyn_sp = ((lv.get("stop") or {}).get("level") in ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP"))
-    sp = {"side": doc_side, "entry_type": {"ZONE": "LIMIT", "LIMIT": "LIMIT", "BREAKOUT": "BREAKOUT", "NEXT_OPEN": "NEXT_OPEN"}.get(res.get("entry_kind"), "NO_ENTRY"),
-          "entry_zone_low": price("entry_low") or _nxt_el,
-          "entry_zone_high": price("entry_high"), "breakout_level": price("trigger"),
-          "breakout_stop": price("stop") if price("trigger") else 0.0, "tactical_stop": price("stop"),
-          "target_1": price("target_1"), "target_2": price("target_2"),
-          **({"close_only_stop": True, "stop_widened_for_floor": True, "catastrophic_r": 1.5} if used_dyn_sp else {})}
-    if res.get("entry_kind") == "NEXT_OPEN":
-        sp.update(entry_max=price("entry_high"), exit_rule="sell next open after a close above EMA5, or after 10 bars")
     if manage:
         watch["status"] = "IN_TRADE"
-    prov = {k: v["level"] for k, v in lv.items() if v}
-    src = set(prov.get(k) for k in ("entry_low", "entry_high", "stop", "target_1") if prov.get(k))
-    watch.update(levels_provenance={k: {"level": v["level"], "source": v["source"], "price": v["price"]} for k, v in lv.items() if v},
-                 levels_source="rsi2" if res.get("entry_kind") == "NEXT_OPEN" else ("pine" if src and all(s.startswith("PINE_") for s in src) else "contract"),
-                 shares_plan=sp, invalidation={"condition": "DAILY_CLOSE_ABOVE" if short_doc else "DAILY_CLOSE_BELOW",
-                                               "price_level": sp["tactical_stop"], "rationale": f"stop level {prov.get('stop', 'none')}"})
-    if obj:
-        watch.update(judge_verdict=res.get("verdict"), veto=res.get("veto"), veto_fact=str(obj.get("veto_fact") or ""),
-                     earnings_stance=res.get("stance"), earnings_rationale=str(obj.get("earnings_rationale") or ""),
-                     thesis=obj.get("thesis") or [], case_against=obj.get("case_against") or [])
 
-    if not fails and not short_doc and res.get("verdict") == "ENTER" and res.get("entry_kind") != "NEXT_OPEN":
-        ok, why = is_actionable(gate_in, {**sp, "ticker": ticker, "side": SIDE_LONG, "kind": kind, "setup_lane": setup_lane,
-                                          "earnings_stance": res.get("stance"), "source": watch["levels_source"], "spot": facts["close"]})
-        fails += [f"actionable gate: {r}" for r in why] if not ok else []
-    if not fails and not short_doc and res.get("entry_kind") != "NONE":
-        from src.logic.level_validation import validate_levels
+    def _build_and_gate(cur_obj: Optional[Dict[str, Any]], cur_res: Dict[str, Any], cur_fails: List[str]):
+        _lv = cur_res.get("levels") or {}
+        _px = lambda k: (_lv.get(k) or {}).get("price") or 0.0
+        _nxt_el = 0.0
+        if cur_res.get("entry_kind") == "NEXT_OPEN" and _px("stop") > 0:
+            _eh_no = _px("entry_high") or float(facts.get("close") or 0.0)
+            _st_no = _px("stop")
+            _buf_no = max(float(atr or 0.0) * 1.0, (_eh_no or _st_no) * 0.02)
+            _nxt_el = round(min(_eh_no, max(_st_no + _buf_no, _eh_no * 0.985)), 2) if _eh_no > _st_no else round(_st_no + _buf_no, 2)
+        _used_dyn = ((_lv.get("stop") or {}).get("level") in ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP"))
+        _sp = {"side": doc_side, "entry_type": {"ZONE": "LIMIT", "LIMIT": "LIMIT", "BREAKOUT": "BREAKOUT", "NEXT_OPEN": "NEXT_OPEN"}.get(cur_res.get("entry_kind"), "NO_ENTRY"),
+               "entry_zone_low": _px("entry_low") or _nxt_el,
+               "entry_zone_high": _px("entry_high"), "breakout_level": _px("trigger"),
+               "breakout_stop": _px("stop") if _px("trigger") else 0.0, "tactical_stop": _px("stop"),
+               "target_1": _px("target_1"), "target_2": _px("target_2"),
+               **({"close_only_stop": True, "stop_widened_for_floor": True, "catastrophic_r": 1.5} if _used_dyn else {})}
+        if cur_res.get("entry_kind") == "NEXT_OPEN":
+            _sp.update(entry_max=_px("entry_high"), exit_rule="sell next open after a close above EMA5, or after 10 bars")
+        _prov = {k: v["level"] for k, v in _lv.items() if v}
+        _src = set(_prov.get(k) for k in ("entry_low", "entry_high", "stop", "target_1") if _prov.get(k))
+        _lsrc = "rsi2" if cur_res.get("entry_kind") == "NEXT_OPEN" else ("pine" if _src and all(s.startswith("PINE_") for s in _src) else "contract")
+        _upd = {
+            "levels_provenance": {k: {"level": v["level"], "source": v["source"], "price": v["price"]} for k, v in _lv.items() if v},
+            "levels_source": _lsrc,
+            "shares_plan": _sp,
+            "invalidation": {"condition": "DAILY_CLOSE_ABOVE" if short_doc else "DAILY_CLOSE_BELOW",
+                             "price_level": _sp["tactical_stop"], "rationale": f"stop level {_prov.get('stop', 'none')}"},
+        }
+        if cur_obj:
+            _upd.update(judge_verdict=cur_res.get("verdict"), veto=cur_res.get("veto"), veto_fact=str(cur_obj.get("veto_fact") or ""),
+                        earnings_stance=cur_res.get("stance"), earnings_rationale=str(cur_obj.get("earnings_rationale") or ""),
+                        thesis=cur_obj.get("thesis") or [], case_against=cur_obj.get("case_against") or [])
+        _gf = list(cur_fails)
+        if not _gf and not short_doc and cur_res.get("verdict") == "ENTER" and cur_res.get("entry_kind") != "NEXT_OPEN":
+            ok, why = is_actionable(gate_in, {**_sp, "ticker": ticker, "side": SIDE_LONG, "kind": kind, "setup_lane": setup_lane,
+                                              "earnings_stance": cur_res.get("stance"), "source": _lsrc, "spot": facts["close"]})
+            _gf += [f"actionable gate: {r}" for r in why] if not ok else []
+        if not _gf and not short_doc and cur_res.get("entry_kind") != "NONE":
+            from src.logic.level_validation import validate_levels
 
-        plan = {**copy.deepcopy(sp), "ticker": ticker, "date": date_str, "side": SIDE_LONG, "kind": kind,
-                "setup_lane": setup_lane, "earnings_stance": res.get("stance"), "source": watch["levels_source"],
-                "is_judge": watch["levels_source"] != "rsi2", "spot": facts["close"]}
-        before = {k: plan.get(k) for k in sp}
-        ok, why = validate_levels(plan, dw, SIDE_LONG, ticker=ticker, date_str=date_str)
-        fails += [f"level gate: {r}" for r in why] if not ok else []
-        changed = [k for k in sp if plan.get(k) != before.get(k)]
-        if changed:
-            fails.append(f"level gate would repair {', '.join(changed)}")
+            _plan = {**copy.deepcopy(_sp), "ticker": ticker, "date": date_str, "side": SIDE_LONG, "kind": kind,
+                     "setup_lane": setup_lane, "earnings_stance": cur_res.get("stance"), "source": _lsrc,
+                     "is_judge": _lsrc != "rsi2", "spot": facts["close"]}
+            _before = {k: _plan.get(k) for k in _sp}
+            ok, why = validate_levels(_plan, dw, SIDE_LONG, ticker=ticker, date_str=date_str)
+            _gf += [f"level gate: {r}" for r in why] if not ok else []
+            _changed = [k for k in _sp if _plan.get(k) != _before.get(k)]
+            if _changed:
+                _gf.append(f"level gate would repair {', '.join(_changed)}")
+        return _lv, _sp, _upd, _gf
+
+    lv, sp, _w_upd, fails = _build_and_gate(obj, res, fails)
+    watch.update(_w_upd)
     if side is not None and not fails:
         sources_md = "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
         adv_reasoning = os.getenv("ADVERSARY_REASONING")
@@ -2865,9 +2897,12 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 if obj_rev:
                     res_rev, fails_rev = _check(obj_rev)
                     if not fails_rev:
-                        obj, res = obj_rev, res_rev
-                        watch["adversary_revised"] = True
-                        continue
+                        lv_rev, sp_rev, upd_rev, gf_rev = _build_and_gate(obj_rev, res_rev, [])
+                        if not gf_rev:
+                            obj, res, lv, sp = obj_rev, res_rev, lv_rev, sp_rev
+                            watch.update(upd_rev)
+                            watch["adversary_revised"] = True
+                            continue
                 logger.info(f"[{ticker}] adversary revision unusable; original rejection stands")
             if adversary_has_verdict(adv_text):
                 watch["adversary_reason"] = adv_why

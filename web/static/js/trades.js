@@ -667,7 +667,10 @@ window.AppTrades = {
 
       const isTerminated = act.group !== 'LIVE';
       const isActionable = act.label === 'ACT';
-      const priorityBadge = `<span class="pill" style="font-size:10.5px; padding:2px 8px; font-weight:900; letter-spacing:0.4px; color:${tone[0]}; background:${tone[1]}; border:1px solid ${tone[0]};">${act.label}</span>`;
+      const unfav1mBadge = t.horizon_1m_conflict
+        ? ` <span class="pill" style="font-size:9px; padding:1px 6px; font-weight:900; color:#f59e0b; border:1px solid #f59e0b;" title="The writer's own 1M horizon reads UNFAVORABLE on this long swing entry. Non-blocking warning — measured cohort (VICR, ORCL, SWKS, ALNY) stopped out at -1R.">1M UNFAV</span>`
+        : '';
+      const priorityBadge = `<span class="pill" style="font-size:10.5px; padding:2px 8px; font-weight:900; letter-spacing:0.4px; color:${tone[0]}; background:${tone[1]}; border:1px solid ${tone[0]};">${act.label}</span>${unfav1mBadge}`;
       const ag = t.agent;
       const agentLine = ag ? `<div style="margin-top:3px; font-size:10.5px; font-weight:700; color:${ag.stance === 'PASS' || ag.stance === 'CANCELLED' ? 'var(--text-muted)' : 'var(--cyan)'};">🤖 Agent: ${ag.stance === 'OPEN' ? 'took it @ $' + Number(ag.fill_px).toFixed(2) : ag.stance === 'PENDING' ? 'limit order placed' : ag.stance === 'CLOSED' ? 'closed ' + (ag.r_net >= 0 ? '+' : '') + Number(ag.r_net).toFixed(2) + 'R' : ag.stance === 'PASS' ? 'passed' : ag.stance.toLowerCase()}${ag.reason && ['PASS', 'CANCELLED'].includes(ag.stance) ? ': ' + String(ag.reason).slice(0, 110) : ''}</div>` : '';
       const whyLine = (act.why || t.missed_reason) ? `<div style="margin-top:4px; font-size:10.5px; line-height:1.35; max-width:230px; white-space:normal; color:var(--text-muted);">${act.why}${t.missed_reason ? ' ' + t.missed_reason.charAt(0).toUpperCase() + t.missed_reason.slice(1) + '.' : ''}${t.my_decision === 'SKIP' ? ' You skipped it.' : ''}</div>${agentLine}` : agentLine;

@@ -138,6 +138,83 @@ def test_tier_aware_slot_constants_and_counts(tmp_path, monkeypatch):
     assert MAX_CONCURRENT_DEEP == 1
 
 
+def test_qbf_exempt_from_falling_knife_penalty_and_idle_queue_fixes(tmp_path, monkeypatch):
+    # 1. QUALITY_BOTTOM_FISH is oversold by design -> exempt from -2 falling-knife regime_prio penalty
+    qbf_rec = {"triage": "PASS", "setup_lane": "QUALITY_BOTTOM_FISH", "ret_10d": -12.0, "ext_pct": -14.0, "rel10_pre": -0.08}
+    knife_rec = {"triage": "PASS", "setup_lane": "RR_SETUP", "ret_10d": -12.0, "ext_pct": -14.0, "rel10_pre": -0.08}
+    assert deep_research_sort_key(qbf_rec) > deep_research_sort_key(knife_rec)
+
+    # 2. backfill_idle_gpu_queue: alpha ordering, COIL skipped in _DEEP_RESEARCH (not force/),
+    #    and _fresh_report_within resilient to non-date files in reports/
+    import sqlite3
+    from contextlib import contextmanager
+    from datetime import date as _date, timedelta as _td
+    from src import config as _cfg
+    from src.ui.services import research_queue as rq
+
+    today_s = _date.today().isoformat()
+    recent_s = (_date.today() - _td(days=2)).isoformat()
+    stale_s = (_date.today() - _td(days=8)).isoformat()
+    dr_dir = tmp_path / "data" / "triage" / today_s / "_DEEP_RESEARCH"
+    force_dir = tmp_path / "data" / "triage" / today_s / "force"
+    rep_dir = tmp_path / "reports"
+    (rep_dir / recent_s).mkdir(parents=True)
+    (rep_dir / stale_s).mkdir(parents=True)
+    # Non-date file sorting AFTER ISO dates in reverse order (used to trigger early `break`!)
+    (rep_dir / "zzz_notes.md").write_text("hi", encoding="utf-8")
+    (rep_dir / recent_s / "HELD_FRESH_summary.md").write_text("# ok", encoding="utf-8")
+    (rep_dir / stale_s / "HELD_STALE_summary.md").write_text("# old", encoding="utf-8")
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data" / "schwab_positions_last.json").write_text(json.dumps({
+        "accounts": [{"positions": [
+            {"asset_type": "EQUITY", "symbol": "HELD_FRESH", "quantity": 100, "market_value": 50000},
+            {"asset_type": "EQUITY", "symbol": "HELD_STALE", "quantity": 100, "market_value": 40000},
+        ]}]
+    }), encoding="utf-8")
+
+    def _mk_cand(parent, sym, triage_obj):
+        d = parent / sym
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{sym}_datawindow.json").write_text("{}", encoding="utf-8")
+        (d / f"{sym}_thesis.json").write_text(json.dumps({"triage": triage_obj}), encoding="utf-8")
+
+    # Alphabetically AAPL < ZZZZ, but ZZZZ is an in-zone PB RR_SETUP and AAPL is low-rank; COIL_X skipped
+    _mk_cand(dr_dir, "AAPL", {"triage": "PASS", "setup_lane": "RR_NO_PB", "in_zone": False, "rr_at_market": 1.6})
+    _mk_cand(dr_dir, "COIL_X", {"triage": "PASS", "setup_lane": "COIL", "in_zone": True, "rr_at_market": 3.0})
+    _mk_cand(dr_dir, "ZZZZ", {"triage": "PASS", "setup_lane": "RR_SETUP", "reason": "rr_at_market_lane", "pb_funnel": 1.0, "in_zone": True, "rr_at_market": 2.8})
+    _mk_cand(force_dir, "FORCED_COIL", {"triage": "PASS", "setup_lane": "COIL"})
+
+    db_path = tmp_path / "jobs.db"
+    init_c = sqlite3.connect(db_path)
+    init_c.execute(
+        "CREATE TABLE active_research_jobs (job_id TEXT, ticker TEXT, mode TEXT, tier TEXT, "
+        "stage TEXT, status TEXT, started_at TEXT, log_file TEXT, target_date TEXT, stage_detail TEXT)"
+    )
+    init_c.commit()
+    init_c.close()
+
+    @contextmanager
+    def _fake_db():
+        conn = sqlite3.connect(db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(_cfg, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(rq, "get_db", _fake_db)
+    monkeypatch.setattr(rq, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(rq, "append_log", lambda *a, **kw: None)
+    added = rq.backfill_idle_gpu_queue(max_enqueue=10, _allow_test=True, _gpu_healthy=True)
+    enq = [x["ticker"] for x in added]
+    assert "COIL_X" not in enq
+    assert "FORCED_COIL" in enq
+    assert enq.index("ZZZZ") < enq.index("AAPL")
+    assert "HELD_FRESH" not in enq  # throttled <5d despite zzz_notes.md in reports/
+    assert "HELD_STALE" in enq      # >5d old holding still eligible
+
+
+
 def test_score_and_sort_queued_jobs(tmp_path, monkeypatch):
     """Verify that queued jobs are ordered by rank & mover score, NOT by started_at."""
     from src.ui.services.research_queue import _score_and_sort_queued_jobs

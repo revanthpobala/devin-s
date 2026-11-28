@@ -605,17 +605,28 @@ def backfill_idle_gpu_queue(
         # ponytail: date-only throttle — the price-cross refinement is deferred until the
         # measured benefit of the simpler rule is known.
         try:
+            import re as _re
             from datetime import date as _date, timedelta as _td
             cutoff = (_date.today() - _td(days=days)).isoformat()
             rep_root = config.BASE_DIR / "reports"
+            if not rep_root.exists():
+                return False
             for d in sorted(rep_root.iterdir(), reverse=True):
-                if not d.is_dir() or d.name < cutoff:
+                if not d.is_dir() or not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name):
+                    continue
+                if d.name < cutoff:
                     break
                 if (d / f"{sym}_summary.md").exists():
                     return True
         except Exception:
             pass
         return False
+
+    try:
+        from src.screener.rs_core_engine import spy_regime as _spy_reg_q
+        _spy_open_q = (_spy_reg_q() or {}).get("swing_gate_open")
+    except Exception:
+        _spy_open_q = None
 
     # Priority 1: Today's READY_FOR_RESEARCH PASS / force candidates already scraped on disk
     triage_dir = config.BASE_DIR / "data" / "triage" / today_str
@@ -636,18 +647,18 @@ def backfill_idle_gpu_queue(
                     try:
                         th = json.loads(th_f.read_text(encoding="utf-8"))
                         tv = ((th.get("triage") or {}).get("triage") or "")
-                        if str(tv).upper() == "CUT":
+                        if sub != "force" and str(tv).upper() == "CUT":
                             continue
                         rec = th.get("triage") or {}
-                        # COIL is measured negative (n=403, -0.31R): never burn a GPU slot on it.
-                        if str(rec.get("setup_lane") or "").upper() == "COIL":
+                        # COIL is measured negative (n=403, -0.31R): never burn an auto GPU slot on it.
+                        if sub != "force" and str(rec.get("setup_lane") or "").upper() == "COIL":
                             continue
                     except Exception:
                         pass
                 if has_dw:
                     try:
                         from src.logic.data_window_filter import deep_research_sort_key
-                        key = deep_research_sort_key(rec)
+                        key = deep_research_sort_key(rec, spy_bull=_spy_open_q)
                     except Exception:
                         key = (0,)
                     ranked.append((key, sym))

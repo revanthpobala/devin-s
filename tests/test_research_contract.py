@@ -447,4 +447,125 @@ def test_short_dynamic_stop_floor_fantasy_rally_low_vol_guard_and_short_scenario
     assert wd["shares_plan"].get("entry_type") == "NO_ENTRY"  # naked shares never armed
 
 
+def test_ws1_to_ws4_regressions_telemetry_ladder_snap_and_live_guard(monkeypatch):
+    # 1. Decoded Pine telemetry rounds floats cleanly, omits None fields, and uses [S0] header
+    dw_tel = {
+        **DW,
+        "Signal Pack": 36,  # bit 32 PB_FUNNEL + bit 4 NOT-fade
+        "Buy Sigma Evidence": 1.19965188,
+        "VP POC": 96.44444,
+        "AVWAP Support": 94.12345,
+        "MTF Long Aligned (0 to 3)": 3,
+    }
+    s0 = c.code_facts(dw_tel, c.registry(dw_tel, ATR), ATR, False, None, None, {"label": "ARMED"}, setup_lane="RR_SETUP")
+    assert "DECODED PINE TELEMETRY" in s0 and "--- 1b-ii." not in s0
+    assert "PB_FUNNEL=YES" in s0 and "fade_active=no" in s0
+    assert "buy 1.20" in s0 and "POC 96.44" in s0 and "support 94.12" in s0 and "None" not in s0
+    assert "RR_SETUP [" in s0
+
+    # 2. ladder() uses STOP_ATR_MIN (1.25 ATR), not hardcoded 0.7 ATR: a level 0.9 ATR below close is ENTRY/SUPPORT ONLY
+    reg_l = c.registry(DW, ATR)
+    reg_l["NEAR_SUPPORT"] = {"price": 98.2, "source": "test"}  # 0.9 ATR below close 100 (inside 1.25 ATR noise)
+    lad = c.ladder(reg_l, ATR, pine_target=115.0)
+    assert "NEAR_SUPPORT 98.20" in lad and "[ENTRY/SUPPORT ONLY" in lad.split("NEAR_SUPPORT")[1].splitlines()[0]
+    assert "[LEGAL LONG STOP]" in lad and "R:R from close" in lad
+
+    # 3. Mechanical stop snap (<= 0.35 ATR inside noise) updates L["stop"], p["stop"], AND obj["stop"]
+    # Zone 95-97, ATR=2.0 -> 1.25 ATR floor = 92.50. Stop at 92.90 is 0.20 ATR inside -> snaps to ATR_FLOOR_STOP (92.50).
+    dw_snap = {**DW, "Long Stop Loss": 92.90}
+    reg_snap = c.registry(dw_snap, ATR)
+    o_snap = _obj(stop="PINE_STOP")
+    res_snap, fails_snap = _check(o_snap, reg=reg_snap, dw=dw_snap)
+    assert fails_snap == []
+    assert res_snap["levels"]["stop"]["level"] in ("ATR_FLOOR_STOP", "DYNAMIC_STRUCTURAL_STOP")
+    assert o_snap["stop"] == res_snap["levels"]["stop"]["level"]
+    assert any("stop snapped PINE_STOP" in w for w in res_snap["withheld"])
+
+    # 4. ENTER -> ARMED rescue must NOT fire when live quote is already inside/below entry_high (would create illegal ARMED above live)
+    res_live, fails_live = _check(_obj(verdict="ENTER"), live=96.5)
+    assert res_live["verdict"] == "ENTER"
+    assert any("Pine state is ARMED" in f for f in fails_live)
+
+    # 5. 4-phase spy_regime() TTL cache + phase classification
+    from src.screener import rs_core_engine as rce
+    import datetime as _dt
+
+    def _mk_bars(closes):
+        d0 = _dt.date(2025, 1, 1)
+        dates = [(d0 + _dt.timedelta(days=i)).isoformat() for i in range(len(closes))]
+        return {"SPY": {"date": dates, "close": closes}}, {}
+
+    calls = {"n": 0}
+    # Rising 200 SMA, flush to 540 then +4.4% rebound to 564 (above 5 EMA, still below 20 EMA) -> REBOUND_RECOVERY
+    seq = [500.0 + 0.5 * i for i in range(215)] + [590.0, 575.0, 560.0, 550.0, 540.0, 546.0, 554.0, 560.0, 562.0, 564.0]
+    def _fake_loader():
+        calls["n"] += 1
+        return _mk_bars(seq)
+    monkeypatch.setattr(rce, "_load_merged_bars_and_sectors", _fake_loader)
+    monkeypatch.setattr(rce, "_REGIME_MEMO", {"ts": 0.0, "date": None, "out": None})
+    r1 = rce.spy_regime()
+    r2 = rce.spy_regime()
+    assert r1 and r1["phase"] == "REBOUND_RECOVERY" and r1["swing_gate_open"] is True
+    assert r2 == r1 and calls["n"] == 1  # TTL memo avoids reloading 10y pickle
+
+
+def test_adversary_revision_rebuilds_watch_and_stamps_1m_conflict(tmp_path, monkeypatch):
+    # First writer emits ARMED with PINE_STOP, adversary returns FAIL:, revised writer moves stop to
+    # ATR_FLOOR_STOP & marks 1M=UNFAVORABLE, adversary returns PASS -> watch must persist the REVISED
+    # levels/thesis + adversary_revised=True + horizon_1m_conflict=True.
+    import json as _json
+
+    dw_r = {
+        **DW,
+        "close": 100.0, "Long In Zone": 0, "Long RR At Market": 1.5,
+        "Signal Pack": 36, "Action Long Code": 1, "Ext Z Self Relative": 0.2,
+    }
+    first_obj = {
+        "side": "LONG", "verdict": "ARMED", "veto": "NONE", "veto_fact": "",
+        "entry": {"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "PINE_ZONE_HIGH"},
+        "stop": "PINE_STOP", "target_1": "PINE_TARGET", "target_2": "VP_VAH", "scenarios": [],
+        "earnings_stance": "NONE", "earnings_rationale": "", "thesis": ["trend intact"],
+        "case_against": ["sector risk"],
+        "horizons": {k: {"stance": "FAVORABLE", "why": f"reason {k}"} for k in c.HORIZON_KEYS},
+    }
+    # Revised plan moves stop to ATR_FLOOR_STOP and switches 1M horizon to UNFAVORABLE
+    rev_obj = {
+        **first_obj,
+        "stop": "ATR_FLOOR_STOP",
+        "thesis": ["revised thesis after adversary critique"],
+        "horizons": {**first_obj["horizons"], "1M": {"stance": "UNFAVORABLE", "why": "near-term pullback risk"}},
+    }
+    writer_calls = iter([_json.dumps(first_obj), _json.dumps(rev_obj)])
+    adv_calls = iter(["FAIL: tighten review of stop level [S0]", "PASS"])
+    monkeypatch.setattr(c, "_writer", lambda *a, **kw: next(writer_calls))
+    monkeypatch.setattr(c, "_llm", lambda *a, **kw: next(adv_calls))
+    monkeypatch.setattr("src.tracking.watch_manager.upsert_watch_target", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.sync_suggested_trades_from_watch_targets", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.options_menu.attach_options_menu", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.scenario_plans.cancel_unfilled", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.order_ticket.void_ticket", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.log_rejected_plan", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.append_suggestion", lambda *a, **kw: None)
+    monkeypatch.setattr(c, "atr_from_bars", lambda *a, **kw: ATR)
+    monkeypatch.setattr("src.clients.earnings_client.resolve_next_earnings_date", lambda *a, **kw: (None, None))
+    monkeypatch.setattr("src.clients.earnings_client.trading_days_to_earnings", lambda *a, **kw: None, raising=False)
+    val_calls = []
+    monkeypatch.setattr("src.logic.level_validation.validate_levels", lambda plan, *a, **kw: (val_calls.append(dict(plan)), (True, []))[1])
+    dw_r["RSI2 ATR14"] = ATR
+
+    c._run_contract(
+        "TEST", "2026-11-02", dw_r, side="LONG", setup_lane="RR_SETUP", kind="SWING",
+        captured_at=datetime(2026, 11, 2, 17, 0), inputs_md="", sources=[], position_block="",
+        tdir=tmp_path / "t", raw_dir=tmp_path / "r", reports_dir=tmp_path / "rep",
+    )
+    w = _json.loads((tmp_path / "rep" / "TEST_watch_levels.json").read_text(encoding="utf-8"))
+    assert len(val_calls) == 2  # initial plan AND adversary-revised plan both passed through validate_levels
+    assert w.get("adversary") == "PASS"
+    assert w.get("adversary_revised") is True
+    assert w.get("levels_provenance", {}).get("stop", {}).get("level") == "ATR_FLOOR_STOP"
+    assert w.get("thesis") == ["revised thesis after adversary critique"]
+    assert w.get("horizon_1m_conflict") is True
+
+
+
 

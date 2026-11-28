@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -214,7 +215,11 @@ def run_pass2(
             f"[{ticker}] Pass 2 — launching Models A & B CONCURRENTLY "
             f"({'remote' if will_use_remote else 'local-gpu, 2 free slots'})..."
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        # Wall-clock cap: a hung HTTP socket used to wedge the single GPU slot for 9+ hours
+        # (max MODEL_B 33,800s). Explicit shutdown(wait=False) ensures TimeoutError actually
+        # unblocks instead of hanging inside ThreadPoolExecutor.__exit__'s shutdown(wait=True).
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        try:
             fut_a = executor.submit(
                 _call_model, system_prompt, user_prompt, image_paths_model_a,
                 date_str, will_use_remote, "Model A (Pine Gem)", ticker, False,
@@ -225,10 +230,19 @@ def run_pass2(
                 date_str, will_use_remote, "Model B (Independent)", ticker, True,
                 max_tool_batches_b, stats_b, max_tokens,
             )
-            # Wall-clock caps: a hung HTTP socket used to wedge the single GPU slot for 9+ hours
-            # (max MODEL_B 33,800s). Failing fast lets the queue move to the next ticker.
-            response = fut_a.result(timeout=1500)
-            ind_response = fut_b.result(timeout=1500)
+            deadline = time.monotonic() + 1500.0
+            try:
+                response = fut_a.result(timeout=max(0.1, deadline - time.monotonic()))
+            except concurrent.futures.TimeoutError:
+                logger.warning(f"[{ticker}] Pass 2 Model A timed out after 1500s; continuing with Model B only")
+                response = ""
+            try:
+                ind_response = fut_b.result(timeout=max(0.1, deadline - time.monotonic()))
+            except concurrent.futures.TimeoutError:
+                logger.warning(f"[{ticker}] Pass 2 Model B timed out after 1500s; continuing with Model A only")
+                ind_response = ""
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     else:
         logger.info(f"[{ticker}] Pass 2 — launching Model A sequentially on Local GPU (max tool batches: {max_tool_batches_a})...")
         response = _call_model(

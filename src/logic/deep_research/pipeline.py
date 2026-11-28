@@ -574,10 +574,10 @@ def run_deep_research(
 
         is_far_from_gate = False
         far_gate_reason = ""
-        # A bearish candidate is not a failed long: Pine short levels, a short-chosen triage row,
+        # A bearish candidate is not a failed long: a short-chosen triage row,
         # an exhaustion/extended action code, or a Stage 3/4 name is a defined-risk put candidate.
-        from src.logic.pine_levels import pine_short_plan as _pine_short
         _chosen = str((triage_record or {}).get("chosen_side") or "").lower() if isinstance(triage_record, dict) else ""
+        _lane_pre = str((triage_record or {}).get("setup_lane") or "").upper() if isinstance(triage_record, dict) else ""
         _stage = 0
         try:
             _stage = int(round(float((triage_record or {}).get("stage") or 0))) if isinstance(triage_record, dict) else 0
@@ -595,7 +595,9 @@ def run_deep_research(
             )
         )
         if not force_t and not is_held:
-            if rr_val is not None and rr_val < (active_floor * 0.5):
+            # RSI2 uses RSI2 ceiling/stop (not Long RR At Market) and QUALITY_BOTTOM_FISH uses
+            # structural wide stops; do not pre-kill them with GATE_ONLY on tight Pine R:R.
+            if rr_val is not None and rr_val < (active_floor * 0.5) and _lane_pre not in ("RSI2", "QUALITY_BOTTOM_FISH"):
                 is_far_from_gate = True
                 far_gate_reason = f"R:R at market ({rr_val:.2f}) is below half the active floor ({active_floor*0.5:.2f})"
             elif f_parsed.get("action_long") in (17, 18):
