@@ -604,7 +604,11 @@ ADVERSARY_SYS = (
     "You audit a trade plan for {ticker}. Read the SOURCES and the PLAN. Answer FAIL if any source fact contradicts the "
     "thesis, if a material dated event inside the hold (earnings, offering, guidance cut, investigation, ruling, deal) is "
     "ignored, or if the verdict is not supported by the sources. Otherwise answer PASS. Reply with the single word PASS, or with "
-    "FAIL: followed by one plain sentence naming the source fact [S<n>] that breaks the plan."
+    "FAIL: followed by one plain sentence naming the source fact [S<n>] that breaks the plan. "
+    "Tape-regime note: a CHASE-PAUSED or SPY <= 20 EMA swing gate restricts tight-stop market-order chasing only - it never "
+    "contradicts an ARMED resting pullback limit, an RSI2 ceiling order, a PEAD continuation, a QUALITY_BOTTOM_FISH tranche "
+    "plan with a >= 1.25 ATR daily-close structural stop, or a defined-risk options structure; only a SECULAR_BEAR tape "
+    "(falling 200 SMA) contradicts new long swing entries. Never FAIL a plan solely for being ARMED instead of ENTER."
 )
 
 
@@ -2751,27 +2755,53 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         if changed:
             fails.append(f"level gate would repair {', '.join(changed)}")
     if side is not None and not fails:
-        plan_md = render(ticker, date_str, side, {**watch, "verdict": res.get("verdict")}, res, [], "pending", facts, obj,
-                         quant=quant, source_links=source_links, include_transmission=False)
         sources_md = "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
-        adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
         adv_reasoning = os.getenv("ADVERSARY_REASONING")
-        adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user, "ADVERSARY_MODEL", False, 8000,
-                        reasoning=adv_reasoning if adv_reasoning is not None else "low")
-        if not adversary_has_verdict(adv_text):
-            # A reasoning model can spend the whole budget thinking and return its thoughts as content.
-            logger.warning(f"[{ticker}] adversary gave no verdict ({len(adv_text)} chars); retrying")
-            adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user + "\n\nYour reply must be exactly PASS, or FAIL: plus one sentence. No other text.",
-                            "ADVERSARY_MODEL", False, 16000, reasoning=adv_reasoning if adv_reasoning is not None else "low")
-        adversary = adversary_verdict(adv_text)
-        if adversary != "PASS":
+        adv_revised = False
+        while True:
+            plan_md = render(ticker, date_str, side, {**watch, "verdict": res.get("verdict")}, res, [], "pending", facts, obj,
+                             quant=quant, source_links=source_links, include_transmission=False)
+            adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
+            adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user, "ADVERSARY_MODEL", False, 8000,
+                            reasoning=adv_reasoning if adv_reasoning is not None else "low")
+            if not adversary_has_verdict(adv_text):
+                # A reasoning model can spend the whole budget thinking and return its thoughts as content.
+                logger.warning(f"[{ticker}] adversary gave no verdict ({len(adv_text)} chars); retrying")
+                adv_text = _llm(ADVERSARY_SYS.format(ticker=ticker), adv_user + "\n\nYour reply must be exactly PASS, or FAIL: plus one sentence. No other text.",
+                                "ADVERSARY_MODEL", False, 16000, reasoning=adv_reasoning if adv_reasoning is not None else "low")
+            adversary = adversary_verdict(adv_text)
+            if adversary == "PASS":
+                break
+            adv_why = adversary_reason(adv_text) if adversary_has_verdict(adv_text) else ""
+            # 1-round writer revision: a contract-valid plan rejected on a ticker-specific fact gets
+            # one targeted rewrite (veto, wider stop, ENTER->ARMED) before the dossier is discarded.
+            # 50/339 Nov runs died here with zero retry - several later printed +2R as shadow trades.
+            if adv_why and not adv_revised:
+                adv_revised = True
+                watch["adversary_first_fail"] = adv_why
+                rev_user = (user_p
+                            + "\n\nYOUR PREVIOUS PLAN PASSED the deterministic contract but the senior reviewer rejected it:\n"
+                            + adv_why
+                            + "\n\nAddress the critique directly - adjust verdict, veto, entry or stop within the same HARD RULES "
+                              "(e.g. veto EVENT_RISK, widen the stop to a legal ladder level, or downgrade ENTER to an ARMED resting "
+                              "limit). If the critique is factually wrong per the SOURCES, keep the plan and rebut it in wrong_if. "
+                              "Output ONLY the revised JSON object.")
+                raw_rev = _writer(sys_p, rev_user, ticker, sections, max_rounds=1, reasoning=w_reas, max_tokens_cap=w_toks)
+                obj_rev = parse_json(raw_rev)
+                if obj_rev:
+                    res_rev, fails_rev = _check(obj_rev)
+                    if not fails_rev:
+                        obj, res = obj_rev, res_rev
+                        watch["adversary_revised"] = True
+                        continue
+                logger.info(f"[{ticker}] adversary revision unusable; original rejection stands")
             if adversary_has_verdict(adv_text):
-                adv_why = adversary_reason(adv_text)
                 watch["adversary_reason"] = adv_why
                 fails.append(f"adversarial pass: FAIL — {adv_why}" if adv_why else "adversarial pass: FAIL")
             else:
                 fails.append("adversarial pass: reviewer returned no verdict")
                 watch["adversary_reason"] = "the reviewer model returned no PASS/FAIL verdict; the plan is unreviewed"
+            break
     watch.update(contract_failures=fails, adversary=adversary)
 
     extra = ""

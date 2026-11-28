@@ -269,12 +269,33 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: boo
             pass
 
     lines = ["--- TRUE-MARKET TAPE REGIME & PEAD CONTEXT (codified; zero chart-HUD clutter) ---"]
-    if spy_abv is not None:
-        swing_open = bool(spy_abv >= 0.5)
+    try:
+        from src.screener.rs_core_engine import spy_regime as _spy_regime_fn
+        _spy_reg = _spy_regime_fn() or {}
+    except Exception:
+        _spy_reg = {}
+    _phase = _spy_reg.get("phase")
+    if spy_abv is not None or _phase:
+        # 4-phase tape model (10y replay): a binary SPY <= 20 EMA gate misreads V-rebounds.
+        # REBOUND_RECOVERY (200 SMA rising, SPY > 5 EMA, >= +2% off the 10d low) is the strongest
+        # RS-leader phase (+2.31%/21d, 64.9% win) — the swing gate is OPEN. What stays paused in
+        # ACTIVE_WATERFALL is only the tight-stop market-order CHASE; resting ARMED pullback limits
+        # (RR_SETUP +PB), RSI2 ceiling limits, PEAD, defined-risk options, and QUALITY_BOTTOM_FISH
+        # (>= 1.25 ATR daily-close structural stops) are permitted in every non-SECULAR_BEAR phase.
+        swing_open = bool(spy_abv >= 0.5) if spy_abv is not None else False
+        if _phase:
+            swing_open = bool(_spy_reg.get("swing_gate_open"))
         tr_i = int(spy_tr or 0)
-        lines.append(
-            f"- Short-Term Tight-Stop Swing Gate (SPY > 20 EMA): {'OPEN (swings permitted)' if swing_open else 'PAUSED (SPY <= 20 EMA — do NOT take tight-stop swings)'}"
-        )
+        if swing_open:
+            gate_txt = f"OPEN ({_phase or 'SPY > 20 EMA'} — swings permitted)"
+        elif _phase == "ACTIVE_WATERFALL":
+            gate_txt = ("CHASE-PAUSED (ACTIVE_WATERFALL — no tight-stop market-order chasing; resting ARMED pullback "
+                        "limits, RSI2, PEAD, defined-risk options, and QUALITY_BOTTOM_FISH remain permitted)")
+        elif _phase == "SECULAR_BEAR":
+            gate_txt = "PAUSED (SECULAR_BEAR — falling 200 SMA; long tight-stop swings gated, bear-defense posture)"
+        else:
+            gate_txt = "PAUSED (SPY <= 20 EMA — do NOT take tight-stop swings)"
+        lines.append(f"- Short-Term Tight-Stop Swing Gate: {gate_txt}")
         if spy_dd is not None:
             lines.append(
                 f"- SPY 52w Drawdown: {spy_dd:+.1f}% | Long-Term Drawdown Tranche: {tr_i}/3 "

@@ -39,6 +39,77 @@ _CORE_CACHE: Tuple[Tuple[int, int, float], float, Dict[str, Any]] = ((0, 0, 0.0)
 _CORE_CACHE_TTL = 120.0
 
 
+# ---------------------------------------------------------------------------
+# 4-phase SPY market-structure regime (single source of truth)
+# ---------------------------------------------------------------------------
+# 10y S&P replay (2017-2026) split of "SPY <= 20 EMA":
+#   REBOUND_RECOVERY (200 SMA rising, SPY > 5 EMA, >= +2% off 10d low):
+#     SPY 21d +2.00%, Stage-2 RS leaders +2.31% at a 64.9% win rate (n=4,908) — swing gate OPEN.
+#   ACTIVE_WATERFALL (200 SMA rising, SPY <= 5 EMA): pause market chases, arm resting limits.
+#   SECULAR_BEAR (200 SMA falling): Stage-2 RS 21d -0.28% (47.1% win) — bear defense.
+# ponytail: daily-close bars only, intraday rebounds read one session late — acceptable for
+# daily-swing systems (no intraday edge), upgrade path is merging the live quote in.
+
+_REGIME_MEMO: Dict[str, Any] = {"date": None, "out": None}
+
+
+def spy_regime() -> Optional[Dict[str, Any]]:
+    """4-phase SPY regime from merged daily bars. None when history is unavailable.
+
+    Returns keys: phase, swing_gate_open, spy, ema5, ema10, ema20, sma200,
+    sma200_rising, bounce_10d_pct, as_of.
+    """
+    try:
+        bars, _ = _load_merged_bars_and_sectors()
+    except Exception:
+        return None
+    spy = bars.get("SPY") or {}
+    closes_raw = spy.get("close") or []
+    dates_raw = spy.get("date") or []
+    if len(closes_raw) < 220:
+        return None
+    key = str(dates_raw[-1])[:10]
+    memo = _REGIME_MEMO
+    if memo["date"] == key and memo["out"] is not None:
+        return memo["out"]
+    spy_c = pd.Series([float(x) for x in closes_raw], index=[str(x)[:10] for x in dates_raw])
+    spy_c = spy_c[~spy_c.index.duplicated(keep="last")]
+    px = float(spy_c.iloc[-1])
+    ema5 = float(spy_c.ewm(span=5, adjust=False).mean().iloc[-1])
+    ema10 = float(spy_c.ewm(span=10, adjust=False).mean().iloc[-1])
+    ema20 = float(spy_c.ewm(span=20, adjust=False).mean().iloc[-1])
+    sma200 = float(spy_c.rolling(200).mean().iloc[-1])
+    sma200_prev = float(spy_c.rolling(200).mean().iloc[-21]) if len(spy_c) > 221 else sma200
+    sma200_rising = sma200 >= sma200_prev * 0.998
+    lo10 = float(spy_c.tail(10).min())
+    bounce_10d_pct = (px / lo10 - 1.0) * 100.0 if lo10 > 0 else 0.0
+    bounced = px > ema5 and bounce_10d_pct >= 2.0
+
+    if px > ema20:
+        phase = "BULL_UPTREND"
+    elif not sma200_rising:
+        phase = "SECULAR_BEAR"
+    elif bounced:
+        phase = "REBOUND_RECOVERY"
+    else:
+        phase = "ACTIVE_WATERFALL"
+
+    out = {
+        "phase": phase,
+        "swing_gate_open": phase in ("BULL_UPTREND", "REBOUND_RECOVERY"),
+        "spy": round(px, 2),
+        "ema5": round(ema5, 2),
+        "ema10": round(ema10, 2),
+        "ema20": round(ema20, 2),
+        "sma200": round(sma200, 2),
+        "sma200_rising": bool(sma200_rising),
+        "bounce_10d_pct": round(bounce_10d_pct, 2),
+        "as_of": str(spy_c.index[-1])[:10],
+    }
+    memo["date"], memo["out"] = key, out
+    return out
+
+
 def _load_merged_bars_and_sectors() -> Tuple[Dict[str, dict], Dict[str, str]]:
     """Load 10y S&P 500 OHLCV + GICS sector map merged with fresh alert_bars_v2 daily closes."""
     bt_dir = config.BASE_DIR / "data" / "backtests"
@@ -287,6 +358,8 @@ def compute_rs_core_portfolio(
         "available": True,
         "as_of_date": str(spy_c.index[-1]),
         "regime": {
+            "spy_regime_phase": (spy_regime() or {}).get("phase"),
+            "swing_gate_open": (spy_regime() or {}).get("swing_gate_open"),
             "spy_price": round(spy_px, 2),
             "spy_52w_high": round(spy_hi252, 2),
             "spy_dd_52w_pct": round(spy_dd_52w, 2),
