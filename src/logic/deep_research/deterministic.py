@@ -1097,12 +1097,6 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     L["target_2"] = _level(reg, obj.get("target_2"), "target_2", t2_fails, False)
     withheld += [f"{f}: target_2 dropped (optional)" for f in t2_fails]
     p = {k: (v or {}).get("price") for k, v in L.items()}
-    plan_stop_name = (L.get("stop") or {}).get("level")
-    bad_stop = _stop_ref_bad(str(obj.get("vs_alternatives") or ""), plan_stop_name, reg)
-    if bad_stop:
-        obj["vs_alternatives"] = ""
-        withheld.append(f"vs_alternatives withheld (cites {level_label(bad_stop)} but the plan stop is "
-                        f"{level_label(plan_stop_name) if plan_stop_name else 'none'})")
     zlo_px = p.get("entry_low")
     if kind in ("ZONE", "LIMIT") and zlo_px is not None:
         wi_masked = _MASK.sub(lambda x: " " * len(x.group(0)), str(obj.get("wrong_if") or ""))
@@ -1304,6 +1298,14 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         if not pine_t and (em_pct or 0) > 0 and close and p["target_1"] > close * (1 + T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100) + PRICE_TOL:
             fails.append(f"target_1 {p['target_1']} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
 
+    # Run after mechanical stop snap so vs_alternatives is checked against the final stop level.
+    plan_stop_name = (L.get("stop") or {}).get("level")
+    bad_stop = _stop_ref_bad(str(obj.get("vs_alternatives") or ""), plan_stop_name, reg)
+    if bad_stop:
+        obj["vs_alternatives"] = ""
+        withheld.append(f"vs_alternatives withheld (cites {level_label(bad_stop)} but the plan stop is "
+                        f"{level_label(plan_stop_name) if plan_stop_name else 'none'})")
+
     if manage_v:
         if kind != "NONE":
             fails.append(f"{verdict} with entry kind {kind}: a manage verdict carries no new entry")
@@ -1337,10 +1339,11 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         if live and p.get("stop") and p.get("target_1") and not p["stop"] < live < p["target_1"]:
             fails.append(f"live quote {live} outside stop {p['stop']} / target_1 {p['target_1']}: the bar's levels are stale")
 
-    if (verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
+    if (not fails and verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
         # ENTER -> ARMED drift rescue: spot drifting above the zone during a 20-minute research pass
         # demotes the plan to a resting limit instead of discarding the dossier (5x in Nov, several +2R shadows).
-        # Must stay strictly resting below both close and live so we never emit an ARMED limit above live spot.
+        # Runs only when no hard non-drift failure (earnings block, bad citation, stale quote) already fired,
+        # and stays strictly resting below both close and live.
         _zlo, _zhi = p.get("entry_low"), p.get("entry_high")
         if (_zlo and _zhi and p.get("stop") and p.get("target_1")
                 and p["stop"] < _zlo <= _zhi < p["target_1"]
@@ -2759,10 +2762,24 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                          sections=sections, dw=dw, live=live_last(sources), quant=quant, tape=market_tape,
                          manage=manage, has_entry_plan=has_entry_plan)
 
+        def _retry_withheld(r: Dict[str, Any]) -> List[str]:
+            # Mechanical rescues (stop snap, ENTER->ARMED, scenario normalize) are deliberate
+            # code-owned repairs, not writer mistakes — never trigger a retry or let a lazy
+            # CASH_SKIP outscore a cleanly rescued plan over them.
+            return [
+                w for w in (r.get("withheld") or [])
+                if not (
+                    w.startswith("stop snapped ")
+                    or w.startswith("ENTER downgraded to ARMED")
+                    or (w.startswith("scenarios[") and ": normalized (" in w)
+                )
+            ]
+
         first = copy.deepcopy(obj)
         res, fails = _check(obj)
-        if first and (res.get("withheld") or fails):
-            note = "\n".join(f"- {x}" for x in [*fails, *(res.get("withheld") or [])])
+        rw1 = _retry_withheld(res)
+        if first and (rw1 or fails):
+            note = "\n".join(f"- {x}" for x in [*fails, *rw1])
             # The writer cannot compute the 0.7 ATR floor from prose, so hand it the exact numbers: the
             # stop width is a code-owned number and a retry that only restates the violation never lands.
             if atr and any("tighter than" in f for f in fails):
@@ -2795,7 +2812,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                                       "Output the full JSON again. Fix each by citing the section that really contains the number "
                                       "(check the [S<n>] index), or drop the number.", ticker, sections, max_rounds=1))
             res2, fails2 = _check(obj2) if obj2 else (res, fails)
-            if obj2 and (len(fails2) * 10 + len(res2.get("withheld") or [])) < (len(fails) * 10 + len(res.get("withheld") or [])):
+            if obj2 and (len(fails2) * 10 + len(_retry_withheld(res2))) < (len(fails) * 10 + len(rw1)):
                 obj, res, fails = obj2, res2, fails2
     if ((position or {}).get("has_position") or _has_position(position_block)) and not manage:
         logger.error(f"[{ticker}] position block shows shares but kind={kind}: failing the document — "
@@ -2913,11 +2930,12 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             break
     watch.update(contract_failures=fails, adversary=adversary)
 
-    # Non-blocking measurement flag: the writer's own 1M horizon reads UNFAVORABLE on a long swing
-    # entry. VICR/ORCL/SWKS/ALNY all stopped out in this state — keep the trade measurable, flag it.
+    # Non-blocking measurement flag: the writer's own 1M horizon reads UNFAVORABLE on a surviving
+    # long swing entry. VICR/ORCL/SWKS/ALNY all stopped out in this state — keep it measurable,
+    # never stamp it on a failed/CASH_SKIP/LONG_TERM_WATCH fallback.
     try:
         _hz1m = ((res.get("horizons") or {}).get("1M") or {}).get("stance")
-        if (not short_doc and str(res.get("verdict") or "").upper() in ("ENTER", "ARMED")
+        if (not fails and not short_doc and str(res.get("verdict") or "").upper() in ("ENTER", "ARMED")
                 and str(_hz1m or "").upper() == "UNFAVORABLE"):
             watch["horizon_1m_conflict"] = True
     except Exception:

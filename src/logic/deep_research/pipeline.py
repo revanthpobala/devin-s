@@ -580,7 +580,10 @@ def run_deep_research(
         _lane_pre = str((triage_record or {}).get("setup_lane") or "").upper() if isinstance(triage_record, dict) else ""
         _stage = 0
         try:
-            _stage = int(round(float((triage_record or {}).get("stage") or 0))) if isinstance(triage_record, dict) else 0
+            _stage_raw = (triage_record or {}).get("stage") if isinstance(triage_record, dict) else None
+            if _stage_raw is None:
+                _stage_raw = f_parsed.get("stage")
+            _stage = int(round(float(_stage_raw or 0)))
         except (TypeError, ValueError):
             _stage = 0
         # _pine_short is excluded: TradingView exports Short Stop/Target structure lines on ~95%
@@ -701,7 +704,7 @@ def run_deep_research(
 
         scenario_block = format_scenario_block(scenarios)
         state_response_block = format_state_response_block(f_parsed, scenarios)
-        unmasked_recency_block = format_unmasked_recency_block(dw_dict, setup_lane=(triage_record.get("setup_lane") if isinstance(triage_record, dict) else None))
+        unmasked_recency_block = format_unmasked_recency_block(dw_dict, setup_lane=resolved_lane)
 
         # ------------------------------------------------------------------
         # Stage 1: PREFETCH
