@@ -238,11 +238,13 @@ def test_case_against_repeating_risk_figures_is_dropped():
 
 
 def test_manage_verdict_carries_no_add_on_scenarios_or_new_exposure_options(monkeypatch):
+    from datetime import date, timedelta
     import pandas as pd
     from src.logic import options_menu as om
 
     calls = []
-    monkeypatch.setattr(om, "load_chain", lambda t: (["2026-12-04"], lambda e: (pd.DataFrame(
+    exp_40d = (date.today() + timedelta(days=40)).isoformat()
+    monkeypatch.setattr(om, "load_chain", lambda t: ([exp_40d], lambda e: (pd.DataFrame(
         [{"strike": 300, "bid": 1.1, "ask": 1.2, "delta": None}]), pd.DataFrame())), raising=True)
     monkeypatch.setattr(om, "_tier1", lambda *a, **k: calls.append("spread") or {"structure": "NONE"})
     wd = {"side": "LONG", "verdict": "HOLD", "shares_plan": {}}

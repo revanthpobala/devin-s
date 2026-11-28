@@ -60,6 +60,12 @@ window.AppApi = {
     return await res.json();
   },
 
+  async wrapUpJob(jobId) {
+    const res = await fetch(`/api/jobs/${jobId}/wrap-up`, { method: 'POST' });
+    if (!res.ok) throw new Error(`Failed to request wrap-up: ${res.status}`);
+    return await res.json();
+  },
+
   async killProcess(pid) {
     const res = await fetch('/api/processes/kill', {
       method: 'POST',

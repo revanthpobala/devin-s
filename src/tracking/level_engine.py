@@ -86,11 +86,12 @@ KIND_HIGH_20D = "HIGH_20D"
 KIND_T1 = "T1"
 KIND_T2 = "T2"
 KIND_STOP = "STOP"
+KIND_CATASTROPHIC_STOP = "CATASTROPHIC_STOP"
 KIND_INVALIDATION = "INVALIDATION"
 KIND_LAYER_PREFIX = "LAYER_"      # LAYER_1..LAYER_n: per-tranche limit entries
 
 # "UP" fires when price crosses from below to at/above; "DOWN" the mirror.
-SINGLE_FIRE_KINDS = frozenset({KIND_STOP, KIND_INVALIDATION})
+SINGLE_FIRE_KINDS = frozenset({KIND_STOP, KIND_CATASTROPHIC_STOP, KIND_INVALIDATION})
 TRIGGER_KINDS = frozenset({KIND_BREAKOUT, KIND_HIGH_20D, KIND_ZONE_TOP})
 
 
@@ -192,9 +193,9 @@ def build_armed_levels(
     if breakout > 0:
         levels.append(ArmedLevel(KIND_BREAKOUT, breakout, side, up))
     if high_20d and high_20d > 0:
-        levels.append(ArmedLevel(KIND_HIGH_20D, float(high_20d), side, up))
-    # Layered tranches: each LIMIT rung is its own armed level (MARKET starters
-    # are immediate, not armed). A dip through the price is the fill event.
+        levels.append(ArmedLevel(KIND_HIGH_20D, float(high_20d), side, "UP"))
+    # Layered tranches: arm ONLY live ARMED limit rungs (skip MARKET starters and FILLED/DEFERRED/CANCELED rungs
+    # so recalibrated tranche updates auto-disarm old levels via _plan_signature()).
     for tr in ((plan.get("layers") or {}).get("tranches") or []):
         try:
             tn = int(tr.get("n") or 0)
@@ -205,6 +206,8 @@ def build_armed_levels(
             continue
         if str(tr.get("type") or "LIMIT").upper() == "MARKET":
             continue
+        if str(tr.get("status") or "ARMED").upper() != "ARMED":
+            continue
         levels.append(ArmedLevel(f"{KIND_LAYER_PREFIX}{tn}", tprice, side, down))
     if t1 > 0:
         levels.append(ArmedLevel(KIND_T1, t1, side, up))
@@ -212,13 +215,21 @@ def build_armed_levels(
         levels.append(ArmedLevel(KIND_T2, t2, side, up))
     if stop > 0:
         levels.append(ArmedLevel(KIND_STOP, stop, side, down))
+        if plan.get("close_only_stop"):
+            cat_r = _num(plan.get("catastrophic_r")) or 1.5
+            ref_e = (0.5 * (z_low + z_high)) if (z_low > 0 and z_high > 0) else (z_high or z_low or breakout)
+            rk = (ref_e - stop) if is_long else (stop - ref_e)
+            if ref_e > 0 and rk > 0:
+                cat_px = round((ref_e - cat_r * rk) if is_long else (ref_e + cat_r * rk), 2)
+                if cat_px > 0 and abs(cat_px - stop) > 1e-4:
+                    levels.append(ArmedLevel(KIND_CATASTROPHIC_STOP, cat_px, side, down))
     if invalidation > 0 and (stop <= 0 or abs(invalidation - stop) > 1e-4):
         levels.append(ArmedLevel(KIND_INVALIDATION, invalidation, side, down))
 
     # Stable order: cheap to scan, and the engine's output order is the alert order.
     kind_order = {
         KIND_ZONE_LOW: 0, KIND_ZONE_TOP: 1, KIND_BREAKOUT: 2, KIND_HIGH_20D: 3,
-        KIND_T1: 4, KIND_T2: 5, KIND_STOP: 6, KIND_INVALIDATION: 7,
+        KIND_T1: 4, KIND_T2: 5, KIND_STOP: 6, KIND_INVALIDATION: 7, KIND_CATASTROPHIC_STOP: 8,
     }
     levels.sort(key=lambda lv: (
         1 if lv.kind.startswith(KIND_LAYER_PREFIX) else kind_order.get(lv.kind, 99),

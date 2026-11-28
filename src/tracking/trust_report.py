@@ -101,14 +101,23 @@ def delegation_readiness(gated: Dict[str, Any]) -> Dict[str, Any]:
     return {"ready": all(checks.values()), "checks": checks}
 
 
+def _is_live_verdict(v: Any) -> bool:
+    vu = str(v or "").upper().strip()
+    return vu.startswith("ENTER") or vu in ("STALK", "ARMED")
+
+
 def build_trust_report(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """`rows` are suggestions rows as dicts (id, ticker, verdict, gate_status, taken, r_net, scored_at)."""
-    live = [r for r in rows if str(r.get("verdict") or "").upper() in ("ENTER", "STALK")]
+    live = [
+        r for r in rows
+        if _is_live_verdict(r.get("verdict"))
+        or (r.get("gate_status") == "REJECTED_BY_GATE" and str(r.get("verdict") or "").upper().strip() in ("", "CASH_SKIP"))
+    ]
     scored = [r for r in live if r.get("r_net") is not None]
     gated = [r for r in scored if r.get("gate_status") == "PASS"]
     rejected = [r for r in scored if r.get("gate_status") == "REJECTED_BY_GATE"]
     taken = [r for r in scored if r.get("taken")]
-    pending = [r for r in live if r.get("r_net") is None and r.get("gate_status") == "PASS"]
+    pending = [r for r in live if r.get("r_net") is None and not r.get("scored_at") and r.get("gate_status") == "PASS"]
 
     names: Dict[str, int] = {}
     for r in gated:
@@ -169,13 +178,24 @@ def load_component_rows() -> List[Dict[str, Any]]:
             ).fetchall()]
 
 
+_SOURCE_PRECEDENCE = {"contract": 0, "judge": 1, "rsi2_scan": 2, "earnings_drift": 3}
+
+
 def load_rows() -> List[Dict[str, Any]]:
     from src import config
     from src.tracking.db_locks import no_lock, readonly_connection
 
     with no_lock:
         with readonly_connection(config.research_watch_db_path(), timeout=2.0) as conn:
-            return [dict(r) for r in conn.execute(
-                "SELECT id, ticker, verdict, gate_status, taken, r_net, exit_reason, fill_price, scored_at FROM suggestions "
-                "WHERE source = 'judge' AND kind = 'NEW'"
+            raw = [dict(r) for r in conn.execute(
+                "SELECT id, ticker, date, source, verdict, gate_status, taken, r_net, exit_reason, fill_price, scored_at "
+                "FROM suggestions "
+                "WHERE source IN ('contract', 'judge', 'rsi2_scan', 'earnings_drift') AND COALESCE(kind, 'NEW') = 'NEW'"
             ).fetchall()]
+    best: Dict[tuple, Dict[str, Any]] = {}
+    for r in raw:
+        key = ((r.get("ticker") or "").upper(), str(r.get("date") or "")[:10])
+        cur = best.get(key)
+        if cur is None or _SOURCE_PRECEDENCE.get(r.get("source") or "", 9) < _SOURCE_PRECEDENCE.get(cur.get("source") or "", 9):
+            best[key] = r
+    return list(best.values())

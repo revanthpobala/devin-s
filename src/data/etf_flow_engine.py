@@ -42,6 +42,16 @@ GEX_CACHE_TTL_SEC: float = 120.0
 
 # Cross-process disk cache path
 DISK_CACHE_PATH: Path = config.BASE_DIR / "data" / "cache" / "etf_flow_matrix.json"
+_DEFAULT_DISK_CACHE_PATH: Path = DISK_CACHE_PATH
+# A ui_server read must tolerate the 15s scanner loop plus its multi-second poll.
+DISK_CACHE_MAX_AGE_SEC: float = 45.0
+
+
+def _pytest_sandboxed() -> bool:
+    """Under pytest, never touch the real production cache unless a test explicitly
+    repointed DISK_CACHE_PATH (e.g. the cross-process sync test to a tmp dir)."""
+    return bool(os.getenv("PYTEST_CURRENT_TEST")) and DISK_CACHE_PATH == _DEFAULT_DISK_CACHE_PATH
+
 
 # Thread safety: _LOCK guards fast in-memory state; _POLL_LOCK serializes network refresh cycles
 _LOCK = threading.Lock()
@@ -50,8 +60,63 @@ _CACHED_MATRIX: Optional[Dict[str, Any]] = None
 _LAST_FLOW_POLL: float = 0.0
 _LAST_GEX_POLL: float = 0.0
 _LAST_OPTIONS_POLL: float = 0.0
+_LAST_GEX_ATTEMPT: float = 0.0
+_LAST_OPTIONS_ATTEMPT: float = 0.0
 _GEX_STORE: Dict[str, Any] = {}
 _OPTIONS_FLOW_STORE: Dict[str, Any] = {}
+_GEX_OFFHOURS_TTL_SEC: float = 900.0
+_OPTIONS_OFFHOURS_TTL_SEC: float = 900.0
+
+
+def _market_open_now() -> bool:
+    """NYSE RTH window (09:15-16:30 ET incl. settle); outside it option chains are static."""
+    try:
+        from zoneinfo import ZoneInfo
+        n = datetime.now(ZoneInfo("America/New_York"))
+        if n.weekday() >= 5:
+            return False
+        t = n.hour * 60 + n.minute
+        return 9 * 60 + 15 <= t <= 16 * 60 + 30
+    except Exception:
+        return True
+
+
+def _rth_now() -> bool:
+    """Strict NYSE regular session (09:30-16:00 ET Mon-Fri)."""
+    try:
+        from zoneinfo import ZoneInfo
+        n = datetime.now(ZoneInfo("America/New_York"))
+        return n.weekday() < 5 and 570 <= (n.hour * 60 + n.minute) < 960
+    except Exception:
+        return False
+
+
+def _et_clock(ts_iso: Optional[str] = None) -> str:
+    """Format an ISO timestamp (or now) in America/New_York so webviews never mislabel host local time as ET."""
+    try:
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        dt = datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).astimezone(et) if ts_iso else datetime.now(et)
+        return dt.strftime("%I:%M:%S %p ET")
+    except Exception:
+        return ""
+
+
+def _gex_from_record(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Reconstruct the raw {swing, intraday} GEX payload from a cached matrix record so
+    last-good walls survive a cold start or provider outage without copying 45DTE into 0DTE."""
+    if not rec:
+        return None
+    swing = rec.get("gex") or {}
+    intraday = rec.get("intraday_gex") or {}
+    has_sw = (swing.get("regime") or "UNKNOWN") != "UNKNOWN"
+    has_in = (intraday.get("regime") or "UNKNOWN") != "UNKNOWN"
+    if not has_sw and not has_in:
+        return None
+    return {"status": "ok", "spot": rec.get("spot"),
+            "swing": swing if has_sw else None,
+            "intraday": intraday if has_in else None,
+            "descriptive_only": True}
 
 
 def _load_disk_cache(max_age: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -59,10 +124,12 @@ def _load_disk_cache(max_age: Optional[float] = None) -> Optional[Dict[str, Any]
 
     max_age overrides the freshness window -- callers serving a provider outage may accept a
     stale-but-real matrix (with its own timestamp) instead of blanking the desk."""
+    if _pytest_sandboxed():
+        return None
     try:
         if DISK_CACHE_PATH.exists():
             mtime = DISK_CACHE_PATH.stat().st_mtime
-            if (time.time() - mtime) < (max_age if max_age is not None else FLOW_CACHE_TTL_SEC):
+            if (time.time() - mtime) < (max_age if max_age is not None else DISK_CACHE_MAX_AGE_SEC):
                 with open(DISK_CACHE_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if data and isinstance(data, dict) and data.get("etfs"):
@@ -90,6 +157,37 @@ def _load_disk_cache(max_age: Optional[float] = None) -> Optional[Dict[str, Any]
                                 "volatility_score": regime_meta["volatility_score"],
                                 "volatility_label": regime_meta["volatility_label"],
                             }
+                        if not data.get("intraday_regime_config") or "active_trades" not in data:
+                            etfs_map = data.get("etfs") or {}
+                            ire_code, ire_txt = _classify_intraday_regime(
+                                etfs_map,
+                                spy_chg=_chg_if_valid(etfs_map.get("SPY") or {}),
+                                qqq_chg=_chg_if_valid(etfs_map.get("QQQ") or {}),
+                                semi_lead=float(data.get("semi_lead_spread") or 0.0),
+                                breadth_lead=float(data.get("breadth_lead_spread") or 0.0),
+                            )
+                            ire_meta = get_regime_config(ire_code)
+                            data["intraday_regime"] = ire_code
+                            data["intraday_regime_name"] = ire_meta["display_name"]
+                            data["intraday_regime_short"] = ire_meta["short_title"]
+                            data["intraday_summary"] = ire_txt
+                            data["intraday_regime_config"] = ire_meta
+                            if ire_code != "UNKNOWN":
+                                data["strategy_guidance"] = {
+                                    "descriptive_only": True,
+                                    "condor_verdict": ire_meta["condor_verdict"],
+                                    "condor_badge": ire_meta["condor_badge"],
+                                    "prohibited": ire_meta["prohibited_strategies"],
+                                    "prohibited_why": ire_meta["prohibited_reason"],
+                                    "favored": ire_meta["favored_strategies"],
+                                    "tactical_rule": ire_meta["tactical_rule"],
+                                    "volatility_score": ire_meta["volatility_score"],
+                                    "volatility_label": ire_meta["volatility_label"],
+                                }
+                            data.setdefault("active_trades", _aggregate_active_trades(etfs_map))
+                        if not data.get("as_of_et") and data.get("timestamp"):
+                            data["as_of_et"] = _et_clock(str(data["timestamp"]))
+                        data.setdefault("is_rth", _rth_now())
                         return data
     except Exception as e:
         logger.debug(f"Failed to read ETF matrix disk cache: {e}")
@@ -98,6 +196,8 @@ def _load_disk_cache(max_age: Optional[float] = None) -> Optional[Dict[str, Any]
 
 def _save_disk_cache(matrix: Dict[str, Any]) -> None:
     """Atomically write fresh matrix to disk cache for cross-process consumption."""
+    if _pytest_sandboxed():
+        return
     try:
         DISK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = DISK_CACHE_PATH.with_suffix(".tmp")
@@ -150,16 +250,23 @@ def _first_num(*vals: Any) -> Optional[float]:
 def _resolve_gex_profile(
     gex_obj: Optional[Dict[str, Any]],
     prefer_intraday: bool = False,
+    strict_scope: bool = False,
 ) -> Tuple[str, Optional[float], Optional[float], Optional[float], int]:
     """Deterministically resolve (regime, gamma_flip, call_wall, put_wall, net_gex) from a GEX payload.
     Default prioritizes swing (macro 45 DTE baseline); prefer_intraday=True prioritizes 0-1 DTE intraday walls/flip.
+    When strict_scope=True, an absent partition returns UNKNOWN rather than cloning the other horizon's box.
     """
     if not gex_obj or not isinstance(gex_obj, dict):
         return "UNKNOWN", None, None, None, 0
 
     swing = gex_obj.get("swing") or {}
     intra = gex_obj.get("intraday") or {}
-    if prefer_intraday:
+    if strict_scope:
+        primary = intra if prefer_intraday else swing
+        if not primary.get("regime") or primary.get("regime") == "UNKNOWN":
+            return "UNKNOWN", None, None, None, 0
+        secondary = {}
+    elif prefer_intraday:
         primary = intra if intra.get("regime") else swing
         secondary = swing if primary is intra else intra
     else:
@@ -225,8 +332,10 @@ def _classify_master_regime(
     # 1. Bearish acceleration: bound per-index (same index must be below flip in -GEX AND selling off)
     spy_short_below = spy_above is False and spy_regime == "SHORT_GAMMA"
     qqq_short_below = qqq_above is False and qqq_regime == "SHORT_GAMMA"
-    spy_short_selling = spy_short_below and (spy_chg is None or spy_chg <= -0.25)
-    qqq_short_selling = qqq_short_below and (qqq_chg is None or qqq_chg <= -0.35)
+    # A quote timeout (chg is None) is missing tape, not a selloff: never let it
+    # manufacture an EXPANSION_BEARISH verdict on a quiet or green day.
+    spy_short_selling = spy_short_below and (spy_chg is not None and spy_chg <= -0.25)
+    qqq_short_selling = qqq_short_below and (qqq_chg is not None and qqq_chg <= -0.35)
     if spy_short_selling or qqq_short_selling:
         return (
             "EXPANSION_BEARISH",
@@ -277,6 +386,127 @@ def _classify_master_regime(
         "EXPANSION_BULLISH",
         "Bullish trend support: SPY & QQQ above assumed Gamma Flip in +GEX with supportive participation (descriptive, unmeasured).",
     )
+
+
+def _classify_intraday_regime(
+    etf_records: Dict[str, Any],
+    spy_chg: Optional[float] = None,
+    qqq_chg: Optional[float] = None,
+    semi_lead: float = 0.0,
+    breadth_lead: float = 0.0,
+) -> Tuple[str, str]:
+    """Classify 0-1 DTE intraday regime from intraday_gex and RTH OR/EM structure (unaffected by 45DTE put skew)."""
+    spy_r = etf_records.get("SPY") or {}
+    qqq_r = etf_records.get("QQQ") or {}
+    spy_ig = spy_r.get("intraday_gex") or {}
+    qqq_ig = qqq_r.get("intraday_gex") or {}
+    spy_reg = spy_ig.get("regime") or "UNKNOWN"
+    qqq_reg = qqq_ig.get("regime") or "UNKNOWN"
+    if spy_reg == "UNKNOWN" and qqq_reg == "UNKNOWN":
+        return ("UNKNOWN", "0DTE GEX chain unavailable; intraday gamma posture unclassified (descriptive only).")
+
+    spy_spot = float(spy_r.get("spot") or 0.0)
+    qqq_spot = float(qqq_r.get("spot") or 0.0)
+    spy_idx = spy_r.get("index_setup") or {}
+    qqq_idx = qqq_r.get("index_setup") or {}
+    spy_ip = spy_idx.get("intraday_plan") or {}
+    qqq_ip = qqq_idx.get("intraday_plan") or {}
+    spy_cp = spy_idx.get("condor_plan") or {}
+    qqq_cp = qqq_idx.get("condor_plan") or {}
+
+    spy_flip = spy_ig.get("gamma_flip")
+    qqq_flip = qqq_ig.get("gamma_flip")
+
+    # 1. Check active -GEX downside expansion FIRST so one index crashing never masks behind the other's box
+    spy_below_flip = spy_flip is not None and spy_spot > 0 and spy_spot < float(spy_flip)
+    qqq_below_flip = qqq_flip is not None and qqq_spot > 0 and qqq_spot < float(qqq_flip)
+    spy_dn = spy_reg == "SHORT_GAMMA" and (
+        (spy_ip.get("state") == "TRIGGERED" and spy_ip.get("side") == "SHORT")
+        or ((spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25)
+    )
+    qqq_dn = qqq_reg == "SHORT_GAMMA" and (
+        (qqq_ip.get("state") == "TRIGGERED" and qqq_ip.get("side") == "SHORT")
+        or ((qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35)
+    )
+    if spy_dn or qqq_dn:
+        has_real_flip = (spy_dn and spy_below_flip) or (qqq_dn and qqq_below_flip)
+        flip_clause = "below 0-1 DTE Gamma Flip in -GEX" if has_real_flip else "in deep 0-1 DTE -GEX (no nearby flip)"
+        return (
+            "EXPANSION_BEARISH",
+            f"0DTE downside expansion risk: index {flip_clause} with bearish momentum (descriptive, unmeasured).",
+        )
+
+    # 2. Check active -GEX upside squeeze (triggered upside break or both in -GEX above flip)
+    spy_up_sq = spy_reg == "SHORT_GAMMA" and spy_flip is not None and spy_spot >= float(spy_flip)
+    qqq_up_sq = qqq_reg == "SHORT_GAMMA" and qqq_flip is not None and qqq_spot >= float(qqq_flip)
+    if (spy_up_sq and spy_ip.get("state") == "TRIGGERED" and spy_ip.get("side") == "LONG") or (
+        qqq_up_sq and qqq_ip.get("state") == "TRIGGERED" and qqq_ip.get("side") == "LONG"
+    ):
+        return (
+            "ACCELERATION_BULLISH",
+            "0DTE upside squeeze: index breaking higher above 0-1 DTE Gamma Flip in -GEX (descriptive, unmeasured).",
+        )
+
+    # 3. +GEX Pinned Box: require real non-null Put & Call walls (or live TRIGGERED condor) and no active breakout
+    def _pinned_0dte(reg: str, ig: Dict[str, Any], spot: float, ip: Dict[str, Any], cp: Dict[str, Any]) -> bool:
+        if reg != "LONG_GAMMA" or spot <= 0:
+            return False
+        if cp.get("state") == "TRIGGERED":
+            return True
+        pw, cw = ig.get("put_wall"), ig.get("call_wall")
+        if pw is None or cw is None or not (float(pw) <= spot <= float(cw)):
+            return False
+        em_ok = ip.get("em_used_pct") is None or float(ip["em_used_pct"]) < 75.0
+        not_breaking = ip.get("state") != "TRIGGERED" or ip.get("setup_type") == "GEX_WALL_FADE"
+        return em_ok and not_breaking
+
+    if _pinned_0dte(spy_reg, spy_ig, spy_spot, spy_ip, spy_cp) or _pinned_0dte(qqq_reg, qqq_ig, qqq_spot, qqq_ip, qqq_cp):
+        rth_live = (
+            spy_cp.get("state") == "TRIGGERED"
+            or qqq_cp.get("state") == "TRIGGERED"
+            or spy_idx.get("session") == "RTH"
+            or qqq_idx.get("session") == "RTH"
+            or (not spy_idx.get("session") and not qqq_idx.get("session") and _rth_now())
+        )
+        msg = (
+            "0DTE +GEX Pinned Box: SPY/QQQ inside 0-1 DTE Call/Put walls & Opening Range — 0DTE Iron Condors aligned (descriptive, unmeasured)."
+            if rth_live else
+            "0-1 DTE +GEX Box: SPY/QQQ between Call/Put walls; wait for 09:45 ET Opening Range before arming 0DTE Iron Condors (descriptive, unmeasured)."
+        )
+        return ("PINNED_RANGE", msg)
+
+    if spy_up_sq or qqq_up_sq:
+        return (
+            "ACCELERATION_BULLISH",
+            "0DTE upside squeeze: index above 0-1 DTE Gamma Flip in -GEX (descriptive, unmeasured).",
+        )
+
+    if spy_reg == "LONG_GAMMA" and qqq_reg == "LONG_GAMMA":
+        if semi_lead < -0.60 or breadth_lead < -0.80:
+            return (
+                "BREADTH_DIVERGENCE",
+                "0DTE narrow breadth: SPY & QQQ in 0-1 DTE +GEX, but SMH or IWM lagging significantly (descriptive, unmeasured).",
+            )
+        return (
+            "EXPANSION_BULLISH",
+            "0DTE +GEX trend support: SPY & QQQ in 0-1 DTE positive gamma with directional travel (descriptive, unmeasured).",
+        )
+
+    return (
+        "DEFENSIVE_PULLBACK",
+        "0DTE transitional posture: mixed 0-1 DTE gamma across SPY & QQQ — trade setup-specific OR/wall levels (descriptive, unmeasured).",
+    )
+
+
+def _aggregate_active_trades(etf_records: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Collect and rank all live/armed trades (0DTE Condor, 0DTE Directional, Swing Directional/Condor, Re-armed) across Big 4."""
+    out: List[Dict[str, Any]] = []
+    for sym in ETF_SYMBOLS:
+        idx = ((etf_records.get(sym) or {}).get("index_setup")) or {}
+        out.extend(idx.get("active_trades") or [])
+    rank = {"TRIGGERED": 0, "RE_ARMED": 1, "ARMED": 2}
+    out.sort(key=lambda t: (rank.get(str(t.get("state") or ""), 9), 0 if t.get("side") == "CONDOR" else 1))
+    return out
 
 
 # =========================================================================
@@ -469,11 +699,13 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
     """Fetch high-precision real-time quotes for the Big 4 ETFs."""
     out: Dict[str, Dict[str, Any]] = {}
     
+    schwab_batch_ok = False
     # 1. Primary: Direct Schwab realtime quote batch (4 symbols, ~100ms)
     try:
         from src.clients.schwab_client import get_realtime_quotes_batch
         sq_batch = get_realtime_quotes_batch(list(ETF_SYMBOLS))
         if sq_batch:
+            schwab_batch_ok = True
             for sym in ETF_SYMBOLS:
                 sq = sq_batch.get(sym, {})
                 px = float(sq.get("last_price") or 0.0)
@@ -493,35 +725,40 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
                         "source": "SCHWAB",
                         "quote_location": loc,
                         "flow_pressure": pressure,
+                        "is_extended_hours": bool(sq.get("is_extended_hours")),
                     }
             if len(out) == len(ETF_SYMBOLS):
                 return out
     except Exception as e:
         logger.debug(f"Direct Schwab ETF batch quote fallback: {e}")
 
-    # 2. Fallback: QuoteRouter hierarchy
+    # 2. Fallback: QuoteRouter hierarchy (skip re-hitting Schwab 4x sequentially if batch just timed out)
     from src.clients.quote_router import get_quote_router
     router = get_quote_router()
     for sym in ETF_SYMBOLS:
         if sym in out:
             continue
-        qd = router.get_watchlist_quote(sym, prefer_schwab=True)
+        qd = router.get_watchlist_quote(sym, prefer_schwab=schwab_batch_ok)
         if qd and qd.last_price > 0:
             bid = qd.bid if qd.bid > 0 else qd.last_price
             ask = qd.ask if qd.ask > 0 else qd.last_price
             spread = max(0.0, round(ask - bid, 4))
             loc, pressure = _calculate_flow_metrics(bid, ask, qd.last_price)
+            # Backup feeds (DXLink Quote before Summary) report close=0 & net_percent_change=0.0
+            # when prior close is missing: emit None rather than a fake +0.00% day.
+            has_prev = (getattr(qd, "close", 0.0) or 0.0) > 0 or (getattr(qd, "net_change", 0.0) or 0.0) != 0 or qd.net_percent_change != 0
             out[sym] = {
                 "symbol": sym,
                 "spot": qd.last_price,
                 "bid": bid,
                 "ask": ask,
                 "spread": spread,
-                "change_pct_1d": round(qd.net_percent_change, 2),
+                "change_pct_1d": round(qd.net_percent_change, 2) if has_prev else None,
                 "volume": qd.volume,
                 "source": qd.source,
                 "quote_location": loc,
                 "flow_pressure": pressure,
+                "is_extended_hours": bool(getattr(qd, "is_extended_hours", False)),
             }
         else:
             out[sym] = {
@@ -530,7 +767,7 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
                 "bid": 0.0,
                 "ask": 0.0,
                 "spread": 0.0,
-                "change_pct_1d": 0.0,
+                "change_pct_1d": None,
                 "volume": 0,
                 "source": "UNAVAILABLE",
                 "quote_location": 0.5,
@@ -554,7 +791,7 @@ def fetch_etf_gex_batch(force: bool = False) -> Dict[str, Any]:
             return sym, None
 
     out: Dict[str, Any] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ETF_SYMBOLS)) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         futures = {executor.submit(_fetch_one_gex, sym): sym for sym in ETF_SYMBOLS}
         for future in concurrent.futures.as_completed(futures):
             sym, res = future.result()
@@ -590,13 +827,14 @@ def fetch_etf_options_flow(force: bool = False) -> Dict[str, Any]:
                         "call_pct": c_pct,
                         "put_pct": p_pct,
                         "whales_count": len(d.get("anomalies") or []),
+                        "as_of": d.get("as_of"),
                     }
                 return sym, None
             except Exception as e_s:
                 logger.debug(f"[{sym}] Options flow fetch error: {e_s}")
                 return sym, None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ETF_SYMBOLS)) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             futures = {executor.submit(_fetch_one_opt, sym): sym for sym in ETF_SYMBOLS}
             for future in concurrent.futures.as_completed(futures):
                 sym, data = future.result()
@@ -614,23 +852,29 @@ def _chg_if_valid(q: Dict[str, Any]) -> Optional[float]:
 
 def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, Any]:
     """Execute a single evaluation cycle across the Big 4 ETFs without holding _LOCK across network I/O."""
-    global _CACHED_MATRIX, _LAST_FLOW_POLL, _LAST_GEX_POLL, _LAST_OPTIONS_POLL, _GEX_STORE, _OPTIONS_FLOW_STORE
+    global _CACHED_MATRIX, _LAST_FLOW_POLL, _LAST_GEX_POLL, _LAST_OPTIONS_POLL, _LAST_GEX_ATTEMPT, _LAST_OPTIONS_ATTEMPT, _GEX_STORE, _OPTIONS_FLOW_STORE
 
     with _POLL_LOCK:
         t0 = time.time()
+        # Outside market hours option chains are static: keep the closing RTH snapshot
+        # and poll at a slow cadence instead of re-downloading every 60-120s.
+        mkt_open = _market_open_now()
+        gex_ttl = GEX_CACHE_TTL_SEC if mkt_open else max(GEX_CACHE_TTL_SEC, _GEX_OFFHOURS_TTL_SEC)
+        opt_ttl = OPTIONS_FLOW_TTL_SEC if mkt_open else max(OPTIONS_FLOW_TTL_SEC, _OPTIONS_OFFHOURS_TTL_SEC)
         with _LOCK:
             if not force_flow and not force_gex and _CACHED_MATRIX is not None:
                 if (t0 - _LAST_FLOW_POLL) < FLOW_CACHE_TTL_SEC:
                     return _CACHED_MATRIX
             need_flow = force_flow or (_CACHED_MATRIX is None) or (t0 - _LAST_FLOW_POLL >= FLOW_CACHE_TTL_SEC)
-            need_gex = force_gex or (not _GEX_STORE) or (t0 - _LAST_GEX_POLL >= GEX_CACHE_TTL_SEC)
-            need_options = force_flow or (not _OPTIONS_FLOW_STORE) or (t0 - _LAST_OPTIONS_POLL >= OPTIONS_FLOW_TTL_SEC)
+            need_gex = force_gex or (not _GEX_STORE) or (t0 - _LAST_GEX_ATTEMPT >= gex_ttl)
+            need_options = force_flow or (not _OPTIONS_FLOW_STORE) or (t0 - _LAST_OPTIONS_ATTEMPT >= opt_ttl)
             prev_gex = dict(_GEX_STORE)
             prev_opt = dict(_OPTIONS_FLOW_STORE)
             prev_etfs = dict((_CACHED_MATRIX or {}).get("etfs") or {})
-            last_gex_ts = _LAST_GEX_POLL
-            last_opt_ts = _LAST_OPTIONS_POLL
-            last_flow_ts = _LAST_FLOW_POLL
+        if not prev_etfs:
+            # Cold start: seed last-good per-symbol rows from the disk matrix (any age)
+            # so a first-poll provider blip doesn't blank GEX/flow cards.
+            prev_etfs = dict(((_load_disk_cache(max_age=86400.0) or {}).get("etfs") or {}))
 
         # Run needed network fetches concurrently outside _LOCK
         futs: Dict[str, concurrent.futures.Future] = {}
@@ -644,13 +888,18 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
 
         done_ts = time.time()
 
+        # force=true bypasses freshness TTLs -- it never authorizes discarding
+        # last-good GEX/options/quote data on a transient provider failure.
         if need_gex:
             fresh_gex = futs["gex"].result() or {}
-            can_keep_prev = (not force_gex) and ((done_ts - last_gex_ts) < 2 * GEX_CACHE_TTL_SEC)
-            merged_gex = {
-                sym: (fresh_gex.get(sym) if fresh_gex.get(sym) is not None else (prev_gex.get(sym) if can_keep_prev else None))
-                for sym in ETF_SYMBOLS
-            }
+            merged_gex = {}
+            for sym in ETF_SYMBOLS:
+                v = fresh_gex.get(sym)
+                if v is None:
+                    v = prev_gex.get(sym) or _gex_from_record(prev_etfs.get(sym))
+                    if v is not None:
+                        v = {**v, "stale": True}
+                merged_gex[sym] = v
             has_any_gex = any(v is not None for v in fresh_gex.values())
         else:
             merged_gex = prev_gex
@@ -658,11 +907,14 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
 
         if need_options:
             fresh_opt = futs["opt"].result() or {}
-            can_keep_opt = (not force_flow) and ((done_ts - last_opt_ts) < 2 * OPTIONS_FLOW_TTL_SEC)
-            merged_opt = {
-                sym: (fresh_opt.get(sym) if fresh_opt.get(sym) is not None else (prev_opt.get(sym) if can_keep_opt else None))
-                for sym in ETF_SYMBOLS
-            }
+            merged_opt = {}
+            for sym in ETF_SYMBOLS:
+                v = fresh_opt.get(sym)
+                if v is None:
+                    v = prev_opt.get(sym) or (prev_etfs.get(sym) or {}).get("options_flow")
+                    if v is not None:
+                        v = {**v, "stale": True}
+                merged_opt[sym] = v
             has_any_opt = any(v is not None for v in fresh_opt.values())
         else:
             merged_opt = prev_opt
@@ -670,18 +922,35 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
 
         if need_flow:
             fresh_quotes = futs["quotes"].result() or {}
-            can_keep_q = (not force_flow) and ((done_ts - last_flow_ts) < 2 * FLOW_CACHE_TTL_SEC)
             quotes: Dict[str, Any] = {}
             for sym in ETF_SYMBOLS:
                 fq = fresh_quotes.get(sym) or {}
-                if float(fq.get("spot") or 0.0) > 0 or not can_keep_q or float((prev_etfs.get(sym) or {}).get("spot") or 0.0) <= 0:
+                pq = prev_etfs.get(sym) or {}
+                if float(fq.get("spot") or 0.0) > 0 or float(pq.get("spot") or 0.0) <= 0:
                     quotes[sym] = fq
                 else:
-                    quotes[sym] = prev_etfs[sym]
+                    quotes[sym] = {**pq, "stale_quote": True}
             has_any_quote = any(float((fresh_quotes.get(s) or {}).get("spot") or 0.0) > 0 for s in ETF_SYMBOLS)
         else:
             quotes = prev_etfs
             has_any_quote = False
+
+        prev_matrix = _CACHED_MATRIX
+        if (prev_matrix is not None and (need_flow or need_gex or need_options)
+                and not (has_any_quote or has_any_gex or has_any_opt)):
+            # Total provider outage: nothing fresh arrived -- keep serving the last good
+            # matrix (stores already hold retained per-symbol data) and retry next tick.
+            logger.warning("ETF flow providers unavailable; serving last good matrix")
+            with _LOCK:
+                _GEX_STORE = merged_gex
+                _OPTIONS_FLOW_STORE = merged_opt
+                if need_flow:
+                    _LAST_FLOW_POLL = done_ts
+                if need_gex:
+                    _LAST_GEX_ATTEMPT = done_ts
+                if need_options:
+                    _LAST_OPTIONS_ATTEMPT = done_ts
+                return prev_matrix
 
         # Compute intermarket spreads only from valid quotes (never subtract 0.0% when a leg is UNAVAILABLE)
         smh_chg = _chg_if_valid(quotes.get("SMH", {}))
@@ -711,8 +980,8 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             q = quotes.get(sym, {})
             g = merged_gex.get(sym)
             opt = (merged_opt or {}).get(sym) or {}
-            regime_s, flip_s, cw_s, pw_s, net_gex_s = _resolve_gex_profile(g)
-            i_reg, i_flip, i_cw, i_pw, i_net = _resolve_gex_profile(g, prefer_intraday=True)
+            regime_s, flip_s, cw_s, pw_s, net_gex_s = _resolve_gex_profile(g, strict_scope=False)
+            i_reg, i_flip, i_cw, i_pw, i_net = _resolve_gex_profile(g, prefer_intraday=True, strict_scope=True)
 
             quote_pressure = q.get("quote_pressure") or q.get("flow_pressure", "NEUTRAL")
             # True flow pressure from options sentiment (fallback to quote order book)
@@ -728,15 +997,18 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             etf_records[sym] = {
                 "symbol": sym,
                 "spot": spot_val,
-                "change_pct_1d": float(q.get("change_pct_1d") or 0.0),
+                "change_pct_1d": _chg_if_valid(q),
                 "bid": float(q.get("bid") or 0.0),
                 "ask": float(q.get("ask") or 0.0),
                 "spread": float(q.get("spread") or 0.0),
                 "volume": int(q.get("volume") or 0),
                 "quote_pressure": quote_pressure,
                 "flow_pressure": pressure_val,
-                "quote_location": float(q.get("quote_location") or 0.5),
+                "quote_location": (float(q["quote_location"]) if q.get("quote_location") is not None else 0.5),
                 "source": q.get("source", "UNKNOWN"),
+                "stale_quote": bool(q.get("stale_quote")),
+                "gex_stale": bool((g or {}).get("stale")),
+                "is_extended_hours": bool(q.get("is_extended_hours")),
                 "options_flow": opt if opt else None,
                 "gex": {
                     "regime": regime_s,
@@ -762,25 +1034,29 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             prefetch_ivr_batch()
 
             equity = dry_powder_total = vix_price = None
-            try:
-                from src.tracking.schwab_portfolio_manager import get_portfolio_positions, get_portfolio_summary
-                from src.ui.services.deploy_planner import dry_powder
-                from src.ui.services.opportunity_service import get_market_regime
+            if not os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from src.tracking.schwab_portfolio_manager import get_portfolio_positions, get_portfolio_summary
+                    from src.ui.services.deploy_planner import dry_powder
+                    from src.ui.services.opportunity_service import get_market_regime
 
-                summary = get_portfolio_summary() or {}
-                positions = get_portfolio_positions() or []
-                equity = float(summary.get("total_liquidation_value") or 0.0) or None
-                dry_powder_total = dry_powder(summary, positions).get("total")
-                vix_price = ((get_market_regime() or {}).get("vix") or {}).get("price")
-            except Exception as e_dp:
-                logger.debug(f"deploy plan context unavailable: {e_dp}")
+                    summary = get_portfolio_summary() or {}
+                    positions = get_portfolio_positions() or []
+                    equity = float(summary.get("total_liquidation_value") or 0.0) or None
+                    dry_powder_total = dry_powder(summary, positions).get("total")
+                    vix_price = ((get_market_regime() or {}).get("vix") or {}).get("price")
+                except Exception as e_dp:
+                    logger.debug(f"deploy plan context unavailable: {e_dp}")
 
             def _index_setup(sym: str):
                 rec = etf_records.get(sym) or {}
                 s = float(rec.get("spot") or 0.0)
                 if s <= 0:
                     return sym, None
-                setup = get_index_setup(sym, spot=s, gex=rec.get("intraday_gex") or rec.get("gex"),
+                ig_rec = rec.get("intraday_gex") or {}
+                eff_gex = ig_rec if ig_rec.get("regime") not in (None, "UNKNOWN") else rec.get("gex")
+                setup = get_index_setup(sym, spot=s, gex=eff_gex,
+                                        swing_gex=rec.get("gex"),
                                         vix=vix_price, equity=equity, dry_powder=dry_powder_total)
                 if setup:
                     dispatch_signals(sym, setup)
@@ -794,9 +1070,18 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             logger.debug(f"index setup attach failed: {e_is}")
 
         regime_meta = get_regime_config(regime_code)
+        intraday_code, intraday_text = _classify_intraday_regime(
+            etf_records, spy_chg=spy_chg, qqq_chg=qqq_chg, semi_lead=semi_lead, breadth_lead=breadth_lead
+        )
+        intraday_meta = get_regime_config(intraday_code)
+        eff_meta = intraday_meta if intraday_code != "UNKNOWN" else regime_meta
+        active_trades = _aggregate_active_trades(etf_records)
 
+        now_utc_iso = datetime.now(timezone.utc).isoformat()
         matrix = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_utc_iso,
+            "as_of_et": _et_clock(now_utc_iso),
+            "is_rth": _rth_now(),
             "descriptive_only": True,
             "measured_verdict": regime_meta["measured_verdict"],
             "master_regime": regime_code,
@@ -804,16 +1089,22 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             "master_regime_short": regime_meta["short_title"],
             "master_summary": regime_text,
             "regime_config": regime_meta,
+            "intraday_regime": intraday_code,
+            "intraday_regime_name": intraday_meta["display_name"],
+            "intraday_regime_short": intraday_meta["short_title"],
+            "intraday_summary": intraday_text,
+            "intraday_regime_config": intraday_meta,
+            "active_trades": active_trades,
             "strategy_guidance": {
                 "descriptive_only": True,
-                "condor_verdict": regime_meta["condor_verdict"],
-                "condor_badge": regime_meta["condor_badge"],
-                "prohibited": regime_meta["prohibited_strategies"],
-                "prohibited_why": regime_meta["prohibited_reason"],
-                "favored": regime_meta["favored_strategies"],
-                "tactical_rule": regime_meta["tactical_rule"],
-                "volatility_score": regime_meta["volatility_score"],
-                "volatility_label": regime_meta["volatility_label"],
+                "condor_verdict": eff_meta["condor_verdict"],
+                "condor_badge": eff_meta["condor_badge"],
+                "prohibited": eff_meta["prohibited_strategies"],
+                "prohibited_why": eff_meta["prohibited_reason"],
+                "favored": eff_meta["favored_strategies"],
+                "tactical_rule": eff_meta["tactical_rule"],
+                "volatility_score": eff_meta["volatility_score"],
+                "volatility_label": eff_meta["volatility_label"],
             },
             "semi_lead_spread": semi_lead,
             "breadth_lead_spread": breadth_lead,
@@ -834,10 +1125,14 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
         with _LOCK:
             _GEX_STORE = merged_gex
             _OPTIONS_FLOW_STORE = merged_opt
-            if need_gex and (has_any_gex or force_gex):
-                _LAST_GEX_POLL = done_ts
-            if need_options and (has_any_opt or force_flow):
-                _LAST_OPTIONS_POLL = done_ts
+            if need_gex:
+                _LAST_GEX_ATTEMPT = done_ts
+                if has_any_gex:
+                    _LAST_GEX_POLL = done_ts
+            if need_options:
+                _LAST_OPTIONS_ATTEMPT = done_ts
+                if has_any_opt:
+                    _LAST_OPTIONS_POLL = done_ts
             if need_flow and (has_any_quote or force_flow or _CACHED_MATRIX is None):
                 _LAST_FLOW_POLL = done_ts
             _CACHED_MATRIX = matrix
@@ -852,7 +1147,7 @@ def get_etf_matrix(force_refresh: bool = False) -> Dict[str, Any]:
     Returns cached matrix if fresh; checks disk cache for cross-process synchronization;
     otherwise executes poll_cycle according to two-speed TTL.
     """
-    global _CACHED_MATRIX, _LAST_FLOW_POLL
+    global _CACHED_MATRIX, _LAST_FLOW_POLL, _LAST_GEX_ATTEMPT, _LAST_OPTIONS_ATTEMPT
     now = time.time()
     with _LOCK:
         if _CACHED_MATRIX is not None and not force_refresh:
@@ -866,18 +1161,57 @@ def get_etf_matrix(force_refresh: bool = False) -> Dict[str, Any]:
             with _LOCK:
                 _CACHED_MATRIX = disk_data
                 try:
-                    _LAST_FLOW_POLL = DISK_CACHE_PATH.stat().st_mtime
+                    mtime = DISK_CACHE_PATH.stat().st_mtime
                 except OSError:
-                    _LAST_FLOW_POLL = time.time()
+                    mtime = time.time()
+                _LAST_FLOW_POLL = mtime
+                disk_etfs = disk_data.get("etfs") or {}
+                for sym in ETF_SYMBOLS:
+                    rec = disk_etfs.get(sym) or {}
+                    if sym not in _GEX_STORE:
+                        gx_r = _gex_from_record(rec)
+                        if gx_r:
+                            _GEX_STORE[sym] = gx_r
+                    if sym not in _OPTIONS_FLOW_STORE and rec.get("options_flow"):
+                        _OPTIONS_FLOW_STORE[sym] = rec["options_flow"]
+                if _GEX_STORE and _LAST_GEX_ATTEMPT <= 0:
+                    _LAST_GEX_ATTEMPT = mtime
+                if _OPTIONS_FLOW_STORE and _LAST_OPTIONS_ATTEMPT <= 0:
+                    _LAST_OPTIONS_ATTEMPT = mtime
             return disk_data
 
     return poll_cycle(force_flow=force_refresh, force_gex=force_refresh)
 
 
 def get_etf_matrix_with_fallback(force_refresh: bool = False, stale_ok_sec: float = 900.0) -> Dict[str, Any]:
-    """Matrix accessor that never blanks the desk: if every provider is down, serve the last
-    good matrix from disk (up to stale_ok_sec old) rather than a zeroed payload."""
-    mat = get_etf_matrix(force_refresh=force_refresh)
+    """Matrix accessor that never blanks or stalls the desk: reuses a <20s dedicated-scanner
+    disk snapshot on force=true, bounds live refreshes to 6.5s when a fallback exists, and
+    serves the last good matrix (up to stale_ok_sec) if providers are down."""
+    if force_refresh:
+        recent = _load_disk_cache(max_age=20.0)
+        if recent and all(
+            float(((recent.get("etfs") or {}).get(s) or {}).get("spot") or 0) > 0
+            and (((recent.get("etfs") or {}).get(s) or {}).get("gex") or {}).get("regime") not in (None, "UNKNOWN")
+            for s in ETF_SYMBOLS
+        ):
+            with _LOCK:
+                global _CACHED_MATRIX
+                _CACHED_MATRIX = recent
+            return recent
+
+    fallback = _CACHED_MATRIX or _load_disk_cache(max_age=stale_ok_sec)
+    if fallback is not None and not os.getenv("PYTEST_CURRENT_TEST"):
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            mat = pool.submit(get_etf_matrix, force_refresh).result(timeout=6.5)
+        except Exception:
+            fallback = _load_disk_cache(max_age=stale_ok_sec) or fallback
+            return {**fallback, "stale": True}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        mat = get_etf_matrix(force_refresh=force_refresh)
+
     if any(float((r or {}).get("spot") or 0) > 0 for r in (mat.get("etfs") or {}).values()):
         return mat
     stale = _load_disk_cache(max_age=stale_ok_sec)
@@ -903,6 +1237,11 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
         f"Intermarket Spreads: SMH vs QQQ = {mat.get('semi_lead_spread', 0.0):+.2f}% | IWM vs SPY = {mat.get('breadth_lead_spread', 0.0):+.2f}%",
         f"Note: {MEASURED_VERDICT}",
     ]
+    if mat.get("intraday_regime") and mat.get("intraday_regime") != "UNKNOWN":
+        lines.insert(
+            2,
+            f"0DTE Intraday Regime: {mat['intraday_regime']} ({mat.get('intraday_regime_name', '')}) — {mat.get('intraday_summary', '')}",
+        )
 
     for sym in ETF_SYMBOLS:
         e = etfs.get(sym, {})
@@ -968,9 +1307,33 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
                             f" T1 {_f(sp.get('target_1'))} R:R {sp.get('rr')}")
             sw_line += f" [{sp.get('verdict', 'UNMEASURED')}] {sp.get('why', '')}"
             lines.append(ip_line)
+            cp = idx.get("condor_plan") or {}
+            if cp.get("state") in ("TRIGGERED", "ARMED"):
+                co = cp.get("option") or {}
+                c_legs = (f" {co.get('legs_label')} credit ${float(co['mid_credit']):.2f} "
+                          f"max loss ${float(co['max_loss']):.0f}" if co.get("priced") else "")
+                lines.append(
+                    f"   0DTE Condor: {cp['state']}{c_legs} [{cp.get('verdict', 'UNMEASURED')}] {cp.get('why', '')}"
+                )
             lines.append(sw_line)
+            scp = idx.get("swing_condor") or {}
+            if scp.get("state") in ("TRIGGERED", "ARMED"):
+                sco = scp.get("option") or {}
+                sc_legs = (f" {sco.get('legs_label')} credit ${float(sco['mid_credit']):.2f} "
+                           f"max loss ${float(sco['max_loss']):.0f}" if sco.get("priced") else "")
+                lines.append(
+                    f"   Swing Condor (14-45DTE): {scp['state']}{sc_legs} [{scp.get('verdict', 'UNMEASURED')}] {scp.get('why', '')}"
+                )
 
     return "\n".join(lines)
+
+
+def _classify_flow_bias(pc: float, put_pct: int) -> Tuple[bool, bool]:
+    """Single source of truth for (is_bearish, is_bullish) across top banner, digest bullets, and 0DTE card."""
+    call_pct = 100 - put_pct
+    is_bear = ((pc >= 1.20 and put_pct >= 52) or (put_pct >= 58 and pc >= 0.95)) and call_pct < 58
+    is_bull = (not is_bear) and (((pc <= 0.82 and call_pct >= 52) or (call_pct >= 58 and pc <= 1.05)) and put_pct < 58)
+    return is_bear, is_bull
 
 
 def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -990,25 +1353,26 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
     # Safe numerical sorting (prevents NoneType comparison errors)
     top_whales = sorted(anomalies, key=lambda x: float(x.get("premium") or 0.0), reverse=True)[:4]
 
-    # GEX context resolved via unified priority
+    # GEX context resolved via 0-1 DTE priority for 0DTE flow synthesis
     try:
         from src.data.gex import fetch_gex
         gex = fetch_gex(sym)
-        regime, flip, cw, pw, _ = _resolve_gex_profile(gex)
+        regime, flip, cw, pw, _ = _resolve_gex_profile(gex, prefer_intraday=True)
     except Exception:
         regime, flip, cw, pw = "UNKNOWN", None, None, None
 
     bullets = []
+    is_bear_flow, is_bull_flow = _classify_flow_bias(pc, put_pct)
 
     # 1. Flow Bias & Sentiment
-    if pc >= 1.25 or put_pct >= 60:
+    if is_bear_flow:
         bullets.append({
             "title": "Institutional Bias & Sentiment",
             "tag": "HEAVY BEARISH PUT FLOW",
             "tone": "red",
             "text": f"Aggressive put domination with a {pc:.2f} Put/Call volume ratio. Puts account for {put_pct}% of total traded premium (${put_prem/1e6:.1f}M Puts vs ${call_prem/1e6:.1f}M Calls on {put_vol:,} vs {call_vol:,} contracts)."
         })
-    elif pc <= 0.80 or call_pct >= 60:
+    elif is_bull_flow:
         bullets.append({
             "title": "Institutional Bias & Sentiment",
             "tag": "BULLISH CALL ACCUMULATION",
@@ -1052,41 +1416,47 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
         })
 
     # 3. Dealer Gamma (GEX) Mechanics
+    above_flip = False
     if flip is not None and flip > 0 and spot > 0:
         dist_pct = ((spot - flip) / flip) * 100
-        above = dist_pct >= 0
+        above_flip = dist_pct >= 0
         if regime == "SHORT_GAMMA":
-            gex_mech = "In negative dealer gamma, market makers are mechanically forced to short underlying futures/shares as spot declines, creating downward volatility acceleration."
+            gex_mech = (
+                "In negative dealer gamma above flip, dealers chase rallies by buying delta, amplifying upside velocity."
+                if above_flip else
+                "In negative dealer gamma below flip, dealers hedge declines by selling delta, amplifying downside velocity."
+            )
         else:
             gex_mech = "In positive dealer gamma, market makers dampen volatility by buying dips and selling into rallies."
         bullets.append({
             "title": "Dealer GEX & Volatility Regime",
-            "tag": f"{regime} ({'ABOVE' if above else 'BELOW'} FLIP)",
+            "tag": f"{regime} ({'ABOVE' if above_flip else 'BELOW'} FLIP)",
             "tone": "purple" if regime == "SHORT_GAMMA" else "cyan",
-            "text": f"Spot (${spot:.2f}) is trading {abs(dist_pct):.2f}% {'above' if above else 'below'} the ${flip:.2f} Gamma Flip in {regime}. {gex_mech}"
+            "text": f"Spot (${spot:.2f}) is trading {abs(dist_pct):.2f}% {'above' if above_flip else 'below'} the ${flip:.2f} 0-1 DTE Gamma Flip in {regime}. {gex_mech}"
         })
     else:
         bullets.append({
             "title": "Dealer GEX & Volatility Regime",
             "tag": regime,
             "tone": "purple",
-            "text": f"Dealer gamma posture is {regime}. Dealer delta-hedging aligns with current broad macro trajectory."
+            "text": f"0-1 DTE dealer gamma posture is {regime}. Dealer delta-hedging aligns with current intraday trajectory."
         })
 
     # 4. Actionable Playbook (All 4 Dealer x Flow Quadrants)
     lead_strike = float(top_whales[0].get("strike") or 0.0) if top_whales else 0.0
     strike_lead = f"${lead_strike:.0f}" if lead_strike > 0 else "underlying"
 
-    if regime == "SHORT_GAMMA" and (pc >= 1.25 or put_pct >= 60):
+    if regime == "SHORT_GAMMA" and is_bear_flow:
         action_text = f"Downside momentum accelerator active. Watch largest put strike clusters ({strike_lead}) as downward magnets or breakdown triggers before any structural bounce."
-    elif regime == "SHORT_GAMMA" and (pc <= 0.80 or call_pct >= 60):
-        action_text = f"Upside short-covering squeeze active. Spot above Gamma Flip in -GEX forces dealer short-covering on rallies; watch call strikes ({strike_lead}) for momentum continuation."
-    elif regime == "LONG_GAMMA" and (pc <= 0.80 or call_pct >= 60):
+    elif regime == "SHORT_GAMMA" and is_bull_flow:
+        flip_ctx = f"Spot above ${flip:.2f} Gamma Flip" if above_flip and flip else (f"Reclaiming ${flip:.2f} Gamma Flip" if flip else "Short-gamma call pressure")
+        action_text = f"Upside short-gamma momentum watch. {flip_ctx} in -GEX forces dealer delta buying on rallies; watch call strikes ({strike_lead}) for continuation."
+    elif regime == "LONG_GAMMA" and is_bull_flow:
         action_text = f"Upside trend continuation favored. Dealer positive gamma cushions pullbacks; call sweeps ({strike_lead}) suggest target expansion toward major Call Walls."
-    elif regime == "LONG_GAMMA" and (pc >= 1.25 or put_pct >= 60):
+    elif regime == "LONG_GAMMA" and is_bear_flow:
         action_text = f"Hedging flow into dealer support. Heavy put volume is absorbed by positive dealer gamma (+GEX); watch Put Walls for dip-buyer stabilization rather than runaway cascade."
     else:
-        action_text = "Two-way range-bound conditions. Trade defensively between major Call/Put open interest walls; wait for a confirmed volume breakout through Gamma Flip."
+        action_text = "Two-way range-bound conditions. Trade defined-risk structures (0DTE Iron Condors in +GEX or directional breaks outside Opening Range) between Call/Put walls."
 
     bullets.append({
         "title": "Tactical Intelligence & Key Levels",
@@ -1184,22 +1554,87 @@ def extract_0dte_action_setup(
 
     expiry_label = "1DTE" if is_next_day else "0DTE"
 
-    # 2. Determine directional flow bias (descriptive only — unmeasured; require real flow imbalance, not -GEX alone)
-    is_bearish = pc >= 1.15 or put_pct >= 58
-    is_bullish = pc <= 0.85 or call_pct >= 58
+    # 2. Unified flow-bias rule (matches top banner & digest bullets — never contradicts itself)
+    is_bearish, is_bullish = _classify_flow_bias(pc, put_pct)
 
-    # Resolve conflicting signals: weight whale premium volume on Ask
-    if is_bearish and is_bullish:
-        if put_pct >= 55:
-            is_bullish = False
-        elif call_pct >= 55:
-            is_bearish = False
-        else:
-            is_bearish = False
-            is_bullish = False
+    idx_cached = (((_CACHED_MATRIX or {}).get("etfs") or {}).get(sym) or {}).get("index_setup") if sym in ETF_SYMBOLS else None
+    if idx_cached is None and sym in ETF_SYMBOLS and spot > 0 and not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            from src.logic.index_trade_engine import get_index_setup
 
-    # Stand aside if pinned range or balanced without flow imbalance
+            idx_cached = get_index_setup(sym, spot=spot, gex={"regime": regime, "gamma_flip": flip, "call_wall": cw, "put_wall": pw})
+        except Exception:
+            idx_cached = None
+
+    # Enforce Big-4 timing gates & EM exhaustion FIRST — but keep 09:30-09:45 OR_FORMING open so live 0DTE contracts show at the bell!
+    is_or_forming = False
+    if idx_cached:
+        gate = idx_cached.get("timing_gate") or {}
+        ip = idx_cached.get("intraday_plan") or {}
+        is_or_forming = gate.get("code") == "OR_FORMING"
+        if gate.get("allowed") is False and not is_or_forming:
+            return {
+                "verdict": "STAND_ASIDE",
+                "verdict_label": f"BLOCKED ({gate.get('code', 'CUTOFF')})",
+                "conviction": 2,
+                "measured": False,
+                "play": f"{sym} {expiry_label} — {gate.get('label', 'Entry window closed')}",
+                "side": "NEUTRAL",
+                "expiry": expiry_label,
+                "strike": round(spot, 0) if spot > 0 else 0,
+                "contract_price": None,
+                "entry": "--",
+                "stop": "--",
+                "target1": "--",
+                "time_box": "Flat before 3:45 PM ET EOD",
+                "why": gate.get("why") or "Outside permitted intraday entry window.",
+                "kill_it_if": "No new 0DTE entries outside permitted timing windows.",
+            }
+        if ip.get("state") == "EXHAUSTED_EM":
+            ret = ip.get("retest_entry")
+            return {
+                "verdict": "STAND_ASIDE",
+                "verdict_label": "SESSION EM EXHAUSTED — WAIT RETEST",
+                "conviction": 3,
+                "measured": bool(ip.get("measured")),
+                "play": f"{sym} {expiry_label} — wait for VWAP/OR retest",
+                "side": ip.get("side") or "NEUTRAL",
+                "expiry": expiry_label,
+                "strike": round(ret or spot, 0) if (ret or spot) > 0 else 0,
+                "contract_price": None,
+                "entry": f"${ret:.2f} (retest)" if ret else "--",
+                "stop": f"${ip['stop']:.2f}" if ip.get("stop") else "--",
+                "target1": f"${ip['target_1']:.2f}" if ip.get("target_1") else "--",
+                "time_box": ip.get("time_box", "Flat before 3:45 PM ET EOD"),
+                "why": ip.get("why") or "Move already exceeded session Expected Move.",
+                "kill_it_if": "Do not chase past 1.0x session Expected Move.",
+            }
+
+    # Balanced tape -> propose live 0DTE Iron Condor when +GEX condor_plan is priced (including 09:30-09:45 provisional open condor), else stand aside
     if not is_bearish and not is_bullish:
+        cp = (idx_cached or {}).get("condor_plan") or {}
+        co = cp.get("option") or {}
+        condor_ready = cp.get("state") == "TRIGGERED" or (is_or_forming and cp.get("state") == "ARMED")
+        if condor_ready and co.get("priced"):
+            cp_h = cp.get("horizon") or expiry_label
+            open_tag = " · OR FORMING" if is_or_forming else ""
+            return {
+                "verdict": "TAKE_CONDOR",
+                "verdict_label": f"{cp_h} IRON CONDOR{open_tag} (UNMEASURED)",
+                "conviction": 4,
+                "measured": False,
+                "play": f"{sym} {cp_h} {co['legs_label']} Iron Condor",
+                "side": "CONDOR",
+                "expiry": cp_h,
+                "strike": round(spot, 0) if spot > 0 else 0,
+                "contract_price": co.get("mid_credit"),
+                "entry": f"${float(co['mid_credit']):.2f} net credit (Spot ${spot:.2f})",
+                "stop": f"<${co['put_short_strike']:g} or >${co['call_short_strike']:g} (5m close)",
+                "target1": f"50% credit (${float(co['take_profit_debit']):.2f}) · BE ${float(co['lower_breakeven']):.2f}-${float(co['upper_breakeven']):.2f}",
+                "time_box": cp.get("time_box", "50% credit take-profit or flat by 3:30 PM ET"),
+                "why": cp.get("why") or f"Balanced tape (P/C {pc:.2f}) in 0DTE +GEX: sell {co['legs_label']} outside walls/OR.",
+                "kill_it_if": f"Spot 5m candle closes outside ${co['put_short_strike']:g}-${co['call_short_strike']:g} or RVOL breaks Opening Range.",
+            }
         return {
             "verdict": "STAND_ASIDE",
             "verdict_label": "STAND ASIDE (BALANCED)",
@@ -1244,49 +1679,6 @@ def extract_0dte_action_setup(
     candidates.sort(key=_score_candidate, reverse=True)
     best = candidates[0] if candidates else None
 
-    # Enforce Big-4 timing gates & EM exhaustion from cached index_setup so modal never contradicts desk card
-    idx_cached = (((_CACHED_MATRIX or {}).get("etfs") or {}).get(sym) or {}).get("index_setup") if sym in ETF_SYMBOLS else None
-    if idx_cached:
-        gate = idx_cached.get("timing_gate") or {}
-        ip = idx_cached.get("intraday_plan") or {}
-        if gate.get("allowed") is False:
-            return {
-                "verdict": "STAND_ASIDE",
-                "verdict_label": f"BLOCKED ({gate.get('code', 'CUTOFF')})",
-                "conviction": 2,
-                "measured": False,
-                "play": f"{sym} {expiry_label} — {gate.get('label', 'Entry window closed')}",
-                "side": "NEUTRAL",
-                "expiry": expiry_label,
-                "strike": round(spot, 0) if spot > 0 else 0,
-                "contract_price": None,
-                "entry": "--",
-                "stop": "--",
-                "target1": "--",
-                "time_box": "Flat before 3:45 PM ET EOD",
-                "why": gate.get("why") or "Outside permitted intraday entry window.",
-                "kill_it_if": "No new 0DTE entries outside permitted timing windows.",
-            }
-        if ip.get("state") == "EXHAUSTED_EM":
-            ret = ip.get("retest_entry")
-            return {
-                "verdict": "STAND_ASIDE",
-                "verdict_label": "SESSION EM EXHAUSTED — WAIT RETEST",
-                "conviction": 3,
-                "measured": bool(ip.get("measured")),
-                "play": f"{sym} {expiry_label} — wait for VWAP/OR retest",
-                "side": ip.get("side") or "NEUTRAL",
-                "expiry": expiry_label,
-                "strike": round(ret or spot, 0) if (ret or spot) > 0 else 0,
-                "contract_price": None,
-                "entry": f"${ret:.2f} (retest)" if ret else "--",
-                "stop": f"${ip['stop']:.2f}" if ip.get("stop") else "--",
-                "target1": f"${ip['target_1']:.2f}" if ip.get("target_1") else "--",
-                "time_box": ip.get("time_box", "Flat before 3:45 PM ET EOD"),
-                "why": ip.get("why") or "Move already exceeded session Expected Move.",
-                "kill_it_if": "Do not chase past 1.0x session Expected Move.",
-            }
-
     # Determine strike
     if best:
         chosen_strike = float(best.get("strike") or spot)
@@ -1304,8 +1696,8 @@ def extract_0dte_action_setup(
         verdict_label = "PUT FLOW BIAS (UNMEASURED)"
         play_name = f"{sym} {expiry_label} ${chosen_strike:.0f}P reference"
         entry_str = f"${spot:.2f} (reference spot)" if spot > 0 else "Reference"
-
-        if flip and flip > spot and (flip - spot) / spot <= 0.015:
+        used_flip = bool(flip and flip > spot and (flip - spot) / spot <= 0.015)
+        if used_flip:
             stop_px, stop_str = float(flip), f"${flip:.2f} (assumed Gamma Flip)"
         else:
             stop_px = spot + max(1.5, spot * 0.004)
@@ -1317,16 +1709,17 @@ def extract_0dte_action_setup(
             t1_px = spot - max(2.5, spot * 0.006)
             t1_str = f"${t1_px:.2f} (reference extension)" if spot > 0 else "--"
 
-        why_text = f"Descriptive tape read (unmeasured, GEX {regime}): put activity concentrated in {whale_context}."
-        kill_text = f"Spot 5m candle closes back above {flip if flip else 'entry resistance'} on volume."
+        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): put activity concentrated in {whale_context}."
+        kill_lvl = f"${stop_px:.2f} ({'assumed Gamma Flip' if used_flip else '5m invalidation'})" if spot > 0 else "entry resistance"
+        kill_text = f"Spot 5m candle closes back above {kill_lvl} on volume."
         conviction = 4
 
     else:
         verdict_label = "CALL FLOW BIAS (UNMEASURED)"
         play_name = f"{sym} {expiry_label} ${chosen_strike:.0f}C reference"
         entry_str = f"${spot:.2f} (reference spot)" if spot > 0 else "Reference"
-
-        if flip and flip < spot and (spot - flip) / spot <= 0.015:
+        used_flip = bool(flip and flip < spot and (spot - flip) / spot <= 0.015)
+        if used_flip:
             stop_px, stop_str = float(flip), f"${flip:.2f} (assumed Gamma Flip)"
         else:
             stop_px = spot - max(1.5, spot * 0.004)
@@ -1338,9 +1731,13 @@ def extract_0dte_action_setup(
             t1_px = spot + max(2.5, spot * 0.006)
             t1_str = f"${t1_px:.2f} (reference extension)" if spot > 0 else "--"
 
-        why_text = f"Descriptive tape read (unmeasured, GEX {regime}): call activity concentrated in {whale_context}."
-        kill_text = f"Spot 5m candle closes back below {flip if flip else 'entry support'} on volume."
+        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): call activity concentrated in {whale_context}."
+        kill_lvl = f"${stop_px:.2f} ({'assumed Gamma Flip' if used_flip else '5m invalidation'})" if spot > 0 else "entry support"
+        kill_text = f"Spot 5m candle closes back below {kill_lvl} on volume."
         conviction = 4
+
+    if is_or_forming:
+        verdict_label = f"{verdict_label.replace(' (UNMEASURED)', '')} · OPENING DRIVE (UNMEASURED)"
 
     if not best:
         return _zero_dte_stand_aside(sym, spot, expiry_label,
@@ -1396,10 +1793,12 @@ def main():
 
     if args.loop:
         logger.info(f"Starting Dedicated Big 4 ETF Scanner loop (interval: {args.interval}s)...")
+        first = True
         try:
             while True:
                 try:
-                    mat = poll_cycle()
+                    mat = poll_cycle(force_flow=first, force_gex=first)
+                    first = False
                     print("\n" + "=" * 70)
                     print(get_etf_regime_summary(mat))
                     print("=" * 70, flush=True)

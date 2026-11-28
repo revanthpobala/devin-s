@@ -23,40 +23,152 @@ logger = logging.getLogger(__name__)
 
 API_URL = os.getenv("LOCAL_LLM_API_URL", "http://127.0.0.1:8000/v1")
 
-_LOCAL_LLM_CONCURRENCY = max(1, int(getattr(config, "LLM_LOCAL_CONCURRENCY", 4)))
-# One server slot is always left for chat: a pool of N threads would otherwise all pass the /slots
-# check in the same instant and fill every slot.
-_local_llm_semaphore = threading.Semaphore(max(1, _LOCAL_LLM_CONCURRENCY - 1))
+
+class LocalLLMUnreachableError(RuntimeError):
+    """The local llama-server is not listening.
+
+    Raised instead of returning "" so a dead GPU server aborts the run loudly
+    rather than letting downstream stages synthesize a thesis from no LLM output.
+    """
+
+
+def local_llm_ready(timeout: float = 2.0) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{API_URL}/models", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _local_llm_process() -> int | None:
+    """PID of a llama-server process on this machine, if any.
+
+    A server that is still loading its weights has no listening port yet, so the
+    probe alone cannot tell 'booting' from 'dead' — the process can.
+    """
+    try:
+        import psutil
+    except Exception:
+        return None
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (p.info.get("name") or "").lower()
+            cmd = " ".join(p.info.get("cmdline") or []).lower()
+            if name.startswith("llama-server") or "llama-server" in cmd or "llama_server" in cmd:
+                return p.info["pid"]
+        except Exception:
+            continue
+    return None
+
+
+def local_llm_status(timeout: float = 2.0) -> str:
+    """'online' | 'starting' (process alive, port not answering yet) | 'offline'."""
+    if local_llm_ready(timeout):
+        return "online"
+    return "starting" if _local_llm_process() else "offline"
+
+
+def _local_llm_banner(state: str = "offline", detail: str = "") -> str:
+    if state == "starting":
+        return (
+            "\n"
+            "  ============================================================\n"
+            "   !!  LOCAL LLM STILL STARTING\n"
+            f"   llama-server is loading but {API_URL} is not answering yet.\n"
+            "   Waiting for it to finish loading...\n"
+            "  ============================================================\n"
+        )
+    if state == "timeout":
+        return (
+            "\n"
+            "  ============================================================\n"
+            "   !!  LOCAL LLM DID NOT START IN TIME\n"
+            f"   llama-server is running but {API_URL} never answered.\n"
+            f"   {detail}\n"
+            "   Check the llama-server log for a load failure or OOM.\n"
+            "  ============================================================\n"
+        )
+    return (
+        "\n"
+        "  ============================================================\n"
+        "   !!  LOCAL LLM NOT CONNECTED\n"
+        f"   {API_URL} is not listening.\n"
+        "   Start llama-cpp-server: scripts/launchers/start_llm_server*.bat\n"
+        "   Aborting - no report will be written from an empty LLM response.\n"
+        "  ============================================================\n"
+    )
+
+
+def assert_local_llm_ready(timeout: float = 2.0, wait_s: float | None = None) -> None:
+    """Block until the local server answers, tolerating a server that is booting.
+
+    Only waits when a llama-server process actually exists (it is loading); a port
+    with no process behind it fails immediately instead of hanging for minutes.
+    """
+    import sys
+
+    if local_llm_ready(timeout):
+        return
+    pid = _local_llm_process()
+    wait_s = float(os.getenv("LLM_STARTUP_WAIT_SEC", "600")) if wait_s is None else wait_s
+    if pid is None:
+        print(_local_llm_banner("offline"), file=sys.stderr, flush=True)
+        raise LocalLLMUnreachableError(
+            f"Local LLM server is unreachable at {API_URL} (nothing listening). "
+            "Start llama-cpp-server (scripts/launchers/start_llm_server*.bat) before running local inference."
+        )
+
+    logger.info(f"[local] llama-server (pid {pid}) is up but not answering yet — waiting up to {wait_s:.0f}s")
+    print(_local_llm_banner("starting"), file=sys.stderr, flush=True)
+    started = time.time()
+    next_note = 30.0
+    while time.time() - started < wait_s:
+        time.sleep(2.0)
+        if local_llm_ready(1.0):
+            logger.info(f"[local] llama-server ready after {time.time() - started:.0f}s")
+            return
+        if _local_llm_process() is None:
+            logger.error("[local] llama-server process died while loading")
+            break
+        if time.time() - started >= next_note:
+            logger.info(f"[local] still waiting for llama-server to load ({time.time() - started:.0f}s)")
+            next_note += 30.0
+
+    print(_local_llm_banner("timeout", f"Gave up after {wait_s:.0f}s."), file=sys.stderr, flush=True)
+    raise LocalLLMUnreachableError(
+        f"Local LLM server at {API_URL} did not become ready within {wait_s:.0f}s. "
+        "Check the llama-server log for a load failure or OOM."
+    )
+
+
+def _is_connection_error(exc: BaseException) -> bool:
+    """True when the failure is 'server not there', not 'model produced bad output'."""
+    for e in (exc, exc.__cause__, exc.__context__):
+        if e is None:
+            continue
+        if type(e).__name__ in (
+            "APIConnectionError",
+            "ConnectError",
+            "ConnectTimeout",
+            "NewConnectionError",
+            "MaxRetryError",
+            "RemoteProtocolError",
+        ):
+            return True
+        text = str(e).lower()
+        if "connection refused" in text or "failed to establish a new connection" in text:
+            return True
+    return False
+
+_LOCAL_LLM_CONCURRENCY = max(1, int(getattr(config, "LLM_LOCAL_CONCURRENCY", 3)))
+_local_llm_semaphore = threading.Semaphore(_LOCAL_LLM_CONCURRENCY)
 
 
 def _wait_for_spare_slot(max_wait_s: float = 90.0) -> None:
-    """Research and triage leave a llama-server slot idle for chat only while a chat is actually waiting.
-
-    Reads the server's own /slots, so it works across the separate research processes. With chat idle
-    every slot is fair game for research; the copilot route sets the `chat_priority` flag the moment a
-    chat message queues, which restores the one-slot reserve until that chat has a slot.
-    ponytail: two callers can pass the check in the same instant (the chat then waits for one of them);
-    upgrade path is a cross-process lock. Gives up after max_wait_s rather than starving research.
-    """
-    import random
-    import urllib.request
-
-    from src.utils import chat_priority
-
-    base = API_URL.rsplit("/v1", 1)[0]
-    deadline = time.time() + max_wait_s
-    while time.time() < deadline:
-        if chat_priority.is_waiting():
-            time.sleep(1.0 + random.random())
-            continue
-        try:
-            with urllib.request.urlopen(f"{base}/slots", timeout=0.5) as r:
-                slots = json.loads(r.read().decode("utf-8"))
-        except Exception:
-            return
-        if len(slots) < 2 or sum(1 for s in slots if s.get("is_processing")) < len(slots):
-            return
-        time.sleep(1.0 + random.random())
+    """No slot reserved for chat: all 3 GPU slots serve research (2 Deep + 1 Local, or 3 Local when Deep is empty)."""
+    return
 
 
 # llama-server with -kvu shares ONE KV cache across all slots: when the in-flight requests together pass -c,
@@ -153,10 +265,14 @@ def _kv_reservation(tokens: int):
         _ledger_update(lambda ledger: ledger.pop(key, None))
 
 
-def _consume_stream(stream_response):
+def _consume_stream(stream_response, on_first_chunk=None):
     collected_chunks = []
     finish_reason = None
+    released = False
     for chunk in stream_response:
+        if not released and on_first_chunk is not None:
+            released = True
+            on_first_chunk()
         if chunk.choices and len(chunk.choices) > 0:
             delta = chunk.choices[0].delta
             if hasattr(delta, "content") and delta.content:
@@ -182,6 +298,92 @@ def _consume_stream(stream_response):
     return _DummyResponse(full_content, finish_reason)
 
 
+_VISION_LOCK_PATH = os.path.join(tempfile.gettempdir(), "devin_llm_vision.lock")
+_VISION_LOCK_ENABLED = os.getenv("LLM_VISION_SERIAL", "1").lower() not in ("0", "false", "no")
+_vision_depth = threading.local()
+
+
+def _messages_have_images(messages) -> bool:
+    for m in messages or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in content
+        ):
+            return True
+    return False
+
+
+def _needs_vision_encode(messages) -> bool:
+    """True only on Round 0 (before any assistant/tool turn), when mmproj actually encodes image bytes."""
+    if not _messages_have_images(messages):
+        return False
+    return not any(isinstance(m, dict) and m.get("role") in ("assistant", "tool") for m in (messages or []))
+
+
+@contextlib.contextmanager
+def _local_vision_lock(wait_s: float = 1800.0):
+    """Serialize multimodal requests across processes.
+
+    Two image requests in flight at once have killed llama-server (vision encoder
+    OOM), and the in-process GPU lock cannot see the other research-queue workers.
+    The OS releases the lock when the holder dies, so a killed job cannot wedge it.
+    """
+    if not _VISION_LOCK_ENABLED:
+        yield
+        return
+    depth = getattr(_vision_depth, "n", 0)
+    if depth:
+        _vision_depth.n = depth + 1
+        try:
+            yield
+        finally:
+            _vision_depth.n = depth
+        return
+    fh = open(_VISION_LOCK_PATH, "a+b")
+    if os.path.getsize(_VISION_LOCK_PATH) == 0:
+        fh.write(b"0")
+        fh.flush()
+    waited = False
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() > deadline:
+                fh.close()
+                raise
+            if not waited:
+                logger.info("[local] another vision request is in flight; queueing this one")
+                waited = True
+            time.sleep(0.5)
+    _vision_depth.n = 1
+    try:
+        yield
+    finally:
+        _vision_depth.n = 0
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
 def _create_completion(client, provider: str, **kwargs):
     """
     Wrap chat.completions.create with an optional non-blocking retry mechanism
@@ -192,16 +394,19 @@ def _create_completion(client, provider: str, **kwargs):
 
     attempts = 4
     for attempt in range(attempts):
-        # Stream is consumed inside the semaphore and reservation so both are held for the whole generation.
         with _local_llm_semaphore:
             _wait_for_spare_slot()
             with _kv_reservation(_estimate_request_tokens(kwargs)):
-                try:
-                    resp = client.chat.completions.create(**kwargs)
-                    return _consume_stream(resp) if kwargs.get("stream") else resp
-                except Exception as e:
-                    if "context size has been exceeded" not in str(e).lower() or attempt == attempts - 1:
-                        raise
+                with contextlib.ExitStack() as vstack:
+                    if _needs_vision_encode(kwargs.get("messages")):
+                        vstack.enter_context(_local_vision_lock())
+                    try:
+                        resp = client.chat.completions.create(**kwargs)
+                        # Release vision lock on first streamed chunk (mmproj + prefill complete; text decode runs in parallel)
+                        return _consume_stream(resp, on_first_chunk=vstack.close) if kwargs.get("stream") else resp
+                    except Exception as e:
+                        if "context size has been exceeded" not in str(e).lower() or attempt == attempts - 1:
+                            raise
         wait_s = 15 * (attempt + 1)
         logger.warning(f"[local] KV cache full (another request overflowed it); retrying in {wait_s}s")
         time.sleep(wait_s)
@@ -421,7 +626,11 @@ TOOLS = [
                     "query": {
                         "type": "string",
                         "description": "The search query. ALWAYS include the current date/year! (e.g., 'AAPL product AI announcement August 2026', 'site:finviz.com AAPL 2026')",
-                    }
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction instruction for the external fast summarizer (e.g. 'extract exact dates, numbers, and source URLs for guidance or contract wins verbatim').",
+                    },
                 },
                 "required": ["query"],
             },
@@ -447,14 +656,18 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_finnhub_news",
-            "description": "Fetches recent fundamental company news from Finnhub for a given ticker.",
+            "description": "Fetches recent fundamental company news from Finnhub for a given ticker (heavy output is distilled verbatim by an external fast model per your optional `focus`).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ticker": {
                         "type": "string",
                         "description": "The stock ticker symbol (e.g., 'AMZN')",
-                    }
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction instruction for the external fast summarizer (e.g. 'extract catalysts, analyst upgrades/downgrades, and guidance changes verbatim').",
+                    },
                 },
                 "required": ["ticker"],
             },
@@ -464,14 +677,18 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_alpaca_news",
-            "description": "Fetches recent market news articles from Alpaca for a given ticker.",
+            "description": "Fetches recent market news articles from Alpaca for a given ticker (heavy output is distilled verbatim by an external fast model per your optional `focus`).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ticker": {
                         "type": "string",
                         "description": "The stock ticker symbol (e.g., 'AMZN')",
-                    }
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction instruction for the external fast summarizer.",
+                    },
                 },
                 "required": ["ticker"],
             },
@@ -682,13 +899,80 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_schwab_options_flow",
-            "description": "Queries Charles Schwab API for real-time unusual options volume spikes, institutional sweeps, and block trades across the next 90 days where Volume > 1.5x Open Interest. Reveals smart money call accumulation vs put hedging at key strikes.",
+            "description": (
+                "Queries Charles Schwab API for real-time institutional options flow, sweeps, whale blocks, per-expiration "
+                "ATM IV term structure, 25-delta put/call skew, and open-interest call/put walls (0DTE up to 400d LEAPS). "
+                "Specify `query_intent` + exact filters (`contract_type`, `min_dte`/`max_dte`, `moneyness` OTM/ATM/ITM, "
+                "`strike_low`/`strike_high`, `aggressor_side` ASK_BUY/BID_SELL, `sort_by='vol_to_oi'`) to isolate the exact "
+                "smart-money positioning you want (e.g. fresh OTM call sweeps vs downside put hedging around a support zone)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ticker": {
                         "type": "string",
                         "description": "The stock ticker symbol (e.g. 'META', 'AAPL', 'NVDA')",
+                    },
+                    "query_intent": {
+                        "type": "string",
+                        "description": "Plain-English description of what options signal you want to verify (e.g. 'check fresh OTM call sweeps 14-60 DTE vs put hedging below $95 support').",
+                    },
+                    "contract_type": {
+                        "type": "string",
+                        "enum": ["ALL", "CALL", "PUT"],
+                        "description": "Filter by option side (default: 'ALL').",
+                    },
+                    "min_dte": {
+                        "type": "integer",
+                        "description": "Minimum days to expiration (e.g. 0 for 0DTE/weekly, 14 for swing, 90 for LEAPS).",
+                    },
+                    "max_dte": {
+                        "type": "integer",
+                        "description": "Maximum days to expiration (default 90; pass up to 400 to inspect long-dated LEAPS/macro positioning).",
+                    },
+                    "moneyness": {
+                        "type": "string",
+                        "enum": ["ALL", "OTM", "ATM", "ITM"],
+                        "description": "Filter to OTM (pure directional/hedge convexity), ATM, or ITM stock-replacement prints (default: 'ALL').",
+                    },
+                    "strike_low": {
+                        "type": "number",
+                        "description": "Optional lower strike bound ($), e.g. below your entry/stop zone.",
+                    },
+                    "strike_high": {
+                        "type": "number",
+                        "description": "Optional upper strike bound ($), e.g. around target/resistance.",
+                    },
+                    "aggressor_side": {
+                        "type": "string",
+                        "enum": ["ALL", "ASK_BUY", "BID_SELL"],
+                        "description": "'ASK_BUY' isolates aggressive ask lifts; 'BID_SELL' isolates bid hits / premium writing (default: 'ALL').",
+                    },
+                    "order_filter": {
+                        "type": "string",
+                        "enum": ["ALL", "UNUSUAL_ONLY", "WHALES_ONLY"],
+                        "description": "'UNUSUAL_ONLY' keeps Sweeps/Whales where Vol > OI; 'WHALES_ONLY' keeps >=$250k blocks (default: 'ALL').",
+                    },
+                    "min_vol_oi": {
+                        "type": "number",
+                        "description": "Minimum Volume/Open-Interest ratio (e.g. 1.5 or 2.0 to isolate fresh opening positions).",
+                    },
+                    "min_premium_usd": {
+                        "type": "number",
+                        "description": "Minimum session dollar premium on the strike (e.g. 50000 or 250000).",
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["premium", "vol_to_oi", "volume", "dte"],
+                        "description": "Sort order: 'vol_to_oi' surfaces fresh opening sweeps; 'premium' surfaces largest dollar whales (default: 'premium').",
+                    },
+                    "top_n": {
+                        "type": "integer",
+                        "description": "Number of prints to display (default: 25, max: 60).",
+                    },
+                    "include_breakdown": {
+                        "type": "boolean",
+                        "description": "Include per-expiration Call/Put premium, ATM IV, 25d skew, and OI Call/Put walls table (default: true).",
                     },
                 },
                 "required": ["ticker"],
@@ -821,6 +1105,10 @@ TOOLS = [
                     "lookback_days": {
                         "type": "integer",
                         "description": "Maximum calendar days to look back for prior research (default: 14)",
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction instruction for the external fast summarizer (e.g. 'extract prior entry/stop/target levels, verdict, and thesis drift items verbatim').",
                     },
                 },
                 "required": ["ticker"],
@@ -965,6 +1253,10 @@ TOOLS = [
                         "type": "integer",
                         "description": "Maximum number of recent filings to return (default: 5)",
                     },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction instruction for the external fast summarizer (e.g. 'extract Q4 revenue/EPS guidance, ATM dilution/offerings, cash vs debt maturities, and insider Form 4 sales verbatim').",
+                    },
                 },
                 "required": ["ticker"],
             },
@@ -977,11 +1269,9 @@ TOOLS = [
             "description": (
                 "Fetches the OFFICIAL earnings press release (Exhibit 99.1) from the most recent "
                 "8-K filing with Item 2.02 (Results of Operations) directly from SEC EDGAR. "
-                "Returns the verbatim press release text including GAAP Revenue, EPS, Net Income, "
-                "segment breakdowns, and management guidance. "
-                "USE THIS — not search_web or your training data — whenever the user asks about "
-                "actual reported earnings numbers, EPS beats/misses, or quarterly results. "
-                "This is DETERMINISTIC primary source data from SEC.gov — no hallucination possible."
+                "Returns verbatim GAAP Revenue, EPS, Net Income, segment breakdowns, and management guidance "
+                "(heavy releases are distilled verbatim by an external fast model per your `focus` instruction). "
+                "USE THIS — not search_web or your training data — whenever asking about actual reported earnings."
             ),
             "parameters": {
                 "type": "object",
@@ -989,6 +1279,10 @@ TOOLS = [
                     "ticker": {
                         "type": "string",
                         "description": "The stock ticker symbol (e.g. 'GOOGL', 'NOW', 'MSFT')",
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional extraction directive for the external fast summarizer (e.g. 'extract revenue, EPS, gross margin, next-quarter guidance range, and segment growth verbatim').",
                     },
                 },
                 "required": ["ticker"],
@@ -1864,6 +2158,10 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
         cache_key = f"options_chain_{direction_slug}_{min_dte_slug}_{max_dte_slug}"
     elif function_name == "fetch_gex":
         cache_key = "gex"
+    elif function_name in ("fetch_schwab_options_flow", "fetch_options_flow", "get_options_flow"):
+        import hashlib
+        _flow_sig = json.dumps({k: v for k, v in sorted(args.items()) if k not in ("ticker", "symbol") and v is not None}, sort_keys=True)
+        cache_key = "schwab_flow" if _flow_sig == "{}" else f"schwab_flow_{hashlib.md5(_flow_sig.encode('utf-8')).hexdigest()[:8]}"
     elif function_name == "run_quantitative_plugin":
         plugin_slug = re.sub(r'[^\w\-]', '_', str(args.get("plugin_name", "all")).lower()).strip('_')
         cache_key = f"quant_plugin_{plugin_slug}"
@@ -1878,12 +2176,7 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
         days_slug = re.sub(r'[^\w\-]', '_', str(args.get("days", 60))).strip('_')
         cache_key = f"filled_trades_{days_slug}"
     elif function_name == "fetch_earnings_release":
-        from src.clients.sec_edgar_client import fetch_earnings_press_release
-        t_req = (args.get("ticker") or ticker or "").upper()
-        logger.info(f"LLM executed tool: fetch_earnings_release(ticker='{t_req}')")
-        res_str = fetch_earnings_press_release(t_req)
-        artifact_cache.save(date_str, t_req, cache_key, res_str)
-        return res_str
+        cache_key = "earnings_release"
     elif function_name == "fetch_sec_filings":
         form_slug = re.sub(r'[^\w\-]', '_', str(args.get("form_type", "ALL")).upper()).strip('_')
         limit_slug = re.sub(r'[^\w\-]', '_', str(args.get("limit", 5))).strip('_')
@@ -2097,8 +2390,17 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
     elif function_name in ("fetch_schwab_options_flow", "fetch_options_flow", "get_options_flow"):
         from src.clients.schwab_client import get_unusual_options_flow
         t_req = (args.get("ticker") or ticker or "").upper()
-        logger.info(f"LLM executed tool: {function_name}(ticker='{t_req}')")
-        res_str = get_unusual_options_flow(t_req)
+        flow_kw = {
+            k: args[k]
+            for k in (
+                "contract_type", "min_dte", "max_dte", "moneyness", "strike_low", "strike_high",
+                "aggressor_side", "order_filter", "min_vol_oi", "min_premium_usd",
+                "sort_by", "top_n", "include_breakdown", "query_intent",
+            )
+            if k in args and args[k] is not None
+        }
+        logger.info(f"LLM executed tool: {function_name}(ticker='{t_req}'{', ' + str(flow_kw) if flow_kw else ''})")
+        res_str = get_unusual_options_flow(t_req, **flow_kw)
         artifact_cache.save(date_str, t_req, cache_key, res_str)
         return res_str
     elif function_name in ("fetch_macro_etf_flow", "get_macro_etf_flow"):
@@ -2250,13 +2552,97 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
         return f"Error: Tool '{function_name}' is not supported."
 
 
+_HEAVY_SUMMARIZE_TOOLS = frozenset({
+    "fetch_sec_filings",
+    "fetch_earnings_release",
+    "search_web",
+    "fetch_finnhub_news",
+    "fetch_alpaca_news",
+    "fetch_prior_research",
+})
+
+
+def summarize_heavy_tool_external(
+    fn_name: str,
+    raw_text: str,
+    focus: str = "",
+    max_chars: int = 2200,
+) -> str:
+    """Offload heavy document/SEC/news summarization to a fast external OpenRouter model
+    (zero local GPU slots used), preserving every number/date/URL verbatim with zero fabrication."""
+    if not raw_text or (len(raw_text) <= 1200 and not focus):
+        return raw_text
+    if os.getenv("EXTERNAL_TOOL_SUMMARIZER", "1").strip().lower() in ("0", "false", "no"):
+        return raw_text
+    if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("_TEST_ALLOW_EXT_SUMMARIZER"):
+        return raw_text
+    try:
+        or_key = (
+            os.getenv("OPENROUTER_API_KEY")
+            or os.getenv("OPENROUTER_KEY")
+            or os.getenv("CHAT_OPEN_ROUTER_API_KEY")
+            or os.getenv("CHAT_OPENROUTER_API_KEY")
+        )
+        if not or_key or or_key.strip().lower() in ("none", "false", "0"):
+            return raw_text
+        model = (
+            os.getenv("TOOL_SUMMARIZER_MODEL")
+            or os.getenv("FAST_LLM")
+            or os.getenv("DEBATE_MODEL")
+            or "z-ai/glm-5.3-flash"
+        )
+        client, resolved_model, prov = _build_client_and_model(True, model=model)
+        if prov != "openrouter":
+            return raw_text
+        client.max_retries = 0
+        focus_line = f"\nSPECIFIC EXTRACTION FOCUS FROM LEAD ANALYST: {focus.strip()}\n" if focus and focus.strip() else ""
+        sys_p = (
+            "You are a deterministic institutional financial document extractor. "
+            "Compress the RAW SOURCE below into dense, concise markdown bullets.\n"
+            "STRICT ZERO-HALLUCINATION RULES:\n"
+            "1. Copy EVERY dollar figure, EPS, percentage, guidance range, share count, filing date, and URL VERBATIM from RAW SOURCE.\n"
+            "2. NEVER invent, estimate, extrapolate, or add any fact or number not explicitly in RAW SOURCE.\n"
+            "3. If a requested focus item is absent, write 'Not disclosed in source'.\n"
+            f"4. Stay strictly under {max_chars} characters."
+        )
+        usr_p = f"TOOL: {fn_name}{focus_line}\n--- RAW SOURCE ---\n{raw_text[:28000]}"
+        req_kw = dict(
+            model=resolved_model,
+            messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            max_tokens=1200,
+            temperature=0.0,
+            timeout=30.0,
+        )
+        try:
+            resp = client.chat.completions.create(**req_kw, extra_body={"reasoning": {"effort": "low"}})
+        except Exception as e_eb:
+            if "400" not in str(e_eb):
+                raise
+            resp = client.chat.completions.create(**req_kw)
+        out = _extract_text(resp.choices[0].message).strip()
+        if out and len(out) >= 80:
+            # Always preserve SEC.gov / primary source URLs if the summarizer omitted them
+            urls = re.findall(r"https?://(?:www\.)?sec\.gov/\S+", raw_text)
+            missing_urls = [u.rstrip(").,;") for u in dict.fromkeys(urls) if u.rstrip(").,;") not in out][:3]
+            if missing_urls:
+                out += "\n- Primary SEC URLs: " + ", ".join(missing_urls)
+            logger.info(
+                f"[ExtSummarizer] Compressed '{fn_name}' via {resolved_model}: {len(raw_text):,} -> {len(out):,} chars"
+            )
+            return f"[External Verbatim Extract via {resolved_model} | raw {len(raw_text):,} chars]\n{out}"
+    except Exception as e:
+        logger.debug(f"[ExtSummarizer] Skipped for {fn_name} ({type(e).__name__}: {e}); using raw output")
+    return raw_text
+
+
 def _extract_text(message) -> str:
-    """Return the message content, falling back to reasoning_content for models
-    (e.g. Qwen3.x, thinkingmachines/inkling) that emit their actual output there
-    when thinking is enabled."""
+    """Return the message content, falling back to reasoning_content ONLY on non-tool-call turns."""
     content = getattr(message, "content", None)
     if content:
         return content
+    # On native tool-calling turns, message.content is legitimately empty; never stuff raw thinking into history.
+    if getattr(message, "tool_calls", None):
+        return ""
     extra = getattr(message, "model_extra", None) or {}
     reasoning = (
         extra.get("reasoning_content")
@@ -2532,6 +2918,7 @@ def query_local_llm(
     reasoning_effort: str | None = None,
     chat_ticker: str | None = None,
     date_str: str | None = None,
+    max_cont_attempts: int | None = None,
 ) -> str:
     """
     Run inference via local FastAPI Unsloth server, Meta AI, NVIDIA NIM (free), or OpenRouter,
@@ -2542,7 +2929,11 @@ def query_local_llm(
       Meta AI (META_AI_API_KEY) -> OpenRouter (OPENROUTER_KEY) -> NVIDIA NIM (NVIDIA_API_KEY / NVDIA_DEV_API_KEY) -> Local server.
     `model` selects a specific NVIDIA/Meta/OpenRouter model;
     when None, META_LLM (or OPENROUTER_MODEL) env is used.
+
+    Raises :class:`LocalLLMUnreachableError` when the resolved provider is the
+    local server and it is not listening (connection refused / dropped).
     """
+    provider = None
     try:
         from src.logic.anti_hallucination import ensure_anti_hallucination_directive
         if system_prompt:
@@ -2751,10 +3142,9 @@ def query_local_llm(
                     kwargs.pop("tool_choice", None)
                     kwargs.pop("parallel_tool_calls", None)
                     attach_tools = False
-                    kwargs["messages"] = [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ]
+                    if messages and messages[0].get("role") == "system":
+                        messages[0]["content"] = system_prompt
+                    kwargs["messages"] = messages[:2]
                     response = _create_completion(client, provider, **kwargs)
                 else:
                     raise
@@ -2801,8 +3191,20 @@ def query_local_llm(
                         logger.error(f"Error executing tool {fn_name}: {e_tool}")
                         tool_result_str = f"Error executing tool {fn_name}: {e_tool}"
 
-                    # Guardrail: Cap individual tool output string to avoid flooding the context
-                    max_tool_chars = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "3500"))
+                    # Pair heavy document/SEC/news tools with the external fast summarizer BEFORE slicing,
+                    # keeping full document coverage (guidance/debt/risks) while shrinking local GPU prefill.
+                    if fn_name in _HEAVY_SUMMARIZE_TOOLS and len(tool_result_str) > 1200:
+                        _focus = ""
+                        try:
+                            _raw_args = getattr(getattr(tool_call, "function", None), "arguments", "")
+                            _parsed_a = json.loads(_raw_args) if isinstance(_raw_args, str) and _raw_args.strip() else (_raw_args if isinstance(_raw_args, dict) else {})
+                            _focus = str(_parsed_a.get("focus") or "")
+                        except Exception:
+                            _focus = ""
+                        tool_result_str = summarize_heavy_tool_external(fn_name, tool_result_str, focus=_focus)
+
+                    # Guardrail: Cap individual tool output string (sized for 256k context so chains/candles aren't chopped)
+                    max_tool_chars = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "12000"))
                     if len(tool_result_str) > max_tool_chars:
                         logger.info(
                             f"Capping tool '{fn_name}' output from {len(tool_result_str):,} to {max_tool_chars:,} chars for context health."
@@ -2850,35 +3252,113 @@ def query_local_llm(
                 )
 
                 MAX_ALLOWED_TOOL_BATCHES = max_tool_batches if max_tool_batches is not None else int(os.getenv("MAX_TOOL_BATCHES", "8"))
-                MAX_TOTAL_MSG_CHARS = int(os.getenv("MAX_TOTAL_MSG_CHARS", "450000"))
+                MAX_TOTAL_MSG_CHARS = int(os.getenv("MAX_TOTAL_MSG_CHARS", "750000"))
                 
-                # Check accumulated message character length to prevent context explosion
+                # Check accumulated message character length or user-requested fast wrap-up
+                from src.utils.research_wrap_up import is_wrap_up_requested
+                _wrap_now = is_wrap_up_requested()
                 total_msg_chars = _message_text_chars(messages)
-                if tool_call_count >= MAX_ALLOWED_TOOL_BATCHES or total_msg_chars > MAX_TOTAL_MSG_CHARS:
-                    logger.info(
-                        f"Reached safety limit of tool batches ({tool_call_count}/{MAX_ALLOWED_TOOL_BATCHES}) "
-                        f"or msg volume ({total_msg_chars:,}/{MAX_TOTAL_MSG_CHARS:,} chars). Directing model to output final markdown report."
-                    )
+                if _wrap_now or tool_call_count >= MAX_ALLOWED_TOOL_BATCHES or total_msg_chars > MAX_TOTAL_MSG_CHARS:
+                    if _wrap_now:
+                        logger.info("⚡ User requested fast wrap-up — stopping further tool calls and finalizing report now.")
+                    else:
+                        logger.info(
+                            f"Reached safety limit of tool batches ({tool_call_count}/{MAX_ALLOWED_TOOL_BATCHES}) "
+                            f"or msg volume ({total_msg_chars:,}/{MAX_TOTAL_MSG_CHARS:,} chars). Directing model to output final markdown report."
+                        )
                     _stop_tool_calls(kwargs, provider)
                     messages.append({
                         "role": "user",
                         "content": (
+                            "PRIORITY WRAP-UP REQUESTED BY USER: Stop calling additional tools now. "
+                            "Immediately synthesize everything gathered so far into your complete, final, high-conviction Markdown Deep Research Report starting with '# TICKER | ...'."
+                            if _wrap_now else
                             "You have completed your quantitative calculations and data collection passes. "
                             "Now output your complete, exhaustive Markdown Deep Research Report starting with '# TICKER | ...'."
                         )
                     })
+                    # Mid-Pass-2 burst: if we were on Local GPU when '⚡ Finish' arrived right after a tool batch,
+                    # burst the final report synthesis to the fast external cloud model (~20s vs ~8 min local).
+                    if _wrap_now and provider == "local":
+                        try:
+                            _bm = (
+                                os.getenv("WRAP_UP_MODEL")
+                                or os.getenv("FAST_LLM")
+                                or os.getenv("WRITER_MODEL")
+                                or "z-ai/glm-5.3-flash"
+                            ).lstrip("=").strip()
+                            _or_c, _or_m, _or_p = _build_client_and_model(True, model=_bm)
+                            if _or_p == "openrouter":
+                                logger.info(f"⚡ Wrap-up mid-loop burst: routing final report synthesis to {_or_m} (OpenRouter)...")
+                                # Convert any tool_calls / role='tool' turns into clean text blocks so EVERY OpenRouter
+                                # provider accepts the conversation without needing tools=[] schemas or failing 400 validation.
+                                _txt_msgs = []
+                                _tool_digest = []
+                                for _m in messages:
+                                    if isinstance(_m, dict):
+                                        _role = _m.get("role", "user")
+                                        _cnt = _m.get("content", "")
+                                        if isinstance(_cnt, list):
+                                            _cnt = "\n".join(p.get("text", "") for p in _cnt if isinstance(p, dict) and p.get("type") == "text")
+                                        if _role == "tool":
+                                            _tool_digest.append(f"### Tool Result ({_m.get('name', 'tool')}):\n{_cnt}")
+                                        else:
+                                            if _tool_digest and _role == "user":
+                                                _cnt = "\n\n".join(_tool_digest) + "\n\n" + str(_cnt or "")
+                                                _tool_digest.clear()
+                                            _txt_msgs.append({"role": _role, "content": str(_cnt or "")})
+                                    else:
+                                        # Assistant ChatCompletionMessage from tool-calling turn (skip empty tool_calls shell)
+                                        _ac = getattr(_m, "content", None) or ""
+                                        if str(_ac).strip():
+                                            _txt_msgs.append({"role": "assistant", "content": str(_ac)})
+                                if _tool_digest:
+                                    _txt_msgs.append({"role": "user", "content": "\n\n".join(_tool_digest)})
+                                _b_kw = dict(
+                                    model=_or_m,
+                                    messages=_txt_msgs,
+                                    max_tokens=min(int(kwargs.get("max_tokens") or 8192), 8192),
+                                    temperature=float(kwargs.get("temperature") or 0.2),
+                                    timeout=90.0,
+                                    extra_body={"reasoning": {"effort": "low"}},
+                                )
+                                try:
+                                    _b_resp = _or_c.chat.completions.create(**_b_kw)
+                                except Exception as _er_r:
+                                    if "reasoning" in str(_er_r).lower():
+                                        _b_kw.pop("extra_body", None)
+                                        _b_resp = _or_c.chat.completions.create(**_b_kw)
+                                    else:
+                                        raise
+                                _b_txt = _clean_llm_response(_extract_text(_b_resp.choices[0].message))
+                                if _b_txt and len(_b_txt) >= 300:
+                                    _record_stats_and_audit(_b_txt)
+                                    return _b_txt
+                        except Exception as _eb_wrap:
+                            logger.warning(f"Wrap-up mid-loop cloud burst failed ({_eb_wrap}); finishing on Local GPU.")
             else:
                 # Model returned a final string response
                 content = _extract_text(message)
                 finish_reason = getattr(response.choices[0], "finish_reason", None)
 
                 # Check if output was truncated due to output token limit (finish_reason='length')
-                full_content = content or ""
+                full_content = re.sub(r"(.)\1{60,}", lambda m: m.group(1) * 40, content or "")
                 cont_attempts = 0
 
                 is_report_like = bool(re.search(r"(?m)^#+\s+", full_content)) or len(full_content) > 2000
-                MAX_CONT_ATTEMPTS = int(os.getenv("MAX_CONT_ATTEMPTS", "3"))
-                while finish_reason == "length" and (is_report_like or cont_attempts == 0):
+                MAX_CONT_ATTEMPTS = (
+                    max_cont_attempts
+                    if max_cont_attempts is not None
+                    else int(os.getenv("MAX_CONT_ATTEMPTS", "3"))
+                )
+                # Never re-run a 6-min local pass on 0 chars (llama-server already has thinking off; let caller fallback)
+                # or when local output is already a complete >=9k-char report.
+                if provider == "local" and (not full_content.strip() or len(full_content) >= 9000):
+                    eff_max_cont = 0
+                else:
+                    eff_max_cont = max(1, MAX_CONT_ATTEMPTS) if not full_content.strip() else MAX_CONT_ATTEMPTS
+                from src.utils.research_wrap_up import is_wrap_up_requested as _is_wrap_cont
+                while finish_reason == "length" and cont_attempts < eff_max_cont and (is_report_like or cont_attempts == 0) and not (_is_wrap_cont() and len(full_content) >= 1500):
                     cont_attempts += 1
                     if cont_attempts > MAX_CONT_ATTEMPTS:
                         logger.warning(f"Max auto-continuation passes ({MAX_CONT_ATTEMPTS}) reached. Aborting continuation.")
@@ -2910,14 +3390,26 @@ def query_local_llm(
                             "role": "user",
                             "content": "Your previous response hit the token limit before outputting the final report. Please SKIP your reasoning preamble and output the final required format directly."
                         })
+                        # A reasoning model can spend the entire budget in reasoning_content before emitting
+                        # any `content` (Inkling at effort 0 still burns ~180 tokens). Retrying with the same
+                        # max_tokens reproduces the empty response, so give the continuation real headroom.
+                        try:
+                            cur_tok = int(kwargs_cont.get("max_tokens") or 0)
+                        except (TypeError, ValueError):
+                            cur_tok = 0
+                        if cur_tok and cur_tok < 8192:
+                            kwargs_cont["max_tokens"] = min(max(cur_tok * 2, 1024), 8192)
                     kwargs_cont["messages"] = cont_messages
 
                     try:
                         cont_response = _create_completion(client, provider, **kwargs_cont)
                         cont_msg = cont_response.choices[0].message
                         cont_text = _extract_text(cont_msg)
-                        if cont_text:
+                        if cont_text and cont_text.strip():
                             full_content += "\n" + cont_text.strip()
+                        elif full_content.strip():
+                            # Continuation made zero forward progress (e.g. budget consumed by thinking); stop looping.
+                            break
                         finish_reason = getattr(cont_response.choices[0], "finish_reason", None)
                     except Exception as ce:
                         logger.error(f"Auto-continuation pass failed: {ce}")
@@ -2940,5 +3432,13 @@ def query_local_llm(
         return final_text
 
     except Exception as e:
+        if provider == "local" and _is_connection_error(e):
+            import sys
+
+            print(_local_llm_banner(), file=sys.stderr, flush=True)
+            logger.error(f"Local LLM server unreachable at {API_URL}: {e}")
+            raise LocalLLMUnreachableError(
+                f"Local LLM server unreachable at {API_URL}: {e}"
+            ) from e
         logger.error(f"API LLM inference failed: {e}", exc_info=True)
         return ""

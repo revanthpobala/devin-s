@@ -175,6 +175,112 @@ def clean_stale_singleton_locks(profile_dir: Any) -> None:
                 pass
 
 
+def _copy_tree_files(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.exists():
+        return
+    for item in src_dir.rglob("*"):
+        rel = item.relative_to(src_dir)
+        target = dst_dir / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+            except Exception:
+                pass
+
+
+def sync_session_to_signed_out(source_dir: Any = None) -> List[str]:
+    """Spread the TradingView login session to every existing profile that lacks one.
+
+    The saved chart layout is private to the TradingView account, so every worker
+    profile needs the same ``sessionid`` cookie. Copies the session state —
+    Cookies DB, DPAPI ``Local State`` (the cookie decryption key), network state,
+    Local/Session Storage, IndexedDB, and Preferences — from one signed-in profile
+    into each EXISTING profile that is provably signed out (or never launched) and
+    not currently running. Signed-in profiles and unprovable ones with a Cookies
+    DB (possibly in use) are left untouched.
+
+    Returns the names of the profiles that ended up signed in. Returns ``[]`` when
+    no signed-in source exists — that case needs a manual TradingView login on one
+    profile first.
+    """
+    existing = sorted(p for p in config.BASE_DIR.glob("tv_chrome_profile*") if p.is_dir())
+    if source_dir is None:
+        sources = [p for p in existing if profile_tv_session_state(p) == "in"]
+        if not sources:
+            return []
+        source_dir = sources[0]
+    source_dir = Path(source_dir)
+    src_cookies = source_dir / "Default" / "Network" / "Cookies"
+    if not src_cookies.exists():
+        return []
+
+    synced = []
+    for dst in existing:
+        if dst == source_dir or is_profile_locked(dst):
+            continue
+        state = profile_tv_session_state(dst)
+        has_db = (dst / "Default" / "Network" / "Cookies").exists() or (dst / "Default" / "Cookies").exists()
+        if state == "in" or (state == "unknown" and has_db):
+            continue
+
+        clean_stale_singleton_locks(dst)
+
+        ls_src = source_dir / "Local State"
+        if ls_src.exists():
+            try:
+                shutil.copy2(ls_src, dst / "Local State")
+            except Exception:
+                pass
+
+        c_dst = dst / "Default" / "Network" / "Cookies"
+        c_dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(src_cookies, c_dst)
+        except Exception:
+            continue
+        for suffix in ("-wal", "-journal", "-shm"):
+            side_dst = c_dst.with_name(c_dst.name + suffix)
+            if side_dst.exists():
+                try:
+                    side_dst.unlink()
+                except Exception:
+                    pass
+            side_src = src_cookies.with_name(src_cookies.name + suffix)
+            if side_src.exists():
+                try:
+                    shutil.copy2(side_src, side_dst)
+                except Exception:
+                    pass
+
+        net_src = source_dir / "Default" / "Network"
+        net_dst = dst / "Default" / "Network"
+        for net_file in ("Network Persistent State", "TransportSecurity"):
+            nf = net_src / net_file
+            if nf.exists():
+                try:
+                    shutil.copy2(nf, net_dst / net_file)
+                except Exception:
+                    pass
+
+        for folder in ("Local Storage", "IndexedDB", "Session Storage"):
+            _copy_tree_files(source_dir / "Default" / folder, dst / "Default" / folder)
+
+        for pref in ("Preferences", "Secure Preferences"):
+            pf = source_dir / "Default" / pref
+            if pf.exists():
+                try:
+                    shutil.copy2(pf, dst / "Default" / pref)
+                except Exception:
+                    pass
+
+        if profile_tv_session_state(dst) == "in":
+            synced.append(dst.name)
+    return synced
+
+
 class TVScraper:
     def __init__(self, worker_id: int = None, target_date: str = None, chrome_profile: str = None, headless: bool = True):
         env_chart = (os.getenv("TV_CHART_URL") or "").strip()
@@ -456,10 +562,9 @@ class TVScraper:
                     pass
                 self._raise_no_canvas(symbol, e, error_screenshot)
 
-            logger.info(
-                "Chart loaded. Waiting 60 seconds for indicators and Data Window to fully populate..."
-            )
-            time.sleep(60)
+            logger.info("Chart loaded. Settling 12s before opening Data Window & polling Pine outputs...")
+            _t0_tv = time.time()
+            time.sleep(12)
 
             # ── Ensure Data Window panel is open & visible ─────────────────────────
             logger.info("Ensuring Data Window is active and visible...")
@@ -598,7 +703,24 @@ class TVScraper:
                     )
                 else:
                     logger.info("Data Window is open and visible.")
-                time.sleep(2)  # let values populate
+                # Poll Data Window specifically for compiled Pine indicator plots (never bare OHLC legend) up to 60s total
+                while time.time() - _t0_tv < 60:
+                    try:
+                        _pine_ready = page.evaluate("""() => {
+                            const dw = document.querySelector('.chart-data-window');
+                            if (!dw) return false;
+                            const txt = (dw.innerText || '');
+                            const hasPine = /MA 20|Setup Score|Buy Score|ATR14|Weinstein/i.test(txt);
+                            const nums = txt.match(/[-+]?\\d+\\.\\d+/g) || [];
+                            return hasPine && nums.length >= 30 && !/Loading\\.\\.\\./i.test(txt);
+                        }""")
+                        if _pine_ready:
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(2)
+                time.sleep(2)  # final render settle
+                logger.info(f"Pine Data Window ready in {time.time() - _t0_tv:.1f}s.")
             except Exception as e:
                 logger.warning(f"Error while ensuring Data Window is active: {e}")
 
@@ -617,53 +739,46 @@ class TVScraper:
             logger.info("Taking wide-view chart screenshot...")
             page.screenshot(path=str(chart_path))
 
-            # ── 2. Zoomed screenshot (exactly 3 months) ───────────────
-            # The zoomed screenshot should always cover 3 months (90 days) for proper visual context.
+            use_vision_scrape = os.getenv("DEEP_RESEARCH_VISION", "0").strip().lower() in ("1", "true", "yes")
             zoom_start_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
-            logger.info(f"Setting range to 3 months for zoomed screenshot (range: {zoom_start_date} -> today)...")
-
-            try:
-                # Reset chart zoom so candles aren't tiny from the wide-view pan/zoom
+            if use_vision_scrape:
+                # ── 2. Zoomed screenshot (only when DEEP_RESEARCH_VISION=1) ───────────────
+                logger.info(f"Setting range to 3 months for zoomed screenshot (range: {zoom_start_date} -> today)...")
                 try:
-                    page.keyboard.press("Escape")
+                    try:
+                        page.keyboard.press("Escape")
+                        time.sleep(0.5)
+                        page.keyboard.press("Alt+r")
+                        time.sleep(1.0)
+                    except Exception:
+                        pass
+                    try:
+                        page.wait_for_selector(GOTO_BTN, state="visible", timeout=5000)
+                        page.locator(GOTO_BTN).click(force=True, timeout=5000)
+                    except Exception:
+                        page.keyboard.press("Alt+g")
+                    try:
+                        page.click('button:has-text("Custom range")', timeout=2000)
+                    except Exception:
+                        pass
                     time.sleep(0.5)
-                    page.keyboard.press("Alt+r")
-                    time.sleep(1.0)
-                except Exception:
-                    pass
+                    if page.is_visible(GOTO_START):
+                        page.fill(GOTO_START, zoom_start_date, timeout=5000)
+                        page.fill(GOTO_END, datetime.now().strftime("%Y-%m-%d"), timeout=5000)
+                        page.click(GOTO_SUBMIT, timeout=5000)
+                        time.sleep(settle_s)
+                except Exception as e:
+                    logger.warning(f"Go-to-date selector bypassed: {e}")
 
-                try:
-                    page.wait_for_selector(GOTO_BTN, state="visible", timeout=5000)
-                    page.locator(GOTO_BTN).click(force=True, timeout=5000)
-                except Exception:
-                    page.keyboard.press("Alt+g")
-                
-                # Switch to Custom Range tab so the start/end inputs become visible
-                try:
-                    page.click('button:has-text("Custom range")', timeout=2000)
-                except Exception:
-                    pass
+                self._pan_zoom_chart(page, move_right=4, zoom_out=0)
+                page.keyboard.press("Escape")
                 time.sleep(0.5)
-                
-                if page.is_visible(GOTO_START):
-                    page.fill(GOTO_START, zoom_start_date, timeout=5000)
-                    page.fill(GOTO_END, datetime.now().strftime("%Y-%m-%d"), timeout=5000)
-                    page.click(GOTO_SUBMIT, timeout=5000)
-                    time.sleep(settle_s)   # let the new range load and the indicator recompute
-            except Exception as e:
-                logger.warning(f"Go-to-date selector bypassed: {e}")
+                zoom_path = ticker_dir / f"{safe_symbol}_chart_zoom.png"
+                page.screenshot(path=str(zoom_path))
+                logger.info(f"Saved zoomed chart screenshot to {zoom_path}")
 
-            # ── 2b. Take Zoomed screenshot ─────────────
-            self._pan_zoom_chart(page, move_right=4, zoom_out=0)
-            page.keyboard.press("Escape")  # extra escape to ensure crosshair is gone
-            time.sleep(0.5)
-            
-            zoom_path = ticker_dir / f"{safe_symbol}_chart_zoom.png"
-            page.screenshot(path=str(zoom_path))
-            logger.info(f"Saved zoomed chart screenshot to {zoom_path}")
-
-            # ── 2c. Download chart CSV ───────────────
-            # Set the range to lookback_days if it's different from 90 (e.g. 365 days for SPX)
+            # ── 2c. Download chart CSV (the Data Window source) ───────────────
+            # This ALWAYS runs: vision only controls the PNG screenshots, never the CSV export.
             if lookback_days != 90:
                 try:
                     start_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
@@ -742,45 +857,42 @@ class TVScraper:
                 f"realvol_10d={realvol_10d}, ret_10d={ret_10d})"
             )
 
-            # ── 3. Plain Chart Screenshot (Clean Naked Price Action) ─────────────
-            sep_plain = "&" if "?" in self.plain_chart_url else "?"
-            plain_url = f"{self.plain_chart_url}{sep_plain}symbol={tv_symbol(symbol)}&interval=D"
-            logger.info(f"Navigating to Plain Chart layout: {plain_url}")
-            try:
+            # ── 3. Plain Chart Screenshot (only when DEEP_RESEARCH_VISION=1) ─────────────
+            if use_vision_scrape:
+                sep_plain = "&" if "?" in self.plain_chart_url else "?"
+                plain_url = f"{self.plain_chart_url}{sep_plain}symbol={tv_symbol(symbol)}&interval=D"
+                logger.info(f"Navigating to Plain Chart layout: {plain_url}")
                 try:
-                    page.goto(plain_url, wait_until="commit", timeout=30000)
-                except Exception as e_plain_goto:
-                    logger.warning(f"Plain chart navigation notice: {e_plain_goto}")
-                page.wait_for_selector("canvas", timeout=20000)
-                time.sleep(3.0)  # let plain candles render
-
-                # Set 3-month zoom range for consistent geometry
-                try:
-                    page.keyboard.press("Alt+r")
-                    time.sleep(0.5)
-                    page.wait_for_selector(GOTO_BTN, state="visible", timeout=3000)
-                    page.click(GOTO_BTN, timeout=3000)
                     try:
-                        page.click('button:has-text("Custom range")', timeout=1500)
-                    except Exception:
-                        pass
-                    if page.is_visible(GOTO_START):
-                        page.fill(GOTO_START, zoom_start_date, timeout=3000)
-                        page.fill(GOTO_END, datetime.now().strftime("%Y-%m-%d"), timeout=3000)
-                        page.click(GOTO_SUBMIT, timeout=3000)
-                        time.sleep(2.0)
-                except Exception as e_goto:
-                    logger.debug(f"Plain chart range jump bypassed: {e_goto}")
-
-                self._pan_zoom_chart(page, move_right=4, zoom_out=0)
-                page.keyboard.press("Escape")
-                time.sleep(0.5)
-
-                plain_path = ticker_dir / f"{safe_symbol}_chart_plain.png"
-                page.screenshot(path=str(plain_path))
-                logger.info(f"Saved plain chart screenshot to {plain_path}")
-            except Exception as e_plain:
-                logger.warning(f"[{symbol}] Plain chart capture failed: {e_plain}")
+                        page.goto(plain_url, wait_until="commit", timeout=30000)
+                    except Exception as e_plain_goto:
+                        logger.warning(f"Plain chart navigation notice: {e_plain_goto}")
+                    page.wait_for_selector("canvas", timeout=20000)
+                    time.sleep(3.0)
+                    try:
+                        page.keyboard.press("Alt+r")
+                        time.sleep(0.5)
+                        page.wait_for_selector(GOTO_BTN, state="visible", timeout=3000)
+                        page.click(GOTO_BTN, timeout=3000)
+                        try:
+                            page.click('button:has-text("Custom range")', timeout=1500)
+                        except Exception:
+                            pass
+                        if page.is_visible(GOTO_START):
+                            page.fill(GOTO_START, zoom_start_date, timeout=3000)
+                            page.fill(GOTO_END, datetime.now().strftime("%Y-%m-%d"), timeout=3000)
+                            page.click(GOTO_SUBMIT, timeout=3000)
+                            time.sleep(2.0)
+                    except Exception as e_goto:
+                        logger.debug(f"Plain chart range jump bypassed: {e_goto}")
+                    self._pan_zoom_chart(page, move_right=4, zoom_out=0)
+                    page.keyboard.press("Escape")
+                    time.sleep(0.5)
+                    plain_path = ticker_dir / f"{safe_symbol}_chart_plain.png"
+                    page.screenshot(path=str(plain_path))
+                    logger.info(f"Saved plain chart screenshot to {plain_path}")
+                except Exception as e_plain:
+                    logger.warning(f"[{symbol}] Plain chart capture failed: {e_plain}")
 
             context.close()
             logger.info(f"Finished capturing {symbol}.")

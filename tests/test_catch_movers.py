@@ -126,7 +126,9 @@ def test_coil_detector_lane_and_forward_logging():
     res = triage_ticker("VST", dw, fetch_news=False)
     assert res["setup_lane"] == "COIL"
     assert res["triage"] == "WATCH"
-    assert res["lane_label"] == "UNMEASURED"
+    # COIL crossed n>=200 at -0.31R, so the live registry must never render it as a green MEASURED lane.
+    assert res["lane_label"].startswith(("MEASURED NEGATIVE", "UNMEASURED"))
+    assert res["lane_label"] != "MEASURED"
     assert "coil" in res["reason"]
 
     # Check forward logging registry has COIL
@@ -199,7 +201,7 @@ def test_chased_routes_to_momentum_breakout():
     }
     res = triage_ticker("PWR", dw, fetch_news=False)
     assert res["setup_lane"] == "MOMENTUM_BREAKOUT"
-    assert res["lane_label"] == "UNMEASURED"
+    assert res["lane_label"].startswith("UNMEASURED")
     assert res["triage"] in ("WATCH", "PASS")
 
 
@@ -243,7 +245,8 @@ def test_mover_trigger_detection(tmp_path):
                     assert alert_args[0] == "VST"
                     assert alert_args[1] == "MOVING"
                     assert "BUY 100 at market" in alert_args[2]
-                    assert "lane COIL [UNMEASURED]" in alert_args[2]
+                    assert "lane COIL [" in alert_args[2]
+                    assert "COIL [MEASURED]" not in alert_args[2]
                     assert mock_queue.called
 
 
@@ -364,7 +367,7 @@ def test_momentum_breakout_lane_and_forward_logging():
     res = triage_ticker("PWR", dw, fetch_news=False)
     assert res["setup_lane"] == "MOMENTUM_BREAKOUT"
     assert res["triage"] == "WATCH"
-    assert res["lane_label"] == "UNMEASURED"
+    assert res["lane_label"].startswith("UNMEASURED")
     assert res["is_measured"] is False
     assert res["long_plan"]["stop"] == 101.0
     assert res["long_plan"]["target"] == 125.0
@@ -397,7 +400,7 @@ def test_momentum_breakout_never_makes_measured_action_row():
     res = triage_ticker("PWR", dw, fetch_news=False)
     assert res["setup_lane"] == "MOMENTUM_BREAKOUT"
     assert res["triage"] == "WATCH"
-    assert res["lane_label"] == "UNMEASURED"
+    assert res["lane_label"].startswith("UNMEASURED")
     assert res.get("is_measured") is False
 
     # Actionable gate requires PB funnel and price in zone; momentum breakout is above zone & unmeasured

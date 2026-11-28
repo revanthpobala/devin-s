@@ -25,6 +25,7 @@ MONTHLY_FREE_CAP = int(os.getenv("GEMINI_GROUNDING_MONTHLY_CAP", "5000"))
 # A billing-cap flag is only trusted for this long, then the API is re-probed (a rate-limit 429 must
 # never permanently disable grounding while the console still shows spend under the cap).
 CAP_RECHECK_HOURS = float(os.getenv("GEMINI_GROUNDING_CAP_RECHECK_HOURS", "6"))
+GROUNDING_TIMEOUT_SEC = float(os.getenv("GEMINI_GROUNDING_TIMEOUT_SEC", "60"))
 
 _SEMAPHORE = threading.BoundedSemaphore(value=2)
 _USAGE_LOCK = threading.Lock()
@@ -143,6 +144,7 @@ def ask_grounded(question: str, model: str | None = None) -> dict[str, Any]:
                     model=target_model,
                     input=question,
                     tools=[{"type": "google_search"}],
+                    timeout=GROUNDING_TIMEOUT_SEC,
                 )
                 text, citations = "", []
                 seen_urls = set()

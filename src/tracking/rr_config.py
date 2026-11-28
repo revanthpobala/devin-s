@@ -44,6 +44,10 @@ DEFAULTS: Dict[str, float] = {k: v[0] for k, v in SPEC.items()}
 # +0.036R OOS) while 1.25 ATR cuts premature stop-outs and 2.5x's OOS expectancy (+0.092R, PF 1.15)
 # with identical dollar risk via inverse share sizing (compute_position_shares).
 STOP_ATR_MIN = 1.25
+STOP_ATR_MIN_CLOSE = 1.00       # Daily-close confirmed stop floor (normal vol: 2.2%-4.0% ATR/px)
+STOP_ATR_MIN_SQUEEZE = 0.90     # Compressed / squeeze coils (<2.2% ATR/px or HV20 Low) on daily close
+STOP_ATR_MIN_HIGH_VOL = 1.35    # High-beta / high-vol (>=4.0% ATR/px) daily-close floor (1.50 on wick)
+STOP_ATR_MAX_SWING = 2.25       # Max tactical swing stop distance in ATRs (2.50 on high-vol)
 
 # Presets in the notation traders actually say out loud. `label` is what the UI button shows;
 # `rr_market_min` is the same number written as reward:risk (1:X), so 1:2 == rr_market_min 2.0.

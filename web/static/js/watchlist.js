@@ -41,12 +41,31 @@ window.AppWatchlist = {
     return ['ACT', 'CHECK', 'EXIT', 'TAKE PROFIT', 'HOLD'].includes(a.label) || (a.label === 'SKIP' && dist === 0) || (a.label === 'WAIT' && dist <= 1.5);
   },
 
+  agentLineHtml(t, small) {
+    const ag = t && t.agent;
+    if (!ag || !ag.stance) return '';
+    const st = String(ag.stance || '').toUpperCase();
+    const muted = st === 'PASS' || st === 'CANCELLED' || st === 'ERROR';
+    const txt = st === 'OPEN'
+      ? `took @ $${Number(ag.fill_px || 0).toFixed(2)}`
+      : st === 'PENDING'
+      ? `limit @ $${Number(ag.limit_px || t.entry_zone_high || 0).toFixed(2)}`
+      : st === 'CLOSED'
+      ? `closed ${(Number(ag.r_net || 0) >= 0 ? '+' : '')}${Number(ag.r_net || 0).toFixed(2)}R`
+      : st === 'PASS'
+      ? 'passed'
+      : st.toLowerCase();
+    const tip = String(ag.reason || '').replace(/"/g, '&quot;');
+    return `<div style="margin-top:${small ? 2 : 3}px; font-size:10px; font-weight:700; color:${muted ? 'var(--text-muted)' : 'var(--cyan)'};" title="${tip}">🤖 Agent: ${txt}</div>`;
+  },
+
   actionBadge(t, small) {
     const a = t.action;
-    if (!a) return null;
+    if (!a) return this.agentLineHtml(t, small) || null;
     const c = { green: '#10b981', yellow: '#facc15', orange: '#f97316', amber: '#f59e0b', cyan: '#06b6d4', red: '#f43f5e', muted: 'var(--text-muted)' }[a.tone] || 'var(--text-muted)';
     return `<span class="pill" style="font-size:${small ? 10 : 11}px; padding:2px 8px; font-weight:900; letter-spacing:0.4px; color:${c}; border:1px solid ${c};" title="${String(a.why || '').replace(/"/g, '&quot;')}">${a.label}</span>` +
-      (small ? '' : `<div style="margin-top:3px; font-size:10px; line-height:1.3; max-width:210px; white-space:normal; color:var(--text-muted);">${a.why || ''}</div>`);
+      (small ? '' : `<div style="margin-top:3px; font-size:10px; line-height:1.3; max-width:210px; white-space:normal; color:var(--text-muted);">${a.why || ''}</div>`) +
+      this.agentLineHtml(t, small);
   },
 
   async loadWatchlist() {
@@ -57,7 +76,14 @@ window.AppWatchlist = {
       try {
         const sg = await window.AppApi.getSuggestedTrades();
         const byId = new Map(((sg && sg.trades) || []).map((x) => [x.id, x]));
-        newTargets.forEach((t) => { const x = byId.get(t.id); if (x) { t.action = x.action; t.rr_live = x.rr_live; } });
+        newTargets.forEach((t) => {
+          const x = byId.get(t.id);
+          if (x) {
+            t.action = x.action;
+            t.rr_live = x.rr_live;
+            if (!t.agent && x.agent) t.agent = x.agent;
+          }
+        });
       } catch (e) { /* rows fall back to their raw status */ }
       const newJson = JSON.stringify(newTargets);
       const isUnchanged = (newJson === this._lastTargetsJson);
@@ -294,7 +320,7 @@ window.AppWatchlist = {
     const extZ = t.ext_z !== undefined && t.ext_z !== null ? Number(t.ext_z) : (t.parsed_json && t.parsed_json.ext_z !== undefined ? Number(t.parsed_json.ext_z) : null);
     const isExtZ = extZ !== null && extZ <= -1.5;
     const lane = (t.setup_lane || (t.parsed_json && t.parsed_json.setup_lane) || '').toUpperCase();
-    const isOversoldLane = lane.includes('OVERSOLD') || lane.includes('REVERSAL');
+    const isOversoldLane = lane.includes('OVERSOLD') || lane.includes('REVERSAL') || lane.includes('BOTTOM_FISH');
     const isRevVerdict = (t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '').toUpperCase().includes('REVERSAL');
     const rz = t.rev_zone_long !== undefined && t.rev_zone_long !== null ? Number(t.rev_zone_long) : (t.parsed_json && t.parsed_json.rev_zone_long !== undefined ? Number(t.parsed_json.rev_zone_long) : null);
     const isRevZone = rz !== null && rz >= 4.0;
@@ -309,12 +335,23 @@ window.AppWatchlist = {
     return isCode20 || isExtZ || isOversoldLane || isRevVerdict || isRevZone || isCapitulation;
   },
 
+  isPaperTradeRow(t) {
+    if (!t) return false;
+    if (t.is_paper_trade !== undefined) return Boolean(t.is_paper_trade);
+    return (t.status || '').toUpperCase() === 'IN_TRADE' && !t.is_manage_holding;
+  },
+
+  isBrokerOrTakenRow(t) {
+    if (!t) return false;
+    return Boolean(t.is_taken || t.user_taken || t.taken || t.broker_held);
+  },
+
   getFilteredTargets() {
     let list = this._allTargets || [];
 
     // 1. Status Filter Tab
     if (this._activeFilter === 'MY_TRADES') {
-      list = list.filter(t => Boolean(t.user_taken || t.is_taken || t.taken));
+      list = list.filter(t => this.isBrokerOrTakenRow(t));
     } else if (this._activeFilter === 'ACTIONABLE') {
       list = list.filter(t => {
         if (t.action) return this.isActionableNow(t);
@@ -327,8 +364,8 @@ window.AppWatchlist = {
       list = list.filter(t => this.isReversalSetup(t));
     } else if (this._activeFilter === 'UNRESEARCHED') {
       list = list.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED');
-    } else if (this._activeFilter === 'IN_TRADE') {
-      list = list.filter(t => (t.status || '').toUpperCase() === 'IN_TRADE');
+    } else if (this._activeFilter === 'IN_TRADE' || this._activeFilter === 'PAPER_TRADES') {
+      list = list.filter(t => this.isPaperTradeRow(t));
     } else if (this._activeFilter === 'TARGET_HIT') {
       list = list.filter(t => ['TARGET_HIT', 'COMPLETED'].includes((t.status || '').toUpperCase()));
     } else if (this._activeFilter !== 'ALL') {
@@ -350,6 +387,11 @@ window.AppWatchlist = {
 
     // 3. Sorting
     list = [...list].sort((a, b) => {
+      if (this._activeFilter === 'IN_TRADE' || this._activeFilter === 'PAPER_TRADES') {
+        const openA = a.is_paper_open ? 1 : 0;
+        const openB = b.is_paper_open ? 1 : 0;
+        if (openA !== openB) return openB - openA;
+      }
       // Priority handling for research timestamp / date:
       // Researched items always sort above UNRESEARCHED items unless explicitly inverted
       if (this._sortCol === 'date' || this._sortCol === 'research_timestamp') {
@@ -395,10 +437,11 @@ window.AppWatchlist = {
     const countUnresearched = all.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED').length;
     const countInZone = all.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE').length;
     const countStalking = all.filter(t => (t.status || '').toUpperCase() === 'STALKING').length;
-    const countInTrade = all.filter(t => (t.status || '').toUpperCase() === 'IN_TRADE').length;
+    const countInTrade = all.filter(t => this.isPaperTradeRow(t)).length;
+    const countPaperOpen = all.filter(t => Boolean(t.is_paper_open || ((t.status || '').toUpperCase() === 'IN_TRADE' && !t.is_manage_holding))).length;
     const countTargetHit = all.filter(t => ['TARGET_HIT', 'COMPLETED'].includes((t.status || '').toUpperCase())).length;
     const countInvalid = all.filter(t => ['INVALIDATED', 'STOP_BREACHED'].includes((t.status || '').toUpperCase())).length;
-    const countMyTrades = all.filter(t => Boolean(t.user_taken || t.is_taken || t.taken)).length;
+    const countMyTrades = all.filter(t => this.isBrokerOrTakenRow(t)).length;
 
     const setBadge = (id, count) => {
       const el = document.getElementById(id);
@@ -417,6 +460,7 @@ window.AppWatchlist = {
     setBadge('count-tab-target-hit', countTargetHit);
     setBadge('count-tab-invalidated', countInvalid);
     setBadge('rf-count-intrade', countInTrade);
+    setBadge('rf-count-my-trades', countMyTrades);
     setBadge('rf-count-researched', countResearched);
 
     const mainCount = document.getElementById('watchlist-total-count');
@@ -495,6 +539,17 @@ window.AppWatchlist = {
         }
       }
     });
+
+    const audSum = (this._auditData && this._auditData.summary && Number(this._auditData.summary.resolved_count || 0) > 0)
+      ? this._auditData.summary
+      : null;
+    if (audSum) {
+      wonCount = Number(audSum.won_count || 0);
+      lostCount = Number(audSum.lost_count || 0);
+      wonDollars = Number(audSum.total_won || 0);
+      lostDollars = Number(audSum.total_lost || 0);
+      activeDollars = Number(audSum.total_floating || 0);
+    }
 
     const totalResolved = wonCount + lostCount;
     const winRate = totalResolved > 0 ? ((wonCount / totalResolved) * 100).toFixed(1) : '0.0';
@@ -683,9 +738,10 @@ window.AppWatchlist = {
     const t2 = Number(t.target_2 || 0);
 
     const isIdeasOpen = Boolean(this._activeTradeIdeasToggles && this._activeTradeIdeasToggles.has(sym));
-    const isOpenPos = false;
-    const posQty = 1;
-    const posAvg = Number(t.entry_price || spot);
+    const isOpenPos = this.isBrokerOrTakenRow(t);
+    const posQtyRaw = Number(t.broker_qty || t.quantity || 100);
+    const posQty = Number.isInteger(posQtyRaw) ? posQtyRaw : Number(posQtyRaw.toFixed(2));
+    const posAvg = Number(t.broker_avg_price || t.fill_price || t.entry_price || spot);
 
     const dist = t.distance_to_entry_pct;
     let distBadgeClass = 'far';
@@ -784,12 +840,25 @@ window.AppWatchlist = {
       const perShareStr = (effEntry && spot > 0) ? `${spot >= effEntry ? '+' : '-'}$${Math.abs(spot - effEntry).toFixed(2)}/sh` : '';
       const dollarStr = dollarPnl !== null ? `${pnlSign}$${Math.abs(dollarPnl).toFixed(0)} <span style="font-size:9px; opacity:0.85;">(${perShareStr})</span>` : '';
 
-      if (rVal !== null) {
-        const rStr = Math.abs(rVal).toFixed(2);
+      if (t.is_manage_holding && isOpenPos) {
         pnlHtml = `
           <div style="display:flex; flex-direction:column; gap:2px;">
-            <span class="pill" style="color:${pnlColor}; background:${pnlBg}; border:1px solid ${pnlBorder}; font-weight:800; font-family:'JetBrains Mono',monospace; font-size:11.5px;" title="Live theoretical value on suggested trade ${tradeLabel}">
-              ${rVal >= 0 ? '+' : '-'}${rStr} R LIVE ⚡
+            <span class="pill cyan" style="font-weight:800; font-family:'JetBrains Mono',monospace; font-size:11px;" title="Held in Schwab (${posQty} sh @ $${posAvg.toFixed(2)})">
+              🏦 BROKER HOLD
+            </span>
+            ${dollarStr ? `<span style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; color:${pnlColor};">${dollarStr}</span>` : ''}
+            <span style="font-size:10px; color:var(--text-muted); font-weight:700;">
+              Basis $${posAvg.toFixed(2)} (${posQty} sh)
+            </span>
+          </div>
+        `;
+      } else if (rVal !== null) {
+        const rStr = Math.abs(rVal).toFixed(2);
+        const modeTag = t.is_paper_open ? 'PAPER LIVE 📄' : 'R LIVE ⚡';
+        pnlHtml = `
+          <div style="display:flex; flex-direction:column; gap:2px;">
+            <span class="pill" style="color:${pnlColor}; background:${pnlBg}; border:1px solid ${pnlBorder}; font-weight:800; font-family:'JetBrains Mono',monospace; font-size:11.5px;" title="Live theoretical value on suggested trade ${tradeLabel}${effEntry ? ' (fill $' + Number(effEntry).toFixed(2) + ')' : ''}">
+              ${rVal >= 0 ? '+' : '-'}${rStr} ${modeTag}
             </span>
             ${dollarStr ? `<span style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; color:${pnlColor};">${dollarStr}</span>` : ''}
             <span style="font-size:10px; color:var(--text-muted); font-weight:700;">
@@ -798,10 +867,11 @@ window.AppWatchlist = {
           </div>
         `;
       } else {
+        const pillText = (statusUpper === 'IN_TRADE' || t.is_paper_open) ? `📄 PAPER @ $${Number(effEntry).toFixed(2)}` : 'IN ZONE 🎯';
         pnlHtml = `
           <div style="display:flex; flex-direction:column; gap:2px;">
-            <span class="pill in_zone" style="font-weight:800; font-family:'JetBrains Mono',monospace; font-size:11.5px;">
-              IN ZONE 🎯
+            <span class="pill in_zone" style="font-weight:800; font-family:'JetBrains Mono',monospace; font-size:11px;">
+              ${pillText}
             </span>
             ${dollarStr ? `<span style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; color:${pnlColor};">${dollarStr}</span>` : ''}
             <span style="font-size:10px; color:var(--text-muted); font-weight:700;">
@@ -843,6 +913,29 @@ window.AppWatchlist = {
     const ideasCount = (t.trade_ideas || []).length;
     const ideasBtnBg = isIdeasOpen ? 'background:rgba(6,182,212,0.25); border:1px solid var(--cyan); color:#38bdf8;' : 'background:rgba(6,182,212,0.08); border:1px solid rgba(6,182,212,0.35); color:var(--cyan);';
 
+    const _escW = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const layersObj = (t.layers && Array.isArray(t.layers.tranches) && t.layers.tranches.length) ? t.layers : null;
+    const trancheLadderHtml = layersObj ? (() => {
+      const chips = layersObj.tranches.map(tr => {
+        const st = String(tr.status || 'ARMED').toUpperCase();
+        const col = st === 'FILLED' ? '#10b981' : (st === 'DEFERRED' ? '#f59e0b' : (st === 'CANCELED' ? '#94a3b8' : '#38bdf8'));
+        const px = Number(st === 'FILLED' && tr.fill_price ? tr.fill_price : tr.price || 0).toFixed(2);
+        return `<span class="pill" style="font-size:9px; padding:1px 6px; font-family:'JetBrains Mono',monospace; font-weight:800; color:${col}; border:1px solid ${col};" title="${_escW(tr.note || '')}">L${tr.n} ${_escW(st)} ${tr.shares}sh@$${px}</span>`;
+      }).join(' ');
+      const bAvg = layersObj.blended_avg ? ` · Basis $${Number(layersObj.blended_avg).toFixed(2)} (${layersObj.filled_shares || 0} sh)` : '';
+      const beTag = (layersObj.blended_avg && Number(layersObj.stop || 0) >= Number(layersObj.blended_avg) - 0.01) ? ' · 🔒 STOP=BE' : '';
+      const lastEv = (Array.isArray(layersObj.events) && layersObj.events.length) ? layersObj.events[layersObj.events.length - 1] : null;
+      return `
+        <div style="margin-bottom:10px; padding:8px 12px; background:var(--bg-subtle); border:1px solid var(--border); border-left:3px solid #10b981; border-radius:4px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:5px;">
+            <span style="font-size:11px; font-weight:800; color:var(--text-main);">🪜 Stateful Tranche Ladder${_escW(bAvg)}${_escW(beTag)}</span>
+            <span style="font-size:10px; font-family:'JetBrains Mono',monospace; color:var(--text-muted);">Stop $${Number(layersObj.stop || 0).toFixed(2)} · T1 $${Number(layersObj.target_1 || 0).toFixed(2)} · 1R Risk $${Number(layersObj.risk_usd_if_all_fill || 0).toFixed(0)}</span>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:5px;">${chips}</div>
+          ${lastEv ? `<div style="font-size:10px; color:var(--cyan); margin-top:4px; font-family:'JetBrains Mono',monospace;">${_escW(lastEv.note || '')}</div>` : ''}
+        </div>`;
+    })() : '';
+
     const drawerHtml = isIdeasOpen ? `
       <tr class="trade-ideas-row">
         <td colspan="11" style="padding:14px 18px; background:var(--bg-card); border-top:1px solid var(--border); border-bottom:1px solid var(--border);">
@@ -857,6 +950,7 @@ window.AppWatchlist = {
               <button class="btn secondary" onclick="AppWatchlist.toggleTradeIdeas('${sym}')" style="padding:3px 9px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px;">✕ Close</button>
             </div>
           </div>
+          ${trancheLadderHtml}
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:10px;">
             ${(t.trade_ideas || []).map(idea => `
               <div style="background:var(--bg-subtle); border:1px solid var(--border); border-left:3px solid var(--cyan); border-radius:3px; padding:10px 12px; display:flex; flex-direction:column; gap:5px;">
@@ -943,14 +1037,16 @@ window.AppWatchlist = {
         </td>
         <td>
           <div style="display:flex; align-items:center; gap:5px;">
-            ${(t.user_taken || t.status === 'IN_TRADE') ? `
-              <button class="btn secondary" onclick="AppTrades.untakeTrade('${t.ticker}', ${t.id || 'null'})" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px; color:var(--emerald-light); border-color:rgba(16,185,129,0.5); background:rgba(16,185,129,0.15); cursor:pointer;" title="Active in portfolio (${t.quantity || 100} shs @ $${Number(t.fill_price || entryMid || spot).toFixed(2)}). Click to untake.">
-                💼 In Trade ($${Number(t.fill_price || entryMid || spot).toFixed(2)})
+            ${t.user_taken ? `
+              <button class="btn secondary" onclick="AppTrades.untakeTrade('${t.ticker}', ${t.id || 'null'})" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px; color:var(--emerald-light); border-color:rgba(16,185,129,0.5); background:rgba(16,185,129,0.15); cursor:pointer;" title="Personally logged fill (${posQty} shs @ $${Number(t.fill_price || entryMid || spot).toFixed(2)}). Click to untake.">
+                💼 Taken ($${Number(t.fill_price || entryMid || spot).toFixed(2)})
               </button>
             ` : `
-              <button class="btn secondary" onclick="AppTrades.promptTakeTrade('${t.ticker}', ${entryMid || spot})" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1); cursor:pointer;" title="Mark this trade as taken in your personal portfolio">
+              ${t.broker_held ? `<span class="pill cyan" style="font-size:9.5px; padding:2px 6px; font-family:var(--font-mono); font-weight:800;" title="Live Schwab holding (${posQty} sh @ $${posAvg.toFixed(2)} avg)">🏦 Held</span>` : ''}
+              ${(!t.broker_held && t.is_paper_open) ? `<span class="pill green" style="font-size:9.5px; padding:2px 6px; font-family:var(--font-mono); font-weight:800;" title="Auto-filled paper setup @ $${Number(t.fill_price || entryMid || spot).toFixed(2)}">📄 Paper</span>` : ''}
+              ${!t.is_manage_holding ? `<button class="btn secondary" onclick="AppTrades.promptTakeTrade('${t.ticker}', ${entryMid || spot})" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1); cursor:pointer;" title="Log your personal broker fill price &amp; shares">
                 🎯 Take
-              </button>
+              </button>` : ''}
             `}
             <button class="btn secondary" onclick="AppWatchlist.toggleTradeIdeas('${t.ticker}')" style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; border-radius:2px; ${ideasBtnBg}" title="View Actionable Trade Ideas for ${t.ticker}">
               💡 Ideas (${ideasCount})
@@ -1526,7 +1622,8 @@ window.AppWatchlist = {
     }
 
     const zoneCount = allTargets.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE').length;
-    const intradeCount = allTargets.filter(t => (t.status || '').toUpperCase() === 'IN_TRADE').length;
+    const intradeCount = allTargets.filter(t => this.isPaperTradeRow(t)).length;
+    const myTradesCount = allTargets.filter(t => this.isBrokerOrTakenRow(t)).length;
     const stalkCount = allTargets.filter(t => (t.status || '').toUpperCase() === 'STALKING').length;
     const targetCount = allTargets.filter(t => (t.status || '').toUpperCase().includes('TARGET')).length;
     const runawayCount = allTargets.filter(t => (t.status || '').toUpperCase() === 'MISSED_RUNAWAY').length;
@@ -1538,6 +1635,7 @@ window.AppWatchlist = {
     };
     setBadge('rf-count-all', allTargets.length);
     setBadge('rf-count-intrade', intradeCount);
+    setBadge('rf-count-my-trades', myTradesCount);
     setBadge('rf-count-zone', zoneCount);
     setBadge('rf-count-stalk', stalkCount);
     setBadge('rf-count-target', targetCount);
@@ -1553,8 +1651,10 @@ window.AppWatchlist = {
     // Apply Status Filter Tab
     if (this._radarFilter === 'RESEARCHED') {
       targets = targets.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
+    } else if (this._radarFilter === 'MY_TRADES') {
+      targets = targets.filter(t => this.isBrokerOrTakenRow(t));
     } else if (this._radarFilter === 'IN_TRADE') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() === 'IN_TRADE');
+      targets = targets.filter(t => this.isPaperTradeRow(t));
     } else if (this._radarFilter === 'IN_ZONE') {
       targets = targets.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE');
     } else if (this._radarFilter === 'STALKING') {
@@ -1898,11 +1998,15 @@ window.AppWatchlist = {
             <!-- Right: Status / Hit Outcome Badge & Quick Buttons -->
             <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
               ${statusBadge}
-              ${(st === 'IN_TRADE' || t.user_taken) ? `
-                <button class="btn secondary" onclick="AppTrades.untakeTrade('${t.ticker}', ${t.id || t.row_id || 'null'})" style="padding:3px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:var(--emerald-light); background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.5); cursor:pointer;" title="Active in personal portfolio (${t.quantity || 100} shs @ $${Number(t.fill_price || spot).toFixed(2)}). Click to untake.">💼 In Trade ($${Number(t.fill_price || spot).toFixed(2)})</button>
-              ` : (st === 'STALKING' || st === 'IN_ZONE') ? `
-                <button class="btn secondary" onclick="AppTrades.promptTakeTrade('${t.ticker}', ${Number(t.entry_zone_high || t.entry_midpoint || spot)})" style="padding:3px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:#059669; background:#ecfdf5; border:1px solid #a7f3d0; cursor:pointer;" title="Mark as Filled in Broker / Take Trade">🎯 Take</button>
-              ` : ''}
+              ${t.user_taken ? `
+                <button class="btn secondary" onclick="AppTrades.untakeTrade('${t.ticker}', ${t.id || t.row_id || 'null'})" style="padding:3px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:var(--emerald-light); background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.5); cursor:pointer;" title="Personally logged fill (${t.quantity || 100} shs @ $${Number(t.fill_price || spot).toFixed(2)}). Click to untake.">💼 Taken ($${Number(t.fill_price || spot).toFixed(2)})</button>
+              ` : `
+                ${t.broker_held ? `<span class="pill cyan" style="font-size:10px; padding:2px 6px; font-weight:800;">🏦 Held</span>` : ''}
+                ${(!t.broker_held && t.is_paper_open) ? `<span class="pill green" style="font-size:10px; padding:2px 6px; font-weight:800;">📄 Paper ($${Number(t.fill_price || spot).toFixed(2)})</span>` : ''}
+                ${(!t.is_manage_holding && (st === 'STALKING' || st === 'IN_ZONE' || st === 'IN_TRADE')) ? `
+                  <button class="btn secondary" onclick="AppTrades.promptTakeTrade('${t.ticker}', ${Number(t.entry_zone_high || t.entry_midpoint || spot)})" style="padding:3px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:#059669; background:#ecfdf5; border:1px solid #a7f3d0; cursor:pointer;" title="Mark as Filled in Broker / Take Trade">🎯 Take</button>
+                ` : ''}
+              `}
               ${ideas.length > 0 ? `
                 <button class="btn secondary" onclick="AppWatchlist.toggleTradeIdeas('${sym}')" style="padding:3px 8px; font-size:11px; font-weight:700; color:#3730a3; background:#eef2ff; border-color:#c7d2fe;" title="Toggle Structured Trade Ideas">💡 Ideas (${ideas.length})</button>
               ` : ''}
@@ -2198,7 +2302,7 @@ window.AppWatchlist = {
   // =========================================================================
   _auditPage: 1,
   _auditPageSize: 25,
-  _auditWindow: 0,
+  _auditWindow: 100,
   _activeAuditTab: 'ALL',
   _groupByThesis: true,
   _auditSort: 'filled_first',
@@ -2223,9 +2327,10 @@ window.AppWatchlist = {
   async loadAuditSummaryOnly() {
     try {
       if (!this._auditData) {
-        this._auditData = await window.AppApi.getTradesAudit({ window: 100, page: 1, page_size: 1 });
+        this._auditData = await window.AppApi.getTradesAudit({ window: this._auditWindow, page: 1, page_size: 1 });
       }
       this.updateAuditToolbarBadge();
+      this.renderPerformanceStrip(this._allTargets || []);
     } catch (e) {
       // Quiet fail on background sync
     }

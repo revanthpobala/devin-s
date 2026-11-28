@@ -21,29 +21,59 @@ from src.tracking.watch_manager import _get_connection, _db_lock, _now_iso
 logger = logging.getLogger(__name__)
 
 
-def current_context(ticker: Optional[str] = None) -> Dict[str, Optional[str]]:
-    """Snapshot macro regime + SPY GEX regime (+ per-ticker flow sentiment).
+def current_context(ticker: Optional[str] = None, allow_live_flow: bool = False) -> Dict[str, Any]:
+    """Snapshot macro regime + intraday 0DTE regime + SPY GEX + SPY>20EMA (+ cached flow sentiment).
 
-    Never raises and never forces a refresh: reads whatever the etf_flow_engine
-    cache holds (the desk/backend polls it continuously), so an empty cache
-    yields NULLs instead of a blocking network call inside ledger writes.
+    Uses a 24h disk-cache tolerance + etf_regime_daily fallback so CLI/subprocess suggestion writes
+    never stamp NULL macro_regime (previously 98.6% NULL due to 45s TTL). Never blocks on live HTTP.
     """
-    ctx: Dict[str, Optional[str]] = {
+    ctx: Dict[str, Any] = {
         "macro_regime": None,
+        "intraday_regime": None,
         "spy_gex_regime": None,
+        "spy_above_ema20": None,
         "options_flow_sentiment": None,
     }
     try:
         from src.data.etf_flow_engine import _load_disk_cache, _CACHED_MATRIX
 
-        mat = _CACHED_MATRIX or _load_disk_cache() or {}
+        mat = _CACHED_MATRIX or _load_disk_cache(max_age=86400.0) or {}
         ctx["macro_regime"] = mat.get("master_regime") or None
+        ctx["intraday_regime"] = mat.get("intraday_regime") or None
         spy = (mat.get("etfs") or {}).get("SPY") or {}
         ctx["spy_gex_regime"] = (spy.get("gex") or {}).get("regime") or None
+        if ticker:
+            tk_u = str(ticker).upper().strip()
+            tk_rec = (mat.get("etfs") or {}).get(tk_u) or {}
+            of = tk_rec.get("options_flow") or {}
+            if of.get("sentiment"):
+                ctx["options_flow_sentiment"] = of.get("sentiment")
     except Exception as e:
         logger.debug(f"[regime_snapshot] matrix read failed: {e}")
 
-    if ticker:
+    # Fallback to persisted etf_regime_daily if disk cache wasn't present (e.g. cold CLI worker)
+    if not ctx["macro_regime"]:
+        try:
+            with _db_lock:
+                with _get_connection() as conn:
+                    ensure_regime_daily_schema(conn)
+                    r = conn.cursor().execute(
+                        "SELECT master_regime, gex_regime FROM etf_regime_daily WHERE symbol IN ('MASTER', 'SPY') "
+                        "ORDER BY date DESC, CASE WHEN symbol='SPY' THEN 0 ELSE 1 END LIMIT 1"
+                    ).fetchone()
+                    if r:
+                        ctx["macro_regime"] = r["master_regime"] or ctx["macro_regime"]
+                        ctx["spy_gex_regime"] = r["gex_regime"] or ctx["spy_gex_regime"]
+        except Exception:
+            pass
+
+    try:
+        from src.ui.services.opportunity_service import _spy_above_ema20
+        ctx["spy_above_ema20"] = _spy_above_ema20()
+    except Exception:
+        pass
+
+    if ticker and allow_live_flow and not ctx["options_flow_sentiment"]:
         try:
             from src.clients.schwab_client import get_unusual_options_flow_data
 

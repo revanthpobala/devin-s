@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -57,12 +58,71 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def thesis_text(ticker: str, plan_date: str, root: Optional[Path] = None) -> str:
-    p = (root or config.BASE_DIR / "reports") / plan_date / f"{ticker}_summary.md"
+def _extract_report_json_text(p: Path) -> str:
     try:
-        return p.read_text(encoding="utf-8")[:THESIS_CHARS]
+        j = json.loads(p.read_text(encoding="utf-8"))
+        parts = [f"Verdict: {j.get('verdict')}"]
+        if j.get("horizons"):
+            parts.append("Horizons: " + json.dumps(j["horizons"]))
+        if j.get("thesis"):
+            parts.append("Thesis: " + " ".join(str(x) for x in j["thesis"]))
+        if j.get("case_against"):
+            parts.append("Case against: " + " ".join(str(x) for x in j["case_against"]))
+        return "\n".join(parts)[:THESIS_CHARS]
     except Exception:
         return ""
+
+
+def thesis_text(ticker: str, plan_date: str, root: Optional[Path] = None) -> str:
+    base = root or (config.BASE_DIR / "reports")
+    tk = str(ticker or "").upper().strip()
+    if not tk or not base.exists():
+        return ""
+    cand_dirs = [base / str(plan_date or "")[:10]]
+    if root is None:
+        try:
+            dated = sorted(
+                (d for d in base.iterdir() if d.is_dir() and d.name[:3] == "202" and d.name <= str(plan_date or "9999")[:10]),
+                key=lambda x: x.name, reverse=True,
+            )
+            cand_dirs.extend(dated[:10])
+        except OSError:
+            pass
+    for d_dir in cand_dirs:
+        if not d_dir.exists():
+            continue
+        for fname in (f"{tk}_summary.md", f"{tk}_arbitration.md", f"{tk}_independent.md"):
+            fp = d_dir / fname
+            if fp.exists():
+                try:
+                    txt = fp.read_text(encoding="utf-8").strip()
+                    if txt:
+                        return txt[:THESIS_CHARS]
+                except Exception:
+                    continue
+        rj = d_dir / f"{tk}_report.json"
+        if rj.exists():
+            txt = _extract_report_json_text(rj)
+            if txt:
+                return txt
+    if root is None:
+        raw_root = config.BASE_DIR / "data" / "raw"
+        if raw_root.exists():
+            try:
+                for r_dir in sorted(
+                    (d for d in raw_root.iterdir() if d.is_dir() and d.name[:3] == "202"),
+                    key=lambda x: x.name, reverse=True,
+                )[:10]:
+                    tj = r_dir / tk / f"{tk}_thesis.json"
+                    if tj.exists():
+                        obj = json.loads(tj.read_text(encoding="utf-8"))
+                        ld = obj.get("llm_data") or {}
+                        parts = [str(ld.get(k)) for k in ("thesis", "summary", "sentiment_summary", "reason") if ld.get(k)]
+                        if parts:
+                            return (" | ".join(parts))[:THESIS_CHARS]
+            except Exception:
+                pass
+    return ""
 
 
 def packet(plan: Dict[str, Any], thesis: str, earnings_in_days: Optional[int]) -> str:
@@ -78,17 +138,28 @@ def packet(plan: Dict[str, Any], thesis: str, earnings_in_days: Optional[int]) -
 
 
 def parse(raw: str) -> Optional[Dict[str, str]]:
-    m = re.search(r"\{.*\}", raw or "", re.S)
-    if not m:
-        return None
-    try:
-        d = json.loads(m.group(0))
-    except Exception:
-        return None
-    dec = str(d.get("decision", "")).upper()
-    if dec not in ("TAKE", "PASS"):
-        return None
-    return {"decision": dec, "reason": str(d.get("reason", ""))[:300], "technical": str(d.get("technical", ""))[:200], "fundamental": str(d.get("fundamental", ""))[:200]}
+    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S | re.I)
+    cleaned = re.sub(r"```(?:json)?|```", "", cleaned, flags=re.I).strip()
+    candidates_json = [m.group(0) for m in re.finditer(r"\{[^{}]*\"decision\"[^{}]*\}", cleaned, re.S | re.I)]
+    m_full = re.search(r"\{.*\}", cleaned, re.S)
+    if m_full:
+        candidates_json.append(m_full.group(0))
+    for blob in candidates_json:
+        try:
+            d = json.loads(blob)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        dec = str(d.get("decision", "")).upper().strip()
+        if dec in ("TAKE", "PASS"):
+            return {
+                "decision": dec,
+                "reason": str(d.get("reason", ""))[:300],
+                "technical": str(d.get("technical", ""))[:200],
+                "fundamental": str(d.get("fundamental", ""))[:200],
+            }
+    return None
 
 
 def candidates(plans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -214,7 +285,22 @@ def by_plan() -> Dict[int, Dict[str, Any]]:
         for r in conn.execute("SELECT plan_id, decision, reason FROM agent_look ORDER BY at").fetchall():
             out[r["plan_id"]] = {"stance": r["decision"], "reason": r["reason"]}
         for o in conn.execute("SELECT * FROM agent_order ORDER BY id").fetchall():
-            out[o["plan_id"]] = {"stance": o["state"], "reason": o["exit_reason"] or o["why"], "r_net": o["r_net"], "fill_px": o["fill_px"]}
+            out[o["plan_id"]] = {"stance": o["state"], "reason": o["exit_reason"] or o["why"], "r_net": o["r_net"], "fill_px": o["fill_px"], "limit_px": o["limit_px"]}
+    return out
+
+
+def by_ticker() -> Dict[str, Dict[str, Any]]:
+    """Latest agent stance per uppercase ticker (fallback when watch_targets rowid changed)."""
+    if not db_path().exists():
+        return {}
+    if os.getenv("PYTEST_CURRENT_TEST") and db_path() == (config.BASE_DIR / "data" / "agent_trades.db"):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    with _conn() as conn:
+        for r in conn.execute("SELECT UPPER(ticker) AS tk, decision, reason FROM agent_look WHERE ticker IS NOT NULL ORDER BY at").fetchall():
+            out[r["tk"]] = {"stance": r["decision"], "reason": r["reason"]}
+        for o in conn.execute("SELECT UPPER(ticker) AS tk, state, exit_reason, why, r_net, fill_px, limit_px FROM agent_order WHERE ticker IS NOT NULL ORDER BY id").fetchall():
+            out[o["tk"]] = {"stance": o["state"], "reason": o["exit_reason"] or o["why"], "r_net": o["r_net"], "fill_px": o["fill_px"], "limit_px": o["limit_px"]}
     return out
 
 

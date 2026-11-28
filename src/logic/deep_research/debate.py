@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.clients.llm_client import API_URL, query_local_llm
-from src.logic.deep_research.pass2 import _LOCAL_GPU_LOCK
+from src.logic.deep_research.pass2 import _gpu_guard
 
 logger = logging.getLogger(__name__)
 
-_MAX_LOCAL_DEBATE_CHARS = int(os.getenv("MAX_LOCAL_DEBATE_CHARS", "70000"))
+_MAX_LOCAL_DEBATE_CHARS = int(os.getenv("MAX_LOCAL_DEBATE_CHARS", "200000"))
 
 _BULL_SYS = (
     "You are a rigorous, evidence-based Bullish Technical & Fundamental Analyst operating under Ponytail Finance rules (Occam's Razor, minimal bloat, hard math). "
@@ -51,7 +51,7 @@ def _local_server_up() -> bool:
 def _run_agent(
     sys_prompt: str,
     user_prompt: str,
-    max_tokens: int = 1024,
+    max_tokens: int = 4096,
     force_local: bool = False,
     local_up: bool = True,
 ) -> str:
@@ -62,10 +62,9 @@ def _run_agent(
             if len(user_prompt) > _MAX_LOCAL_DEBATE_CHARS
             else user_prompt
         )
-        local_max_toks = min(max_tokens, 1536)
-        # Serialize Bull/Bear on local llama-server so each gets full batch speed (~238 vs 47 tok/s)
-        # AND reuses the shared debate_payload KV prefix at ~99% similarity instead of splitting -b 32.
-        with _LOCAL_GPU_LOCK:
+        local_max_toks = min(max_tokens, 6144)
+        # Run Bull and Bear concurrently across the 2 Deep GPU slots when LLM_LOCAL_CONCURRENCY >= 2
+        with _gpu_guard():
             res = query_local_llm(
                 system_prompt=sys_prompt,
                 user_prompt=local_prompt,
@@ -95,7 +94,7 @@ def run_debate(
     tdir: Path,
     dw_str: str = "",
     force_local: bool = False,
-    max_tokens: int = 1536,
+    max_tokens: int = 4096,
 ) -> DebateResult:
     """Run Bull/Bear debate + rebuttals (local LLM, 2 workers each round).
 
@@ -134,7 +133,7 @@ def run_debate(
 
     local_up = _local_server_up()
     if os.getenv("_DR_ACTIVE_TIER") == "MID":
-        max_tokens = int(os.getenv("MID_DEBATE_MAX_TOKENS", "900"))
+        max_tokens = int(os.getenv("MID_DEBATE_MAX_TOKENS", "1536"))
     logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2, max_tokens={max_tokens})...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
@@ -144,7 +143,10 @@ def run_debate(
 
     bull_rebuttal = ""
     bear_rebuttal = ""
-    if str(bull_case or "").strip() and str(bear_case or "").strip():
+    from src.utils.research_wrap_up import is_wrap_up_requested
+    if is_wrap_up_requested(ticker=ticker):
+        logger.info(f"[{ticker}] ⚡ Wrap-up requested — skipping Round 2 rebuttals and advancing directly to Pass 2.")
+    elif str(bull_case or "").strip() and str(bear_case or "").strip():
         logger.info(f"[{ticker}] Running Rebuttal Agents (workers=2)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             f_bull_reb = executor.submit(

@@ -140,6 +140,22 @@ def test_pb_lane_prior_is_none_without_a_measurement():
     assert _pb_lane_prior(None, True) is None
 
 
+def test_accurate_email_and_inbox_tags_respect_n200_threshold():
+    # Proven n>=200 negative EV (COIL n=403, -0.313R) -> 'negative ev', never 'measured' or vague 'unmeasured'
+    assert classify_setup_name("Coiled VCP")["tag"] == "negative ev"
+    assert classify_setup_name("MOVER_COIL")["tag"] == "negative ev"
+    # Stage-1 pre-scrape placeholders -> 'awaiting scrape' (no prior claimed)
+    for pre in ("Screener", "Measured Lane Check", "MEDIUM_PRIORITY", "MONITOR"):
+        r = classify_setup_name(pre)
+        assert r["tag"] == "awaiting scrape" and r["prior_win"] is None
+    # Underscore shadow variant -> 'watch only'
+    assert classify_setup_name("MOVER_WATCH_SHADOW")["tag"] == "watch only"
+    # Sub-200 families stay strictly 'unmeasured' until n>=200
+    for sub200 in ("Bullish Squeeze Release", "Early Ignition", "Research Reversal (Any Stage)", "MOVER_MOMENTUM_BREAKOUT"):
+        assert classify_setup_name(sub200)["tag"] == UNMEASURED
+
+
+
 def test_candidates_are_enriched_and_split_by_eligibility(tmp_path):
     """The table must not render 4 PB and 3 non-PB longs as seven equals."""
     import src.ui.routes.screener as sr

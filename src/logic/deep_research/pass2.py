@@ -52,6 +52,27 @@ def _detect_provider(use_remote: bool) -> tuple[bool, str]:
     return True, f"remote API ({model})"
 
 
+def _wrap_up_burst_model() -> Optional[str]:
+    """When the user clicks '⚡ Finish', burst not-yet-started synthesis calls to the fast external
+    OpenRouter model (~20s vs ~9 min local prefill+decode) while keeping normal runs 100% on Local GPU."""
+    has_or = bool(
+        os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("OPENROUTER_KEY")
+        or os.getenv("CHAT_OPEN_ROUTER_API_KEY")
+        or os.getenv("CHAT_OPENROUTER_API_KEY")
+    )
+    if not has_or:
+        return None
+    m = (
+        os.getenv("WRAP_UP_MODEL")
+        or os.getenv("FAST_LLM")
+        or os.getenv("WRITER_MODEL")
+        or os.getenv("OPENROUTER_MODEL")
+        or "z-ai/glm-5.3-flash"
+    )
+    return m.lstrip("=").strip() if m else "z-ai/glm-5.3-flash"
+
+
 def _call_model(
     system_prompt: str,
     user_prompt: str,
@@ -65,10 +86,38 @@ def _call_model(
     stats_out: Optional[dict] = None,
     max_tokens: int = 16384,
 ) -> str:
-    """Run one LLM pass: remote first, local-GPU fallback."""
+    """Run one LLM pass: normal runs stay on Local GPU (unless use_remote); '⚡ Finish' bursts to external cloud."""
     resp = None
     tool_ctx = f"The simulated date is {date_str}. Treat {date_str} as the present day.{' [INDEPENDENT]' if is_independent else ''}"
-    if use_remote:
+    allow_tools = (max_tool_batches is None) or (max_tool_batches > 0)
+    from src.utils.research_wrap_up import is_wrap_up_requested
+
+    burst_model = _wrap_up_burst_model() if (not use_remote and is_wrap_up_requested(ticker=ticker)) else None
+    if burst_model:
+        try:
+            logger.info(
+                f"[{ticker}] ⚡ Wrap-up burst: offloading {label} synthesis to external model ({burst_model}, 0 tool loops)..."
+            )
+            resp = query_local_llm(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=False,
+                use_openrouter=True,
+                model=burst_model,
+                image_paths=[],
+                use_tools=False,
+                max_tokens=min(max_tokens, 8192),
+                summarize_tool_context=tool_ctx,
+                max_tool_batches=0,
+                stats_out=stats_out,
+                reasoning_effort="low",
+                max_cont_attempts=0,
+            )
+        except Exception as e_b:
+            logger.warning(f"[{ticker}] Wrap-up cloud burst for {label} failed ({e_b}) — falling back to Local GPU.")
+            resp = None
+
+    if not resp and use_remote:
         try:
             resp = query_local_llm(
                 system_prompt=system_prompt,
@@ -76,7 +125,7 @@ def _call_model(
                 json_mode=False,
                 use_openrouter=True,
                 image_paths=image_paths,
-                use_tools=True,
+                use_tools=allow_tools,
                 max_tokens=max_tokens,
                 summarize_tool_context=tool_ctx,
                 max_tool_batches=max_tool_batches,
@@ -98,7 +147,7 @@ def _call_model(
                 json_mode=False,
                 use_openrouter=False,
                 image_paths=image_paths,
-                use_tools=True,
+                use_tools=allow_tools,
                 disable_thinking=True,
                 max_tokens=max_tokens,
                 summarize_tool_context=tool_ctx,
@@ -142,13 +191,28 @@ def run_pass2(
         )
         return Pass2Result(response=response, ind_response="")
 
-    # If using remote API or if local llama-server has >= 2 concurrent slots configured,
-    # Models A & B can safely execute concurrently across parallel worker threads.
-    local_concurrency = getattr(config, "LLM_LOCAL_CONCURRENCY", 1)
-    if will_use_remote or local_concurrency >= 2:
+    # Run Models A & B concurrently whenever 2 slots are actually free.
+    # 3 slots total: with 1 active Deep job, A+B take slots 1+2 and Local Triage keeps slot 3 (halves wall time).
+    # With 2+ active Deep jobs each job stays sequential (1 slot each) so we never oversubscribe the -c 256k KV.
+    from src.utils.research_wrap_up import is_wrap_up_requested as _wrap_p2_chk
+    if will_use_remote or _wrap_p2_chk(ticker=ticker):
+        run_concurrent = True
+    else:
+        try:
+            from src.ui.services.research_queue import get_active_deep_research_count
+
+            _slots = int(getattr(config, "LLM_LOCAL_CONCURRENCY", 3) or 3)
+            _deep = int(get_active_deep_research_count() or 0)
+            # This job is already counted in _deep; concurrent A+B needs one spare slot for B.
+            run_concurrent = bool(_deep <= 1 and (_slots - _deep) >= 2)
+        except Exception as e_p2:
+            logger.debug(f"[{ticker}] Pass 2 concurrency probe failed ({e_p2}); running sequentially")
+            run_concurrent = False
+
+    if run_concurrent:
         logger.info(
             f"[{ticker}] Pass 2 — launching Models A & B CONCURRENTLY "
-            f"({provider_label if will_use_remote else f'local-gpu, {local_concurrency} slots'})..."
+            f"({'remote' if will_use_remote else 'local-gpu, 2 free slots'})..."
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             fut_a = executor.submit(

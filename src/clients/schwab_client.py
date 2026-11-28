@@ -293,11 +293,20 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                     if last_px is not None and float(last_px) > 0:
                         is_extended = bool(q.get("postMarketChange") or q.get("postMarketPercentChange"))
                         f_raw = sym_val.get("fundamental") or {}
-                        fund = {k: f_raw.get(src) for k, src in (
-                            ("pe_ratio", "peRatio"), ("eps_ttm", "eps"), ("market_cap", "marketCap"),
-                            ("div_yield", "divYield"), ("last_earnings", "lastEarningsDate"),
-                            ("shares_outstanding", "sharesOutstanding"),
-                        ) if f_raw.get(src) is not None}
+                        is_etf_sym = (
+                            str(sym_val.get("assetSubType") or "").upper() in ("ETF", "ETN", "CEF")
+                            or sym_key in {"SPY", "QQQ", "IWM", "DIA", "SMH", "SOXX", "VOO", "VTI", "TLT", "GLD", "XLF", "XLK", "XLE", "XLV", "ARKK"}
+                        )
+                        # Schwab reports trust mark-to-market gains as GAAP EPS/PE on ETFs (e.g. QQQ P/E 5.43, EPS $112); strip company-only fields on ETFs
+                        fund_fields = (
+                            (("div_yield", "divYield"), ("shares_outstanding", "sharesOutstanding"))
+                            if is_etf_sym else (
+                                ("pe_ratio", "peRatio"), ("eps_ttm", "eps"), ("market_cap", "marketCap"),
+                                ("div_yield", "divYield"), ("last_earnings", "lastEarningsDate"),
+                                ("shares_outstanding", "sharesOutstanding"),
+                            )
+                        )
+                        fund = {k: f_raw.get(src) for k, src in fund_fields if f_raw.get(src) is not None}
                         q_dict = {
                             "symbol": sym_key,
                             "last_price": float(last_px),
@@ -440,22 +449,98 @@ def calculate_intraday_atr(symbol: str, frequency: int = 5, period: int = 14) ->
 
 
 
-def get_unusual_options_flow(ticker: str) -> str:
+def get_unusual_options_flow(
+    ticker: str,
+    contract_type: str = "ALL",
+    min_dte: Optional[int] = None,
+    max_dte: Optional[int] = None,
+    moneyness: str = "ALL",
+    strike_low: Optional[float] = None,
+    strike_high: Optional[float] = None,
+    aggressor_side: str = "ALL",
+    order_filter: str = "ALL",
+    min_vol_oi: Optional[float] = None,
+    min_premium_usd: Optional[float] = None,
+    sort_by: str = "premium",
+    top_n: int = 25,
+    include_breakdown: bool = True,
+    query_intent: str = "",
+) -> str:
     """
-    Fetches the option chain and returns full institutional options flow intelligence:
-    Put/Call volume ratio, session traded premium distribution, 4-pillar AI digest,
-    and the top whale orders & sweeps tape.
+    Targeted Schwab options-flow & positioning query engine.
+    Supports DTE windowing (0DTE up to 400d LEAPS), CALL/PUT filtering, OTM/ATM/ITM or strike-band slicing,
+    ASK_BUY vs BID_SELL aggressor filtering, Vol/OI fresh-opening sorting, and per-expiration IV skew + OI walls.
     """
     sym = ticker.upper().strip()
-    data = get_unusual_options_flow_data(sym)
+    req_days = int(max_dte) if (max_dte is not None and int(max_dte) > 90) else None
+    data = get_unusual_options_flow_data(sym, days_out_override=req_days)
     if data.get("status") == "error":
         return f"Error: {data.get('error')}"
 
-    anomalies = data.get("anomalies", [])
-    if not anomalies:
-        return f"No unusual options flow detected for {sym} in the next 90 days."
+    all_anomalies = data.get("anomalies", [])
+    exp_rows = data.get("expiry_breakdown", []) or []
+    if not all_anomalies and not exp_rows:
+        return f"No unusual options flow detected for {sym} in the next {data.get('days_out', 90)} days."
 
     spot = float(data.get("underlying_price") or 0.0)
+    ctype_u = str(contract_type or "ALL").upper().strip()
+    money_u = str(moneyness or "ALL").upper().strip()
+    agg_u = str(aggressor_side or "ALL").upper().strip()
+    ord_u = str(order_filter or "ALL").upper().strip()
+    sort_l = str(sort_by or "premium").lower().strip()
+    cap_n = max(5, min(int(top_n or 25), 60))
+
+    filtered = []
+    for a in all_anomalies:
+        dte_a = int(a.get("dte", 0))
+        if min_dte is not None and dte_a < int(min_dte):
+            continue
+        if max_dte is not None and dte_a > int(max_dte):
+            continue
+        cp_u = str(a.get("type") or a.get("c_p") or "").upper()
+        if ctype_u in ("CALL", "CALLS") and not cp_u.startswith("C"):
+            continue
+        if ctype_u in ("PUT", "PUTS") and not cp_u.startswith("P"):
+            continue
+        st_v = float(a.get("strike", 0.0))
+        if strike_low is not None and st_v < float(strike_low):
+            continue
+        if strike_high is not None and st_v > float(strike_high):
+            continue
+        if spot > 0 and money_u in ("OTM", "ITM", "ATM"):
+            itm_flag = bool(a.get("in_the_money"))
+            atm_band = abs(st_v - spot) / spot <= 0.02
+            if money_u == "ATM" and not atm_band:
+                continue
+            if money_u == "OTM" and itm_flag:
+                continue
+            if money_u == "ITM" and not itm_flag:
+                continue
+        bs_u = str(a.get("b_s") or "").upper()
+        if agg_u in ("ASK_BUY", "BUY", "ASK") and bs_u != "BUY":
+            continue
+        if agg_u in ("BID_SELL", "SELL", "BID") and bs_u != "SELL":
+            continue
+        ot_u = str(a.get("order_type") or "").upper()
+        if ord_u == "UNUSUAL_ONLY" and ot_u not in ("WHALE", "SWEEP"):
+            continue
+        if ord_u == "WHALES_ONLY" and ot_u != "WHALE" and float(a.get("premium") or 0) < 250_000:
+            continue
+        if min_vol_oi is not None and float(a.get("vol_to_oi") or 0.0) < float(min_vol_oi):
+            continue
+        if min_premium_usd is not None and float(a.get("premium") or 0.0) < float(min_premium_usd):
+            continue
+        filtered.append(a)
+
+    if sort_l in ("vol_to_oi", "vol_oi", "unusual"):
+        filtered.sort(key=lambda x: (float(x.get("vol_to_oi") or 0), int(x.get("premium") or 0)), reverse=True)
+    elif sort_l == "volume":
+        filtered.sort(key=lambda x: (int(x.get("volume") or 0), int(x.get("premium") or 0)), reverse=True)
+    elif sort_l == "dte":
+        filtered.sort(key=lambda x: (int(x.get("dte") or 0), -int(x.get("premium") or 0)))
+    else:
+        filtered.sort(key=lambda x: (int(x.get("premium") or 0), int(x.get("timestamp_epoch") or 0)), reverse=True)
+
     c_vol = int(data.get("total_call_volume") or 0)
     p_vol = int(data.get("total_put_volume") or 0)
     c_prem = float(data.get("total_call_premium") or 0.0)
@@ -465,13 +550,81 @@ def get_unusual_options_flow(ticker: str) -> str:
     p_pct = 100 - c_pct
     p_to_c = float(data.get("put_to_call") or 1.0)
     bias_label = data.get("sentiment_label") or "Balanced Flow"
+    bull_dir = float(data.get("bullish_premium") or 0.0)
+    bear_dir = float(data.get("bearish_premium") or 0.0)
+
+    active_filters = []
+    if ctype_u != "ALL":
+        active_filters.append(f"type={ctype_u}")
+    if min_dte is not None or max_dte is not None:
+        active_filters.append(f"DTE={min_dte if min_dte is not None else 0}..{max_dte if max_dte is not None else data.get('days_out', 90)}")
+    if money_u != "ALL":
+        active_filters.append(f"moneyness={money_u}")
+    if strike_low is not None or strike_high is not None:
+        active_filters.append(f"strikes=${strike_low or 0}..${strike_high or 'max'}")
+    if agg_u != "ALL":
+        active_filters.append(f"aggressor={agg_u}")
+    if ord_u != "ALL":
+        active_filters.append(f"class={ord_u}")
+    if min_vol_oi is not None:
+        active_filters.append(f"vol/OI>={min_vol_oi}x")
+    if min_premium_usd is not None:
+        active_filters.append(f"prem>=${int(min_premium_usd):,}")
+    if sort_l != "premium":
+        active_filters.append(f"sort={sort_l}")
 
     output = [
-        f"### 🔥 INSTITUTIONAL OPTIONS FLOW & WHALE DIGEST: ${sym} (Spot: ${spot:.2f})" if spot > 0 else f"### 🔥 INSTITUTIONAL OPTIONS FLOW & WHALE DIGEST: ${sym}",
-        f"• **Flow Sentiment & Bias:** {bias_label}",
-        f"• **Put / Call Volume Ratio:** **{p_to_c:.2f}** ({c_vol:,} Calls vs {p_vol:,} Puts)",
-        f"• **Traded Session Dollar Premium:** **${tot_prem/1e6:.1f}M Total** (Calls: {c_pct}% [${c_prem/1e6:.1f}M] · Puts: {p_pct}% [${p_prem/1e6:.1f}M])",
+        f"### 🔥 SCHWAB INSTITUTIONAL OPTIONS FLOW & POSITIONING: ${sym} (Spot: ${spot:.2f})" if spot > 0 else f"### 🔥 SCHWAB INSTITUTIONAL OPTIONS FLOW & POSITIONING: ${sym}",
     ]
+    if query_intent and str(query_intent).strip():
+        output.append(f"• **Analyst Query Intent:** {str(query_intent).strip()}")
+    if active_filters:
+        output.append(f"• **Applied Query Filters:** `{', '.join(active_filters)}` ({len(filtered)} matching institutional prints out of {len(all_anomalies)} total)")
+    output.extend([
+        f"• **Chain-Wide Sentiment ({data.get('days_out', 90)}d):** {bias_label}",
+        f"• **Put / Call Volume Ratio:** **{p_to_c:.2f}** ({c_vol:,} Calls vs {p_vol:,} Puts)",
+        f"• **Session Dollar Premium:** **${tot_prem/1e6:.2f}M Total** (Calls: {c_pct}% [${c_prem/1e6:.2f}M] · Puts: {p_pct}% [${p_prem/1e6:.2f}M])",
+        f"• **Aggressive Directional Flow (Ask-Buy vs Bid-Sell):** Bullish **${bull_dir/1e6:.2f}M** vs Bearish **${bear_dir/1e6:.2f}M** (Net: **{(bull_dir - bear_dir)/1e6:+.2f}M**)",
+    ])
+
+    # Per-Expiration Term Structure, Skew & OI Walls (filtered to requested DTE window)
+    if include_breakdown and exp_rows:
+        f_exps = [
+            e for e in exp_rows
+            if (min_dte is None or e["dte"] >= int(min_dte)) and (max_dte is None or e["dte"] <= int(max_dte))
+        ]
+        if f_exps:
+            output.append("\n#### 📅 Per-Expiration Positioning, IV Term Structure & OI Walls:")
+            output.append("| Expiry (DTE) | Call Prem | Put Prem | Net Dir Flow | ATM IV | 25d Put-Call Skew | Call OI Wall | Put OI Wall |")
+            output.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+            for e in f_exps[:10]:
+                cp_s = f"${e['call_prem']/1e6:.2f}M" if e["call_prem"] >= 1e6 else f"${e['call_prem']/1e3:.0f}k"
+                pp_s = f"${e['put_prem']/1e6:.2f}M" if e["put_prem"] >= 1e6 else f"${e['put_prem']/1e3:.0f}k"
+                nd = e["net_dir_prem"]
+                nd_s = f"{'+' if nd >= 0 else '-'}${abs(nd)/1e6:.2f}M" if abs(nd) >= 1e6 else f"{'+' if nd >= 0 else '-'}${abs(nd)/1e3:.0f}k"
+                iv_s = f"{e['atm_iv']:.1f}%" if e["atm_iv"] is not None else "--"
+                sk_s = f"{e['skew_25d']:+.1f}%" if e["skew_25d"] is not None else "--"
+                cw_s = f"${e['call_wall_strike']:.1f} ({e['call_wall_oi']:,})" if e["call_wall_strike"] else "--"
+                pw_s = f"${e['put_wall_strike']:.1f} ({e['put_wall_oi']:,})" if e["put_wall_strike"] else "--"
+                output.append(f"| {e['expiry']} ({e['dte']}d) | {cp_s} | {pp_s} | **{nd_s}** | {iv_s} | {sk_s} | {cw_s} | {pw_s} |")
+
+    # Strike-level institutional clusters inside filtered slice
+    if filtered:
+        call_ask_by_strike: Dict[float, int] = {}
+        put_ask_by_strike: Dict[float, int] = {}
+        for a in filtered:
+            st_k = float(a.get("strike", 0.0))
+            pr_k = int(a.get("premium") or 0)
+            if a.get("c_p") == "Call" and a.get("b_s") == "BUY":
+                call_ask_by_strike[st_k] = call_ask_by_strike.get(st_k, 0) + pr_k
+            elif a.get("c_p") == "Put" and a.get("b_s") == "BUY":
+                put_ask_by_strike[st_k] = put_ask_by_strike.get(st_k, 0) + pr_k
+        top_c_strikes = sorted(call_ask_by_strike.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        top_p_strikes = sorted(put_ask_by_strike.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        if top_c_strikes or top_p_strikes:
+            c_txt = ", ".join(f"${k:g} (${v/1e3:.0f}k)" for k, v in top_c_strikes) or "none"
+            p_txt = ", ".join(f"${k:g} (${v/1e3:.0f}k)" for k, v in top_p_strikes) or "none"
+            output.append(f"\n• **Aggressive Ask-Lift Strike Magnets:** Call Buying: {c_txt} | Put Buying: {p_txt}")
 
     # 4-Pillar AI Flow Intelligence
     try:
@@ -497,24 +650,29 @@ def get_unusual_options_flow(ticker: str) -> str:
         logger.debug(f"AI summary generation failed in tool output: {e_ai}")
 
     # Whale Tape Table
-    output.append(f"\n#### 🐋 Top Institutional Whale Blocks & Sweeps (Next 90 Days):")
-    output.append("| Time | Type | Strike | Expiry (DTE) | Side | Price | Flow | Class | Volume | OI | Vol/OI | Traded Prem |")
-    output.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
-
-    for a in anomalies[:20]:
-        t_type = a.get("c_p") or a.get("type", "CALL")
-        strike = f"${float(a.get('strike', 0)):.1f}"
-        exp = f"{a.get('expiry', '')} ({a.get('dte', 0)}d)"
-        side = a.get("side", "Mid")
-        px = f"${float(a.get('price', 0)):.2f}"
-        bs = a.get("b_s", "BUY")
-        otype = a.get("order_type", "Sweep")
-        vol = f"{int(a.get('volume', 0)):,}"
-        oi = f"{int(a.get('open_interest', 0)):,}"
-        v_oi = f"{a.get('vol_to_oi', 1)}x"
-        prem = a.get("premium", 0)
-        prem_str = f"${prem/1e6:.2f}M" if prem >= 1e6 else f"${prem/1000:.0f}k"
-        output.append(f"| {a.get('time', '--')} | {t_type} | {strike} | {exp} | {side} | {px} | **{bs}** | {otype} | {vol} | {oi} | {v_oi} | **{prem_str}** |")
+    hdr_scope = "Filtered Institutional Prints" if active_filters else f"Top Institutional Whale Blocks & Sweeps (Next {data.get('days_out', 90)} Days)"
+    output.append(f"\n#### 🐋 {hdr_scope}:")
+    if not filtered:
+        output.append("_No prints matched your exact filter combination — widen `min_dte`/`max_dte`, lower `min_vol_oi`/`min_premium_usd`, or set `aggressor_side='ALL'`._")
+    else:
+        output.append("| Time | Type | Strike | Expiry (DTE) | Side | Price | Flow | Class | Delta | IV | Volume | OI | Vol/OI | Traded Prem |")
+        output.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+        for a in filtered[:cap_n]:
+            t_type = a.get("c_p") or a.get("type", "CALL")
+            strike = f"${float(a.get('strike', 0)):.1f}"
+            exp = f"{a.get('expiry', '')} ({a.get('dte', 0)}d)"
+            side = a.get("side", "Mid")
+            px = f"${float(a.get('price', 0)):.2f}"
+            bs = a.get("b_s", "BUY")
+            otype = a.get("order_type", "Sweep")
+            dlt = f"{float(a.get('delta', 0)):+.2f}"
+            iv_p = f"{float(a.get('iv', 0)):.0f}%" if float(a.get("iv") or 0) > 0 else "--"
+            vol = f"{int(a.get('volume', 0)):,}"
+            oi = f"{int(a.get('open_interest', 0)):,}"
+            v_oi = f"{a.get('vol_to_oi', 1)}x"
+            prem = a.get("premium", 0)
+            prem_str = f"${prem/1e6:.2f}M" if prem >= 1e6 else f"${prem/1000:.0f}k"
+            output.append(f"| {a.get('time', '--')} | {t_type} | {strike} | {exp} | {side} | {px} | **{bs}** | {otype} | {dlt} | {iv_p} | {vol} | {oi} | {v_oi} | **{prem_str}** |")
 
     output.append(f"\n[⚡ Open Dedicated Options Flow Page in New Tab](/options-flow/{sym})")
     return "\n".join(output)
@@ -524,17 +682,110 @@ _OPTIONS_FLOW_CACHE = {}
 _CACHE_TTL = 60  # seconds
 
 
-def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> dict:
+# Shared raw option-chain cache: GEX and session-flow both need the same Schwab /chains
+# payload, so coalesce into one non-blocking bounded call per (sym, shape) per TTL.
+_CHAIN_RAW_CACHE: Dict[str, tuple] = {}
+_CHAIN_RAW_LOCKS: Dict[str, threading.Lock] = {}
+_CHAIN_RAW_LOCKS_GUARD = threading.Lock()
+_CHAIN_FETCH_SEQ = 0
+_CHAIN_RAW_TTL_RTH = 60.0
+_CHAIN_RAW_TTL_CLOSED = 900.0  # chains are static outside RTH; don't spam re-downloads
+
+
+def _market_hours_now() -> bool:
+    try:
+        import zoneinfo
+        n = datetime.now(zoneinfo.ZoneInfo("America/New_York"))
+        if n.weekday() >= 5:
+            return False
+        t = n.hour * 60 + n.minute
+        return 9 * 60 + 15 <= t <= 16 * 60 + 30
+    except Exception:
+        return True
+
+
+def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: int = 45,
+                                  force_refresh: bool = False) -> dict:
+    """One bounded Schwab /chains call shared by GEX + session-flow so they stop
+    downloading the same chain twice per cycle. Raises RuntimeError on transport/HTTP
+    failure; callers check data['status']. Concurrent callers (including force_refresh)
+    for the same key coalesce onto a single in-flight request."""
+    global _CHAIN_FETCH_SEQ
+    schwab_sym = sym.upper().strip().replace(".", "/")
+    key = f"{schwab_sym}:{strike_count}:{days_out}"
+    ttl = _CHAIN_RAW_TTL_RTH if _market_hours_now() else _CHAIN_RAW_TTL_CLOSED
+    hit = _CHAIN_RAW_CACHE.get(key)
+    if not force_refresh and hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    client = get_schwab_client()
+    with _CHAIN_RAW_LOCKS_GUARD:
+        lock = _CHAIN_RAW_LOCKS.setdefault(key, threading.Lock())
+        seq_at_entry = _CHAIN_FETCH_SEQ
+    with lock:
+        hit = _CHAIN_RAW_CACHE.get(key)
+        if hit and (
+            (not force_refresh and time.time() - hit[0] < ttl)
+            or (hit[2] > seq_at_entry and hit[3] is client)
+        ):
+            return hit[1]
+        to_date = (datetime.now() + timedelta(days=days_out)).date()
+        import concurrent.futures
+        last_err = "no attempt"
+        ladder = (strike_count, 50) if strike_count > 50 else (strike_count,)
+        for s in dict.fromkeys(ladder):
+            # ponytail: explicit shutdown(wait=False) — `with ThreadPoolExecutor` calls
+            # shutdown(wait=True) on exit, blocking 60s+ on a hung socket despite timeout.
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                r = pool.submit(
+                    client.get_option_chain,
+                    schwab_sym,
+                    contract_type=client.Options.ContractType.ALL,
+                    strike_count=s,
+                    to_date=to_date,
+                ).result(timeout=6.0)
+            except concurrent.futures.TimeoutError:
+                last_err = f"TimeoutError(strike_count={s})"
+                continue  # oversized ETF chain payload timed out: step down to 50 strikes once
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}".rstrip(": ")
+                break
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and data.get("status") == "SUCCESS":
+                    with _CHAIN_RAW_LOCKS_GUARD:
+                        _CHAIN_FETCH_SEQ += 1
+                        seq_done = _CHAIN_FETCH_SEQ
+                    _CHAIN_RAW_CACHE[key] = (time.time(), data, seq_done, client)
+                return data
+            last_err = f"HTTP {r.status_code} {(r.text or '')[:200]}"
+    raise RuntimeError(f"Schwab option chain fetch failed for {schwab_sym}: {last_err}")
+
+
+def get_unusual_options_flow_data(
+    ticker: str,
+    force_refresh: bool = False,
+    days_out_override: Optional[int] = None,
+    strike_count_override: Optional[int] = None,
+) -> dict:
     """
-    Fetches the 90-day option chain from Schwab API and returns structured
-    institutional sweep metrics + anomaly contract table.
+    Fetches the option chain from Schwab API (default 90d, expandable up to 400d for LEAPS/macro flow)
+    and returns structured institutional sweep metrics, per-expiration OI walls & IV skew, and anomaly tape.
     """
     sym = ticker.upper().strip()
     schwab_sym = sym.replace(".", "/")  # Handle share classes like BRK.B -> BRK/B
     now_ts = datetime.now().timestamp()
-    
-    if not force_refresh and sym in _OPTIONS_FLOW_CACHE:
-        cached_ts, cached_data = _OPTIONS_FLOW_CACHE[sym]
+
+    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
+    default_days = 45 if is_index_etf else 90
+    days_out = max(default_days, min(int(days_out_override), 400)) if days_out_override else default_days
+    s_count = max(40, min(int(strike_count_override), 120)) if strike_count_override else 80
+    cache_id = sym if (days_out == default_days and s_count == 80) else f"{sym}:{days_out}:{s_count}"
+
+    if not force_refresh and cache_id in _OPTIONS_FLOW_CACHE:
+        cached_ts, cached_data = _OPTIONS_FLOW_CACHE[cache_id]
         if now_ts - cached_ts < _CACHE_TTL:
             return cached_data
 
@@ -548,47 +799,10 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
             "error": f"Schwab API client is not authenticated: {e}",
             "anomalies": []
         }
-
-    now = datetime.now()
-    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
-    days_out = 45 if is_index_etf else 90
-    s_count = 40 if is_index_etf else 70
-    to_date = now + timedelta(days=days_out)
     
     try:
-        # Note: Schwab API rejects from_date if it is today or in the past (HTTP 400).
-        # Use tuned strike_count & date window to prevent massive payload timeouts on daily-expiration ETFs
-        import concurrent.futures
-        def _fetch_chain_direct():
-            return client.get_option_chain(
-                schwab_sym,
-                contract_type=client.Options.ContractType.ALL,
-                strike_count=s_count,
-                to_date=to_date.date()
-            )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
-            _fut = _pool.submit(_fetch_chain_direct)
-            r = _fut.result(timeout=8.0)
-
-        if r.status_code != 200:
-            err_detail = r.text[:300] if r.text else f"HTTP {r.status_code}"
-            logger.error(f"Schwab API error for {sym}: HTTP {r.status_code} - {err_detail}")
-            spot = 0.0
-            try:
-                from src.clients.quote_router import get_quote_router
-                q = get_quote_router().get_quote(sym)
-                if q and q.last_price > 0:
-                    spot = q.last_price
-            except Exception:
-                pass
-            return {
-                "ticker": sym,
-                "status": "error",
-                "error": f"Schwab API returned HTTP {r.status_code}: {err_detail}",
-                "underlying_price": spot,
-                "anomalies": []
-            }
-        data = r.json()
+        data = fetch_schwab_option_chain_raw(schwab_sym, strike_count=s_count,
+                                             days_out=days_out, force_refresh=force_refresh)
     except Exception as e:
         logger.error(f"Failed to fetch option chain from Schwab for {sym}: {e}")
         spot = 0.0
@@ -627,17 +841,46 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
     spot_price = float(data.get("underlyingPrice", 0.0))
     anomalies = []
     tape_count = 0
+    expiry_stats: Dict[str, Dict[str, Any]] = {}
 
     import zoneinfo
     et_tz = zoneinfo.ZoneInfo("America/New_York")
 
     for side, exp_map in [("CALL", data.get("callExpDateMap", {})), ("PUT", data.get("putExpDateMap", {}))]:
         for exp_str, strikes in exp_map.items():
-            exp_date = exp_str.split(":")[0]
+            exp_parts = exp_str.split(":")
+            exp_date = exp_parts[0]
+            exp_dte_hdr = int(exp_parts[1]) if len(exp_parts) > 1 and exp_parts[1].lstrip("-").isdigit() else 0
+            es = expiry_stats.setdefault(exp_date, {
+                "expiry": exp_date, "dte": exp_dte_hdr,
+                "call_vol": 0, "put_vol": 0, "call_oi": 0, "put_oi": 0,
+                "call_prem": 0, "put_prem": 0, "net_dir_prem": 0,
+                "top_call_oi": (0, 0.0), "top_put_oi": (0, 0.0),
+                "atm_ivs": [], "put25_ivs": [], "call25_ivs": [],
+            })
             for strike, contracts in strikes.items():
+                strike_f = float(strike)
                 for c in contracts:
                     vol = int(c.get("totalVolume", 0))
                     oi = int(c.get("openInterest", 0))
+                    iv_val = float(c.get("volatility", 0.0) or 0.0)
+                    dlt_val = float(c.get("delta", 0.0) or 0.0)
+                    if side == "CALL":
+                        es["call_vol"] += max(0, vol)
+                        es["call_oi"] += max(0, oi)
+                        if oi > es["top_call_oi"][0]:
+                            es["top_call_oi"] = (oi, strike_f)
+                        if 0 < iv_val < 500 and 0.20 <= dlt_val <= 0.32:
+                            es["call25_ivs"].append(iv_val)
+                    else:
+                        es["put_vol"] += max(0, vol)
+                        es["put_oi"] += max(0, oi)
+                        if oi > es["top_put_oi"][0]:
+                            es["top_put_oi"] = (oi, strike_f)
+                        if 0 < iv_val < 500 and -0.32 <= dlt_val <= -0.20:
+                            es["put25_ivs"].append(iv_val)
+                    if spot_price > 0 and 0 < iv_val < 500 and abs(strike_f - spot_price) / spot_price <= 0.025:
+                        es["atm_ivs"].append(iv_val)
                     last_size = int(c.get("lastSize", 0))
                     bid = round(float(c.get("bid", 0.0)), 2)
                     ask = round(float(c.get("ask", 0.0)), 2)
@@ -654,6 +897,14 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
 
                     # True cumulative session notional volume traded on this strike
                     prem = int(vol * eff_px * 100)
+                    if side == "CALL":
+                        es["call_prem"] += prem
+                    else:
+                        es["put_prem"] += prem
+                    if ask > 0 and eff_px >= ask - 0.01:
+                        es["net_dir_prem"] += prem if side == "CALL" else -prem
+                    elif bid > 0 and eff_px <= bid + 0.01:
+                        es["net_dir_prem"] += -prem if side == "CALL" else prem
 
                     # Institutional filter: exclude retail dust (<50 vol and <$25k premium) unless unusual (vol > oi)
                     if prem < 25_000 and vol < 50 and not (oi > 0 and vol > oi):
@@ -682,7 +933,9 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                         bs = "SELL"
                     else:
                         side_tag = "Mid"
-                        bs = "BUY" if eff_px >= mid else "SELL"
+                        # Inside-spread/mid prints are honestly unlabeled: never
+                        # count them as directional BUY/SELL premium.
+                        bs = "MID"
 
                     # 2. TYPE CLASSIFICATION (Whale, Sweep, Block, Split)
                     is_unusual_purple = bool(oi > 0 and vol > oi and vol >= 50)
@@ -720,6 +973,8 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
                         "open_interest": oi,
                         "vol_to_oi": vol_to_oi,
                         "delta": round(float(c.get("delta", 0.0)), 3),
+                        "iv": round(float(c.get("volatility", 0.0) or 0.0), 1),
+                        "gamma": round(float(c.get("gamma", 0.0) or 0.0), 4),
                         "bid": bid,
                         "ask": ask,
                         "mid": mid,
@@ -750,6 +1005,11 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
     sentiment_ratio = round(bullish_prem / total_prem_dir, 3) if total_prem_dir > 0 else 0.50
 
     put_to_call = round(put_vol / max(call_vol, 1), 3)
+    tot_prem = call_prem + put_prem
+    call_pct = round((call_prem / tot_prem) * 100) if tot_prem > 0 else 50
+    put_pct = 100 - call_pct
+    is_bear = ((put_to_call >= 1.20 and put_pct >= 52) or (put_pct >= 58 and put_to_call >= 0.95)) and call_pct < 58
+    is_bull = (not is_bear) and (((put_to_call <= 0.82 and call_pct >= 52) or (call_pct >= 58 and put_to_call <= 1.05)) and put_pct < 58)
 
     if not anomalies:
         # Empty tape: put_to_call would compute as 0.0 and read as maximal
@@ -757,23 +1017,51 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
         sentiment = "NEUTRAL"
         flow_sentiment = "Neutral"
         sentiment_label = "No Unusual Flow"
-    elif put_to_call >= 1.25 or sentiment_ratio <= 0.42:
+    elif is_bear:
         sentiment = "BEARISH_SWEEPS"
         flow_sentiment = "Bearish"
-        sentiment_label = f"Heavy Bearish Put Flow (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M vs Calls ${call_prem/1e6:.1f}M)"
-    elif put_to_call <= 0.80 or sentiment_ratio >= 0.58:
+        sentiment_label = f"Heavy Put Activity (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M vs Calls ${call_prem/1e6:.1f}M)"
+    elif is_bull:
         sentiment = "BULLISH_SWEEPS"
         flow_sentiment = "Bullish"
-        sentiment_label = f"Bullish Call Accumulation (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
+        sentiment_label = f"Bullish Call Activity (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
     else:
         sentiment = "MIXED"
         flow_sentiment = "Neutral"
-        sentiment_label = f"Balanced Flow (P/C {put_to_call:.2f})"
+        sentiment_label = f"Balanced / Two-Way Chain (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
+
+    expiry_breakdown = []
+    for ed, es in sorted(expiry_stats.items(), key=lambda kv: kv[0]):
+        if es["call_vol"] + es["put_vol"] <= 0 and es["call_oi"] + es["put_oi"] <= 0:
+            continue
+        atm_iv = round(sum(es["atm_ivs"]) / len(es["atm_ivs"]), 1) if es["atm_ivs"] else None
+        skew_25d = (
+            round((sum(es["put25_ivs"]) / len(es["put25_ivs"])) - (sum(es["call25_ivs"]) / len(es["call25_ivs"])), 1)
+            if es["put25_ivs"] and es["call25_ivs"] else None
+        )
+        expiry_breakdown.append({
+            "expiry": ed,
+            "dte": es["dte"],
+            "call_vol": es["call_vol"],
+            "put_vol": es["put_vol"],
+            "call_oi": es["call_oi"],
+            "put_oi": es["put_oi"],
+            "call_prem": es["call_prem"],
+            "put_prem": es["put_prem"],
+            "net_dir_prem": es["net_dir_prem"],
+            "atm_iv": atm_iv,
+            "skew_25d": skew_25d,
+            "call_wall_strike": es["top_call_oi"][1] if es["top_call_oi"][0] > 0 else None,
+            "call_wall_oi": es["top_call_oi"][0],
+            "put_wall_strike": es["top_put_oi"][1] if es["top_put_oi"][0] > 0 else None,
+            "put_wall_oi": es["top_put_oi"][0],
+        })
 
     result = {
         "ticker": sym,
         "status": "ok",
         "underlying_price": spot_price,
+        "days_out": days_out,
         "total_anomalies_count": len(unusual),
         "tape_count": tape_count,
         "call_sweeps_count": len(unusual_calls),
@@ -784,16 +1072,20 @@ def get_unusual_options_flow_data(ticker: str, force_refresh: bool = False) -> d
         "total_put_premium": put_prem,
         "put_call_volume_ratio": put_to_call,
         "put_call_premium_ratio": round(put_prem / max(call_prem, 1), 2),
+        "bullish_premium": bullish_prem,
+        "bearish_premium": bearish_prem,
+        "as_of": datetime.now(et_tz).strftime("%H:%M:%S"),
         "sentiment": sentiment,
         "flow_sentiment": flow_sentiment,
         "sentiment_score": sentiment_ratio,
         "put_to_call": put_to_call,
         "sentiment_label": sentiment_label,
-        "anomalies": anomalies[:200],
+        "anomalies": anomalies[:250],
+        "expiry_breakdown": expiry_breakdown,
         "cached_at": datetime.now().strftime("%I:%M:%S %p")
     }
 
-    _OPTIONS_FLOW_CACHE[sym] = (now_ts, result)
+    _OPTIONS_FLOW_CACHE[cache_id] = (now_ts, result)
     return result
 
 

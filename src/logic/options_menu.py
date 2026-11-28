@@ -408,10 +408,11 @@ def _cc_monthly_target() -> float:
 
 
 def _covered_call(exps: List[str], fetch, spot: float, shares: float, em_pct: float, atr: float,
-                  today: date, earnings: Optional[str], target: Optional[float] = None) -> Dict[str, Any]:
+                  today: date, earnings: Optional[str], target: Optional[float] = None,
+                  core_compounder: bool = False, min_strike: float = 0.0) -> Dict[str, Any]:
     """Covered call sized to a monthly income goal: scan every OTM call 14-60 DTE and take the one that meets
     the goal with the lowest odds of the shares being called away. Without a qualifying strike, the best
-    monthly income that keeps those odds at or under 50%."""
+    monthly income that keeps those odds at or under 50% (<=20% on core compounders)."""
     from src.logic.scenario_plans import daily_sigma, touch_odds
 
     target = _cc_monthly_target() if target is None else target
@@ -436,12 +437,22 @@ def _covered_call(exps: List[str], fetch, spot: float, shares: float, em_pct: fl
                           "monthly": monthly, "earn": bool(_flag(exp, earnings))})
     if not cands:
         return {"structure": "NONE", "summary": f"no liquid OTM call {CC_DTE[0]}-{CC_DTE[1]} DTE"}
-    clean = [c for c in cands if not c["earn"]] or cands
-    hit = [c for c in clean if c["monthly"] >= target]
+    if core_compounder:
+        clean = [c for c in cands if not c["earn"]]
+        if not clean:
+            return {"structure": "NONE", "summary": "core compounder: skipped — all expiries cross earnings"}
+        otm_floor = max(spot * 1.06, float(min_strike or 0.0))
+        far_otm = [c for c in clean if c["k"] >= otm_floor]
+        if far_otm:
+            clean = far_otm
+    else:
+        clean = [c for c in cands if not c["earn"]] or cands
+    max_p = 20.0 if core_compounder else 50.0
+    hit = [c for c in clean if c["monthly"] >= target and (not core_compounder or c["p"] <= max_p)]
     if hit:
         best = min(hit, key=lambda c: (c["p"], -c["monthly"]))
     else:
-        safe = [c for c in clean if c["p"] <= 50] or clean
+        safe = [c for c in clean if c["p"] <= max_p] or clean
         best = max(safe, key=lambda c: c["monthly"])
     credit = best["mid"] * contracts * 100
     out = {"structure": "COVERED_CALL", "expiration": best["exp"], "short_strike": best["k"], "long_strike": None,
@@ -506,7 +517,11 @@ def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: f
             logger.debug(f"[{ticker}] shifted_chain zone quote skipped: {e}")
     if str(kind or "").upper() == "MANAGE" and held_qty >= 100 and not bear:
         try:
-            menu["covered_call"] = _covered_call(exps, fetch, spot, held_qty, em_pct, atr, today, earnings)
+            is_core = str(ticker or "").upper() in ("GOOGL", "GOOG", "AMZN")
+            menu["covered_call"] = _covered_call(
+                exps, fetch, spot, held_qty, em_pct, atr, today, earnings,
+                core_compounder=is_core, min_strike=float(lv.get("t1") or 0.0),
+            )
         except Exception as e:
             menu["covered_call"] = {"structure": "NONE", "summary": f"chain error: {type(e).__name__}"}
     return menu
@@ -576,26 +591,31 @@ def evaluate_option_actionability(menu: Dict[str, Any], side: str = "LONG", verd
     raw_ps = (mt.get(s_key) or mt.get("ATR_FLOOR_STOP") or {}).get("p_touch_21b")
     p_t1 = _f(raw_pt) if raw_pt is not None else None
     p_stp = _f(raw_ps) if raw_ps is not None else None
-    stop_shield = bool(p_stp is not None and p_stp >= 75.0)
+    stop_shield = bool(p_stp is not None and p_stp >= 60.0)
     out: Dict[str, Any] = {"actionable": False, "tier": None, "plan": None, "contracts": 0,
                            "mc_ev_r": None, "mc_stop_pct": p_stp, "mc_stop_shield": stop_shield, "reason": ""}
     if v_up == "CASH_SKIP" and not (bear and veto_up == "HARD_FUNDAMENTAL"):
         out["reason"] = "CASH_SKIP thesis cannot auto-upgrade to options"
         return out
-    # Selling bullish premium into a confirmed downtrend is the worst measured lane: INCOME went
-    # 0W/12L (-12.81R) and CASH_SECURED_PUT lost 13.3% a trade in SPY <= 20 EMA tape.
-    if not bear and spy_above_ema20 is False:
-        out["reason"] = "SPY below 20 EMA: bullish premium selling (CSP / bull put) blocked"
-        return out
+    # Selling bullish premium (CSP / bull put) into SPY <= 20 EMA lost -12.81R (0W/12L),
+    # whereas defined-risk DEBIT call spreads (BULL_CALL_SPREAD) are capped-risk longs and MUST NOT be blocked here!
     hz = horizons or {}
     want = "UNFAVORABLE" if bear else "FAVORABLE"
-    if hz and not any((hz.get(k) or {}).get("stance") == want for k in ("1W", "1M")):
-        out["reason"] = f"no {want} 1W/1M horizon"
-        return out
+    opp = "FAVORABLE" if bear else "UNFAVORABLE"
+    if hz:
+        has_want_1w1m = any((hz.get(k) or {}).get("stance") == want for k in ("1W", "1M"))
+        has_3m_long = (not bear and (hz.get("3M") or {}).get("stance") == want
+                       and not any((hz.get(k) or {}).get("stance") == opp for k in ("1W", "1M")))
+        if not (has_want_1w1m or has_3m_long):
+            out["reason"] = f"no {want} 1W/1M horizon"
+            return out
     for key in ("tactical_spread", "leaps"):
         m = menu.get(key) or {}
         s = str(m.get("structure") or "").upper()
         if s in ("", "NONE"):
+            continue
+        if not bear and spy_above_ema20 is False and s in ("CASH_SECURED_PUT", "BULL_PUT_SPREAD", "PUT_CREDIT_SPREAD"):
+            out["reason"] = out["reason"] or "SPY below 20 EMA: bullish premium selling (CSP / bull put) blocked"
             continue
         r = _f(m.get("r_at_t1"))
         if r is None or r < floor:

@@ -545,7 +545,7 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
             # Check if active unexpired thesis already exists: do not overwrite an EARLIER open thesis
             # unless force_update or new breakout_level. A same-day rerun always overwrites its own levels.
             existing = cursor.execute(
-                "SELECT date, thesis_id, expires_on, status, side, tactical_stop, entry_zone_low, entry_zone_high, breakout_level FROM watch_targets WHERE ticker = ?",
+                "SELECT date, thesis_id, expires_on, status, side, tactical_stop, target_1, entry_zone_low, entry_zone_high, breakout_level, raw_json FROM watch_targets WHERE ticker = ?",
                 (ticker,)
             ).fetchone()
             if existing and not data.get("force_update"):
@@ -558,6 +558,20 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     logger.info(f"[watch_manager] Active IN_TRADE {ex_side} for {ticker}; skipping opposite-side ({side}) overwrite.")
                     return
                 same_day = str(ex_dict.get("date") or "")[:10] == date_str[:10]
+                # Preserve live stateful tranche progress (filled_shares > 0 or recalibrated_at) across same-date syncs
+                if same_day and ex_dict.get("raw_json"):
+                    try:
+                        ex_raw = json.loads(ex_dict["raw_json"]) if isinstance(ex_dict["raw_json"], str) else (ex_dict["raw_json"] or {})
+                        ex_lay = (ex_raw.get("shares_plan") or {}).get("layers") or {}
+                        if ex_lay and (int(ex_lay.get("filled_shares") or 0) > 0 or ex_lay.get("recalibrated_at")):
+                            shares_plan["layers"] = ex_lay
+                            if ex_lay.get("stop"):
+                                shares_plan["tactical_stop"] = float(ex_lay["stop"])
+                            if ex_lay.get("target_1"):
+                                shares_plan["target_1"] = float(ex_lay["target_1"])
+                            data["shares_plan"] = shares_plan
+                    except Exception:
+                        pass
                 if ex_status in ("IN_TRADE", "IN_ZONE", "STALKING", "WATCH") and not same_day:
                     has_new_bo = float(breakout_level or 0.0) > 0 and float(ex_dict.get("breakout_level") or 0.0) <= 0
                     if not has_new_bo:
@@ -677,7 +691,14 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     invalidation_condition=excluded.invalidation_condition,
                     invalidation_rationale=excluded.invalidation_rationale,
                     status=CASE 
-                        WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.status 
+                        WHEN watch_targets.status = 'IN_TRADE' AND (
+                            watch_targets.user_taken = 1
+                            OR (
+                                UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%SKIP%'
+                                AND UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%CUT%'
+                                AND UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%REJECT%'
+                            )
+                        ) THEN watch_targets.status 
                         ELSE excluded.status 
                     END,
                     is_active=CASE
@@ -687,6 +708,10 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     user_taken=CASE
                         WHEN watch_targets.date != excluded.date OR (excluded.suggestion_id IS NOT NULL AND excluded.suggestion_id IS NOT watch_targets.suggestion_id) THEN 0
                         ELSE watch_targets.user_taken
+                    END,
+                    fill_price=CASE
+                        WHEN watch_targets.date != excluded.date AND COALESCE(watch_targets.user_taken, 0) = 0 AND excluded.status != 'IN_TRADE' THEN NULL
+                        ELSE watch_targets.fill_price
                     END,
                     suggestion_id=COALESCE(excluded.suggestion_id, watch_targets.suggestion_id),
                     thesis_id=excluded.thesis_id,
@@ -1033,7 +1058,16 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                 if rsi2:
                     if verdict != "ENTER" or stop_val is None:
                         continue
-                    e_low = round(float(stop_val) + 0.01, 4)
+                    # Never place entry_zone_low $0.01 above stop (created 80 0.00-ATR stop traps like BLK/BRK.B/LIN):
+                    # enforce >= 1.0x ATR (or >= 2%) buffer above stop, clamped <= entry_high.
+                    _atr_s = float(s.get("atr_at_signal") or 0.0)
+                    _eh_f = float(e_high or 0.0)
+                    _st_f = float(stop_val)
+                    _buf = max(_atr_s * 1.0, (_eh_f or _st_f) * 0.02)
+                    if _eh_f > _st_f:
+                        e_low = round(min(_eh_f, max(_st_f + _buf, _eh_f * 0.985)), 2)
+                    else:
+                        e_low = round(_st_f + _buf, 2)
 
                 cursor.execute(
                     f"""
@@ -1135,18 +1169,22 @@ def sweep_expired_watch_targets(days: int = 21, as_of_date: Optional[str] = None
                 if is_expired:
                     # A NEXT_OPEN / RSI2 setup whose order already filled in suggested_trades_audit
                     # is IN_TRADE, not expired: promote it instead of killing a live position.
+                    aud_fill = None
                     filled_aud = False
                     try:
-                        filled_aud = bool(cursor.execute(
-                            "SELECT 1 FROM suggested_trades_audit WHERE ticker = ? AND date = ? AND status = 'IN_TRADE' LIMIT 1",
+                        aud_row = cursor.execute(
+                            "SELECT entry_price FROM suggested_trades_audit WHERE ticker = ? AND date = ? AND status = 'IN_TRADE' ORDER BY is_primary DESC LIMIT 1",
                             (ticker, r["date"]),
-                        ).fetchone())
+                        ).fetchone()
+                        if aud_row is not None:
+                            filled_aud = True
+                            aud_fill = float(aud_row[0]) if aud_row[0] and float(aud_row[0]) > 0 else None
                     except Exception:
                         filled_aud = False
                     if filled_aud:
                         cursor.execute(
-                            "UPDATE watch_targets SET status = 'IN_TRADE', expires_on = NULL, updated_at = ? WHERE ticker = ? AND date = ?",
-                            (now, ticker, r["date"]),
+                            "UPDATE watch_targets SET status = 'IN_TRADE', fill_price = COALESCE(fill_price, ?), expires_on = NULL, updated_at = ? WHERE ticker = ? AND date = ?",
+                            (aud_fill, now, ticker, r["date"]),
                         )
                         continue
                     cursor.execute(
@@ -1266,6 +1304,7 @@ def update_target_live_state(
     alert_type: Optional[str] = None,
     is_actionable_now: Optional[int] = None,
     evaluation_verdict: Optional[str] = None,
+    fill_price: Optional[float] = None,
 ) -> None:
     """Update live price, distance, status, alert state, and actionability for a ticker."""
     now = _now_iso()
@@ -1288,6 +1327,10 @@ def update_target_live_state(
             cursor = conn.cursor()
             query_parts = ["last_price = ?", "status = ?", "distance_to_entry_pct = ?", "updated_at = ?"]
             params: list = [live_price, status, distance_to_entry_pct, now]
+            eff_fill = fill_price if (fill_price is not None and float(fill_price) > 0) else (live_price if (status_upper == "IN_TRADE" and live_price and float(live_price) > 0) else None)
+            if eff_fill is not None:
+                query_parts.append("fill_price = COALESCE(fill_price, ?)")
+                params.append(round(float(eff_fill), 2))
             if alert_type:
                 query_parts.extend(["last_alert_type = ?", "last_alert_at = ?"])
                 params.extend([alert_type, now])
@@ -1307,6 +1350,65 @@ def update_target_live_state(
                 params,
             )
             conn.commit()
+
+
+def persist_recalibrated_layers(
+    ticker: str,
+    layers: Dict[str, Any],
+    *,
+    tactical_stop: Optional[float] = None,
+    target_1: Optional[float] = None,
+    fill_price: Optional[float] = None,
+    quantity: Optional[float] = None,
+    status: Optional[str] = None,
+) -> bool:
+    """Atomically persist recalibrated tranche state, ratcheted stop, blended target, and fill basis."""
+    sym = str(ticker or "").strip().upper()
+    if not sym or not isinstance(layers, dict):
+        return False
+    now = _now_iso()
+    with _db_lock:
+        with _get_connection() as conn:
+            cur = conn.cursor()
+            row = cur.execute("SELECT raw_json, tactical_stop, target_1 FROM watch_targets WHERE ticker = ?", (sym,)).fetchone()
+            if not row:
+                return False
+            try:
+                raw = json.loads(row["raw_json"]) if row["raw_json"] else {}
+            except Exception:
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            sp = raw.get("shares_plan") if isinstance(raw.get("shares_plan"), dict) else {}
+            sp["layers"] = layers
+            eff_stop = float(tactical_stop) if tactical_stop and float(tactical_stop) > 0 else float(layers.get("stop") or row["tactical_stop"] or 0.0)
+            eff_t1 = float(target_1) if target_1 and float(target_1) > 0 else float(layers.get("target_1") or row["target_1"] or 0.0)
+            if eff_stop > 0:
+                sp["tactical_stop"] = round(eff_stop, 2)
+            if eff_t1 > 0:
+                sp["target_1"] = round(eff_t1, 2)
+            raw["shares_plan"] = sp
+            parts = ["raw_json = ?", "updated_at = ?"]
+            params: list = [json.dumps(raw, default=str), now]
+            if eff_stop > 0:
+                parts.extend(["tactical_stop = ?", "invalidation_price = ?"])
+                params.extend([round(eff_stop, 2), round(eff_stop, 2)])
+            if eff_t1 > 0:
+                parts.append("target_1 = ?")
+                params.append(round(eff_t1, 2))
+            if fill_price is not None and float(fill_price) > 0:
+                parts.append("fill_price = ?")
+                params.append(round(float(fill_price), 2))
+            if quantity is not None and float(quantity) > 0:
+                parts.append("quantity = ?")
+                params.append(float(quantity))
+            if status:
+                parts.append("status = ?")
+                params.append(str(status).upper())
+            params.append(sym)
+            cur.execute(f"UPDATE watch_targets SET {', '.join(parts)} WHERE ticker = ?", params)
+            conn.commit()
+            return True
 
 
 def log_trigger_alert(ticker: str, trigger_type: str, message: str, spot_price: float) -> None:

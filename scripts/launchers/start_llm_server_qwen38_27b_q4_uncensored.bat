@@ -27,6 +27,6 @@ REM -ts 53,47: Balanced layer distribution across dual GPUs
 REM --split-mode layer: Parallel tensor distribution across dual GPUs
 REM Total Footprint: Fits comfortably in 32GB VRAM across RTX 5070 Ti + RTX 5060 Ti with zero OOM!
 
-D:\My-Projects\Stock\llama-cpp-server\llama-server.exe -m "D:\My-Projects\Stock\models\Qwen3.8-27B-UD-Q4_K_XL.gguf" --mmproj "D:\My-Projects\Stock\models\mmproj-Qwen3.8-27B-F16.gguf" -md "D:\My-Projects\Stock\models\MTP\mtp-Qwen3.8-27B-Q4_0.gguf" --spec-type draft-mtp --spec-draft-n-max 2 --host 127.0.0.1 --port 8000 -c 196608 --parallel 3 -kvu -fa on -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 -b 2048 -ub 512 -ngl 999 -ts 53,47 --split-mode layer --temp 0.7 --top-p 0.80 --top-k 20 --min-p 0.0 --presence-penalty 1.5 --repeat-penalty 1.0 -a "qwen,gpt-4,qwen-coder,qwen3.8-27b" --jinja --reasoning off -lv 3 --log-file "%LLM_LOG%"
+D:\My-Projects\Stock\llama-cpp-server\llama-server.exe -m "D:\My-Projects\Stock\models\Qwen3.8-27B-UD-Q4_K_XL.gguf" --mmproj "D:\My-Projects\Stock\models\mmproj-Qwen3.8-27B-F16.gguf" -md "D:\My-Projects\Stock\models\MTP\mtp-Qwen3.8-27B-Q4_0.gguf" --spec-type draft-mtp --spec-draft-n-max 2 --host 0.0.0.0 --port 8000 -c 196608 --parallel 3 -kvu -fa on -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 -b 2048 -ub 512 -ngl 999 -ts 53,47 --split-mode layer --temp 0.7 --top-p 0.80 --top-k 20 --min-p 0.0 --presence-penalty 1.5 --repeat-penalty 1.0 -a "qwen,gpt-4,qwen-coder,qwen3.8-27b" --jinja --reasoning off -lv 3 --log-file "%LLM_LOG%"
 
 pause

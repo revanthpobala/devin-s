@@ -48,10 +48,20 @@ class PluginManager:
     def list_plugins(self) -> List[Dict[str, str]]:
         return [{"name": p.name, "description": p.description} for p in self._plugins.values()]
 
-    def run_all(self, ticker: str, df: pd.DataFrame, dw: Dict[str, Any]) -> Dict[str, Any]:
-        """Runs all registered plugins and combines their enriched outputs."""
+    _CHAIN_PLUGINS = frozenset({"options_skew_gex", "schwab_analytics"})
+
+    def run_all(
+        self,
+        ticker: str,
+        df: pd.DataFrame,
+        dw: Dict[str, Any],
+        include_options_chains: bool = True,
+    ) -> Dict[str, Any]:
+        """Runs registered plugins (Deep Research/Chat tool runs all; CSV/Local Research passes include_options_chains=False)."""
         combined: Dict[str, Any] = {}
         for name, plugin in self._plugins.items():
+            if not include_options_chains and name in self._CHAIN_PLUGINS:
+                continue
             try:
                 res = plugin.run(ticker, df, dw)
                 if isinstance(res, dict):
@@ -65,8 +75,13 @@ class PluginManager:
 plugin_manager = PluginManager()
 
 
-def enrich_datawindow_with_plugins(ticker: str, df: pd.DataFrame, snapshot: Dict[str, Any]) -> Dict[str, Any]:
-    """Helper to run all registered analytics plugins and enrich the snapshot."""
-    plugin_results = plugin_manager.run_all(ticker, df, snapshot)
+def enrich_datawindow_with_plugins(
+    ticker: str,
+    df: pd.DataFrame,
+    snapshot: Dict[str, Any],
+    include_options_chains: bool = False,
+) -> Dict[str, Any]:
+    """Helper to run analytics plugins (OHLC + Tastytrade volatility by default; chains/GEX opt-in)."""
+    plugin_results = plugin_manager.run_all(ticker, df, snapshot, include_options_chains=include_options_chains)
     snapshot.update(plugin_results)
     return snapshot

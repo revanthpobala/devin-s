@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(.env)",
+      "Read(**/.env)",
+      "Read(.env.local)",
+      "Read(**/.env.local)",
+      "Read(.env.production)",
+      "Read(**/.env.production)",
+      "Read(.env.development)",
+      "Read(**/.env.development)",
+      "Read(.env.staging)",
+      "Read(**/.env.staging)",
+      "Read(service_account.json)",
+      "Read(**/service_account.json)",
+      "Read(*service_account*.json)",
+      "Read(**/*service_account*.json)",
+      "Read(*service-account*.json)",
+      "Read(**/*service-account*.json)",
+      "Write(.env)",
+      "Write(**/.env)",
+      "Write(.env.local)",
+      "Write(**/.env.local)",
+      "Write(.env.production)",
+      "Write(**/.env.production)",
+      "Write(.env.development)",
+      "Write(**/.env.development)",
+      "Write(.env.staging)",
+      "Write(**/.env.staging)",
+      "Write(service_account.json)",
+      "Write(**/service_account.json)",
+      "Write(*service_account*.json)",
+      "Write(**/*service_account*.json)",
+      "Write(*service-account*.json)",
+      "Write(**/*service-account*.json)"
+    ]
+  }
+}

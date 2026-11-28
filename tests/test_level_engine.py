@@ -78,10 +78,12 @@ def test_build_omits_absent_levels_never_fabricates():
 
 
 def test_build_mirrors_short_side_directions():
-    levels = build_armed_levels(META_PLAN, side="SHORT", high_20d=None)
+    levels = build_armed_levels(META_PLAN, side="SHORT", high_20d=760.0)
     by_kind = {lv.kind: lv for lv in levels}
     assert by_kind[KIND_T1].direction == "DOWN"
     assert by_kind[KIND_ZONE_TOP].direction == "DOWN"
+    assert by_kind[KIND_STOP].direction == "UP"
+    assert by_kind[KIND_HIGH_20D].direction == "UP"
 
 
 # ---------------------------------------------------------------------------

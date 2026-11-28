@@ -198,7 +198,7 @@ def check_agent(date: str) -> None:
         d = [x for x in d if x >= 0]
         return min(d) if d else None
 
-    ask = lambda sys_p, usr: query_local_llm(sys_p, usr, json_mode=True, max_tokens=500, disable_thinking=True)
+    ask = lambda sys_p, usr: query_local_llm(sys_p, usr, json_mode=True, max_tokens=700, disable_thinking=True)
     for ev in ag.manage({p["id"]: p["last_price"] for p in plans if p.get("last_price")}) + ag.propose(plans, equity, earnings_days, ask):
         _emit(ev)
 

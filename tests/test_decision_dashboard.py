@@ -264,6 +264,56 @@ def test_rejected_plan_banner_in_render():
     assert "LEVELS REJECTED" in md
 
 
+def test_short_decision_render_uses_short_directions():
+    """AAOI 2026-11-27 regression: a SHORT arbitration was rendered with long-side
+    instructions ('Buy zone', stop 'under' the fill, invalidation close 'below',
+    and long Pine reference stops)."""
+    lv = {
+        "entry_low": {"level": "KEY_RESISTANCE_1", "price": 48.22, "source": "key res"},
+        "entry_high": {"level": "VP_HVN_ABOVE", "price": 48.35, "source": "hvn"},
+        "stop": {"level": "DYNAMIC_SHORT_STRUCTURAL_STOP", "price": 49.91, "source": "dynamic"},
+        "target_1": {"level": "PINE_SHORT_TARGET", "price": 32.60, "source": "Pine"},
+        "target_2": {"level": "CONF_FLOOR_14D", "price": 23.75, "source": "conformal"},
+    }
+    res = _res(levels=lv, verdict="CASH_SKIP", entry_kind="ZONE")
+    reg = {
+        "PINE_SHORT_STOP": {"price": 50.50, "source": "Short Stop Loss"},
+        "ATR_CEILING_STOP": {"price": 50.20, "source": "computed ceiling"},
+    }
+    fails = ["ZONE short entry 48.22 is too far above close 39.4 (+22.4%): unfillable fantasy rally"]
+    md = c.render(
+        "AAOI", "2026-11-27", "SHORT",
+        {"verdict": "CASH_SKIP", "contract_failures": fails},
+        res, fails, "FAIL",
+        {"bar_date": "2026-11-27", "close": 39.40, "live": 39.30, "atr": 6.749, "forming": True},
+        {"thesis": ["t"]}, display=(reg, []),
+    )
+
+    assert "Short zone:** $48.22 – $48.35" in md
+    assert "Buy zone" not in md
+    assert "limit order below spot" not in md
+    assert "0.23 ATR above the highest fill $48.35" in md
+    assert "Invalidation:** a daily close above $49.91" in md
+    assert "Pine short stop $50.50" in md and "ATR-ceiling stop $50.20" in md
+    assert "Pine stop $" not in md and "ATR-floor stop $" not in md
+    assert "9.24 filled at the entry" in md
+    assert "0.65 at the close" in md and "0.63 at the live price" in md
+    assert "Check failed: ZONE short entry" not in md
+
+    wrapped = c.compose_narrative_md(
+        "# AAOI | $39.67 | 2026-11-27\n\n**Verdict:** **ARMED (floor defense)** at $999.99",
+        "Model A thesis", md, [39.67],
+        dec_label="AVOID", verdict="CASH_SKIP", side="SHORT", fails=fails,
+    )
+    assert wrapped.startswith("# AAOI | $39.67 | 2026-11-27\n\n> **⚖️ BINDING CONTRACT RULING: AVOID (CASH_SKIP · SHORT side)**")
+    assert "$999.99 ⚠️" in wrapped and "$39.67 ⚠️" not in wrapped
+    rewrapped = c.compose_narrative_md(
+        wrapped, "Model A thesis", md, [39.67],
+        dec_label="AVOID", verdict="CASH_SKIP", side="SHORT", fails=fails,
+    )
+    assert rewrapped == wrapped
+
+
 def test_rejected_line_style_helper():
     """The real assertion lives in tests/research_rejected_lines.test.js (node --test)."""
     import shutil
@@ -293,6 +343,28 @@ def test_decision_label_buy_and_wait_paths():
     assert _dec(res=armed, facts={"live": 99.0})["code"] == "BUY_ON_PULLBACK"
     wait = {"levels": _LV, "verdict": "ARMED", "veto": "NONE", "entry_kind": "BREAKOUT"}
     assert _dec(res=wait, facts={"live": 96.0})["code"] == "WAIT"
+
+
+def test_short_decision_labels_and_no_entry_watch_honesty():
+    sh_lv = {
+        "entry_low": {"price": 48.22}, "entry_high": {"price": 48.35},
+        "stop": {"price": 55.0}, "target_1": {"price": 32.60},
+    }
+    # Below the armed short zone -> SELL_ON_RALLY (not WAIT, and not inverted px > hi)
+    armed_sh = {"levels": sh_lv, "verdict": "ARMED", "veto": "NONE", "entry_kind": "ZONE"}
+    d_below = _dec({"side": "SHORT"}, res=armed_sh, facts={"live": 39.67})
+    assert d_below["code"] == "SELL_ON_RALLY" and "below the armed short zone" in d_below["why"][0]
+
+    # Inside the short zone with R:R >= 2 -> SELL_NOW
+    d_in = _dec({"side": "SHORT"}, res=armed_sh, facts={"live": 48.30})
+    assert d_in["code"] == "SELL_NOW"
+
+    # WATCH with NO_ENTRY and no scenarios never lies that "the armed levels fire the alert"
+    no_trig_sh = {"levels": {"stop": {"price": 256.87}, "target_1": {"price": 232.36}},
+                  "verdict": "WATCH", "veto": "NONE", "entry_kind": "NONE"}
+    d_psx = _dec({"side": "SHORT"}, res=no_trig_sh, facts={"live": 242.37})
+    assert d_psx["code"] == "WAIT" and "no short entry trigger is armed" in d_psx["why"][0]
+    assert "armed levels fire the alert" not in d_psx["why"][0]
 
 
 # --- grounded pack ---------------------------------------------------------------

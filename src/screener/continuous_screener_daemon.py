@@ -104,6 +104,24 @@ def enrich_candidates_with_tastytrade(
             "beta": beta,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        # Stamp empirically measured vehicle routing directly onto every screener survivor (10y SPX500 study)
+        try:
+            from src.tracking.forward_log import measurement_badge
+            c_side = str(p.get("side", "LONG")).upper()
+            if c_side == "SHORT":
+                p["recommended_vehicle"] = "BEAR_PUT_SPREAD"
+                p["vehicle_badge"] = measurement_badge("BEAR_PUT_SPREAD")
+            elif iv_rank is not None and iv_rank < 45.0:
+                p["recommended_vehicle"] = "BULL_CALL_SPREAD"
+                p["vehicle_badge"] = measurement_badge("BULL_CALL_SPREAD")
+            elif iv_rank is not None and iv_rank >= 40.0:
+                p["recommended_vehicle"] = "CSP_THETA"
+                p["vehicle_badge"] = measurement_badge("CSP_THETA")
+            else:
+                p["recommended_vehicle"] = "LAYERED_ENTRY"
+                p["vehicle_badge"] = measurement_badge("LAYERED_ENTRY")
+        except Exception:
+            pass
 
         # Auto-Register 24/7 Tastytrade Cloud Quote Alerts for High/Medium Priority Setups.
         # Idempotent: existing cloud alerts are checked first so repeated scans do not
@@ -850,7 +868,11 @@ class ContinuousScreenerDaemon(threading.Thread):
             stop = long_p.get("stop")
             target_1 = long_p.get("target") or long_p.get("target_1")
             setup_lane = triage.get("setup_lane") or llm_d.get("setup_lane") or "MOMENTUM_BREAKOUT"
-            lane_label = "MEASURED" if setup_lane in ("CODE20", "RR_SETUP", "RSI2") else "UNMEASURED"
+            try:
+                from src.tracking.forward_log import lane_label as _lane_label
+                lane_label = _lane_label(setup_lane)
+            except Exception:
+                lane_label = "UNMEASURED"
 
             # Check mover / zone-arrival conditions:
             # 1. Price moved >= 5.0% from dossier spot
@@ -966,14 +988,22 @@ class ContinuousScreenerDaemon(threading.Thread):
         long_picks: List[Dict[str, Any]],
         short_picks: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Longs first, always.
+        """Rank Longs by empirical 10y alpha sweet spot (IVR < 45 Quiet Bases + PB funnel first);
+        in Bear market tide (SPY <= 20 EMA), interleave top Stage-4 Bear Put Spread candidates behind
+        the top 2 RS-Leader Longs so bearish defined-risk puts also earn Deep Research slots."""
+        def _long_key(p: Dict[str, Any]) -> tuple:
+            ivr = (p.get("tastytrade") or {}).get("iv_rank")
+            low_iv_bonus = 1 if (ivr is not None and float(ivr) < 45.0) else 0
+            pb_bonus = 1 if p.get("pb_funnel") else 0
+            sc = float(p.get("priority_score") or 0.0)
+            return (-pb_bonus, -low_iv_bonus, -sc)
 
-        Short-first ordering was removed after the 10-year verbatim run: mechanical single-stock
-        shorting measured PF 0.74 (70% IS) / 0.79 (30% OOS) across 9,112 trades with 75% stopped out
-        in 4-7 days. Bear tape buys cash, not short exposure, so short candidates are queued AFTER
-        longs and never consume a research slot ahead of a long setup.
-        """
-        return list(long_picks) + list(short_picks)
+        sorted_longs = sorted(long_picks, key=_long_key)
+        sorted_shorts = sorted(short_picks, key=lambda p: -float(p.get("priority_score") or 0.0))
+        tide_bear = str((self.last_market_tide or {}).get("regime") or "").upper() in ("BEAR", "BEARISH", "DOWNTREND")
+        if tide_bear and sorted_shorts:
+            return sorted_longs[:2] + sorted_shorts[:2] + sorted_longs[2:] + sorted_shorts[2:]
+        return sorted_longs + sorted_shorts
 
     def evaluate_and_dispatch_deep_research(
         self,

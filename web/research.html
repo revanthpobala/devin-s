@@ -14,14 +14,14 @@
   <script src="/static/vendor/marked.min.js"></script>
 
   <!-- Base Cockpit Stylesheet -->
-  <link rel="stylesheet" href="/static/css/base.css?v=55">
+  <link rel="stylesheet" href="/static/css/base.css?v=89">
   <link rel="stylesheet" href="/static/css/components.css?v=55">
   <link rel="stylesheet" href="/static/css/layout.css?v=55">
-  <link rel="stylesheet" href="/static/css/research_report.css?v=1">
+  <link rel="stylesheet" href="/static/css/research_report.css?v=8">
   
   <style>
     :root {
-      --header-h: 58px;
+      --header-h: 50px;
       --copilot-w: 390px;
     }
 
@@ -38,104 +38,329 @@
       overflow: hidden;
     }
 
-    /* Top Navigation Header (Sticky) */
+    /* Unified Top Command Header (Sticky, Zero Clipping) */
     .research-header {
       position: sticky;
       top: 0;
-      z-index: 50;
+      z-index: 60;
       flex-shrink: 0;
-      height: var(--header-h);
+      min-height: var(--header-h);
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 14px;
+      padding: 4px 12px;
       gap: 8px;
-      box-shadow: 0 1px 4px rgba(0,0,0,0.06);
+      box-shadow: 0 1px 4px rgba(0,0,0,0.05);
     }
 
-    .header-left, .header-right {
+    .header-left {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
+      flex-wrap: nowrap;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       flex-wrap: nowrap;
       flex-shrink: 0;
     }
 
-    /* Secondary Controls Toolbar (Collapsible) */
-    .research-toolbar {
+    .hdr-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border);
       flex-shrink: 0;
+      margin: 0 1px;
+    }
+
+    /* Inline Tactical Key-Levels Chip in Header */
+    .hdr-levels-chip {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
       background: var(--bg-subtle);
-      border-bottom: 1px solid var(--border);
-      padding: 4px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .hdr-levels-chip:hover {
+      border-color: var(--cyan);
+      background: rgba(6, 182, 212, 0.08);
+    }
+
+    /* Interactive Calendar Date Picker */
+    .cal-picker-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      height: 28px;
+      flex-shrink: 0;
+    }
+    .cal-step-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      width: 22px;
+      height: 100%;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+    .cal-step-btn:hover:not(:disabled) {
+      color: var(--cyan);
+      background: rgba(6, 182, 212, 0.1);
+    }
+    .cal-step-btn:disabled {
+      opacity: 0.3;
+      cursor: default;
+    }
+    .cal-trigger-btn {
+      background: transparent;
+      border: none;
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      color: var(--text-main);
+      height: 100%;
+      padding: 0 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+    .cal-trigger-btn:hover {
+      color: var(--cyan);
+      background: rgba(6, 182, 212, 0.08);
+    }
+    .cal-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      width: 268px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.26);
+      padding: 10px;
+      z-index: 200;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cal-pop-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      transition: all 0.2s ease;
-      font-size: 11px;
+      gap: 4px;
     }
-    .toolbar-left, .toolbar-right {
-      display: flex;
+    .cal-month-lbl {
+      font-family: var(--font-heading);
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--text-main);
+    }
+    .cal-nav-btn {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      border-radius: 5px;
+      width: 24px;
+      height: 24px;
+      cursor: pointer;
+      font-weight: 800;
+      font-size: 12px;
+      display: inline-flex;
       align-items: center;
-      gap: 7px;
-      flex-wrap: nowrap;
+      justify-content: center;
+    }
+    .cal-nav-btn:hover {
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+    .cal-dow-grid, .cal-days-grid {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 3px;
+      text-align: center;
+    }
+    .cal-dow {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      padding: 2px 0;
+    }
+    .cal-day {
+      position: relative;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      opacity: 0.42;
+      cursor: default;
+    }
+    .cal-day.has-report {
+      opacity: 1;
+      cursor: pointer;
+      color: var(--text-main);
+      font-weight: 800;
+      background: rgba(6, 182, 212, 0.10);
+      border-color: rgba(6, 182, 212, 0.32);
+    }
+    .cal-day.has-report:hover {
+      background: rgba(6, 182, 212, 0.22);
+      border-color: var(--cyan);
+    }
+    .cal-day.has-report::after {
+      content: '';
+      position: absolute;
+      bottom: 3px;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--emerald);
+    }
+    .cal-day.is-today {
+      box-shadow: inset 0 0 0 1px var(--cyan);
+    }
+    .cal-day.is-selected {
+      opacity: 1;
+      background: var(--cyan) !important;
+      color: #fff !important;
+      border-color: var(--cyan) !important;
+      font-weight: 900;
+    }
+    .cal-day.is-selected::after {
+      background: #fff;
+    }
+    .cal-sessions-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+      max-height: 66px;
+      overflow-y: auto;
+    }
+    .cal-sess-chip {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .cal-sess-chip:hover, .cal-sess-chip.active {
+      border-color: var(--cyan);
+      color: var(--cyan);
+      background: rgba(6, 182, 212, 0.10);
+    }
+
+    /* Joined Command Group: Ticker + Tier + Run */
+    .run-cmd-group {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      height: 28px;
+      padding: 0 2px 0 0;
+      gap: 2px;
       flex-shrink: 0;
     }
-    .toolbar-item {
+    .run-cmd-input {
+      background: transparent;
+      border: none;
+      border-right: 1px solid var(--border);
+      color: var(--text-main);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 800;
+      width: 58px;
+      height: 100%;
+      padding: 0 6px;
+      text-transform: uppercase;
+      outline: none;
+    }
+    .run-cmd-input:focus {
+      background: var(--bg-surface);
+    }
+    .run-cmd-tier {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 700;
+      height: 100%;
+      padding: 0 4px;
+      cursor: pointer;
+      outline: none;
+    }
+    .run-cmd-btn {
+      height: 24px;
+      padding: 0 9px;
+      font-size: 11px;
+      font-weight: 800;
+      border-radius: 5px;
+      border: none;
+      background: linear-gradient(135deg, #7c3aed, #6d28d9);
+      color: #fff;
+      cursor: pointer;
+      white-space: nowrap;
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      font-size: 11px;
-      color: var(--text-muted);
+      transition: filter 0.15s ease;
     }
-    .toolbar-icon {
-      font-size: 11px;
+    .run-cmd-btn:hover {
+      filter: brightness(1.08);
     }
-    .toolbar-label {
-      font-size: 11px;
-      font-weight: 700;
-      color: var(--text-muted);
+
+    @media (max-width: 1220px) {
+      .ticker-hero-name, .hdr-levels-chip { display: none !important; }
+      .hide-lbl-md { display: none; }
     }
-    .toolbar-select {
-      background: var(--bg-surface);
-      border: 1px solid var(--border);
-      color: var(--text-main);
-      padding: 3px 6px;
-      border-radius: var(--radius-md);
-      font-size: 11px;
-      font-family: var(--font-sans);
-      outline: none;
-      cursor: pointer;
-    }
-    .toolbar-select:focus {
-      border-color: var(--cyan);
-    }
-    .toolbar-divider {
-      width: 1px;
-      height: 15px;
-      background: var(--border);
-      margin: 0 2px;
-    }
-    .toolbar-util-btn {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--border);
-      color: var(--text-muted);
-      border-radius: var(--radius-sm);
-      padding: 2px 7px;
-      font-size: 10px;
-      font-weight: 700;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      transition: all 0.15s ease;
-    }
-    .toolbar-util-btn:hover {
-      background: rgba(56, 189, 248, 0.1);
-      color: var(--cyan);
-      border-color: var(--cyan);
+    @media (max-width: 960px) {
+      .research-header { flex-wrap: wrap; padding: 5px 10px; }
     }
 
     /* Controls Modal Elements */
@@ -687,27 +912,30 @@
       background: var(--bg-surface);
     }
 
-    /* Tab Bar */
+    /* Tab Bar (Single-Row Horizontal Strip) */
     .tab-bar {
       flex-shrink: 0;
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 6px;
       background: var(--bg-subtle);
-      padding: 6px 14px;
+      padding: 3px 8px;
       border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+    .tab-bar::-webkit-scrollbar {
+      height: 3px;
     }
     .tab-list {
       display: flex;
       align-items: center;
-      gap: 4px;
-      flex-wrap: wrap;
+      gap: 1px;
+      flex-wrap: nowrap;
+      min-width: max-content;
     }
     .tab-btn {
-      padding: 6px 12px;
-      font-size: 12px;
+      padding: 4px 6.5px;
+      font-size: 11px;
       font-weight: 700;
       background: transparent;
       border: 1px solid transparent;
@@ -717,8 +945,19 @@
       transition: all 0.15s ease;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 3px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
+    .tab-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .tab-dot.ready { background: var(--emerald); }
+    .tab-dot.pending { background: var(--text-muted); opacity: 0.35; }
     .tab-btn:hover {
       color: var(--text-main);
       background: var(--bg-card-hover);
@@ -1525,15 +1764,20 @@
 </head>
 <body>
 
-  <!-- Top Ribbon -->
+  <!-- Local LLM offline banner: deep research aborts without it -->
+  <div id="llm-offline-banner" style="display:none; position:sticky; top:0; z-index:9999; padding:7px 12px; background:rgba(244,63,94,0.12); border-bottom:1px solid rgba(244,63,94,0.5); color:var(--rose); font-size:11.5px; font-weight:700; text-align:center;">
+    ⛔ LOCAL LLM NOT CONNECTED — <span style="font-family:var(--font-mono); font-weight:600;">http://127.0.0.1:8000</span> is not listening. Deep research will abort instead of writing a report. Start <span style="font-family:var(--font-mono);">scripts\launchers\start_llm_server*.bat</span>.
+  </div>
+
+  <!-- Unified Top Command Header -->
   <header class="research-header">
     <div class="header-left">
       <nav class="global-desk-nav" aria-label="Global Operations Desks">
         <a href="/" class="brand-back-btn" title="Return to Stock Trading Operations Cockpit Home">
-          <span>🏛️ Cockpit</span>
+          <span>🏛️</span><span class="hide-lbl-md">Cockpit</span>
         </a>
         <div class="desk-picker-wrap">
-          <button class="btn-action btn-secondary" id="btn-desk-menu" onclick="toggleDeskMenu(event)" style="font-size:11px; padding:2px 7px;" title="Jump to other desks">
+          <button class="btn-action btn-secondary" id="btn-desk-menu" onclick="toggleDeskMenu(event)" style="font-size:11px; padding:3px 7px; height:26px;" title="Jump to other desks">
             Desks ▾
           </button>
           <div class="desk-menu-dropdown" id="desk-menu-dropdown" style="display:none;">
@@ -1549,101 +1793,97 @@
 
       <div class="ticker-hero">
         <span class="ticker-hero-sym" id="hdr-ticker-sym">--</span>
-        <span class="ticker-hero-name" id="hdr-company-name">Loading...</span>
+        <span class="ticker-hero-name" id="hdr-company-name" style="max-width:130px;">Loading...</span>
       </div>
 
       <!-- Live Quote Pill -->
-      <div class="badge-live-quote" id="hdr-live-quote-box" title="Real-time live quote">
+      <div class="badge-live-quote" id="hdr-live-quote-box" onclick="refreshLivePrice()" style="cursor:pointer; height:26px; box-sizing:border-box;" title="Live quote · Click to refresh">
         <span class="pulse-dot"></span>
         <span id="hdr-live-price" style="font-weight:800; color:var(--emerald);">--</span>
         <span id="hdr-spot-diff" style="font-size:10.5px; color:var(--text-muted);"></span>
-        <span onclick="refreshLivePrice()" style="cursor:pointer; font-size:10px; margin-left:1px;" title="Refresh quote">🔄</span>
       </div>
 
-      <!-- Verdict Pill -->
+      <!-- Verdict & Conviction -->
       <span class="verdict-badge verdict-stalk" id="hdr-verdict-pill">ANALYZING</span>
-      <span class="pill" id="hdr-conviction-pill" style="font-family:var(--font-mono); font-size:11px; font-weight:700;">--/10</span>
+      <span class="pill" id="hdr-conviction-pill" style="display:none; font-family:var(--font-mono); font-size:11px; font-weight:800;"></span>
+
+      <!-- Active Ideas / Setups Badge (click jumps to Trade Plan) -->
+      <div class="hdr-levels-chip" id="hdr-levels-chip" onclick="switchTab('plan')" title="Jump to Trade Plan &amp; Executable Setups"></div>
     </div>
 
     <div class="header-right">
-      <!-- Quick Ticker Switcher -->
-      <div class="ticker-switcher-wrap" title="Quickly switch to any of the 1,000 tickers">
-        <input type="text" id="quick-ticker-input" class="ticker-switcher-input" placeholder="TICKER" maxlength="7" list="constituent-tickers" onkeydown="handleSwitcherKey(event)" onchange="handleSwitcherChange(event)" style="width:70px;">
-        <datalist id="constituent-tickers"></datalist>
-      </div>
-
-      <!-- Action Buttons -->
-      <button class="btn-action btn-primary-gradient" id="btn-run-deep" onclick="triggerDeepResearch()" title="Execute Deep Research (Lite: Model A only, Mid: Model A + conditional veto Model B, Full: Bull/Bear debate + dual models + Senior PM Arbitration)">
-        ⚡ Run Deep
-      </button>
-
-      <button class="btn-action btn-secondary" id="btn-toggle-copilot" onclick="toggleCopilot(event)" title="Show/Hide Copilot AI Chat Sidebar" style="font-weight:700;">
-        <span id="txt-toggle-copilot">💬 Hide Chat</span>
-      </button>
-
-      <!-- Controls Toolbar Toggle -->
-      <button class="btn-action btn-secondary" id="btn-toggle-toolbar" onclick="toggleToolbar(event)" title="Toggle Research Controls Toolbar (Date, Tier, TT Alerts, Cockpit)" style="padding:3px 7px; font-size:11px;">
-        ⚙️ Controls <span id="toolbar-arrow">▾</span>
-      </button>
-
-      <!-- Theme Switcher -->
-      <button class="btn-action btn-secondary" id="btn-theme-toggle" onclick="toggleTheme()" title="Switch Light/Dark theme" style="padding:3px 7px;">
-        ☀️
-      </button>
-    </div>
-  </header>
-
-  <!-- Collapsible Secondary Controls Toolbar -->
-  <div class="research-toolbar" id="research-toolbar">
-    <div class="toolbar-left">
-      <!-- Date Selector -->
-      <div class="toolbar-item" title="Switch report date">
-        <span class="toolbar-icon">📅</span>
-        <select id="report-date-select" class="toolbar-select" onchange="switchReportDate(this.value)">
+      <!-- Interactive Calendar Date Picker -->
+      <div class="cal-picker-wrap" id="cal-picker-wrap" onclick="event.stopPropagation()">
+        <button class="cal-step-btn" id="cal-prev-btn" onclick="stepReportDate(1)" title="Older archived session">‹</button>
+        <button class="cal-trigger-btn" id="cal-trigger-btn" onclick="toggleCalendarPopover(event)" title="Browse report calendar &amp; archived sessions">
+          <span>📅</span>
+          <span id="cal-date-label">Latest</span>
+          <span style="font-size:9px; opacity:0.65;">▾</span>
+        </button>
+        <button class="cal-step-btn" id="cal-next-btn" onclick="stepReportDate(-1)" title="Newer archived session">›</button>
+        <select id="report-date-select" style="display:none;" onchange="switchReportDate(this.value)">
           <option value="latest">Latest</option>
         </select>
+
+        <div class="cal-popover" id="cal-popover" onclick="event.stopPropagation()">
+          <div class="cal-pop-head">
+            <button class="cal-nav-btn" onclick="shiftCalendarMonth(-1)" title="Previous month">‹</button>
+            <span class="cal-month-lbl" id="cal-month-lbl">--</span>
+            <div style="display:flex; align-items:center; gap:4px;">
+              <button class="cal-sess-chip" onclick="jumpCalendarLatest()" title="Jump to latest session">Latest</button>
+              <button class="cal-nav-btn" onclick="shiftCalendarMonth(1)" title="Next month">›</button>
+            </div>
+          </div>
+          <div class="cal-dow-grid">
+            <span class="cal-dow">Su</span><span class="cal-dow">Mo</span><span class="cal-dow">Tu</span><span class="cal-dow">We</span><span class="cal-dow">Th</span><span class="cal-dow">Fr</span><span class="cal-dow">Sa</span>
+          </div>
+          <div class="cal-days-grid" id="cal-days-grid"></div>
+          <div class="cal-sessions-strip" id="cal-sessions-strip"></div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding-top:6px; border-top:1px solid var(--border); font-size:10px; color:var(--text-muted);">
+            <span>Jump to date:</span>
+            <input type="date" id="cal-native-input" onchange="if(this.value) selectCalendarDate(this.value)" style="font-family:var(--font-mono); font-size:10.5px; padding:2px 5px; border-radius:4px; border:1px solid var(--border); background:var(--bg-subtle); color:var(--text-main);">
+          </div>
+        </div>
       </div>
 
-      <div class="toolbar-divider"></div>
-
-      <!-- Tier Selector -->
-      <div class="toolbar-item" title="Set research model tier">
-        <span class="toolbar-icon">⚡</span>
-        <span class="toolbar-label">Tier:</span>
-        <select id="research-tier-select" class="toolbar-select" onchange="syncTierToModal(this.value)">
+      <!-- Joined Run Command Group: Ticker + Tier + Run Deep -->
+      <div class="run-cmd-group" title="Switch ticker, choose model depth, and dispatch Deep Research">
+        <input type="text" id="quick-ticker-input" class="run-cmd-input" placeholder="TICKER" maxlength="7" list="constituent-tickers" onkeydown="handleSwitcherKey(event)" onchange="handleSwitcherChange(event)" title="Quickly jump to any ticker (Enter)">
+        <datalist id="constituent-tickers"></datalist>
+        <select id="research-tier-select" class="run-cmd-tier" onchange="syncTierToModal(this.value)" title="Deep Research model tier">
           <option value="LITE">Lite</option>
           <option value="MID" selected>Mid</option>
           <option value="FULL">Full</option>
         </select>
+        <button class="run-cmd-btn" id="btn-run-deep" onclick="triggerDeepResearch()" title="Execute Deep Research for selected tier">
+          ⚡ <span class="hide-lbl-md">Run Deep</span>
+        </button>
       </div>
 
-      <div class="toolbar-divider"></div>
+      <div class="hdr-sep"></div>
 
-      <!-- Tactical Levels Modal Trigger -->
-      <button class="btn-action btn-cyan-outline" id="btn-toggle-tactical" onclick="openTacticalModal(event)" title="View Tactical Levels Modal (Entry Zone, Stop, Targets, Options)" style="display:none; font-weight:800; padding:2px 8px; font-size:11px;">
-        🎯 Levels
+      <!-- Compact Utility Actions -->
+      <button class="btn-action btn-cyan-outline" id="btn-toggle-tactical" onclick="openTacticalModal(event)" title="View Tactical Levels Modal" style="display:none; font-weight:800; padding:3px 7px; height:28px; font-size:11px;">
+        🎯
       </button>
 
-      <!-- Cloud Push Alerts -->
-      <button class="btn-action btn-secondary" id="btn-sync-tt" onclick="syncTastytradeAlerts()" title="Register cloud quote alerts in Tastytrade mobile app" style="padding:2px 8px; font-size:11px;">
-        📲 TT Alerts
+      <button class="btn-action btn-secondary" id="btn-sync-tt" onclick="syncTastytradeAlerts()" title="Register cloud quote alerts in Tastytrade mobile app" style="padding:3px 7px; height:28px; font-size:11px;">
+        📲 <span class="hide-lbl-md">TT</span>
       </button>
 
-      <!-- Multi-Desk Cockpit Link -->
-      <a id="btn-open-cockpit" class="btn-action btn-secondary" href="/#desk" title="Open this ticker in the multi-desk trading cockpit modal" style="padding:2px 8px; font-size:11px;">
-        🖥️ In Cockpit
+      <a id="btn-open-cockpit" class="btn-action btn-secondary" href="/#desk" title="Open this ticker in Multi-Desk Cockpit" style="padding:3px 7px; height:28px; font-size:11px; box-sizing:border-box;">
+        🖥️
       </a>
-    </div>
 
-    <div class="toolbar-right">
-      <button class="toolbar-util-btn" onclick="openControlsModal(event)" title="Open Full Research Controls Modal">
-        🗖 Modal
+      <button class="btn-action btn-secondary" id="btn-toggle-copilot" onclick="toggleCopilot(event)" title="Show/Hide Rev Copilot AI Sidebar" style="padding:3px 8px; height:28px; font-size:11px; font-weight:700;">
+        <span id="txt-toggle-copilot">💬 Chat</span>
       </button>
-      <button class="toolbar-util-btn" onclick="toggleToolbar(event)" title="Collapse this toolbar">
-        ▲ Collapse
+
+      <button class="btn-action btn-secondary" id="btn-theme-toggle" onclick="toggleTheme()" title="Switch Light/Dark theme" style="padding:3px 7px; height:28px; font-size:12px;">
+        ☀️
       </button>
     </div>
-  </div>
+  </header>
 
   <!-- Tactical Levels Ribbon Container -->
   <div class="tactical-ribbon-container" id="tactical-ribbon-container" style="display:none;">
@@ -1702,22 +1942,21 @@
     <div class="dossier-pane">
       <div class="tab-bar">
         <div class="tab-list">
-          <button class="tab-btn" id="tab-dec-btn" onclick="switchTab('dec')">🧭 Decision</button>
-          <button class="tab-btn active" id="tab-arb-btn" onclick="switchTab('arb')">⚖️ PM Arbitration</button>
-          <button class="tab-btn" id="tab-sum-btn" onclick="switchTab('sum')">📊 Model A (Synthesis)</button>
-          <button class="tab-btn" id="tab-ind-btn" onclick="switchTab('ind')">🧭 Model B (Independent)</button>
-          <button class="tab-btn" id="tab-debate-btn" onclick="switchTab('debate')">Debate (Bull/Bear)</button>
-          <button class="tab-btn" id="tab-local-btn" onclick="switchTab('local')">📑 Local Dossier</button>
-          <button class="tab-btn" id="tab-plan-btn" onclick="switchTab('plan')">🎯 Trade Plan</button>
-          <button class="tab-btn" id="tab-trades-btn" onclick="switchTab('trades')">💼 Prior Trades (<span id="tab-trades-count">0</span>)</button>
-          <button class="tab-btn" id="tab-chart-btn" onclick="switchTab('chart')">📸 Scraped Charts</button>
-          <button class="tab-btn" id="tab-tv-btn" onclick="switchTab('tv')">📈 Live TradingView</button>
-          <button class="tab-btn" id="tab-flow-btn" onclick="switchTab('flow')">🔥 Options Flow</button>
-          <button class="tab-btn" id="tab-dp-btn" onclick="switchTab('dp')">🟣 Dark Pool</button>
-          <button class="tab-btn" id="tab-eco-btn" onclick="switchTab('eco')">🕸️ Ecosystem</button>
-          <button class="tab-btn" id="tab-pnl-btn" onclick="switchTab('pnl')">📊 P&amp;L Map</button>
-          <button class="tab-btn" id="tab-history-btn" onclick="switchTab('history')">📜 History &amp; Drift (<span id="tab-hist-count">0</span>)</button>
-
+          <button class="tab-btn" id="tab-dec-btn" onclick="switchTab('dec')" title="Structured Decision &amp; Horizon Scenarios">🧭 Decision</button>
+          <button class="tab-btn active" id="tab-arb-btn" onclick="switchTab('arb')" title="Senior PM Arbitration">⚖️ Arb</button>
+          <button class="tab-btn" id="tab-sum-btn" onclick="switchTab('sum')" title="Model A — Proprietary Synthesis">📊 Model A</button>
+          <button class="tab-btn" id="tab-ind-btn" onclick="switchTab('ind')" title="Model B — Independent Macro &amp; Technical">🧭 Model B</button>
+          <button class="tab-btn" id="tab-debate-btn" onclick="switchTab('debate')" title="Bull vs Bear Debate &amp; Rebuttals">⚔️ Debate</button>
+          <button class="tab-btn" id="tab-local-btn" onclick="switchTab('local')" title="Local Triage Dossier">📑 Local</button>
+          <button class="tab-btn" id="tab-plan-btn" onclick="switchTab('plan')" title="Institutional Suggested Trade Plan">🎯 Plan</button>
+          <button class="tab-btn" id="tab-trades-btn" onclick="switchTab('trades')" title="Prior Executed Trades">💼 Trades (<span id="tab-trades-count" style="margin:0 -1px;">0</span>)</button>
+          <button class="tab-btn" id="tab-chart-btn" onclick="switchTab('chart')" title="Scraped TradingView Charts">📸 Charts</button>
+          <button class="tab-btn" id="tab-tv-btn" onclick="switchTab('tv')" title="Interactive Live TradingView Chart">📈 Live TV</button>
+          <button class="tab-btn" id="tab-flow-btn" onclick="switchTab('flow')" title="Options Whale Flow &amp; Sweeps">🔥 Flow</button>
+          <button class="tab-btn" id="tab-dp-btn" onclick="switchTab('dp')" title="Off-Exchange FINRA Dark Pool Tape">🟣 Dark Pool</button>
+          <button class="tab-btn" id="tab-eco-btn" onclick="switchTab('eco')" title="Supply-Chain Ecosystem &amp; Shock Simulator">🕸️ Eco</button>
+          <button class="tab-btn" id="tab-pnl-btn" onclick="switchTab('pnl')" title="Interactive Trade Levels &amp; P&amp;L Map">📊 P&amp;L</button>
+          <button class="tab-btn" id="tab-history-btn" onclick="switchTab('history')" title="Historical Dossiers &amp; Thesis Drift">📜 Hist (<span id="tab-hist-count" style="margin:0 -1px;">0</span>)</button>
         </div>
       </div>
 
@@ -2142,22 +2381,41 @@
         spotDiffEl.title = '';
       }
 
-      // Verdict & Conviction
+      // Verdict & Conviction (suppress empty --/10 noise)
       const wl = data.watch_levels || {};
-      const verdict = (wl.verdict || (data.has_deep_research ? 'STALK' : 'UNRESEARCHED')).toUpperCase();
-      const conviction = wl.conviction || '--';
+      const rj = data.report_json || {};
+      const verdict = (wl.verdict || rj.verdict || (data.has_deep_research ? 'STALK' : 'UNRESEARCHED')).toUpperCase();
+      const rawConv = wl.conviction ?? rj.conviction;
+      const convNum = Number(rawConv);
 
       const vPill = document.getElementById('hdr-verdict-pill');
       vPill.innerText = verdict;
       vPill.className = 'verdict-badge';
       if (verdict.includes('ENTER') || verdict.includes('BUY')) vPill.classList.add('verdict-enter');
-      else if (verdict.includes('STALK') || verdict.includes('RADAR')) vPill.classList.add('verdict-stalk');
-      else if (verdict.includes('WATCH') || verdict.includes('MONITOR')) vPill.classList.add('verdict-watch');
+      else if (verdict.includes('STALK') || verdict.includes('RADAR') || verdict.includes('ARMED')) vPill.classList.add('verdict-stalk');
+      else if (verdict.includes('WATCH') || verdict.includes('MONITOR') || verdict.includes('HOLD')) vPill.classList.add('verdict-watch');
       else vPill.classList.add('verdict-avoid');
 
       const cPill = document.getElementById('hdr-conviction-pill');
-      cPill.innerText = conviction !== '--' ? `${conviction}/10` : '--/10';
-      cPill.title = conviction !== '--' ? `Conviction: ${conviction}/10` : 'Conviction: unrated';
+      if (Number.isFinite(convNum) && convNum > 0) {
+        cPill.style.display = 'inline-flex';
+        cPill.innerText = `${convNum}/10`;
+        cPill.title = `Conviction: ${convNum}/10`;
+      } else {
+        cPill.style.display = 'none';
+      }
+
+      const ideas = data.trade_ideas || [];
+      const hdrChip = document.getElementById('hdr-levels-chip');
+      if (hdrChip) {
+        if (ideas.length > 0) {
+          hdrChip.style.display = 'inline-flex';
+          hdrChip.innerHTML = `<span style="color:var(--cyan); font-weight:800;">💡 ${ideas.length} ${ideas.length === 1 ? 'Setup' : 'Setups'}</span>`;
+          hdrChip.title = `${ideas.length} executable setup(s) in Trade Plan · Click to view`;
+        } else {
+          hdrChip.style.display = 'none';
+        }
+      }
     }
 
     function renderTacticalRibbon(data) {
@@ -2179,11 +2437,12 @@
 
       const ezLow = sp.entry_zone_low;
       const ezHigh = sp.entry_zone_high;
+      const brk = sp.breakout_level;
       const stop = sp.tactical_stop || inv.price_level;
       const t1 = sp.target_1;
       const t2 = sp.target_2;
 
-      if (!ezLow && !stop && !t1) {
+      if (!ezLow && !brk && !stop && !t1) {
         if (container) container.style.display = 'none';
         if (btnToggle) btnToggle.style.display = 'none';
         return;
@@ -2192,14 +2451,21 @@
       if (container) container.style.display = 'block';
       if (btnToggle) btnToggle.style.display = 'inline-flex';
 
-      const entryText = (ezLow && ezHigh) ? `$${Number(ezLow).toFixed(2)} – $${Number(ezHigh).toFixed(2)}` : '--';
+      const entryText = (ezLow && ezHigh)
+        ? (Math.abs(ezLow - ezHigh) < 0.005 ? `$${Number(ezLow).toFixed(2)}` : `$${Number(ezLow).toFixed(2)}–$${Number(ezHigh).toFixed(2)}`)
+        : (brk ? `Brk $${Number(brk).toFixed(2)}` : '--');
       const stopText = stop ? `$${Number(stop).toFixed(2)}` : '--';
-      
+
       let tgText = '--';
       if (t1 && t2) tgText = `T1: $${Number(t1).toFixed(2)} | T2: $${Number(t2).toFixed(2)}`;
       else if (t1) tgText = `T1: $${Number(t1).toFixed(2)}`;
 
-      const optText = op.summary || op.structure || 'Cash/Shares Accumulation';
+      const isShortWl = String(wl.side || sp.side || '').toUpperCase() === 'SHORT';
+      const optText = op.summary || op.structure || (
+        (wl.level_gate_rejected || String(wl.verdict || '').toUpperCase().includes('CASH_SKIP'))
+          ? 'Stand Aside / No Order'
+          : (isShortWl ? 'Defined-Risk Puts Only' : 'Cash/Shares Accumulation')
+      );
 
       // On-page cards
       document.getElementById('tactical-entry').innerText = entryText;
@@ -2246,8 +2512,9 @@
         modalConv.innerText = wl.conviction ? `Conviction: ${wl.conviction}/10` : 'Conviction: --';
       }
 
-      // Check stored collapsed preference
-      const isCollapsed = localStorage.getItem('tactical_ribbon_collapsed') === 'true';
+      // Default collapsed so the inline header chip handles at-a-glance levels cleanly
+      const savedPref = localStorage.getItem('tactical_ribbon_collapsed');
+      const isCollapsed = savedPref === null ? true : savedPref === 'true';
       applyTacticalRibbonState(isCollapsed);
     }
 
@@ -2328,6 +2595,7 @@
         closeTacticalModal();
         closeControlsModal();
         closeLightbox();
+        closeCalendarPopover();
         const deskMenu = document.getElementById('desk-menu-dropdown');
         if (deskMenu) deskMenu.style.display = 'none';
       }
@@ -2335,6 +2603,7 @@
 
     function toggleDeskMenu(event) {
       if (event) event.stopPropagation();
+      closeCalendarPopover();
       const m = document.getElementById('desk-menu-dropdown');
       if (m) {
         m.style.display = m.style.display === 'none' ? 'flex' : 'none';
@@ -2344,37 +2613,10 @@
     window.addEventListener('click', () => {
       const m = document.getElementById('desk-menu-dropdown');
       if (m) m.style.display = 'none';
+      closeCalendarPopover();
     });
 
-    // Secondary Controls Toolbar & Modal Logic
-    function toggleToolbar(event) {
-      if (event) event.stopPropagation();
-      const tb = document.getElementById('research-toolbar');
-      const arrow = document.getElementById('toolbar-arrow');
-      if (!tb) return;
-      const isCurrentlyHidden = tb.style.display === 'none';
-      if (isCurrentlyHidden) {
-        tb.style.display = 'flex';
-        if (arrow) arrow.innerText = '▲';
-        localStorage.setItem('research_toolbar_collapsed', 'false');
-      } else {
-        tb.style.display = 'none';
-        if (arrow) arrow.innerText = '▾';
-        localStorage.setItem('research_toolbar_collapsed', 'true');
-      }
-    }
-
-    function initToolbarState() {
-      const tb = document.getElementById('research-toolbar');
-      const arrow = document.getElementById('toolbar-arrow');
-      const isCollapsed = localStorage.getItem('research_toolbar_collapsed') === 'true';
-      if (tb) {
-        tb.style.display = isCollapsed ? 'none' : 'flex';
-      }
-      if (arrow) {
-        arrow.innerText = isCollapsed ? '▾' : '▲';
-      }
-    }
+    function initToolbarState() {}
 
     function openControlsModal(event) {
       if (event) event.stopPropagation();
@@ -2416,17 +2658,140 @@
       switchReportDate(newDate);
     }
 
+    // Interactive Archive Calendar State & Rendering
+    const CalState = {
+      dates: [],
+      verdictByDate: {},
+      selected: '',
+      viewYear: new Date().getFullYear(),
+      viewMonth: new Date().getMonth()
+    };
+
+    function formatShortCalDate(iso) {
+      if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || 'Latest';
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+
     function renderDateSelector(data) {
       const sel = document.getElementById('report-date-select');
       const modalSel = document.getElementById('modal-report-date-select');
-      const dates = data.available_dates || [data.date || 'latest'];
-      const opts = dates.map(d => `<option value="${d}" ${d === data.date ? 'selected' : ''}>${d}</option>`).join('');
+      const dates = (data.available_dates && data.available_dates.length ? data.available_dates : [data.date]).filter(Boolean);
+      const activeDate = data.date || dates[0] || '';
+      const opts = dates.map(d => `<option value="${d}" ${d === activeDate ? 'selected' : ''}>${d}</option>`).join('');
       if (sel) sel.innerHTML = opts;
       if (modalSel) modalSel.innerHTML = opts;
+
+      CalState.dates = dates;
+      CalState.selected = activeDate;
+      CalState.verdictByDate = {};
+      (data.historical_timeline || []).forEach(item => {
+        if (item && item.date) CalState.verdictByDate[item.date] = item.verdict || '';
+      });
+      if (/^\d{4}-\d{2}-\d{2}$/.test(activeDate)) {
+        const [y, m] = activeDate.split('-').map(Number);
+        CalState.viewYear = y;
+        CalState.viewMonth = m - 1;
+      }
+
+      const lbl = document.getElementById('cal-date-label');
+      if (lbl) lbl.innerText = formatShortCalDate(activeDate);
+      const nativeInp = document.getElementById('cal-native-input');
+      if (nativeInp && /^\d{4}-\d{2}-\d{2}$/.test(activeDate)) nativeInp.value = activeDate;
+
+      const idx = dates.indexOf(activeDate);
+      const prevBtn = document.getElementById('cal-prev-btn');
+      const nextBtn = document.getElementById('cal-next-btn');
+      if (prevBtn) prevBtn.disabled = (idx === -1 || idx >= dates.length - 1);
+      if (nextBtn) nextBtn.disabled = (idx <= 0);
+
+      renderCalendarGrid();
 
       const histCountEl = document.getElementById('tab-hist-count');
       if (histCountEl) {
         histCountEl.innerText = (data.historical_timeline && data.historical_timeline.length) || dates.length || 0;
+      }
+    }
+
+    function renderCalendarGrid() {
+      const monthLbl = document.getElementById('cal-month-lbl');
+      const grid = document.getElementById('cal-days-grid');
+      const strip = document.getElementById('cal-sessions-strip');
+      if (!grid || !monthLbl) return;
+
+      const y = CalState.viewYear;
+      const m = CalState.viewMonth;
+      monthLbl.innerText = new Date(y, m, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+      const firstDow = new Date(y, m, 1).getDay();
+      const daysInMonth = new Date(y, m + 1, 0).getDate();
+      const dateSet = new Set(CalState.dates);
+      const now = new Date();
+      const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+      let cells = '';
+      for (let i = 0; i < firstDow; i++) cells += '<span></span>';
+      for (let d = 1; d <= daysInMonth; d++) {
+        const iso = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const hasRep = dateSet.has(iso);
+        const isSel = iso === CalState.selected;
+        const isToday = iso === todayIso;
+        const vNote = CalState.verdictByDate[iso] ? ` · ${CalState.verdictByDate[iso]}` : '';
+        const cls = ['cal-day', hasRep ? 'has-report' : '', isSel ? 'is-selected' : '', isToday ? 'is-today' : ''].filter(Boolean).join(' ');
+        const clickAttr = hasRep ? `onclick="selectCalendarDate('${iso}')"` : '';
+        const titleAttr = hasRep ? `title="${esc(iso + vNote)}"` : `title="${iso} (no archived report)"`;
+        cells += `<button type="button" class="${cls}" ${clickAttr} ${titleAttr}>${d}</button>`;
+      }
+      grid.innerHTML = cells;
+
+      if (strip) {
+        strip.innerHTML = CalState.dates.slice(0, 8).map(d => {
+          const mmdd = d.slice(5);
+          return `<button type="button" class="cal-sess-chip ${d === CalState.selected ? 'active' : ''}" onclick="selectCalendarDate('${d}')" title="${esc(d + (CalState.verdictByDate[d] ? ' · ' + CalState.verdictByDate[d] : ''))}">${mmdd}</button>`;
+        }).join('');
+      }
+    }
+
+    function toggleCalendarPopover(event) {
+      if (event) event.stopPropagation();
+      const pop = document.getElementById('cal-popover');
+      if (!pop) return;
+      const open = pop.style.display !== 'flex';
+      pop.style.display = open ? 'flex' : 'none';
+      if (open) renderCalendarGrid();
+    }
+
+    function closeCalendarPopover() {
+      const pop = document.getElementById('cal-popover');
+      if (pop) pop.style.display = 'none';
+    }
+
+    function shiftCalendarMonth(delta) {
+      let m = CalState.viewMonth + delta;
+      let y = CalState.viewYear;
+      if (m < 0) { m = 11; y--; }
+      else if (m > 11) { m = 0; y++; }
+      CalState.viewMonth = m;
+      CalState.viewYear = y;
+      renderCalendarGrid();
+    }
+
+    function jumpCalendarLatest() {
+      const latest = CalState.dates[0];
+      if (latest) selectCalendarDate(latest);
+    }
+
+    function selectCalendarDate(iso) {
+      closeCalendarPopover();
+      if (iso && iso !== State.date) switchReportDate(iso);
+    }
+
+    function stepReportDate(dir) {
+      const idx = CalState.dates.indexOf(CalState.selected);
+      const nextIdx = idx + dir;
+      if (idx !== -1 && nextIdx >= 0 && nextIdx < CalState.dates.length) {
+        switchReportDate(CalState.dates[nextIdx]);
       }
     }
 
@@ -3033,11 +3398,45 @@
       `;
     }
 
+    function renderDualLensBanner(dualLens, sym) {
+      if (!dualLens || (!dualLens.without_position && !dualLens.with_position)) return '';
+      const sa = dualLens.without_position || {};
+      const wp = dualLens.with_position || {};
+      const trChips = (sa.tranches || []).map(tr =>
+        `<span class="pill" style="font-size:9.5px; padding:1px 6px; font-family:var(--font-mono); font-weight:800; color:var(--cyan); border:1px solid rgba(6,182,212,0.4);">L${tr.n} ${esc(tr.type)} ${tr.shares}sh @ $${Number(tr.price).toFixed(2)} (${tr.rr_at_fill}R)</span>`
+      ).join(' ');
+      const acctChips = (wp.accounts || []).map(a =>
+        `<span class="pill" style="font-size:9.5px; padding:1px 6px; font-family:var(--font-mono); color:var(--text-main); border:1px solid var(--border);">${esc(a.account)}: <b>${a.shares} sh</b> @ $${Number(a.avg_cost).toFixed(2)}${a.shares_to_next_cc_lot <= 40 ? ` · +${a.shares_to_next_cc_lot}sh → ${a.next_cc_lot_target} (${a.next_cc_lot_target/100} CC lots)` : ''}</span>`
+      ).join(' ');
+      return `
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-bottom:6px;">
+          <div style="background:var(--bg-subtle); border:1px solid rgba(6,182,212,0.35); border-left:4px solid var(--cyan); border-radius:var(--radius-md); padding:12px 15px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:var(--cyan); text-transform:uppercase;">🎯 WITHOUT SCHWAB POSITION (Standalone Fresh Money)</span>
+              <span class="pill cyan" style="font-size:9.5px; padding:1px 7px; font-weight:800;">${esc(sa.verdict || 'n/a')}</span>
+            </div>
+            <div style="font-size:11.5px; color:var(--text-main); line-height:1.45; margin-top:6px;">${esc(sa.summary || '')}</div>
+            ${(sa.entry_zone_low && sa.stop && sa.target_1) ? `<div style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted); margin-top:6px;">Zone <b style="color:var(--text-main);">$${Number(sa.entry_zone_low).toFixed(2)}–$${Number(sa.entry_zone_high).toFixed(2)}</b> · Stop <b style="color:#f43f5e;">$${Number(sa.stop).toFixed(2)}</b> · T1 <b style="color:#10b981;">$${Number(sa.target_1).toFixed(2)}</b>${sa.target_2 ? ` · T2 <b style="color:#10b981;">$${Number(sa.target_2).toFixed(2)}</b>` : ''}</div>` : ''}
+            ${trChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">${trChips}</div>` : ''}
+          </div>
+          <div style="background:var(--bg-subtle); border:1px solid ${wp.held ? 'rgba(16,185,129,0.4)' : 'var(--border)'}; border-left:4px solid ${wp.held ? '#10b981' : 'var(--text-muted)'}; border-radius:var(--radius-md); padding:12px 15px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:${wp.held ? '#10b981' : 'var(--text-muted)'}; text-transform:uppercase;">💼 WITH YOUR SCHWAB POSITION ${wp.is_core_compounder ? '· CORE COMPOUNDER' : ''}</span>
+              <span class="pill ${wp.held ? 'green' : ''}" style="font-size:9.5px; padding:1px 7px; font-weight:800;">${esc(wp.verdict || 'n/a')}</span>
+            </div>
+            <div style="font-size:11.5px; color:var(--text-main); line-height:1.45; margin-top:6px;">${esc(wp.summary || '')}</div>
+            ${acctChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">${acctChips}</div>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
     function renderTradePlanTab(el, data) {
       const wl = data.watch_levels || {};
       const sp = wl.shares_plan || {};
       const op = wl.options_plan || {};
       const ideas = data.trade_ideas || [];
+      const dualHtml = renderDualLensBanner(data.dual_lens, data.ticker || State.ticker);
 
       let graphHtml = '';
       if (window.TradeLevelGraph && typeof window.TradeLevelGraph.renderLevelGraphHtml === 'function') {
@@ -3046,6 +3445,7 @@
 
       el.innerHTML = `
         <div style="display:flex; flex-direction:column; gap:20px; max-width:920px; margin:0 auto;">
+          ${dualHtml}
           ${graphHtml}
           <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-lg); padding:20px;">
             <h2 style="margin-top:0;">🎯 Institutional Suggested Trade Blueprint</h2>
@@ -3945,22 +4345,30 @@
       }
 
       const isSchwab = (t.source === 'Schwab Broker');
+      const isSim = Boolean(t.is_simulated || String(t.source || '').toLowerCase().includes('simulated'));
       const isOption = (t.asset_type === 'OPTION' || String(t.symbol || '').includes(' '));
       const assetBadge = isOption
         ? '<span class="pill purple" style="font-size:9px; padding:1px 5px; font-weight:700;">OPTION</span>'
-        : (isSchwab ? '<span class="pill cyan" style="font-size:9px; padding:1px 5px; font-weight:700;">EQUITY</span>' : '<span class="pill emerald" style="font-size:9px; padding:1px 5px; font-weight:700;">SWING</span>');
+        : (isSchwab ? '<span class="pill cyan" style="font-size:9px; padding:1px 5px; font-weight:700;">REAL BROKER</span>'
+          : (isSim ? '<span class="pill amber" style="font-size:9px; padding:1px 5px; font-weight:700;">SIMULATED</span>'
+            : '<span class="pill emerald" style="font-size:9px; padding:1px 5px; font-weight:700;">SWING</span>'));
 
       let notionalOrPnlHtml = '<span style="color:var(--text-muted);">--</span>';
       if (t.r_net !== undefined && t.r_net !== null) {
         const rVal = Number(t.r_net);
         const rCol = rVal >= 0 ? '#10b981' : '#f43f5e';
         notionalOrPnlHtml = `<span style="font-weight:800; font-family:var(--font-mono); font-size:12px; color:${rCol};">${rVal >= 0 ? '+' : ''}${rVal.toFixed(2)}R</span>`;
-        if (t.gross_r !== undefined && t.gross_r !== null && t.gross_r !== t.r_net) {
+        if (isSim) {
+          notionalOrPnlHtml += `<div style="font-size:9px; color:var(--amber);">Paper Simulated</div>`;
+        } else if (t.gross_r !== undefined && t.gross_r !== null && t.gross_r !== t.r_net) {
           notionalOrPnlHtml += `<div style="font-size:9px; color:var(--text-muted);">Gross: ${Number(t.gross_r).toFixed(2)}R</div>`;
         }
       } else if (t.pnl_dollars !== undefined && t.pnl_dollars !== null) {
         const dVal = Number(t.pnl_dollars);
-        notionalOrPnlHtml = `<div style="font-weight:700; font-family:var(--font-mono); font-size:12px; color:var(--text-main);">$${Math.abs(dVal).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}</div><div style="font-size:9px; color:var(--text-muted);">${t.exit_price ? 'Realized P&amp;L' : 'Notional'}</div>`;
+        const isRealized = Boolean(t.exit_price);
+        const pCol = isRealized ? (dVal >= 0 ? '#10b981' : '#f43f5e') : 'var(--text-main)';
+        const pSign = isRealized ? (dVal >= 0 ? '+' : '-') : '';
+        notionalOrPnlHtml = `<div style="font-weight:700; font-family:var(--font-mono); font-size:12px; color:${pCol};">${pSign}$${Math.abs(dVal).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}</div><div style="font-size:9px; color:var(--text-muted);">${isRealized ? 'Realized P&amp;L' : 'Order Notional'}</div>`;
       }
 
       let fillQtyHtml = '--';
@@ -4076,9 +4484,11 @@
         const activeFilter = window._tradesFilter || 'all';
         const displayTrades = _filterTradesList(trades, activeFilter);
         const tableRows = displayTrades.map(_buildTradeTableRow).join('');
+        const dualTradesHtml = renderDualLensBanner(data.dual_lens, ticker);
 
         el.innerHTML = `
           <div style="display:flex; flex-direction:column; gap:16px;">
+            ${dualTradesHtml}
             <!-- Performance & Broker Scorecard -->
             <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px;">
               <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-md); padding:10px 14px;">
@@ -4338,6 +4748,10 @@
           const q = await res.json();
           if (q.price) {
             document.getElementById('hdr-live-price').innerText = `$${Number(q.price).toFixed(2)}`;
+            if (State.reportData) State.reportData.live_price = Number(q.price);
+            if (window.ResearchDecision && window.ResearchDecision.setLiveQuote) {
+              window.ResearchDecision.setLiveQuote(q);
+            }
             if (State.reportData && State.reportData.spot_price) {
               const diff = q.price - State.reportData.spot_price;
               const diffPct = (diff / State.reportData.spot_price) * 100;
@@ -4636,7 +5050,7 @@
           btn.classList.add('active-closed');
           btn.classList.remove('active-open');
         }
-        if (btnTxt) btnTxt.innerText = '💬 Show Chat';
+        if (btnTxt) btnTxt.innerHTML = '💬 <span class="hide-lbl-md">Chat</span>';
         if (floatTrigger) floatTrigger.style.display = 'flex';
         try { localStorage.setItem('research_copilot_collapsed', '1'); } catch (e) {}
       } else {
@@ -4646,7 +5060,7 @@
           btn.classList.remove('active-closed');
           btn.classList.add('active-open');
         }
-        if (btnTxt) btnTxt.innerText = '💬 Hide Chat';
+        if (btnTxt) btnTxt.innerHTML = '💬 <span class="hide-lbl-md">Chat</span>';
         if (floatTrigger) floatTrigger.style.display = 'none';
         try { localStorage.setItem('research_copilot_collapsed', '0'); } catch (e) {}
         const input = document.getElementById('copilot-input');
@@ -5112,11 +5526,12 @@
       const debateBtn = document.getElementById('tab-debate-btn');
       const localBtn = document.getElementById('tab-local-btn');
 
-      if (arbBtn) arbBtn.innerHTML = `⚖️ PM Arbitration ${hasRealArb ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
-      if (sumBtn) sumBtn.innerHTML = `📊 Model A (Synthesis) ${hasRealSum ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
-      if (indBtn) indBtn.innerHTML = `🧭 Model B (Independent) ${hasRealInd ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
-      if (debateBtn) debateBtn.innerHTML = `Debate (Bull/Bear) ${hasRealDebate ? '' : '<span style="font-size:9.5px; opacity:0.65; font-weight:600; padding:1px 5px; border-radius:4px; background:rgba(255,255,255,0.06); border:1px solid var(--border);">Pending</span>'}`;
-      if (localBtn) localBtn.innerHTML = `📑 Local Dossier ${hasLocal ? '<span style="font-size:9.5px; color:var(--cyan); font-weight:700; padding:1px 5px; border-radius:4px; background:rgba(6,182,212,0.12); border:1px solid rgba(6,182,212,0.3);">Ready</span>' : ''}`;
+      const dot = ok => `<span class="tab-dot ${ok ? 'ready' : 'pending'}"></span>`;
+      if (arbBtn) arbBtn.innerHTML = `⚖️ Arb ${dot(hasRealArb)}`;
+      if (sumBtn) sumBtn.innerHTML = `📊 Model A ${dot(hasRealSum)}`;
+      if (indBtn) indBtn.innerHTML = `🧭 Model B ${dot(hasRealInd)}`;
+      if (debateBtn) debateBtn.innerHTML = `⚔️ Debate ${dot(hasRealDebate)}`;
+      if (localBtn) localBtn.innerHTML = `📑 Local ${hasLocal ? dot(true) : ''}`;
     }
 
     function escapeHtml(str) {
@@ -5163,6 +5578,33 @@
       }
     }
 
+    async function checkLlmBanner() {
+      const el = document.getElementById('llm-offline-banner');
+      if (!el) return;
+      try {
+        const d = await (await fetch('/api/status')).json();
+        const status = d.llm_status || (d.llm_online === false ? 'offline' : 'online');
+        if (status === 'online') {
+          el.style.display = 'none';
+          return;
+        }
+        if (status === 'starting') {
+          el.style.borderColor = 'rgba(245,158,11,0.5)';
+          el.style.background = 'rgba(245,158,11,0.12)';
+          el.style.color = 'var(--amber, #f59e0b)';
+          el.innerHTML = '⏳ LOCAL LLM STARTING — llama-server is loading its model. Deep research will wait for it to come up.';
+        } else {
+          el.style.borderColor = 'rgba(244,63,94,0.5)';
+          el.style.background = 'rgba(244,63,94,0.12)';
+          el.style.color = 'var(--rose)';
+          el.innerHTML = '⛔ LOCAL LLM NOT CONNECTED — <span style="font-family:var(--font-mono); font-weight:600;">http://127.0.0.1:8000</span> is not listening. Deep research will abort instead of writing a report. Start <span style="font-family:var(--font-mono);">scripts\\launchers\\start_llm_server*.bat</span>.';
+        }
+        el.style.display = 'block';
+      } catch (e) {
+        el.style.display = 'none';
+      }
+    }
+
     // App Startup
     document.addEventListener('DOMContentLoaded', () => {
       initTheme();
@@ -5171,6 +5613,8 @@
       parseUrlParams();
       loadConstituentDatalist();
       loadReportBundle(State.ticker, State.date);
+      checkLlmBanner();
+      setInterval(checkLlmBanner, 30000);
 
       // Listen for browser Back/Forward navigation
       window.addEventListener('popstate', () => {
@@ -5210,8 +5654,8 @@
   <!-- Open Source TradingView Lightweight Charts (Apache 2.0) -->
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
-  <script src="/static/js/trade_level_graph.js?v=5"></script>
-  <script src="/static/js/research_report.js?v=1"></script>
+  <script src="/static/js/trade_level_graph.js?v=6"></script>
+  <script src="/static/js/research_report.js?v=10"></script>
   <!-- Universal TradingView Live Chart Hover Engine -->
   <script src="/static/js/tv_hover.js?v=5"></script>
   <!-- Floating Edge Tab to Expand/Unhide Copilot when Collapsed -->

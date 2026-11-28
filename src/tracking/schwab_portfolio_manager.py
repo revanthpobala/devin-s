@@ -476,6 +476,60 @@ def get_portfolio_positions(
     return [dict(r) for r in rows]
 
 
+_HELD_EQUITY_CACHE: tuple[float, str, Dict[str, Dict[str, Any]]] = (0.0, "", {})
+_HELD_EQUITY_TTL_S = 15.0
+
+
+def get_held_equity_map() -> Dict[str, Dict[str, Any]]:
+    """Fast local SQLite lookup of non-zero Schwab EQUITY holdings keyed by uppercase symbol."""
+    global _HELD_EQUITY_CACHE
+    default_db = config.BASE_DIR / "data" / "schwab_portfolio.db"
+    if os.getenv("PYTEST_CURRENT_TEST") and Path(DB_PATH) == default_db:
+        return {}
+    if not Path(DB_PATH).exists():
+        return {}
+    db_key = str(DB_PATH)
+    now = time.time()
+    if _HELD_EQUITY_CACHE[1] == db_key and (now - _HELD_EQUITY_CACHE[0]) < _HELD_EQUITY_TTL_S:
+        return _HELD_EQUITY_CACHE[2]
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        with _db_lock:
+            with get_db_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT UPPER(COALESCE(NULLIF(underlying_symbol, ''), symbol)) AS sym,
+                           SUM(quantity) AS qty,
+                           SUM(cost_basis) AS cost,
+                           SUM(market_value) AS mkt_val,
+                           SUM(unrealized_profit_loss) AS pnl
+                    FROM schwab_positions
+                    WHERE asset_type = 'EQUITY' AND ABS(COALESCE(quantity, 0)) > 1e-6
+                    GROUP BY UPPER(COALESCE(NULLIF(underlying_symbol, ''), symbol))
+                    """
+                ).fetchall()
+        for r in rows:
+            sym = str(r["sym"] or "").strip()
+            qty = float(r["qty"] or 0.0)
+            if not sym or abs(qty) <= 1e-6:
+                continue
+            cost = float(r["cost"] or 0.0)
+            avg_px = round(cost / abs(qty), 2) if cost > 0 else 0.0
+            pnl = round(float(r["pnl"] or 0.0), 2)
+            pnl_pct = round((pnl / cost) * 100.0, 2) if cost > 0 else 0.0
+            out[sym] = {
+                "quantity": round(qty, 4),
+                "avg_price": avg_px,
+                "market_value": round(float(r["mkt_val"] or 0.0), 2),
+                "unrealized_pnl": pnl,
+                "unrealized_pnl_pct": pnl_pct,
+            }
+    except Exception as e:
+        logger.debug(f"get_held_equity_map skipped: {e}")
+    _HELD_EQUITY_CACHE = (now, db_key, out)
+    return out
+
+
 def _build_trade_evaluations(
     positions: List[Dict[str, Any]],
     recent_trades: List[Dict[str, Any]],

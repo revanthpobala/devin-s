@@ -91,6 +91,18 @@ def trade_state(price: Any, zone_low: Any, zone_high: Any, stop: Any, target: An
     if not a or limit <= st:
         return out("NO_TRADE", f"NO TRADE · R:R {rr:.1f}", f"R:R {rr:.2f} at market; no usable limit")
     if limit >= px:
+        # Capitulation floor fix: when price flushes below the Pine zone (e.g. QQQ $608.45 < $615.72) and sits
+        # tightly above Pine stop, check if widening the stop to 0.7 ATR below current price STILL clears >= 2.0R!
+        if lo and px < lo and a and not faded:
+            wide_st = round(min(st, px - 0.7 * a), 2)
+            if wide_st > 0 and px > wide_st:
+                wide_rr = (t1 - px) / (px - wide_st)
+                if wide_rr >= RR_MIN:
+                    return out(
+                        "ARMED",
+                        f"ARMED {px:.2f} · FLOOR RECLAIM (R:R {wide_rr:.1f})",
+                        f"flushed below Pine zone {lo:.2f}; widened 0.7-ATR stop {wide_st:.2f} gives R:R {wide_rr:.2f} >= {RR_MIN:g}",
+                    )
         why = "fade active" if faded else ("price below the Pine zone" if lo and px < lo else "no Pine zone")
         return out("NO_TRADE", f"NO TRADE · R:R {rr:.1f}", f"{why}; R:R {rr:.2f} at market is outside the measured in-zone rule")
     k = max(0.0, (px - limit) / a)

@@ -9,6 +9,7 @@ and invalidations across the lifetime of the setup, preventing false "MISSED RUN
 from __future__ import annotations
 
 import logging
+import os
 import time
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +39,58 @@ def _get_last_closed_session_date() -> str:
     while d.weekday() >= 5:
         d -= timedelta(days=1)
     return d.strftime("%Y-%m-%d")
+
+
+def _fetch_alpaca_bars_batch(symbols: List[str], start_date: str) -> Dict[str, Any]:
+    """Fast batch daily OHLC fetch via Alpaca Market Data REST (50 syms/call, <1s total)."""
+    import os
+    import pandas as pd
+    import requests
+
+    key = os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY_ID")
+    sec = os.getenv("ALPACA_SECRET_KEY")
+    from src.tracking import bars_store as _bs
+    if not key or not sec or not symbols or time.time() < getattr(_bs, "_ALPACA_DOWN_UNTIL", 0.0):
+        return {}
+    out: Dict[str, Any] = {}
+    last_closed = _get_last_closed_session_date()
+    clean_syms = sorted({str(s).upper().strip() for s in symbols if s and not str(s).startswith("^")})
+    for i in range(0, len(clean_syms), 50):
+        chunk = clean_syms[i:i + 50]
+        try:
+            r = requests.get(
+                "https://data.alpaca.markets/v2/stocks/bars",
+                params={"symbols": ",".join(chunk), "timeframe": "1Day", "start": start_date, "limit": 1000, "feed": "iex"},
+                headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec},
+                timeout=(2.5, 6.0),
+            )
+            if r.status_code != 200:
+                continue
+            for sym, blist in (r.json().get("bars") or {}).items():
+                if not blist:
+                    continue
+                df = pd.DataFrame([
+                    {"date_str": b["t"][:10], "Open": float(b["o"]), "High": float(b["h"]),
+                     "Low": float(b["l"]), "Close": float(b["c"]), "Volume": float(b.get("v") or 0)}
+                    for b in blist if b["t"][:10] <= last_closed
+                ])
+                if not df.empty:
+                    df.set_index("date_str", inplace=True)
+                    out[sym.upper()] = df
+        except Exception as e:
+            _bs._ALPACA_DOWN_UNTIL = time.time() + 600.0
+            logger.debug(f"Alpaca batch bars chunk failed (circuit open 10m): {e}")
+            break
+    return out
+
+
+def prefetch_bars_batch(symbols: List[str], start_date: str) -> int:
+    """Warm _BARS_CACHE for many symbols in one batch Alpaca call instead of N yfinance timeouts."""
+    now = time.time()
+    fetched = _fetch_alpaca_bars_batch(symbols, start_date)
+    for sym, df in fetched.items():
+        _BARS_CACHE[sym] = (now, df)
+    return len(fetched)
 
 
 def get_bars_since_date(symbol: str, start_date: str, allow_network: bool = True) -> Optional[Any]:
@@ -109,7 +162,40 @@ def get_bars_since_date(symbol: str, start_date: str, allow_network: bool = True
     if not allow_network:
         return None
 
-    # 2. Fallback to yfinance with silenced logger and strict 2.0s timeout
+    # 2. Schwab daily price history (primary broker feed)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from datetime import date as _d_cls
+            import pandas as pd
+            from src.tracking.candle_service import _schwab_daily_candles
+
+            days_need = max(30, (_d_cls.today() - _d_cls.fromisoformat(start_date[:10])).days + 10)
+            last_closed = _get_last_closed_session_date()
+            sc_bars = [
+                {"date_str": b["date"], "Open": float(b["open"]), "High": float(b["high"]),
+                 "Low": float(b["low"]), "Close": float(b["close"]), "Volume": float(b.get("volume") or 0)}
+                for b in _schwab_daily_candles(sym, days_need)
+                if b.get("date") and b["date"] <= last_closed
+            ]
+            if sc_bars:
+                df_sc = pd.DataFrame(sc_bars).set_index("date_str")
+                _BARS_CACHE[sym] = (now, df_sc)
+                sub_sc = df_sc[df_sc.index >= start_date]
+                if not sub_sc.empty:
+                    return sub_sc
+        except Exception as e_sc:
+            logger.debug(f"Schwab daily bars fallback skipped for {sym}: {e_sc}")
+
+    # 3. Fast Alpaca REST daily bars fallback
+    try:
+        alp = _fetch_alpaca_bars_batch([sym], start_date)
+        if sym in alp and not alp[sym].empty:
+            _BARS_CACHE[sym] = (now, alp[sym])
+            return alp[sym]
+    except Exception as e_alp:
+        logger.debug(f"Alpaca bars fallback failed for {sym}: {e_alp}")
+
+    # 3. Fallback to yfinance with silenced logger and strict 2.0s timeout
     try:
         yf_l = logging.getLogger("yfinance")
         yf_l.setLevel(logging.CRITICAL)
@@ -168,6 +254,7 @@ def evaluate_setup_lifecycle_bars(
     setup_lane: Optional[str] = None,
     close_only_stop: bool = False,
     scale_at_r: Optional[float] = None,
+    catastrophic_r: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Pure chronological bar-walking evaluation helper.
@@ -532,17 +619,22 @@ def evaluate_setup_lifecycle_bars(
                         stop_loss = fill_price
                         notes = f"Scaled 50% at {scale_at_r:g}R (${trig:.2f}); runner stop at breakeven"
 
-            # Check stop loss (including gap-through-stop)
+            # Check stop loss (including gap-through-stop and optional catastrophic_r intraday circuit breaker)
             bar_hit_stop = False
             gap_through_stop = False
+            cat_stop = None
+            if close_only_stop and catastrophic_r and catastrophic_r > 0 and stop_loss > 0 and fill_price > 0:
+                rk_c = abs(fill_price - stop_loss)
+                if rk_c > 0:
+                    cat_stop = (fill_price - catastrophic_r * rk_c) if side == "LONG" else (fill_price + catastrophic_r * rk_c)
             if stop_loss > 0:
                 if side == "LONG":
-                    if (b_close <= stop_loss if close_only_stop else b_low <= stop_loss):
+                    if (b_close <= stop_loss if close_only_stop else b_low <= stop_loss) or (cat_stop is not None and b_low <= cat_stop):
                         bar_hit_stop = True
                         if b_open <= stop_loss:
                             gap_through_stop = True
                 else:
-                    if (b_close >= stop_loss if close_only_stop else b_high >= stop_loss):
+                    if (b_close >= stop_loss if close_only_stop else b_high >= stop_loss) or (cat_stop is not None and b_high >= cat_stop):
                         bar_hit_stop = True
                         if b_open >= stop_loss:
                             gap_through_stop = True
@@ -671,6 +763,7 @@ def evaluate_setup_lifecycle(
     setup_lane: Optional[str] = None,
     close_only_stop: bool = False,
     scale_at_r: Optional[float] = None,
+    catastrophic_r: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Public seam for setup lifecycle evaluation.
@@ -710,5 +803,6 @@ def evaluate_setup_lifecycle(
         setup_lane=setup_lane,
         close_only_stop=close_only_stop,
         scale_at_r=scale_at_r,
+        catastrophic_r=catastrophic_r,
     )
 

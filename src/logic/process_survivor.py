@@ -468,7 +468,9 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
     rr_chk = triage.get("rr_at_market") if triage.get("rr_at_market") is not None else triage.get("rr")
     try:
         z = (plan or {}).get("zone") or [None, None]
-        z_hi, st, tg = z[1], (plan or {}).get("stop"), (plan or {}).get("target")
+        z_hi = z[1]
+        st = (plan or {}).get("dynamic_stop") if (plan or {}).get("dynamic_stop") is not None else (plan or {}).get("stop")
+        tg = (plan or {}).get("target")
         # The geometry that counts is the CHOSEN side's. A short-chosen row carrying a long-shaped
         # plan must not borrow the long R:R and pass the long gate.
         if not is_short and z_hi and st and tg and float(st) < float(z_hi) < float(tg):
@@ -579,6 +581,24 @@ def _deep_research_gate(triage, earnings_gate, news_contradiction=False, news_ne
     return quality_pass, send, round(ev_score, 4), has_plan
 
 
+def _load_or_parse_datawindow(csv_path, json_path, ticker: str, worker_tag: str):
+    """Reuse fresh <ticker>_datawindow.json if newer/equal to CSV so plugins & Tastytrade aren't re-run 3x."""
+    if json_path.exists() and (not csv_path.exists() or json_path.stat().st_mtime >= csv_path.stat().st_mtime):
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                dw = json.load(f)
+            if isinstance(dw, dict) and dw:
+                return dw, dw.get("_realvol_10d"), dw.get("_ret_10d")
+        except Exception as e:
+            logger.debug(f"[{worker_tag}] Cached datawindow read failed for {ticker}: {e}")
+    if csv_path.exists():
+        try:
+            from src.data.csv_adapter import csv_to_datawindow
+            dw, _, rv10, rt10 = csv_to_datawindow(str(csv_path), str(json_path), ticker=ticker)
+            return dw, rv10, rt10
+        except Exception as e:
+            logger.warning(f"[{worker_tag}] CSV parse failed for {ticker}: {e}")
+    return {}, None, None
 def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool = False):
     """Deterministic-only pass (CHEAP, no local-LLM call).
 
@@ -620,24 +640,9 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
 
     json_path = _find_artifact(out_dir, f"{safe_ticker}_datawindow.json")
     csv_path = _find_artifact(out_dir, f"{safe_ticker}_datawindow.csv")
-    data_window = {}
-    realvol_10d = ret_10d = None
-
-    if csv_path.exists():
-        try:
-            from src.data.csv_adapter import csv_to_datawindow
-            data_window, _, realvol_10d, ret_10d = csv_to_datawindow(
-                str(csv_path), str(json_path), ticker=ticker
-            )
-        except Exception as e:
-            logger.warning(f"[Prefilter-{worker_id}] CSV parse failed for {ticker}: {e}")
-
-    if not data_window and json_path.exists():
-        try:
-            with open(json_path, "r", encoding="utf-8") as f:
-                data_window = json.load(f)
-        except Exception as e:
-            logger.error(f"[Prefilter-{worker_id}] Failed to read datawindow for {ticker}: {e}")
+    data_window, realvol_10d, ret_10d = _load_or_parse_datawindow(
+        csv_path, json_path, ticker, f"Prefilter-{worker_id}"
+    )
 
     if not data_window:
         logger.warning(f"[Prefilter-{worker_id}] Data window missing for {ticker}, metrics 0.")
@@ -826,7 +831,9 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
             z = long_p.get("zone") or [None, None]
             e_low = z[0] if isinstance(z, (list, tuple)) and len(z) > 0 else long_p.get("entry_zone_low")
             e_high = z[1] if isinstance(z, (list, tuple)) and len(z) > 1 else long_p.get("entry_zone_high")
-            stop_lvl = float(long_p.get("stop")) if long_p.get("stop") else None
+            dyn_stop = long_p.get("dynamic_stop")
+            use_dyn = dyn_stop is not None and triage.get("setup_lane") != "RSI2"
+            stop_lvl = float(dyn_stop if use_dyn else long_p.get("stop")) if (dyn_stop or long_p.get("stop")) else None
             t1_lvl = float(long_p.get("target")) if long_p.get("target") else None
             t2_lvl = float(long_p.get("target_2")) if long_p.get("target_2") else None
 
@@ -849,6 +856,8 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
                 "target_2": t2_lvl,
                 "setup_lane": s_lane,
                 "kind": "NEW",
+                "close_only_stop": bool(long_p.get("close_only_stop", True)) if use_dyn else False,
+                "stop_widened_for_floor": bool(use_dyn),
             }
             gate_ok, gate_reasons = validate_levels(
                 plan=rule_plan,
@@ -896,7 +905,11 @@ def prefilter_ticker(survivor, out_dir, today_str, worker_id, regenerate: bool =
                 "stop": stop_lvl,
                 "target_1": t1_lvl,
                 "target_2": t2_lvl,
-                "planned_rr": float(triage.get("rr")) if triage.get("rr") else None,
+                "planned_rr": (
+                    round((float(t1_lvl) - float(e_high)) / (float(e_high) - float(stop_lvl)), 2)
+                    if (use_dyn and e_high and stop_lvl and t1_lvl and float(stop_lvl) < float(e_high) < float(t1_lvl))
+                    else (float(triage.get("rr")) if triage.get("rr") else None)
+                ),
                 "verdict": "ENTER" if triage.get("triage") == "PASS" else "STALK",
                 "gate_status": rule_gate_status,
                 "gate_reasons": "; ".join(gate_reasons) if gate_reasons else None,
@@ -1252,26 +1265,9 @@ def generate_thesis_task(
     # B. Load Data Window
     json_path = _find_artifact(out_dir, f"{safe_ticker}_datawindow.json")
     csv_path = _find_artifact(out_dir, f"{safe_ticker}_datawindow.csv")
-    data_window = {}
-    realvol_10d = ret_10d = None
-
-    if csv_path.exists():
-        try:
-            from src.data.csv_adapter import csv_to_datawindow
-            data_window, _, realvol_10d, ret_10d = csv_to_datawindow(
-                str(csv_path), str(json_path), ticker=ticker
-            )
-        except Exception as e:
-            logger.warning(f"[ThesisWorker-{worker_id}] CSV parse failed for {ticker}: {e}")
-
-    if not data_window and json_path.exists():
-        try:
-            with open(json_path, "r", encoding="utf-8") as f:
-                data_window = json.load(f)
-        except Exception as e:
-            logger.error(
-                f"[ThesisWorker-{worker_id}] Failed to read datawindow JSON for {ticker}: {e}"
-            )
+    data_window, realvol_10d, ret_10d = _load_or_parse_datawindow(
+        csv_path, json_path, ticker, f"ThesisWorker-{worker_id}"
+    )
 
     # ------------------------------------------------------------------
     # TYPED SCREENER FEATURE PAYLOAD LANE (source="SCHWAB_SCAN")
@@ -1301,15 +1297,20 @@ def generate_thesis_task(
             f"[ThesisWorker-{worker_id}] Data window JSON not found for {ticker}, metrics will be 0."
         )
 
-    # ---- Data-Window pre-filter + basic Alpaca news sentiment ----
-    # Run for EVERY ticker (cheap: label math + Alpaca headlines + one small
-    # sentiment call). The data-window verdict decides whether a setup exists.
-    # News sentiment is ONE INPUT, NOT A VETO: it annotates (surfaced in the
-    # compact record + downstream conviction), but a negative tone no longer
-    # blocks pursuit. Only a non-PASS technical verdict skips the LLM triage.
     from src.logic.data_window_filter import triage_ticker
 
-    triage = triage_ticker(ticker, data_window, realvol_10d=realvol_10d, ret_10d=ret_10d)
+    # Reuse Phase 2C-1's triage when already written today so Headline LLM isn't called twice
+    triage = None
+    if thesis_json_path.exists():
+        try:
+            _pre_cached = json.loads(thesis_json_path.read_text(encoding="utf-8"))
+            _pre_t = _pre_cached.get("triage")
+            if isinstance(_pre_t, dict) and _pre_t.get("triage") and str(_pre_cached.get("researched_at") or "")[:10] == today_str:
+                triage = _pre_t
+        except Exception:
+            triage = None
+    if triage is None:
+        triage = triage_ticker(ticker, data_window, realvol_10d=realvol_10d, ret_10d=ret_10d)
     staleness_info = _check_data_staleness_and_live_quote(ticker, data_window, today_str)
     dw_bar_date = staleness_info["dw_bar_date"]
     spot_age = staleness_info["spot_age"]
@@ -1449,10 +1450,17 @@ def generate_thesis_task(
     # Finnhub quota on the 150+ tickers the Alpaca filter already rejected.
     # Falls back to the Alpaca summary if Finnhub is empty/unconfigured.
     finhub_news = ""
-    try:
-        finhub_news = get_ticker_news(ticker, days=3).get("raw_news", "")
-    except Exception as e:
-        logger.warning(f"[ThesisWorker-{worker_id}] Finnhub news fetch failed for {ticker}: {e}")
+    dossier_cached_path = _find_artifact(out_dir, f"{safe_ticker}_news_research.md")
+    if dossier_cached_path.exists():
+        try:
+            finhub_news = dossier_cached_path.read_text(encoding="utf-8")[:4000]
+        except Exception:
+            finhub_news = ""
+    if not finhub_news:
+        try:
+            finhub_news = get_ticker_news(ticker, days=3).get("raw_news", "")
+        except Exception as e:
+            logger.warning(f"[ThesisWorker-{worker_id}] Finnhub news fetch failed for {ticker}: {e}")
     raw_news_src = finhub_news or sentiment.get("summary", "")
 
     news_data = {
@@ -1844,7 +1852,7 @@ Output:
         "headlines": headlines[:5],
     }, indent=2)
 
-    def _run_debate(sys_prompt: str, usr_prompt: str, max_toks: int = 256) -> str:
+    def _run_debate(sys_prompt: str, usr_prompt: str, max_toks: int = 1024) -> str:
         try:
             resp = query_local_llm(
                 system_prompt=sys_prompt, user_prompt=usr_prompt,
@@ -1860,56 +1868,49 @@ Output:
     _BULL_R1_SYS = "You are a BULLISH equity researcher. Build the absolute strongest 2-sentence argument for why this stock is a great LONG trade right now. Use BOTH the technical data and news headlines provided. Output ONLY the 2 sentences."
     _BEAR_R1_SYS = "You are a BEARISH equity researcher. Build the absolute strongest 2-sentence argument for why this stock is a terrible LONG trade/trap. Use BOTH the technical data and news headlines provided. Output ONLY the 2 sentences."
     
-    bull_case = ""
-    bear_case = ""
-    _debate_timeout = int(os.getenv("LOCAL_DEBATE_TIMEOUT", "90"))
-    with _cf.ThreadPoolExecutor(max_workers=2) as dpool:
-        bf1 = dpool.submit(_run_debate, _BULL_R1_SYS, _debate_data)
-        br1 = dpool.submit(_run_debate, _BEAR_R1_SYS, _debate_data)
-        try:
-            bull_case = bf1.result(timeout=_debate_timeout)
-        except Exception as e_b1:
-            logger.warning(f"[Debate-{worker_id}] {ticker} Bull R1 timed out/failed: {e_b1}")
-        try:
-            bear_case = br1.result(timeout=_debate_timeout)
-        except Exception as e_br1:
-            logger.warning(f"[Debate-{worker_id}] {ticker} Bear R1 timed out/failed: {e_br1}")
+    # Skip the 5-call local Bull/Bear/Moderator debate when deterministic PASS routes to Deep Research
+    # (Deep Research runs its own full _debate_v2.json debate and never reads these local fields).
+    bull_case = bear_case = bull_rebuttal = bear_rebuttal = mod_agree = mod_disagree = ""
+    if not det_pass and os.getenv("LOCAL_RUN_DEBATE", "0") == "1":
+        _debate_timeout = int(os.getenv("LOCAL_DEBATE_TIMEOUT", "180"))
+        with _cf.ThreadPoolExecutor(max_workers=2) as dpool:
+            bf1 = dpool.submit(_run_debate, _BULL_R1_SYS, _debate_data)
+            br1 = dpool.submit(_run_debate, _BEAR_R1_SYS, _debate_data)
+            try:
+                bull_case = bf1.result(timeout=_debate_timeout)
+            except Exception as e_b1:
+                logger.warning(f"[Debate-{worker_id}] {ticker} Bull R1 timed out/failed: {e_b1}")
+            try:
+                bear_case = br1.result(timeout=_debate_timeout)
+            except Exception as e_br1:
+                logger.warning(f"[Debate-{worker_id}] {ticker} Bear R1 timed out/failed: {e_br1}")
 
-    # ROUND 2
-    _BULL_R2_SYS = "You are a BULLISH equity researcher. Read the Bear's argument and the original data. Rebut their specific claims in exactly 2 sentences and re-assert the long edge."
-    _BEAR_R2_SYS = "You are a BEARISH equity researcher. Read the Bull's argument and the original data. Rebut their specific claims in exactly 2 sentences and assert why it's a trap."
-    
-    bull_rebuttal = ""
-    bear_rebuttal = ""
-    with _cf.ThreadPoolExecutor(max_workers=2) as dpool:
-        bf2 = dpool.submit(_run_debate, _BULL_R2_SYS, f"DATA:\n{_debate_data}\n\nBEAR'S ARGUMENT:\n{bear_case}")
-        br2 = dpool.submit(_run_debate, _BEAR_R2_SYS, f"DATA:\n{_debate_data}\n\nBULL'S ARGUMENT:\n{bull_case}")
-        try:
-            bull_rebuttal = bf2.result(timeout=_debate_timeout)
-        except Exception as e_b2:
-            logger.warning(f"[Debate-{worker_id}] {ticker} Bull R2 timed out/failed: {e_b2}")
-        try:
-            bear_rebuttal = br2.result(timeout=_debate_timeout)
-        except Exception as e_br2:
-            logger.warning(f"[Debate-{worker_id}] {ticker} Bear R2 timed out/failed: {e_br2}")
+        _BULL_R2_SYS = "You are a BULLISH equity researcher. Read the Bear's argument and the original data. Rebut their specific claims in exactly 2 sentences and re-assert the long edge."
+        _BEAR_R2_SYS = "You are a BEARISH equity researcher. Read the Bull's argument and the original data. Rebut their specific claims in exactly 2 sentences and assert why it's a trap."
+        with _cf.ThreadPoolExecutor(max_workers=2) as dpool:
+            bf2 = dpool.submit(_run_debate, _BULL_R2_SYS, f"DATA:\n{_debate_data}\n\nBEAR'S ARGUMENT:\n{bear_case}")
+            br2 = dpool.submit(_run_debate, _BEAR_R2_SYS, f"DATA:\n{_debate_data}\n\nBULL'S ARGUMENT:\n{bull_case}")
+            try:
+                bull_rebuttal = bf2.result(timeout=_debate_timeout)
+            except Exception as e_b2:
+                logger.warning(f"[Debate-{worker_id}] {ticker} Bull R2 timed out/failed: {e_b2}")
+            try:
+                bear_rebuttal = br2.result(timeout=_debate_timeout)
+            except Exception as e_br2:
+                logger.warning(f"[Debate-{worker_id}] {ticker} Bear R2 timed out/failed: {e_br2}")
 
-    # ROUND 3
-    _MOD_SYS = "You are an impartial moderator synthesizing a stock debate between a Bull and a Bear. Based on their openings and rebuttals, output EXACTLY 3 points they agree on, and EXACTLY 3 points of fierce disagreement."
-    _MOD_USR = f"BULL OPENING:\n{bull_case}\n\nBEAR OPENING:\n{bear_case}\n\nBULL REBUTTAL:\n{bull_rebuttal}\n\nBEAR REBUTTAL:\n{bear_rebuttal}"
-    
-    mod_out = _run_debate(_MOD_SYS, _MOD_USR, max_toks=512)
-    
-    # Split the moderator output if it clearly uses headers, otherwise just store it
-    mod_agree = ""
-    mod_disagree = ""
-    if "isagree" in mod_out.lower():
-        parts = mod_out.split("isagree")
-        mod_agree = parts[0].strip()
-        mod_disagree = "Disagree" + parts[1].strip()
+        _MOD_SYS = "You are an impartial moderator synthesizing a stock debate between a Bull and a Bear. Based on their openings and rebuttals, output EXACTLY 3 points they agree on, and EXACTLY 3 points of fierce disagreement."
+        _MOD_USR = f"BULL OPENING:\n{bull_case}\n\nBEAR OPENING:\n{bear_case}\n\nBULL REBUTTAL:\n{bull_rebuttal}\n\nBEAR REBUTTAL:\n{bear_rebuttal}"
+        mod_out = _run_debate(_MOD_SYS, _MOD_USR, max_toks=1536)
+        if "isagree" in mod_out.lower():
+            parts = mod_out.split("isagree")
+            mod_agree = parts[0].strip()
+            mod_disagree = "Disagree" + parts[1].strip()
+        else:
+            mod_agree = mod_out
+        logger.info(f"[Debate-{worker_id}] {ticker}: 3 Rounds Complete. Mod output {len(mod_out)} chars.")
     else:
-        mod_agree = mod_out
-
-    logger.info(f"[Debate-{worker_id}] {ticker}: 3 Rounds Complete. Mod output {len(mod_out)} chars.")
+        logger.info(f"[Debate-{worker_id}] {ticker}: Skipped redundant 5-call local debate (Deep Research runs _debate_v2).")
 
     llm_json["bull_case"] = bull_case or None
     llm_json["bear_case"] = bear_case or None

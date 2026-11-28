@@ -14,7 +14,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <!-- Modular Stylesheets -->
-<link href="/static/css/base.css?v=88" rel="stylesheet"/>
+<link href="/static/css/base.css?v=89" rel="stylesheet"/>
 <link href="/static/css/layout.css?v=88" rel="stylesheet"/>
 <link href="/static/css/components.css?v=89" rel="stylesheet"/>
 <link href="/static/css/modals.css?v=88" rel="stylesheet"/>
@@ -235,7 +235,8 @@
 <div style="display:flex; gap:6px; flex-wrap:wrap;">
 <button class="btn secondary trades-filter-btn active" data-filter="LIVE" onclick="AppTrades.setFilter('LIVE')" style="padding:4px 10px; font-size:11.5px; font-weight:700;" title="Plans still worth watching or holding">Live (<span id="count-trades-live">0</span>)</button>
 <button class="btn secondary trades-filter-btn" data-filter="ALL" onclick="AppTrades.setFilter('ALL')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">All</button>
-<button class="btn secondary trades-filter-btn" data-filter="MY_TRADES" onclick="AppTrades.setFilter('MY_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.12);" title="Show trades you personally marked as taken in your portfolio">💼 My Taken Trades (<span id="count-trades-taken">0</span>)</button>
+<button class="btn secondary trades-filter-btn" data-filter="PAPER_TRADES" onclick="AppTrades.setFilter('PAPER_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--emerald-light); border-color:rgba(16,185,129,0.4); background:rgba(16,185,129,0.1);" title="Deterministic paper trades automatically entered when a setup's zone, breakout, or next-open trigger fires">📄 Paper Trades (<span id="count-trades-paper">0</span>)</button>
+<button class="btn secondary trades-filter-btn" data-filter="MY_TRADES" onclick="AppTrades.setFilter('MY_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.12);" title="Live Schwab equity holdings + trades you personally marked as taken">🏦 My Broker / Taken (<span id="count-trades-taken">0</span>)</button>
 <button class="btn secondary trades-filter-btn" data-filter="IN_ZONE" onclick="AppTrades.setFilter('IN_ZONE')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">🎯 In Zone (<span id="count-trades-in-zone">0</span>)</button>
 <button class="btn secondary trades-filter-btn" data-filter="STALKING" onclick="AppTrades.setFilter('STALKING')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">⏳ Waiting (<span id="count-trades-stalking">0</span>)</button>
 <button class="btn secondary trades-filter-btn" data-filter="TARGET_HIT" onclick="AppTrades.setFilter('TARGET_HIT')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">🏁 Done (<span id="count-trades-target-hit">0</span>)</button>
@@ -1521,14 +1522,14 @@
 <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
 <script src="/static/js/trade_level_graph.js?v=5"></script>
 <script src="/static/js/swing.js?v=92"></script>
-<script src="/static/js/watchlist.js?v=110"></script>
-<script src="/static/js/trades.js?v=92"></script>
+<script src="/static/js/watchlist.js?v=111"></script>
+<script src="/static/js/trades.js?v=93"></script>
 <script src="/static/js/intraday.js?v=89"></script>
 <script src="/static/js/portfolio.js?v=88"></script>
 <script src="/static/js/logs.js?v=88"></script>
 <script src="/static/js/alerts.js?v=90"></script>
 <script src="/static/js/chat.js?v=92"></script>
-<script src="/static/js/desk.js?v=134"></script>
+<script src="/static/js/desk.js?v=135"></script>
 <script src="/static/js/tv_hover.js?v=88"></script>
 <script src="/static/js/app.js?v=90"></script>
 <script src="/static/js/notifications.js?v=4"></script>

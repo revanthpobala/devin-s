@@ -119,7 +119,7 @@ def run_news_research(
     )
 
     recon_json = query_local_llm(
-        sys_prompt_recon, usr_prompt_recon, json_mode=True, max_tokens=256, disable_thinking=True
+        sys_prompt_recon, usr_prompt_recon, json_mode=True, max_tokens=768, disable_thinking=True
     )
 
     contradicts = False

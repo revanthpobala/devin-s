@@ -506,7 +506,7 @@ window.AppDesk = {
 
         ${unmeasured ? `
         <div style="margin-top:11px;">
-          <div style="font-size:9px; font-weight:900; letter-spacing:0.6px; color:var(--text-dim); margin-bottom:6px;">UNMEASURED LANES — NOT YET ALLOWED TO CLAIM AN EDGE (n≥200 required)</div>
+          <div style="font-size:9px; font-weight:900; letter-spacing:0.6px; color:var(--text-dim); margin-bottom:6px;">FORWARD-LOG LANES — ACCUMULATING OBSERVATIONS BEFORE ANY EDGE CLAIM (n≥200 required)</div>
           <div style="display:flex; flex-direction:column; gap:5px;">${unmeasured}</div>
         </div>` : ''}
       </div>
@@ -946,7 +946,7 @@ window.AppDesk = {
     const isBullish = sentStr === 'Bullish';
     const isBearish = sentStr === 'Bearish';
     const sentColor = isBullish ? '#10b981' : (isBearish ? '#f43f5e' : '#f59e0b');
-    const sentLabel = data.sentiment_label || (isBearish ? 'Heavy Put Flow' : (isBullish ? 'Call Accumulation' : 'Balanced Flow'));
+    const sentLabel = data.sentiment_label || (isBearish ? 'Put-Heavy Chain' : (isBullish ? 'Call-Heavy Chain' : 'Two-Way Chain'));
     const putToCall = data.put_to_call != null ? Number(data.put_to_call).toFixed(2) : '--';
     const totalPremVal = (Number(data.total_call_premium || 0) + Number(data.total_put_premium || 0));
     const callPct = totalPremVal > 0 ? Math.round(((data.total_call_premium || 0) / totalPremVal) * 100) : 50;
@@ -983,8 +983,9 @@ window.AppDesk = {
     // Build or extract 4-pillar AI Flow Intelligence
     let bullets = (data.ai_summary && data.ai_summary.bullets) ? data.ai_summary.bullets : [];
     if (!bullets.length) {
-      const isPutHeavy = Number(putToCall) >= 1.25 || putPct >= 60;
-      const isCallHeavy = Number(putToCall) <= 0.80 || callPct >= 60;
+      const pcNum = Number(putToCall);
+      const isPutHeavy = ((pcNum >= 1.20 && putPct >= 52) || putPct >= 58) && callPct < 58;
+      const isCallHeavy = !isPutHeavy && (((pcNum <= 0.82 && callPct >= 52) || callPct >= 58) && putPct < 58);
       bullets.push({
         title: 'Institutional Bias & Sentiment',
         tag: isPutHeavy ? 'HEAVY BEARISH PUT FLOW' : (isCallHeavy ? 'BULLISH CALL ACCUMULATION' : 'BALANCED / TWO-WAY FLOW'),
@@ -1097,7 +1098,9 @@ window.AppDesk = {
 
       const bsBadge = a.b_s === 'BUY'
         ? '<span style="color:#10b981; font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">BUY</span>'
-        : '<span style="color:#f43f5e; font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">SELL</span>';
+        : (a.b_s === 'SELL'
+          ? '<span style="color:#f43f5e; font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">SELL</span>'
+          : '<span style="color:var(--text-dim); font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">MID</span>');
 
       const sideColor = a.side === 'Ask' || a.side === 'Above' ? '#10b981' : (a.side === 'Bid' || a.side === 'Below' ? '#f43f5e' : 'var(--text-muted)');
 
@@ -1132,8 +1135,9 @@ window.AppDesk = {
       const expLabel = isNextDte ? '1DTE' : '0DTE';
 
       const numSpot = Number(data.underlying_price || 0);
-      const isBear = (Number(putToCall) >= 1.15 || putPct >= 58);
-      const isBull = (Number(putToCall) <= 0.85 || callPct >= 58);
+      const pcVal = Number(putToCall);
+      const isBear = ((pcVal >= 1.20 && putPct >= 52) || putPct >= 58) && callPct < 58;
+      const isBull = !isBear && (((pcVal <= 0.82 && callPct >= 52) || callPct >= 58) && putPct < 58);
       const targetSide = isBear ? 'Put' : (isBull ? 'Call' : null);
 
       if (targetSide && numSpot > 0) {
@@ -1152,7 +1156,7 @@ window.AppDesk = {
         if (isBear) {
           zSetup = {
             verdict: 'TAKE_PUTS',
-            verdict_label: 'PUT FLOW BIAS (UNMEASURED)',
+            verdict_label: 'PUT FLOW BIAS (CONTEXT)',
             conviction: 4,
             play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}P reference`,
             side: 'PUT',
@@ -1162,13 +1166,13 @@ window.AppDesk = {
             stop: `$${(numSpot + Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
             target1: `$${(numSpot - Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-            why: `Descriptive put flow (${putToCall} P/C, ${putPct}% Puts; unmeasured): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
+          why: `Descriptive put flow (${putToCall} P/C, ${putPct}% Puts; context only): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
             kill_it_if: 'Spot 5m candle closes back above entry resistance on volume.'
           };
         } else {
           zSetup = {
             verdict: 'TAKE_CALLS',
-            verdict_label: 'CALL FLOW BIAS (UNMEASURED)',
+            verdict_label: 'CALL FLOW BIAS (CONTEXT)',
             conviction: 4,
             play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}C reference`,
             side: 'CALL',
@@ -1178,7 +1182,7 @@ window.AppDesk = {
             stop: `$${(numSpot - Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
             target1: `$${(numSpot + Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-            why: `Descriptive call flow (${putToCall} P/C, ${callPct}% Calls; unmeasured): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
+            why: `Descriptive call flow (${putToCall} P/C, ${callPct}% Calls; context only): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
             kill_it_if: 'Spot 5m candle closes back below entry support on volume.'
           };
         }
@@ -1195,32 +1199,40 @@ window.AppDesk = {
           stop: '--',
           target1: '--',
           time_box: 'Wait for confirmed price level cross',
-          why: `Balanced options tape (P/C ${putToCall}, ${putPct}% Puts / ${callPct}% Calls). Descriptive only — unmeasured.`,
+          why: `Balanced options tape (P/C ${putToCall}, ${putPct}% Puts / ${callPct}% Calls). Descriptive context only.`,
           kill_it_if: 'Trade only from validated price levels.'
         };
       }
     }
 
+    const escFlow = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     let zeroDteHtml = '';
     if (zSetup && zSetup.verdict_label) {
       const isPut = zSetup.verdict === 'TAKE_PUTS';
       const isCall = zSetup.verdict === 'TAKE_CALLS';
-      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const isCondor = zSetup.verdict === 'TAKE_CONDOR';
+      const isDark = Boolean(document.documentElement && document.documentElement.getAttribute && document.documentElement.getAttribute('data-theme') === 'dark');
       const cardBg = isDark
         ? (isPut
             ? 'linear-gradient(135deg, rgba(244,63,94,0.14) 0%, rgba(15,23,42,0.95) 100%)'
             : (isCall
                 ? 'linear-gradient(135deg, rgba(16,185,129,0.14) 0%, rgba(15,23,42,0.95) 100%)'
-                : 'linear-gradient(135deg, rgba(245,158,11,0.1) 0%, rgba(15,23,42,0.95) 100%)'))
+                : (isCondor
+                    ? 'linear-gradient(135deg, rgba(6,182,212,0.16) 0%, rgba(15,23,42,0.95) 100%)'
+                    : 'linear-gradient(135deg, rgba(245,158,11,0.1) 0%, rgba(15,23,42,0.95) 100%)')))
         : (isPut
             ? 'linear-gradient(135deg, rgba(254,242,242,0.95) 0%, rgba(255,255,255,0.95) 100%)'
             : (isCall
                 ? 'linear-gradient(135deg, rgba(240,253,244,0.95) 0%, rgba(255,255,255,0.95) 100%)'
-                : 'linear-gradient(135deg, rgba(254,252,232,0.95) 0%, rgba(255,255,255,0.95) 100%)'));
-      const cardBorder = isPut ? 'rgba(244,63,94,0.4)' : (isCall ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.3)');
-      const badgeColor = isPut ? '#dc2626' : (isCall ? '#059669' : '#d97706');
-      const badgeBg = isPut ? 'rgba(244,63,94,0.12)' : (isCall ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)');
-      const playColor = isDark ? (isPut ? '#fda4af' : (isCall ? '#86efac' : '#fde68a')) : (isPut ? '#b91c1c' : (isCall ? '#047857' : '#b45309'));
+                : (isCondor
+                    ? 'linear-gradient(135deg, rgba(236,254,255,0.95) 0%, rgba(255,255,255,0.95) 100%)'
+                    : 'linear-gradient(135deg, rgba(254,252,232,0.95) 0%, rgba(255,255,255,0.95) 100%)')));
+      const cardBorder = isPut ? 'rgba(244,63,94,0.4)' : (isCall ? 'rgba(16,185,129,0.4)' : (isCondor ? 'rgba(6,182,212,0.45)' : 'rgba(245,158,11,0.3)'));
+      const badgeColor = isPut ? '#dc2626' : (isCall ? '#059669' : (isCondor ? '#0891b2' : '#d97706'));
+      const badgeBg = isPut ? 'rgba(244,63,94,0.12)' : (isCall ? 'rgba(16,185,129,0.12)' : (isCondor ? 'rgba(6,182,212,0.14)' : 'rgba(245,158,11,0.12)'));
+      const playColor = isDark
+        ? (isPut ? '#fda4af' : (isCall ? '#86efac' : (isCondor ? '#67e8f9' : '#fde68a')))
+        : (isPut ? '#b91c1c' : (isCall ? '#047857' : (isCondor ? '#0e7490' : '#b45309')));
 
       zeroDteHtml = `
         <!-- 0DTE Tactical Action Play (gems/revanth-0dte) -->
@@ -1231,51 +1243,79 @@ window.AppDesk = {
               <div>
                 <div style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">0DTE TACTICAL ACTION PLAY · REVANTH-0DTE GEM</div>
                 <div style="display:flex; align-items:center; gap:10px; margin-top:3px;">
-                  <span style="font-family:'JetBrains Mono',monospace; font-size:17px; font-weight:900; color:${playColor};">${zSetup.play || ''}</span>
-                  <span style="font-size:11px; font-weight:900; padding:2px 9px; border-radius:5px; color:${badgeColor}; background:${badgeBg}; border:1px solid ${badgeColor};">${zSetup.verdict_label || ''}</span>
+                  <span style="font-family:'JetBrains Mono',monospace; font-size:17px; font-weight:900; color:${playColor};">${escFlow(zSetup.play || '')}</span>
+                  <span style="font-size:11px; font-weight:900; padding:2px 9px; border-radius:5px; color:${badgeColor}; background:${badgeBg}; border:1px solid ${badgeColor};">${escFlow(zSetup.verdict_label || '')}</span>
                 </div>
               </div>
             </div>
             <div style="display:flex; align-items:center; gap:14px; font-family:'JetBrains Mono',monospace; font-size:11.5px;">
               <span>Conviction: <b style="color:var(--text-main); font-size:13px;">${zSetup.conviction || 7}/10</b></span>
               <span style="color:var(--border);">|</span>
-              <span style="color:#f59e0b; font-weight:700;">⏱️ ${zSetup.time_box || 'Flat by 3:45 PM ET EOD'}</span>
+              <span style="color:#f59e0b; font-weight:700;">⏱️ ${escFlow(zSetup.time_box || 'Flat by 3:45 PM ET EOD')}</span>
             </div>
           </div>
 
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-bottom:12px; font-family:'JetBrains Mono',monospace;">
             <div>
               <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">ENTRY ZONE</div>
-              <div style="font-weight:900; color:var(--text-main); font-size:13px; margin-top:2px;">${zSetup.entry || '--'}</div>
+              <div style="font-weight:900; color:var(--text-main); font-size:13px; margin-top:2px;">${escFlow(zSetup.entry || '--')}</div>
             </div>
             <div>
               <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">STOP LOSS</div>
-              <div style="font-weight:900; color:#dc2626; font-size:13px; margin-top:2px;">${zSetup.stop || '--'}</div>
+              <div style="font-weight:900; color:#dc2626; font-size:13px; margin-top:2px;">${escFlow(zSetup.stop || '--')}</div>
             </div>
             <div>
               <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">TARGET 1</div>
-              <div style="font-weight:900; color:#059669; font-size:13px; margin-top:2px;">${zSetup.target1 || '--'}</div>
+              <div style="font-weight:900; color:#059669; font-size:13px; margin-top:2px;">${escFlow(zSetup.target1 || '--')}</div>
             </div>
             <div>
               <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">EXPIRY WINDOW</div>
-              <div style="font-weight:900; color:var(--cyan); font-size:13px; margin-top:2px;">${zSetup.expiry || '0DTE'}</div>
+              <div style="font-weight:900; color:var(--cyan); font-size:13px; margin-top:2px;">${escFlow(zSetup.expiry || '0DTE')}</div>
             </div>
           </div>
 
           <div style="display:flex; flex-direction:column; gap:6px; font-size:12px; line-height:1.5;">
-            <div><b style="color:var(--cyan); font-size:11.5px;">WHY (Card &amp; Tape):</b> <span style="color:var(--text-muted);">${zSetup.why || ''}</span></div>
-            <div><b style="color:#dc2626; font-size:11.5px;">KILL IT IF:</b> <span style="color:var(--text-muted);">${zSetup.kill_it_if || ''}</span></div>
+            <div><b style="color:var(--cyan); font-size:11.5px;">WHY (Card &amp; Tape):</b> <span style="color:var(--text-muted);">${escFlow(zSetup.why || '')}</span></div>
+            <div><b style="color:#dc2626; font-size:11.5px;">KILL IT IF:</b> <span style="color:var(--text-muted);">${escFlow(zSetup.kill_it_if || '')}</span></div>
           </div>
         </div>
       `;
     }
 
+    const dc = data.direction_compass;
+    const compassHtml = (dc && Array.isArray(dc.factors) && dc.factors.length) ? (() => {
+      const v = String(dc.verdict || 'MIXED');
+      const vCol = v === 'UP' ? '#10b981' : (v === 'DOWN' ? '#f43f5e' : (v.includes('PINNED') ? '#06b6d4' : '#f59e0b'));
+      const fChips = dc.factors.map(f => {
+        const fc = f.dir === 'UP' ? '#10b981' : (f.dir === 'DOWN' ? '#f43f5e' : (f.dir === 'PINNED' ? '#06b6d4' : '#f59e0b'));
+        return `<div style="flex:1; min-width:170px; background:var(--bg-subtle); border:1px solid var(--border); border-left:3px solid ${fc}; border-radius:6px; padding:7px 10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:9.5px; font-weight:800; color:var(--text-muted); text-transform:uppercase;">
+            <span>${escFlow(f.name)}</span>
+            <span style="color:${fc}; font-family:'JetBrains Mono',monospace;">${escFlow(f.dir)}</span>
+          </div>
+          <div style="font-size:11px; color:var(--text-main); font-weight:600; margin-top:3px; font-family:'JetBrains Mono',monospace;">${escFlow(f.detail)}</div>
+        </div>`;
+      }).join('');
+      return `
+        <div class="card" style="padding:14px 18px; background:var(--bg-card); border:1px solid ${vCol}; box-shadow:var(--shadow-card); margin-bottom:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">🧭 5-FACTOR INDEX DIRECTION COMPASS</span>
+              <span style="font-size:13px; font-weight:900; padding:2px 10px; border-radius:5px; color:${vCol}; border:1px solid ${vCol}; font-family:'JetBrains Mono',monospace;">${escFlow(v)} (${dc.score >= 0 ? '+' : ''}${dc.score})</span>
+            </div>
+            <span style="font-size:10.5px; color:var(--text-muted);">Price Structure · 25Δ IV Skew · VIX/SMH Lead · 0DTE GEX · Kalshi Odds</span>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:8px;">${fChips}</div>
+        </div>`;
+    })() : '';
+
     bodyEl.innerHTML = `
-      <!-- Top Analytics Banner -->
+      ${compassHtml}
+      <!-- Top Analytics Banner (Cumulative Chain Positioning) -->
       <div class="card" style="padding:14px 18px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; background:var(--bg-card); border:1px solid var(--border); box-shadow:var(--shadow-card);">
         <!-- Sentiment & True Description -->
         <div style="display:flex; flex-direction:column; gap:4px; min-width:200px;">
-          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">INSTITUTIONAL FLOW SENTIMENT</div>
+          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">CUMULATIVE CHAIN POSITIONING</div>
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:18px; font-weight:900; color:${sentColor};">${sentStr.toUpperCase()}</span>
             <span style="font-size:12px; color:var(--text-main); font-weight:600;">· ${sentLabel}</span>
@@ -1286,8 +1326,8 @@ window.AppDesk = {
         <div style="display:flex; flex-direction:column; gap:4px; min-width:140px;">
           <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">PUT / CALL VOLUME RATIO</div>
           <div style="display:flex; align-items:center; gap:8px;">
-            <span style="font-size:20px; font-weight:900; font-family:'JetBrains Mono',monospace; color:${Number(putToCall) >= 1.25 ? '#dc2626' : (Number(putToCall) <= 0.8 ? '#059669' : 'var(--text-main)')};">${putToCall}</span>
-            <span style="font-size:11px; color:var(--text-muted);">${Number(putToCall) >= 1.25 ? '🔴 Heavy Puts' : (Number(putToCall) <= 0.8 ? '🟢 Heavy Calls' : 'Balanced')}</span>
+            <span style="font-size:20px; font-weight:900; font-family:'JetBrains Mono',monospace; color:${isBearish ? '#dc2626' : (isBullish ? '#059669' : 'var(--text-main)')};">${putToCall}</span>
+            <span style="font-size:11px; color:var(--text-muted);">${isBearish ? '🔴 Heavy Puts' : (isBullish ? '🟢 Heavy Calls' : 'Balanced')}</span>
           </div>
         </div>
 
@@ -1427,7 +1467,7 @@ window.AppDesk = {
       volatility_score: c.volatility_score != null ? c.volatility_score : (d ? d[4] : 50),
       volatility_label: c.volatility_label || 'Descriptive Only (Unmeasured)',
       condor_verdict: c.condor_verdict || (d ? d[5] : 'NEUTRAL'),
-      condor_badge: c.condor_badge || 'DESCRIPTIVE CONTEXT (UNMEASURED)',
+      condor_badge: c.condor_badge || 'DESCRIPTIVE CONTEXT',
       prohibited: c.prohibited_strategies || [],
       prohibited_why: c.prohibited_reason || 'Dealer gamma sign is assumed, not observed; never a trade gate.',
       favored: c.favored_strategies || ['Evaluate ticker-specific merit'],
@@ -1437,9 +1477,19 @@ window.AppDesk = {
 
   formatRegimeLabel(flowData, short = false, withIcon = true) {
     if (!flowData) return 'MACRO FLOW';
-    const code = typeof flowData === 'string' ? flowData : (flowData.master_regime || 'UNKNOWN');
-    const meta = this.getRegimeMetadata(code, typeof flowData === 'object' ? flowData : null);
-    const label = short ? meta.short : meta.name;
+    if (typeof flowData === 'string') {
+      const meta = this.getRegimeMetadata(flowData, null);
+      const label = short ? meta.short : meta.name;
+      return withIcon ? `${meta.icon} ${label}` : label;
+    }
+    const hasIntra = flowData.intraday_regime && flowData.intraday_regime !== 'UNKNOWN';
+    const etfVals = flowData.etfs ? Object.values(flowData.etfs) : [];
+    const sessList = etfVals.map(r => r && r.index_setup && r.index_setup.session).filter(Boolean);
+    const isAnyRth = sessList.length ? sessList.includes('RTH') : (flowData.is_rth !== undefined ? Boolean(flowData.is_rth) : true);
+    const code = hasIntra ? flowData.intraday_regime : (flowData.master_regime || 'UNKNOWN');
+    const cfgWrap = hasIntra ? { regime_config: flowData.intraday_regime_config || {} } : flowData;
+    const meta = this.getRegimeMetadata(code, cfgWrap);
+    const label = short ? (hasIntra ? `${isAnyRth ? '0DTE' : '1DTE'} ${meta.short}` : meta.short) : meta.name;
     return withIcon ? `${meta.icon} ${label}` : label;
   },
 
@@ -1473,7 +1523,9 @@ window.AppDesk = {
     const f2 = (v) => (v != null && isFinite(Number(v))) ? `$${Number(v).toFixed(2)}` : '–';
     const gate = idx.timing_gate || {};
     const ip = idx.intraday_plan || {};
+    const cp = idx.condor_plan || {};
     const sp = idx.swing_plan || {};
+    const scp = idx.swing_condor || {};
     const em = idx.em || {};
     const fmtPct = (v) => (v != null && isFinite(Number(v))) ? `${Number(v).toFixed(1)}%` : 'n/a';
 
@@ -1483,7 +1535,7 @@ window.AppDesk = {
     }
 
     const stateTone = (st, side) => {
-      if (st === 'TRIGGERED') return side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)';
+      if (st === 'TRIGGERED') return side === 'SHORT' ? 'var(--rose-light)' : (side === 'CONDOR' ? 'var(--cyan)' : 'var(--green)');
       if (st === 'ARMED' || st === 'NEXT_SESSION') return 'var(--cyan)';
       if (st === 'EXHAUSTED_EM') return 'var(--amber)';
       return 'var(--text-dim)';
@@ -1492,12 +1544,32 @@ window.AppDesk = {
       <span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${stateTone(st, side)}; color:${stateTone(st, side)}; padding:1px 6px;">
         ${tag || (st === 'NEXT_SESSION' ? 'NEXT SESSION' : st)}${side ? ` ${side}` : ''}
       </span>` : '';
-    const measPill = (measured) => `
-      <span class="pill" style="font-size:8.5px; font-weight:900; padding:1px 5px; border:1px solid ${measured ? 'var(--green)' : 'var(--amber)'}; color:${measured ? 'var(--green)' : 'var(--amber)'};">
-        ${measured ? 'MEASURED' : 'UNMEASURED'}
+    // Live empirical badge from the backend measurement registry (never a hardcoded UNMEASURED):
+    // payload carries {status, badge, n, win_rate, mean_r}; falls back to measured flag only.
+    const measPill = (measured, m) => {
+      const st = (m && m.status) || (measured ? 'MEASURED' : 'FORWARD_LOG');
+      const txt = (m && m.badge) || (measured ? 'MEASURED' : 'FWD LOG');
+      const col = st === 'MEASURED' ? 'var(--green)'
+        : (st === 'MEASURED_NEGATIVE' ? 'var(--rose-light)'
+          : (st === 'CONTEXT' ? 'var(--text-dim)' : 'var(--amber)'));
+      return `
+      <span class="pill" style="font-size:8.5px; font-weight:900; padding:1px 5px; border:1px solid ${col}; color:${col};" title="${esc((m && (m.source || '')) || 'measurement registry')}">
+        ${esc(txt)}
       </span>`;
+    };
     const optLine = (opt) => {
       if (!opt || !opt.priced) return opt && opt.why ? `<div style="font-size:9.5px; color:var(--text-dim); margin-top:2px;">options: ${esc(opt.why)}</div>` : '';
+      if (opt.structure === 'IRON_CONDOR') {
+        const cLegs = opt.legs_label || `${opt.put_long_strike}/${opt.put_short_strike}P · ${opt.call_short_strike}/${opt.call_long_strike}C`;
+        const cr = opt.mid_credit != null ? `credit $${Number(opt.mid_credit).toFixed(2)}` : '';
+        const mp = opt.max_profit != null ? `max +$${Number(opt.max_profit).toFixed(0)}` : '';
+        const ml = opt.max_loss != null ? `max -$${Number(opt.max_loss).toFixed(0)}` : '';
+        const be = (opt.lower_breakeven != null && opt.upper_breakeven != null)
+          ? `BE $${Number(opt.lower_breakeven).toFixed(2)}–$${Number(opt.upper_breakeven).toFixed(2)}` : '';
+        return `<div style="font-size:10px; color:#67e8f9; font-family:var(--font-mono); margin-top:2px;" title="IRON_CONDOR ${esc(opt.expiration)}">
+          IRON_CONDOR ${opt.expiration || ''} ${esc(cLegs)} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${[cr, mp, ml, be].filter(Boolean).join(' · ')}
+        </div>`;
+      }
       const legs = opt.long_strike != null
         ? `${opt.long_strike}/${opt.short_strike}`
         : `${opt.strike}`;
@@ -1507,24 +1579,54 @@ window.AppDesk = {
       </div>`;
     };
 
-    // Compact card face: one line, everything else lives behind the click.
+    // Compact card face: surface live 0DTE Condor when triggered alongside directional state.
     if (compact) {
       const branches = Array.isArray(ip.branches) ? ip.branches : [];
-      const best = branches.slice().sort((a, b) => (Number(b.rr) || 0) - (Number(a.rr) || 0))[0];
-      const tone = stateTone(ip.state, ip.side);
-      const head = ip.state === 'NEXT_SESSION' ? 'NEXT SESSION' : (ip.state || 'WAIT');
-      const bestTxt = best
-        ? `<span style="font-family:var(--font-mono); font-size:10.5px; color:${best.side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)'}; font-weight:800;">
-             ${esc(best.label)} ${f2(best.entry)} → ${f2(best.target_1)} · ${best.rr}R
+      const spotPx = Number(idx.spot || 0);
+      const sortedBranches = branches.slice().sort((a, b) => {
+        if (spotPx > 0) {
+          const da = Math.abs(Number(a.entry || 0) - spotPx);
+          const db = Math.abs(Number(b.entry || 0) - spotPx);
+          if (Math.abs(da - db) > 0.01) return da - db;
+        }
+        return (Number(b.rr) || 0) - (Number(a.rr) || 0);
+      });
+      const best = sortedBranches[0];
+      const condorLive = cp && cp.state === 'TRIGGERED' && cp.option && cp.option.priced;
+      const rthEntry = ip.entry ?? ip.retest_entry ?? ip.armed_entry;
+      const rthSide = ip.side || ip.armed_side;
+      const tone = condorLive && ip.state !== 'TRIGGERED' ? 'var(--cyan)' : stateTone(ip.state, rthSide);
+      const head = condorLive && ip.state !== 'TRIGGERED'
+        ? `${cp.horizon || '0DTE'} CONDOR`
+        : (ip.state === 'NEXT_SESSION' ? 'NEXT SESSION' : (ip.state || 'WAIT'));
+      const branchTxt = b => `<span style="font-family:var(--font-mono); font-size:10.5px; color:${b.side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)'}; font-weight:800;">
+               ${b.side === 'SHORT' ? '▼' : '▲'} ${esc(b.label)} ${f2(b.entry)} → ${f2(b.target_1)} · ${b.rr}R
+             </span>`;
+      const showMultiNext = !(condorLive && ip.state !== 'TRIGGERED') && ip.state === 'NEXT_SESSION' && sortedBranches.length > 1;
+      const bestTxt = condorLive && ip.state !== 'TRIGGERED'
+        ? `<span style="font-family:var(--font-mono); font-size:10.5px; color:var(--cyan); font-weight:800;">
+             ${esc(cp.option.legs_label)} · cr $${Number(cp.option.mid_credit).toFixed(2)} (+$${Number(cp.option.max_profit).toFixed(0)}/-$${Number(cp.option.max_loss).toFixed(0)})
            </span>`
-        : `<span style="font-size:10px; color:var(--text-muted);">${esc((ip.why || 'no plan').slice(0, 64))}</span>`;
+        : (showMultiNext
+          ? sortedBranches.slice(0, 3).map(branchTxt).join('')
+          : (best
+            ? branchTxt(best)
+            : (rthEntry != null && ip.target_1 != null
+              ? `<span style="font-family:var(--font-mono); font-size:10.5px; color:${rthSide === 'SHORT' ? 'var(--rose-light)' : 'var(--green)'}; font-weight:800;">
+                   ${rthSide === 'SHORT' ? '▼' : '▲'} ${f2(rthEntry)} → ${f2(ip.target_1)}${ip.rr != null ? ` · ${ip.rr}R` : ''}
+                 </span>`
+              : `<span style="font-size:10px; color:var(--text-muted);">${esc((ip.why || 'no plan').slice(0, 64))}</span>`)));
+      const activeCount = Array.isArray(idx.active_trades) ? idx.active_trades.length : 0;
+      const shownCount = showMultiNext ? Math.min(sortedBranches.length, 3) : ((condorLive || best || rthEntry != null) ? 1 : 0);
+      const extraTrades = Math.max(0, activeCount - shownCount);
+      const extraBranches = Math.max(0, sortedBranches.length - Math.max(shownCount, 1));
       return `
-        <div onclick="AppDesk.openIndexPlanModal('${esc(idx.symbol)}')" title="Click for the full index plan"
-             style="cursor:pointer; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; padding:8px 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <div onclick="AppDesk.openIndexPlanModal('${esc(idx.symbol)}')" title="Click for all 0DTE &amp; Swing trades"
+             style="cursor:pointer; background:var(--bg-surface); border:1px solid ${condorLive ? 'rgba(6,182,212,0.45)' : 'var(--border-subtle)'}; border-radius:8px; padding:8px 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
           <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">INDEX PLAN</span>
-          <span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${tone}; color:${tone}; padding:1px 6px;">${head}${ip.side ? ` ${ip.side}` : ''}</span>
+          <span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${tone}; color:${tone}; padding:1px 6px;">${head}${!condorLive && rthSide ? ` ${rthSide}` : ''}</span>
           ${bestTxt}
-          ${branches.length > 1 ? `<span style="font-size:9px; color:var(--text-dim);">+${branches.length - 1}</span>` : ''}
+          ${extraTrades > 0 ? `<span style="font-size:9px; color:var(--cyan); font-weight:800;">+${extraTrades} trade${extraTrades > 1 ? 's' : ''}</span>` : (extraBranches > 0 ? `<span style="font-size:9px; color:var(--text-dim);">+${extraBranches}</span>` : '')}
           <span style="margin-left:auto; font-size:10px; color:var(--cyan); font-weight:800;">details →</span>
         </div>`;
     }
@@ -1551,6 +1653,16 @@ window.AppDesk = {
           </div>`).join('')
       : '';
 
+    const openMenu = ip.zero_dte_menu || {};
+    const openMenuHtml = (openMenu.call && openMenu.call.priced) || (openMenu.put && openMenu.put.priced)
+      ? `<div style="font-size:10px; font-family:var(--font-mono); color:var(--cyan); margin-top:2px;">
+          0DTE Open Quotes:
+          ${openMenu.call && openMenu.call.priced ? `<span style="color:var(--green);">CALL ${openMenu.call.strike}C @ $${Number(openMenu.call.mid).toFixed(2)} ($${Number(openMenu.call.cost_usd).toFixed(0)})</span>` : ''}
+          ${(openMenu.call && openMenu.call.priced && openMenu.put && openMenu.put.priced) ? ' · ' : ''}
+          ${openMenu.put && openMenu.put.priced ? `<span style="color:var(--rose-light);">PUT ${openMenu.put.strike}P @ $${Number(openMenu.put.mid).toFixed(2)} ($${Number(openMenu.put.cost_usd).toFixed(0)})</span>` : ''}
+        </div>`
+      : '';
+
     const ipLevelsHtml = ip.state === 'TRIGGERED'
       ? `<div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--text-main); margin-top:3px;">
           E ${f2(ip.entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)} · R:R ${ip.rr ?? '–'}${ip.rvol != null ? ` · RVOL ${ip.rvol}x` : ''}
@@ -1558,35 +1670,60 @@ window.AppDesk = {
       : (ip.retest_entry != null
         ? `<div style="font-size:10.5px; font-family:var(--font-mono); font-weight:800; color:var(--cyan); margin-top:3px;">
             Retest ${f2(ip.retest_entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)}${ip.rr != null ? ` · R:R ${ip.rr}` : ''}
-          </div>`
+          </div>${optLine(ip.option)}`
         : (ip.armed_entry != null && ip.stop != null
           ? `<div style="font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:var(--text-main); margin-top:3px;">
-              Armed ${esc(ip.armed_side || '')} ${f2(ip.armed_entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)}${ip.rr != null ? ` · R:R ${ip.rr}` : ''}
-            </div>`
-          : ''));
+              ${ip.setup_type === 'OPENING_DRIVE' ? 'Open Drive' : 'Armed'} ${esc(ip.armed_side || '')} ${f2(ip.armed_entry)} · S ${f2(ip.stop)} · T1 ${f2(ip.target_1)}${ip.rr != null ? ` · R:R ${ip.rr}` : ''}
+            </div>${optLine(ip.option)}${openMenuHtml}`
+          : openMenuHtml));
 
     const ipLine = ip.state ? `
       <div style="margin-top:6px;">
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <span style="font-size:9px; font-weight:900; color:var(--text-dim);">INTRADAY (0-2DTE)</span>
-          ${statePill(ip.state, ip.side || ip.armed_side)}${measPill(ip.measured)}
+          ${statePill(ip.state, ip.side || ip.armed_side)}${measPill(ip.measured, ip.measurement)}
           ${biasLabel ? `<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid ${biasTone}; color:${biasTone}; padding:1px 5px;" title="Descriptive dealer-gamma context (unmeasured) — not a signal on its own">${biasLabel}</span>` : ''}
         </div>
         ${ipLevelsHtml}${branchesHtml}${rejectedHtml}
         <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(ip.why)}</div>
       </div>` : '';
 
+    const cpLine = cp.state ? `
+      <div style="margin-top:6px; border-top:1px dashed var(--border-subtle); padding-top:6px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:9px; font-weight:900; color:var(--cyan);">${esc(cp.horizon || '0DTE')} IRON CONDOR</span>
+          ${statePill(cp.state, 'CONDOR')}${measPill(cp.measured, cp.measurement)}
+          ${cp.contracts != null ? `<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid var(--border); color:var(--text-main); padding:1px 5px;">${cp.contracts} ct${cp.contracts === 1 ? '' : 's'}${cp.risk_usd != null ? ` · risk $${Number(cp.risk_usd).toFixed(0)}` : ''}</span>` : ''}
+        </div>
+        ${(cp.floor_anchor != null && cp.ceiling_anchor != null) ? `<div style="font-size:10px; font-family:var(--font-mono); color:var(--text-main); margin-top:3px;">
+          Wings anchored outside ${f2(cp.floor_anchor)} – ${f2(cp.ceiling_anchor)}${cp.stop ? ` · Stop ${esc(cp.stop)}` : ''} · ${esc(cp.time_box || '50% credit or 15:30 ET')}
+        </div>` : ''}
+        ${optLine(cp.option)}
+        <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(cp.why)}</div>
+      </div>` : '';
+
     const spLine = sp.state ? `
       <div style="margin-top:6px; border-top:1px dashed var(--border-subtle); padding-top:6px;">
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <span style="font-size:9px; font-weight:900; color:var(--text-dim);">SWING (14-45DTE)</span>
-          ${statePill(sp.state, sp.side)}${sp.state === 'TRIGGERED' ? measPill(sp.measured) : ''}
+          ${statePill(sp.state, sp.side)}${sp.state === 'TRIGGERED' ? measPill(sp.measured, sp.measurement) : ''}
         </div>
         ${sp.state === 'TRIGGERED' ? `
         <div style="font-size:11px; font-family:var(--font-mono); font-weight:800; color:var(--text-main); margin-top:3px;">
           ${sp.rule ? sp.rule.replace('INDEX_', '').replace(/_/g, ' ') : ''} · E ${f2(sp.entry)} · S ${f2(sp.stop)} · T1 ${f2(sp.target_1)} · R:R ${sp.rr ?? '–'}
         </div>${optLine(sp.option)}` : ''}
         <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(sp.why)}</div>
+      </div>` : '';
+
+    const scpLine = (scp && (scp.state === 'TRIGGERED' || scp.state === 'ARMED')) ? `
+      <div style="margin-top:6px; border-top:1px dashed var(--border-subtle); padding-top:6px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:9px; font-weight:900; color:#c084fc;">SWING CONDOR (14-45DTE)</span>
+          ${statePill(scp.state, 'CONDOR')}${measPill(scp.measured, scp.measurement)}
+          ${scp.contracts != null ? `<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid var(--border); color:var(--text-main); padding:1px 5px;">${scp.contracts} ct${scp.contracts === 1 ? '' : 's'}${scp.risk_usd != null ? ` · risk $${Number(scp.risk_usd).toFixed(0)}` : ''}</span>` : ''}
+        </div>
+        ${optLine(scp.option)}
+        <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(scp.why)}</div>
       </div>` : '';
 
     return `
@@ -1599,7 +1736,7 @@ window.AppDesk = {
         </div>
         <div style="font-size:10px; font-family:var(--font-mono); color:var(--text-main); font-weight:700;">${levels}</div>
         <div style="font-size:9.5px; font-family:var(--font-mono); color:var(--text-muted); margin-top:2px;">${stats}</div>
-        ${ipLine}${spLine}
+        ${ipLine}${cpLine}${spLine}${scpLine}
       </div>`;
   },
 
@@ -1628,14 +1765,31 @@ window.AppDesk = {
     const openDock = document.getElementById('index-plan-dock');
     if (openDock) openDock.style.display = 'none';
     const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-    const ip = (idx && idx.intraday_plan) || {};
     const gate = (idx && idx.timing_gate) || {};
-    const toneMap = { purple: '#c084fc', cyan: 'var(--cyan)', amber: 'var(--amber)', green: 'var(--green)', muted: 'var(--text-dim)' };
+    const toneMap = { purple: '#c084fc', cyan: 'var(--cyan)', amber: 'var(--amber)', green: 'var(--green)', rose: 'var(--rose-light)', muted: 'var(--text-dim)' };
+    const plainBullets = (idx && Array.isArray(idx.plain_summary)) ? idx.plain_summary : [];
+    const plainHtml = plainBullets.length ? `
+      <div style="background:linear-gradient(180deg, rgba(6,182,212,0.08), rgba(6,182,212,0.025)); border:1px solid rgba(6,182,212,0.38); border-radius:10px; padding:13px 15px; margin-bottom:14px; box-shadow:0 4px 18px rgba(0,0,0,0.25);">
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+          <span style="font-size:11.5px; font-weight:900; letter-spacing:0.6px; color:var(--cyan);">💬 IN PLAIN ENGLISH</span>
+          <span class="pill" style="font-size:9px; font-weight:800; border:1px solid var(--border-subtle); color:var(--text-dim); padding:1px 6px;">from the numbers · no AI</span>
+        </div>
+        ${plainBullets.map(b => {
+          const tone = toneMap[b.tone] || 'var(--text-dim)';
+          return `<div style="font-size:12.5px; line-height:1.55; color:var(--text-main); margin-top:7px;">
+            <b style="color:${tone};">${esc(b.title)}:</b> ${esc(b.text)}
+          </div>`;
+        }).join('')}
+        <div style="font-size:9.5px; line-height:1.45; color:var(--text-dim); border-top:1px solid var(--border-subtle); margin-top:10px; padding-top:8px;">
+          <b>Decoder:</b> VWAP = today's average price · OR = first 15-minute range · PDL/PDH = yesterday's low/high · SMA200 = long-term trend line · RSI(2) = short-term stretch<br>
+          IVR = option expensiveness · EM = expected move · R:R = reward compared with risk · GEX = options positioning · DTE = days to expiration · FWD LOG = not enough historical proof yet
+        </div>
+      </div>` : '';
     const bullets = (idx && Array.isArray(idx.ai_summary)) ? idx.ai_summary : [];
     const summaryHtml = bullets.length ? `
       <div style="background:var(--bg-surface); border:1px solid rgba(124,58,237,0.35); border-radius:10px; padding:12px 14px; margin-bottom:14px; box-shadow:0 4px 18px rgba(0,0,0,0.25);">
         <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-          <span style="font-size:11px; font-weight:900; letter-spacing:0.6px; color:#c084fc;">🧠 PLAN READ</span>
+          <span style="font-size:11px; font-weight:900; letter-spacing:0.6px; color:#c084fc;">🧠 TECHNICAL PLAN READ</span>
           <span class="pill" style="font-size:9px; font-weight:800; border:1px solid var(--border-subtle); color:var(--text-dim); padding:1px 6px;">deterministic · no model</span>
         </div>
         ${bullets.map(b => {
@@ -1656,10 +1810,18 @@ window.AppDesk = {
             <span style="font-size:17px; font-weight:900; color:var(--cyan); font-family:var(--font-mono);">${esc(sym)}</span>
             <span style="font-size:12px; font-weight:800; color:var(--text-main);">Index Structure &amp; Trade Plan</span>
             <span class="pill" style="font-size:9.5px; font-weight:800; border:1px solid ${gate.allowed ? 'var(--green)' : 'var(--amber)'}; color:${gate.allowed ? 'var(--green)' : 'var(--amber)'}; padding:1px 7px;">${esc(gate.label || gate.code || 'SESSION')}</span>
-            <span class="pill" style="font-size:9px; font-weight:800; border:1px solid var(--amber); color:var(--amber); padding:1px 6px;">UNMEASURED</span>
+            ${(() => {
+              const st = (idx && idx.measurement && idx.measurement.status) || (idx && idx.measured ? 'MEASURED' : 'FORWARD_LOG');
+              const mCol = st === 'MEASURED' ? 'var(--green)'
+                : (st === 'MEASURED_NEGATIVE' ? 'var(--rose-light)'
+                  : (st === 'CONTEXT' ? 'var(--text-dim)' : 'var(--amber)'));
+              const mTxt = (idx && idx.measurement && idx.measurement.badge) || (idx && idx.measured ? 'MEASURED' : 'FWD LOG · n<200');
+              return `<span class="pill" style="font-size:9px; font-weight:800; border:1px solid ${mCol}; color:${mCol}; padding:1px 6px;" title="Empirical replay verdict — MEASURED lanes passed every era/half gate; FWD LOG lanes are still accumulating observations">${esc(mTxt)}</span>`;
+            })()}
           </div>
-          <div style="display:flex; gap:6px; flex:0 0 auto;">
+          <div style="display:flex; gap:6px; flex:0 0 auto; flex-wrap:wrap;">
             ${idx ? `<button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','discuss')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--blue);" title="Open Rev Chat with this plan read attached">💬 Discuss</button>` : ''}
+            <button class="btn secondary" onclick="AppDesk.checkPreTrade('${esc(sym)}','CONDOR')" style="padding:3px 10px; font-size:11px; font-weight:800; color:#67e8f9;">✓ Check condor</button>
             <button class="btn secondary" onclick="AppDesk.checkPreTrade('${esc(sym)}','LONG')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--cyan);">✓ Check buy</button>
             <button class="btn secondary" onclick="AppDesk.checkPreTrade('${esc(sym)}','SHORT')" style="padding:3px 10px; font-size:11px; font-weight:800; color:var(--rose-light);">✓ Check short</button>
             <button class="btn secondary" onclick="AppDesk.minimizeIndexPlanModal()" style="padding:3px 9px; font-size:12px; font-weight:800;" title="Minimize to bottom-right dock">🗕</button>
@@ -1668,8 +1830,10 @@ window.AppDesk = {
         </div>
         <div id="index-pretrade-result" style="flex:0 0 auto;"></div>
         <div style="padding:14px 18px; overflow-y:auto; flex:1 1 auto; min-height:0;">
+          ${plainHtml}
           ${summaryHtml}
           ${idx ? `<div style="display:flex; gap:6px; flex-wrap:wrap; margin:-6px 0 12px;">
+            <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','plain')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--green);">🗣️ Explain simply</button>
             <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','option')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--violet);">🎯 Price / critique the option</button>
             <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','risk')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--rose-light);">🛑 What invalidates this</button>
             <button class="btn secondary" onclick="AppDesk.discussIndexPlan('${esc(sym)}','levels')" style="padding:3px 10px; font-size:10.5px; font-weight:700; color:var(--cyan);">📍 Walk me through the triggers</button>
@@ -1677,8 +1841,8 @@ window.AppDesk = {
           ${idx ? this.renderIndexSetupBlock(idx, false) : '<div style="color:var(--text-muted); font-size:12px;">No index plan cached for this symbol yet.</div>'}
         </div>
         <div style="padding:10px 18px; border-top:1px solid var(--border); font-size:10px; color:var(--text-dim); line-height:1.5; flex:0 0 auto;">
-          Levels come from today's RTH session and the live option chain. Conditional branches are prep levels, not signals —
-          a branch only counts once price reaches its trigger. ${ip.measured ? '' : 'This lane is UNMEASURED: no replay has validated it, so size it as a paper idea.'}
+          Levels come from today's regular trading session and live option prices. Conditional branches are preparation levels, not signals —
+          a branch only counts once price reaches its trigger. Proof status is shown separately on each setup; treat unproven setups as paper-trade ideas.
         </div>
       </div>`;
     modal.style.display = 'flex';
@@ -1747,16 +1911,19 @@ window.AppDesk = {
       if (sp.atr14 != null) structBits.push(`ATR14 $${Number(sp.atr14).toFixed(2)}`);
       if (structBits.length) ctx.push(`Structure: ${structBits.join(' · ')}`);
 
-      // Real-time GEX (intraday-only regime & walls — tagged honestly outside RTH)
-      const igx = (rec && (rec.intraday_gex || rec.gex)) || {};
-      const gexReg = igx.regime && igx.regime !== 'UNAVAILABLE' ? igx.regime : (ip.gex_bias || null);
+      // Real-time GEX (intraday-only regime & walls — fall back to 45DTE when 0-1DTE is UNKNOWN, tagged honestly outside RTH)
+      const rawIg = rec && rec.intraday_gex;
+      const igx = (rawIg && rawIg.regime && rawIg.regime !== 'UNKNOWN' ? rawIg : (rec && rec.gex)) || rawIg || {};
+      const gexReg = igx.regime && igx.regime !== 'UNAVAILABLE' && igx.regime !== 'UNKNOWN' ? igx.regime : (ip.gex_bias || null);
       const flip = igx.gamma_flip ?? ip.gamma_flip;
       const pw = igx.put_wall ?? ip.put_wall;
       const cw = igx.call_wall ?? ip.call_wall;
       if (gexReg || flip != null || pw != null || cw != null) {
         const gBits = [];
         if (gexReg) gBits.push(gexReg);
-        if (igx.net_gex_usd_per_1pct != null) gBits.push(`net $${(Number(igx.net_gex_usd_per_1pct) / 1e6).toFixed(1)}M/1%`);
+        if (igx.net_gex_usd_per_1pct != null && igx.regime !== 'UNKNOWN' && igx.regime !== 'UNAVAILABLE') {
+          gBits.push(`net $${(Number(igx.net_gex_usd_per_1pct) / 1e6).toFixed(1)}M/1%`);
+        }
         if (flip != null) gBits.push(`flip ${f2(flip)}`);
         if (pw != null || cw != null) gBits.push(`walls P ${f2(pw) || '–'} / C ${f2(cw) || '–'}`);
         ctx.push(`Dealer GEX${isRth ? ' (live intraday)' : ' (last RTH snapshot — GEX & 0DTE tape only update during RTH)'}: ${gBits.join(' · ')}`);
@@ -1766,12 +1933,16 @@ window.AppDesk = {
 
       // Live options tape sentiment when present
       const oflow = rec && rec.options_flow;
-      if (oflow && (oflow.sentiment || oflow.put_call_ratio != null)) {
-        ctx.push(`Options flow${isRth ? '' : ' (prior RTH)'}: ${oflow.sentiment || 'NEUTRAL'}${oflow.put_call_ratio != null ? ` · P/C ${Number(oflow.put_call_ratio).toFixed(2)}` : ''}`);
+      const pcr = oflow && (oflow.put_to_call ?? oflow.put_call_ratio);
+      if (oflow && (oflow.sentiment || pcr != null)) {
+        ctx.push(`Options flow${isRth ? '' : ' (prior RTH)'}: ${oflow.sentiment || 'NEUTRAL'}${pcr != null ? ` · P/C ${Number(pcr).toFixed(2)}` : ''}`);
       }
 
       (idx && Array.isArray(idx.ai_summary) ? idx.ai_summary : []).forEach(b => {
         if (b && b.text) ctx.push(`${b.title}: ${b.text}`);
+      });
+      (idx && Array.isArray(idx.plain_summary) ? idx.plain_summary : []).forEach(b => {
+        if (b && b.text) ctx.push(`Plain read — ${b.title}: ${b.text}`);
       });
 
       // Active RTH setup levels (TRIGGERED / ARMED / VWAP_RETEST) vs next-session branches
@@ -1789,12 +1960,19 @@ window.AppDesk = {
       const opt = (ip.option && (ip.option.priced || ip.option.why)) ? ip.option : (opp.option || ip.option);
       const optStruct = (opt && opt.structure) || opp.structure;
       if (opt && opt.priced) {
-        const legs = opt.long_strike != null ? `${opt.long_strike}/${opt.short_strike}` : `${opt.strike}`;
+        const legs = opt.structure === 'IRON_CONDOR'
+          ? (opt.legs_label || `${opt.put_long_strike}/${opt.put_short_strike}P · ${opt.call_short_strike}/${opt.call_long_strike}C`)
+          : (opt.long_strike != null ? `${opt.long_strike}/${opt.short_strike}` : `${opt.strike}`);
         const mid = opt.mid ?? opt.mid_debit ?? opt.mid_credit;
         const maxLoss = opt.cost_usd ?? opt.max_loss;
         ctx.push(`Option: ${optStruct} ${opt.expiration || ''} ${legs}${opt.dte != null ? ` (${opt.dte}DTE)` : ''}, mid $${mid != null ? Number(mid).toFixed(2) : '?'}${maxLoss != null ? `, max loss $${Number(maxLoss).toFixed(0)}` : ''}${opt.r_at_t1 != null ? `, R@T1 ${opt.r_at_t1}` : ''}`);
       } else if (opt && opt.why) {
         ctx.push(`Option: unpriced — ${opt.why}`);
+      }
+      const cpChat = (idx && idx.condor_plan) || {};
+      if (cpChat.option && cpChat.option.priced && (cpChat.state === 'TRIGGERED' || cpChat.state === 'ARMED')) {
+        const co = cpChat.option;
+        ctx.push(`0DTE Condor (${cpChat.state}): IRON_CONDOR ${co.expiration || ''} ${co.legs_label || ''}, credit $${Number(co.mid_credit).toFixed(2)}, max profit $${Number(co.max_profit).toFixed(0)}, max loss $${Number(co.max_loss).toFixed(0)}, BE $${Number(co.lower_breakeven).toFixed(2)}-${Number(co.upper_breakeven).toFixed(2)}`);
       }
 
       const planCtx = ctx.join('\n');
@@ -1802,6 +1980,7 @@ window.AppDesk = {
         ? 'Market is in live RTH — ground your read in the live intraday GEX walls/flip, VWAP/OR tape, and live option bid/ask.'
         : `Session is ${session} (intraday GEX & 0DTE quotes only update during RTH) — treat this as conditional next-session prep off closing levels rather than after-hours wide option quotes.`;
       const prompts = {
+        plain: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Explain this plan in plain, simple language for someone who is not a professional trader — what is happening, what to watch, and what the plan is. Use only the exact price levels given above; do not invent, round, or estimate any numbers.`,
         discuss: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Discuss this plan with me — does the setup make sense, and how would you work it?`,
         option: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} Fetch the options chain for $${sym} and price/critique the suggested structure — is the debit fair, what fills would you work, and is there a better defined-risk structure for these levels?`,
         risk: `Here is the live $${sym} index plan read:\n${planCtx}\n\n${sessionNote} What invalidates this setup? Walk through where it goes wrong — level failures, GEX wall/flip traps, timing gate, vol regime — and what makes you stand aside.`,
@@ -1872,25 +2051,31 @@ window.AppDesk = {
     try {
       const r = await fetch(`/api/desk/pre-trade-check?ticker=${encodeURIComponent(sym)}&side=${encodeURIComponent(side)}`);
       const d = r.ok ? await r.json() : null;
-      if (!d) { el.innerHTML = ''; return; }
+      if (!d) {
+        el.innerHTML = `<div style="padding:10px 14px; margin-bottom:10px; border:1px solid var(--rose-light); border-radius:8px; font-size:11px; color:var(--rose-light);">Pre-trade check failed (server ${r.status || 'unreachable'}) — try again or check the server log.</div>`;
+        return;
+      }
+      const escPre = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
       const ok = Boolean(d.permitted);
       const tone = ok ? 'var(--green)' : (d.verdict === 'NO_DATA' ? 'var(--text-dim)' : 'var(--rose-light)');
       const plan = d.plan || {};
       el.innerHTML = `
         <div style="padding:10px 14px; margin-bottom:12px; border:1px solid ${tone}; border-radius:8px; background:var(--bg-subtle); font-size:11px; line-height:1.5;">
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
-            <b style="color:${tone}; font-size:12px;">${d.verdict}</b>
-            <span style="color:var(--text-dim);">${d.ticker} ${d.requested_side} @ $${Number(d.spot || 0).toFixed(2)}</span>
+            <b style="color:${tone}; font-size:12px;">${escPre(d.verdict)}</b>
+            <span style="color:var(--text-dim);">${escPre(d.ticker)} ${escPre(d.requested_side)} @ $${Number(d.spot || 0).toFixed(2)}</span>
           </div>
-          <div style="color:var(--text-main);">${d.why || ''}</div>
-          ${d.next_trigger ? `<div style="color:var(--cyan); margin-top:4px;"><b>Next:</b> ${d.next_trigger}</div>` : ''}
+          <div style="color:var(--text-main);">${escPre(d.why || '')}</div>
+          ${d.next_trigger ? `<div style="color:var(--cyan); margin-top:4px;"><b>Next:</b> ${escPre(d.next_trigger)}</div>` : ''}
           ${ok ? `<div style="margin-top:5px; font-family:var(--font-mono); color:var(--text-main);">
-            ${plan.structure || 'SHARES'} · E ${plan.entry ?? '–'} · S ${plan.stop ?? '–'} · T1 ${plan.target_1 ?? '–'} · R:R ${plan.rr ?? '–'}
+            ${escPre(plan.structure || 'SHARES')}${plan.option && plan.option.legs_label ? ` ${escPre(plan.option.legs_label)} · cr $${Number(plan.option.mid_credit).toFixed(2)}` : ''} · E ${escPre(plan.entry ?? '–')} · S ${escPre(plan.stop ?? '–')} · T1 ${escPre(plan.target_1 ?? '–')} · R:R ${escPre(plan.rr ?? '–')}
             ${plan.contracts != null ? ` · ${plan.contracts} contracts` : ''}${plan.shares != null ? ` · ${plan.shares} shares` : ''}
             ${plan.risk_usd != null ? ` · risk $${Number(plan.risk_usd).toFixed(0)}` : ''}
           </div>` : ''}
         </div>`;
-    } catch (e) { el.innerHTML = ''; }
+    } catch (e) {
+      el.innerHTML = `<div style="padding:10px 14px; margin-bottom:10px; border:1px solid var(--rose-light); border-radius:8px; font-size:11px; color:var(--rose-light);">Pre-trade check unreachable — is the web server running?</div>`;
+    }
   },
 
   renderEtfFlowTab(flowData) {
@@ -1918,8 +2103,8 @@ window.AppDesk = {
     const semiLead = Number(flowObj.semi_lead_spread || 0);
     const breadthLead = Number(flowObj.breadth_lead_spread || 0);
     const etfs = flowObj.etfs || {};
-    let flowAsOf = '';
-    if (flowObj.timestamp) {
+    let flowAsOf = flowObj.as_of_et || '';
+    if (!flowAsOf && flowObj.timestamp) {
       const dt = new Date(flowObj.timestamp);
       if (!isNaN(dt.getTime())) {
         flowAsOf = dt.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' ET';
@@ -1927,24 +2112,87 @@ window.AppDesk = {
     }
 
     const meta = this.getRegimeMetadata(regime, flowObj);
-    const regimeTone = meta.tone;
-    const regimeBg = meta.bg;
-    const regimeBorder = meta.border;
-    const volScore = Math.max(0, Math.min(100, meta.volatility_score));
+    const intraCode = flowObj.intraday_regime || 'UNKNOWN';
+    const intraSummary = flowObj.intraday_summary || '';
+    const intraMeta = this.getRegimeMetadata(intraCode, { regime_config: flowObj.intraday_regime_config || {} });
+    const hasIntra = intraCode && intraCode !== 'UNKNOWN';
+    const sessList = Object.values(etfs).map(r => r && r.index_setup && r.index_setup.session).filter(Boolean);
+    const isAnyRth = sessList.length ? sessList.includes('RTH') : (flowObj.is_rth !== undefined ? Boolean(flowObj.is_rth) : true);
+    const primaryMeta = hasIntra ? intraMeta : meta;
+    const regimeTone = primaryMeta.tone;
+    const regimeBg = primaryMeta.bg;
+    const regimeBorder = primaryMeta.border;
+    const volScore = Math.max(0, Math.min(100, primaryMeta.volatility_score));
 
-    const isLethal = meta.condor_verdict === 'LETHAL' || meta.condor_verdict === 'UNFAVORABLE';
-    const isFavored = meta.condor_verdict === 'FAVORED';
+    const isLethal = primaryMeta.condor_verdict === 'LETHAL' || primaryMeta.condor_verdict === 'UNFAVORABLE';
+    const isFavored = primaryMeta.condor_verdict === 'FAVORED';
     const condorTone = isLethal ? 'var(--rose-light)' : (isFavored ? 'var(--green)' : 'var(--amber)');
     const condorBg = isLethal ? 'rgba(244,63,94,0.12)' : (isFavored ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)');
     const condorBorder = isLethal ? 'rgba(244,63,94,0.35)' : (isFavored ? 'rgba(16,185,129,0.35)' : 'rgba(245,158,11,0.35)');
 
-    const prohibitedPills = (meta.prohibited || []).map(p =>
+    const prohibitedPills = (primaryMeta.prohibited || []).map(p =>
       `<span style="background:rgba(239,68,68,0.14); color:var(--rose-light); border:1px solid rgba(239,68,68,0.35); border-radius:4px; padding:2px 8px; font-size:10.5px; font-weight:800; font-family:var(--font-mono); white-space:nowrap; display:inline-flex; align-items:center; gap:4px;">✖ ${p}</span>`
     ).join(' ');
 
-    const favoredPills = (meta.favored || []).map(p =>
+    const favoredPills = (primaryMeta.favored || []).map(p =>
       `<span style="background:rgba(16,185,129,0.14); color:var(--green); border:1px solid rgba(16,185,129,0.35); border-radius:4px; padding:2px 8px; font-size:10.5px; font-weight:800; font-family:var(--font-mono); white-space:nowrap; display:inline-flex; align-items:center; gap:4px;">✔ ${p}</span>`
     ).join(' ');
+
+    const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    const activeTrades = Array.isArray(flowObj.active_trades) ? flowObj.active_trades : [];
+    const liveTradesCount = activeTrades.filter(t => t.state === 'TRIGGERED' || t.state === 'RE_ARMED').length;
+    const tradesBoardHtml = activeTrades.length ? `
+      <div style="background:var(--bg-card); border:1px solid rgba(6,182,212,0.35); border-radius:10px; padding:12px 14px; margin-bottom:12px; box-shadow:var(--shadow-card);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="font-size:15px;">🎯</span>
+            <span style="font-size:11.5px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">ACTIVE INDEX TRADES — ALL HORIZONS (0DTE CONDORS · INTRADAY · SWING)</span>
+            <span class="pill" style="font-size:9.5px; font-weight:900; padding:2px 8px; border:1px solid ${liveTradesCount > 0 ? 'var(--green)' : 'var(--cyan)'}; color:${liveTradesCount > 0 ? 'var(--green)' : 'var(--cyan)'};">
+              ${liveTradesCount} LIVE · ${activeTrades.length - liveTradesCount} ARMED
+            </span>
+          </div>
+          <span style="font-size:10px; color:var(--text-dim); font-family:var(--font-mono);">Click any row for full legs, pre-trade check &amp; Rev Chat</span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px;">
+          ${activeTrades.map(t => {
+            const isLive = t.state === 'TRIGGERED' || t.state === 'RE_ARMED';
+            const sideCol = t.side === 'CONDOR' ? '#67e8f9' : (t.side === 'SHORT' ? 'var(--rose-light)' : 'var(--green)');
+            const stBorder = isLive ? sideCol : 'var(--border)';
+            const pnlBits = [];
+            if (t.pricing_text) pnlBits.push(escHtml(t.pricing_text));
+            if (t.max_profit_usd != null) pnlBits.push(`+$${Number(t.max_profit_usd).toFixed(0)}`);
+            if (t.max_loss_usd != null) pnlBits.push(`-$${Number(t.max_loss_usd).toFixed(0)}`);
+            if (t.contracts != null) pnlBits.push(`${t.contracts} ct${t.contracts === 1 ? '' : 's'}`);
+            if (t.rr != null) pnlBits.push(`${t.rr}R`);
+            const mObj = t.measurement || {};
+            const mSt = mObj.status || (t.measured ? 'MEASURED' : 'FORWARD_LOG');
+            const mCol = mSt === 'MEASURED' ? 'var(--green)'
+              : (mSt === 'MEASURED_NEGATIVE' ? 'var(--rose-light)'
+                : (mSt === 'CONTEXT' ? 'var(--text-dim)' : 'var(--amber)'));
+            const mTxt = mObj.badge || (t.measured ? 'MEASURED' : 'FWD LOG');
+            return `
+              <div onclick="AppDesk.openIndexPlanModal('${escHtml(t.symbol)}')"
+                   style="cursor:pointer; background:var(--bg-main); border:1px solid ${stBorder}; border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:5px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span style="font-family:var(--font-mono); font-size:13px; font-weight:900; color:var(--cyan);">${escHtml(t.symbol)}</span>
+                    <span class="pill" style="font-size:9px; font-weight:900; border:1px solid var(--border); color:var(--text-main); padding:1px 6px;">${escHtml(t.horizon || '')}</span>
+                    <span class="pill" style="font-size:9px; font-weight:900; border:1px solid ${sideCol}; color:${sideCol}; padding:1px 6px;">${escHtml(t.state)} ${escHtml(t.side || '')}</span>
+                  </div>
+                  <span class="pill" style="font-size:8.5px; font-weight:900; border:1px solid ${mCol}; color:${mCol}; padding:1px 5px;" title="${escHtml(mObj.source || 'measurement registry')}">${escHtml(mTxt)}</span>
+                </div>
+                <div style="font-family:var(--font-mono); font-size:11px; font-weight:800; color:var(--text-main);">
+                  ${escHtml(t.structure || '')}${t.legs_text ? ` · <span style="color:${sideCol};">${escHtml(t.legs_text)}</span>` : ''}${t.expiration ? ` <span style="color:var(--text-dim); font-size:10px;">(${escHtml(t.expiration)})</span>` : ''}
+                </div>
+                ${pnlBits.length ? `<div style="font-family:var(--font-mono); font-size:10.5px; color:#c084fc; font-weight:700;">${pnlBits.join(' · ')}</div>` : ''}
+                <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-muted);">
+                  E: ${escHtml(t.entry_text || '–')} · S: ${escHtml(t.stop_text || '–')} · T: ${escHtml(t.target_text || '–')}
+                </div>
+                ${t.time_box ? `<div style="font-size:9.5px; color:var(--amber); font-family:var(--font-mono);">⏱️ ${escHtml(t.time_box)}</div>` : ''}
+              </div>`;
+          }).join('')}
+        </div>
+      </div>` : '';
 
     const cardNames = {
       SPY: 'S&P 500 Macro Anchor',
@@ -1959,26 +2207,41 @@ window.AppDesk = {
       const chg = Number(e.change_pct_1d || 0);
       const isUp = chg >= 0;
       const g = e.gex || {};
+      const ig = e.intraday_gex || {};
+      const hasIg = ig.regime && ig.regime !== 'UNKNOWN';
       const gRegime = g.regime || 'UNKNOWN';
+      const igRegime = ig.regime || 'UNKNOWN';
       const flip = g.gamma_flip != null ? Number(g.gamma_flip) : null;
       const cw = g.call_wall != null ? Number(g.call_wall) : null;
       const pw = g.put_wall != null ? Number(g.put_wall) : null;
-      const opt = e.options_flow || {};
-      const optSent = opt.sentiment || (e.flow_pressure === 'BUY_PRESSURE' ? 'Bullish' : (e.flow_pressure === 'SELL_PRESSURE' ? 'Bearish' : 'Neutral'));
-      const putToCall = opt.put_to_call != null ? Number(opt.put_to_call).toFixed(2) : null;
-      const callPct = opt.call_pct != null ? opt.call_pct : 50;
-      const putPct = opt.put_pct != null ? opt.put_pct : 50;
-      const callPremM = opt.call_premium ? (opt.call_premium / 1e6).toFixed(1) : null;
-      const putPremM = opt.put_premium ? (opt.put_premium / 1e6).toFixed(1) : null;
+      const iflip = ig.gamma_flip != null ? Number(ig.gamma_flip) : null;
+      const icw = ig.call_wall != null ? Number(ig.call_wall) : null;
+      const ipw = ig.put_wall != null ? Number(ig.put_wall) : null;
+      // options_flow is the ONLY source for chain sentiment: a null snapshot renders
+      // honest "unavailable" -- never equity quote pressure disguised as put/call flow.
+      const opt = e.options_flow || null;
+      const hasOpt = !!(opt && opt.sentiment);
+      const isClosedSession = !!(e.index_setup && e.index_setup.session && e.index_setup.session !== 'RTH');
+      const optStaleTag = hasOpt ? (opt.stale ? ' · stale' : (isClosedSession ? ' · prior RTH' : '')) : '';
+      const optSent = hasOpt ? opt.sentiment : null;
+      const putToCall = hasOpt && opt.put_to_call != null ? Number(opt.put_to_call).toFixed(2) : null;
+      const callPct = hasOpt && opt.call_pct != null ? opt.call_pct : null;
+      const putPct = hasOpt && opt.put_pct != null ? opt.put_pct : null;
+      const callPremM = opt && opt.call_premium ? (opt.call_premium / 1e6).toFixed(1) : null;
+      const putPremM = opt && opt.put_premium ? (opt.put_premium / 1e6).toFixed(1) : null;
 
       let flowTone = 'var(--text-dim)';
-      let flowLabel = putToCall ? `⚪ P/C ${putToCall} Balanced Flow` : '⚪ Balanced Flow';
-      if (optSent === 'Bullish') {
-        flowTone = 'var(--green)';
-        flowLabel = putToCall ? `🟢 Call Accum (P/C ${putToCall})` : '🟢 Call Accumulation';
-      } else if (optSent === 'Bearish') {
-        flowTone = 'var(--rose-light)';
-        flowLabel = putToCall ? `🔴 Heavy Puts (P/C ${putToCall})` : '🔴 Heavy Put Flow';
+      let flowLabel = '⚪ Chain Flow Unavailable';
+      if (hasOpt) {
+        flowLabel = putToCall ? `⚪ Two-Way Chain (P/C ${putToCall})` : `⚪ Two-Way Chain`;
+        if (optSent === 'Bullish') {
+          flowTone = 'var(--green)';
+          flowLabel = putToCall ? `🟢 Call-Heavy Chain (P/C ${putToCall})` : '🟢 Call-Heavy Chain';
+        } else if (optSent === 'Bearish') {
+          flowTone = 'var(--rose-light)';
+          flowLabel = putToCall ? `🔴 Put-Heavy Chain (P/C ${putToCall})` : '🔴 Put-Heavy Chain';
+        }
+        flowLabel += optStaleTag;
       }
 
       let flipDistanceHtml = '';
@@ -2002,45 +2265,62 @@ window.AppDesk = {
               </div>
               <div style="display:flex; align-items:baseline; gap:8px; margin-top:4px;">
                 <span style="font-family:var(--font-display); font-size:20px; font-weight:900; color:var(--text-main);">$${spot.toFixed(2)}</span>
-                <span style="font-family:var(--font-mono); font-size:12px; font-weight:800; color:${isUp ? 'var(--green)' : 'var(--rose-light)'};">
-                  ${isUp ? '+' : ''}${chg.toFixed(2)}%
+                <span style="font-family:var(--font-mono); font-size:12px; font-weight:800; color:${e.change_pct_1d != null ? (isUp ? 'var(--green)' : 'var(--rose-light)') : 'var(--text-dim)'};">
+                  ${e.change_pct_1d != null ? `${isUp ? '+' : ''}${chg.toFixed(2)}%${e.is_extended_hours ? ' EXT' : ''}` : '—'}
                 </span>
               </div>
             </div>
             <div style="text-align:right; display:flex; flex-direction:column; align-items:flex-end; gap:4px;">
-              <a href="/options-flow/${sym}" target="_blank" class="btn secondary" style="font-size:10px; font-weight:800; padding:3px 8px; color:#c084fc; border:1px solid rgba(168,85,247,0.45); background:rgba(124,58,237,0.14); border-radius:5px; cursor:pointer; text-decoration:none; display:inline-block;" onclick="return AppDesk.handleOptionsFlowClick(event, '${sym}')" title="Open institutional sweeps & flow for ${sym} (Ctrl/Cmd+Click for dedicated page)">
-                🔥 Lit Sweeps Tape
-              </a>
-              <span class="pill" style="font-size:9.5px; font-weight:800; border:1px solid ${flowTone}; color:${flowTone}; padding:1px 6px;">
+              <span class="pill" style="font-size:9.5px; font-weight:800; border:1px solid ${flowTone}; color:${flowTone}; padding:1px 6px;" title="Cumulative session option-chain volume & premium (not OPRA sweep tape)">
                 ${flowLabel}
               </span>
             </div>
           </div>
 
-          <!-- Options Flow Traded Premium Meter (Calls vs Puts) -->
+          <!-- Options Chain Session Volume Meter (Calls vs Puts, cumulative strike volume) -->
           <div>
+            ${hasOpt ? `
             <div style="display:flex; justify-content:space-between; font-size:9.5px; font-weight:800; color:var(--text-muted); margin-bottom:4px; font-family:var(--font-mono);">
               <span style="color:var(--green);">CALLS: ${callPct}% ${callPremM ? `($${callPremM}M)` : ''}</span>
-              <span style="color:var(--text-main); font-weight:900;">${putToCall ? `P/C: ${putToCall}` : 'OPTIONS FLOW'}</span>
+              <span style="color:var(--text-main); font-weight:900;">${putToCall ? `P/C: ${putToCall}` : 'CHAIN FLOW'}</span>
               <span style="color:var(--rose-light);">PUTS: ${putPct}% ${putPremM ? `($${putPremM}M)` : ''}</span>
             </div>
             <div style="width:100%; height:7px; background:var(--bg-subtle); border-radius:3.5px; overflow:hidden; display:flex;">
               <div style="width:${callPct}%; height:100%; background:var(--green); transition:width 0.3s;" title="Calls: ${callPct}% ${callPremM ? `($${callPremM}M)` : ''}"></div>
               <div style="width:${putPct}%; height:100%; background:var(--rose-light); transition:width 0.3s;" title="Puts: ${putPct}% ${putPremM ? `($${putPremM}M)` : ''}"></div>
+            </div>` : `
+            <div style="display:flex; justify-content:space-between; font-size:9.5px; font-weight:800; color:var(--text-muted); margin-bottom:4px; font-family:var(--font-mono);">
+              <span>CHAIN FLOW</span>
+              <span style="color:var(--text-dim);">option chain snapshot unavailable</span>
             </div>
+            <div style="width:100%; height:7px; background:var(--bg-subtle); border-radius:3.5px;"></div>`}
           </div>
 
-          <!-- Gamma Profile (GEX) -->
+          <!-- Gamma Profile (0DTE + 45DTE GEX) -->
           <div style="background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; padding:10px 12px; font-size:11px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">GEX REGIME</span>
+            ${hasIg ? `
+            <div style="padding-bottom:8px; margin-bottom:8px; border-bottom:1px dashed var(--border-subtle);">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--cyan);">0DTE / 1DTE GEX</span>
+                <span class="pill ${igRegime === 'LONG_GAMMA' ? 'green' : (igRegime === 'SHORT_GAMMA' ? 'red' : '')}" style="font-size:9.5px; font-weight:800;">
+                  ${igRegime}
+                </span>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:baseline; font-family:var(--font-mono); font-size:10.5px;">
+                <span>Flip: <b>${iflip != null ? `$${iflip.toFixed(2)}` : 'None'}</b></span>
+                <span>P: <b style="color:var(--green);">${ipw != null ? `$${ipw.toFixed(1)}` : '–'}</b> · C: <b style="color:var(--rose-light);">${icw != null ? `$${icw.toFixed(1)}` : '–'}</b></span>
+              </div>
+              ${(ipw != null && icw != null && ipw < icw) ? `<div style="font-size:9.5px; color:var(--cyan); margin-top:2px; font-family:var(--font-mono); font-weight:800;">0DTE Condor Box: $${ipw.toFixed(1)} – $${icw.toFixed(1)}</div>` : ''}
+            </div>` : ''}
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">45DTE SWING GEX</span>
               <span class="pill ${gRegime === 'LONG_GAMMA' ? 'green' : (gRegime === 'SHORT_GAMMA' ? 'red' : '')}" style="font-size:9.5px; font-weight:800;">
                 ${gRegime}
               </span>
             </div>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
               <div>
-                <div style="font-size:9px; color:var(--text-muted); font-weight:800;">GAMMA FLIP</div>
+                <div style="font-size:9px; color:var(--text-muted); font-weight:800;">SWING FLIP</div>
                 <div style="font-size:13px; font-weight:900; font-family:var(--font-mono); color:var(--text-main);">
                   ${flip != null ? `$${flip.toFixed(2)}` : 'None'}
                 </div>
@@ -2052,7 +2332,7 @@ window.AppDesk = {
                   <span style="color:var(--rose-light);">C: $${cw != null ? cw.toFixed(1) : '–'}</span><br>
                   <span style="color:var(--green);">P: $${pw != null ? pw.toFixed(1) : '–'}</span>
                 </div>
-                ${(pw != null && cw != null && pw < cw) ? `<div style="font-size:9.5px; color:var(--cyan); margin-top:3px; font-family:var(--font-mono); font-weight:800;" title="Estimated neutral spread strikes clearance">Box: $${pw.toFixed(0)} – $${cw.toFixed(0)}</div>` : ''}
+                ${(pw != null && cw != null && pw < cw) ? `<div style="font-size:9.5px; color:var(--text-dim); margin-top:3px; font-family:var(--font-mono); font-weight:700;">45d Box: $${pw.toFixed(0)} – $${cw.toFixed(0)}</div>` : ''}
               </div>
             </div>
           </div>
@@ -2062,7 +2342,7 @@ window.AppDesk = {
 
           <!-- Bottom Direct Launcher to Options Flow Modal -->
           <a href="/options-flow/${sym}" target="_blank" class="btn" style="width:100%; font-size:11px; font-weight:800; padding:6px 10px; background:linear-gradient(135deg, rgba(124,58,237,0.18), rgba(6,182,212,0.18)); border:1px solid rgba(6,182,212,0.4); color:var(--text-main); cursor:pointer; border-radius:6px; display:flex; align-items:center; justify-content:center; gap:6px; margin-top:2px; text-decoration:none;" onclick="return AppDesk.handleOptionsFlowClick(event, '${sym}')" title="Click for ${sym} modal (or Ctrl/Cmd+Click for dedicated page)">
-            <span>⚡ Institutional ${sym} Options Flow &amp; Tape</span>
+            <span>⚡ ${sym} Options Chain &amp; Session Flow</span>
           </a>
         </div>
       `;
@@ -2074,17 +2354,18 @@ window.AppDesk = {
         <div style="background:${regimeBg}; border:1px solid ${regimeBorder}; border-radius:12px; padding:18px 22px;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
             <div style="display:flex; align-items:center; gap:12px;">
-              <span style="font-size:28px;">${meta.icon}</span>
+              <span style="font-size:28px;">${primaryMeta.icon}</span>
               <div>
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                  <span style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">MASTER MARKET REGIME</span>
+                  <span style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">${hasIntra ? (isAnyRth ? '0DTE INTRADAY REGIME' : '0-1DTE NEXT-SESSION GAMMA') : 'MASTER MARKET REGIME'}</span>
                   <span class="pill" style="font-size:9.5px; font-weight:800; padding:2px 7px; color:${regimeTone}; border:1px solid ${regimeBorder}; background:${regimeBg};">
-                    ${meta.badge}
+                    ${primaryMeta.badge}
                   </span>
-                  ${flowAsOf ? `<span style="font-size:10px; color:var(--text-dim); font-family:var(--font-mono);">live · ${flowAsOf}</span>` : ''}
+                  ${hasIntra ? `<span class="pill" style="font-size:9.5px; font-weight:800; padding:2px 7px; color:${meta.tone}; border:1px solid ${meta.border}; background:${meta.bg};" title="${escHtml(summary)}">45DTE Swing: ${meta.icon} ${escHtml(meta.short)}</span>` : ''}
+                  ${flowAsOf ? `<span style="font-size:10px; color:var(--text-dim); font-family:var(--font-mono);">${isAnyRth ? 'live' : 'snapshot'} · ${flowAsOf}</span>` : ''}
                 </div>
                 <div style="font-size:20px; font-weight:900; color:${regimeTone}; font-family:var(--font-display); letter-spacing:0.5px; margin-top:2px;">
-                  ${meta.name}
+                  ${primaryMeta.name}
                 </div>
               </div>
             </div>
@@ -2109,14 +2390,17 @@ window.AppDesk = {
           </div>
 
           <div style="font-size:13px; color:var(--text-main); font-weight:600; line-height:1.5; margin-bottom:14px;">
-            ${summary}
+            ${escHtml(hasIntra ? intraSummary : summary)}
+            ${hasIntra && summary ? `<div style="font-size:11px; color:var(--text-muted); font-weight:500; margin-top:3px;">45DTE Swing Context: ${escHtml(summary)}</div>` : ''}
           </div>
+
+          ${tradesBoardHtml}
 
           <!-- Volatility & Range Expansion Spectrum Meter -->
           <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-bottom:14px;">
             <div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; font-weight:800; margin-bottom:6px; font-family:var(--font-mono);">
               <span style="color:var(--cyan);">🎯 RANGE-BOUND (+GEX)</span>
-              <span style="color:${regimeTone}; font-weight:900;">VOLATILITY REGIME: ${meta.volatility_label}</span>
+              <span style="color:${regimeTone}; font-weight:900;">VOLATILITY REGIME: ${primaryMeta.volatility_label}</span>
               <span style="color:var(--rose-light);">⚡ RANGE EXPANSION (-GEX)</span>
             </div>
             <div style="position:relative; width:100%; height:8px; background:linear-gradient(90deg, #0284c7 0%, #059669 25%, #d97706 60%, #dc2626 100%); border-radius:4px; overflow:visible;">
@@ -2137,7 +2421,7 @@ window.AppDesk = {
                 <span style="font-size:11.5px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">DESCRIPTIVE REGIME CONTEXT (UNMEASURED — NOT A GATE)</span>
               </div>
               <span class="pill" style="font-size:10px; font-weight:900; padding:3px 10px; border:1px solid ${condorBorder}; background:${condorBg}; color:${condorTone};">
-                ${meta.condor_badge}
+                ${primaryMeta.condor_badge}
               </span>
             </div>
 
@@ -2151,7 +2435,7 @@ window.AppDesk = {
                   ${prohibitedPills || '<span style="font-size:11px; color:var(--text-dim);">None flagged</span>'}
                 </div>
                 <div style="font-size:11px; color:var(--text-muted); line-height:1.45;">
-                  <b style="color:var(--text-main);">Mechanics:</b> ${meta.prohibited_why}
+                  <b style="color:var(--text-main);">Mechanics:</b> ${primaryMeta.prohibited_why}
                 </div>
               </div>
 
@@ -2164,7 +2448,7 @@ window.AppDesk = {
                   ${favoredPills || '<span style="font-size:11px; color:var(--text-dim);">Evaluate individual merit</span>'}
                 </div>
                 <div style="font-size:11px; color:var(--text-muted); line-height:1.45;">
-                  <b style="color:var(--text-main);">Context:</b> ${meta.tactical_rule}
+                  <b style="color:var(--text-main);">Context:</b> ${primaryMeta.tactical_rule}
                 </div>
               </div>
             </div>
@@ -2448,17 +2732,21 @@ window.AppDesk = {
     const tone = {
       measured: 'var(--green)',
       'no edge': 'var(--rose-light)',
+      'negative ev': 'var(--rose-light)',
       'chase risk': 'var(--rose-light)',
       excluded: 'var(--rose-light)',
       'hard cut': 'var(--rose-light)',
       unmeasured: 'var(--text-muted)',
+      'awaiting scrape': 'var(--cyan)',
       'watch only': 'var(--amber)'
     }[tag] || 'var(--text-muted)';
 
     let tip = tag;
-    if (tag === 'chase risk') tip = 'A+ Trend Long measured below the same-day tape (see Alert setups scoreboard). Chase risk, not a buy cue.';
-    if (tag === 'no edge') tip = 'Early Action maps to ACTION (code 2), which measured flat/unstable. Not an edge.';
-    if (tag === 'unmeasured') tip = 'This alert family has never been measured. Treat levels only.';
+    if (tag === 'chase risk') tip = 'A+ Trend Long measured -0.18R vs same-day tape across n=739 emails. Chase risk, not a buy cue.';
+    if (tag === 'no edge') tip = 'Early Action maps to ACTION (code 2), measured -0.11R vs same-day tape across n=521 emails. Not an edge.';
+    if (tag === 'negative ev') tip = 'COIL crossed n=403 forward observations at -0.31R mean (PF 0.40, MEASURED_NEGATIVE; -0.12R vs tape on Coiled VCP emails).';
+    if (tag === 'awaiting scrape') tip = 'Stage-1 discovery row awaiting TradingView Data Window scrape & local triage; upgrades to its real lane once scraped.';
+    if (tag === 'unmeasured') tip = 'Fewer than 200 scored observations for this alert family. Treat as discovery levels only.';
     if (tag === 'measured' && ib.setup_prior_win) {
       tip = `Measured: ${parseFloat(ib.setup_prior_win).toFixed(0)}% win / ${parseFloat(ib.setup_prior_ev) >= 0 ? '+' : ''}${parseFloat(ib.setup_prior_ev).toFixed(2)}R`;
     }
@@ -3509,6 +3797,7 @@ window.AppDesk = {
                 <td style="padding:8px 10px; max-width:340px;">
                   <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(opp.vehicle_label || '–')}</div>
                   ${note ? `<div style="font-size:10px; margin-top:2px; color:${noteTone}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(note)}</div>` : ''}
+                  ${(opp.beta_hedge && opp.beta_hedge.active) ? `<div style="margin-top:3px;"><span class="pill" style="font-size:9px; padding:1px 5px; font-weight:800; color:#c084fc; background:rgba(168,85,247,0.14); border:1px solid rgba(168,85,247,0.45);" title="${esc(opp.beta_hedge.note || '')}">🛡️ Hedge: ${esc(opp.beta_hedge.hedge_ticker || 'QQQ')} Put Spread (1:1)</span></div>` : ''}
                 </td>
 
                 <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">

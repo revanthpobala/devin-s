@@ -24,10 +24,17 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import requests
 
 logger = logging.getLogger(__name__)
+_ET = ZoneInfo("America/New_York")
+
+
+def _et_today() -> date:
+    """US options expire on Eastern Time calendar dates, never host-local timezone."""
+    return datetime.now(_ET).date()
 
 # Fast in-memory cache for live options chains (TTL: 120s)
 _CHAIN_MEM_CACHE: Dict[str, Tuple[float, str]] = {}
@@ -126,22 +133,24 @@ def _alpaca_underlying_last(ticker: str) -> Optional[float]:
 
 
 _GRID_SINK: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("options_grid_sink", default=None)
-_GRID_CACHE: Dict[Tuple[str, int, int], Tuple[float, Optional[dict]]] = {}
+_GRID_CACHE: Dict[Tuple[str, str, int, int], Tuple[float, Optional[dict]]] = {}
 _GRID_CACHE_TTL = 1800  # one grid fetch per research job and ticker (jobs run well under 30 min)
+_INTRADAY_GRID_TTL = 60  # 0-2 DTE chains move intraday and must roll cleanly across midnight
 
 
 def fetch_chain_grid(ticker: str, min_dte: int = 20, max_dte: int = 800) -> Optional[dict]:
     """Structured chain via the normal routing (Schwab, Tastytrade, Alpaca): {'grid': {(exp, strike): row}, 'spot', 'source'}.
     None when no broker source answers (yfinance has no grid; callers fall back to it themselves)."""
-    key = (str(ticker).upper(), int(min_dte), int(max_dte))
+    key = (_et_today().isoformat(), str(ticker).upper(), int(min_dte), int(max_dte))
+    ttl = _INTRADAY_GRID_TTL if int(max_dte) <= 2 else _GRID_CACHE_TTL
     hit = _GRID_CACHE.get(key)
-    if hit and time.time() - hit[0] < _GRID_CACHE_TTL:
+    if hit and time.time() - hit[0] < ttl:
         return hit[1]
     sink: dict = {}
     tok = _GRID_SINK.set(sink)
     try:
         intent = {"direction": "BOTH", "strike_low": 0.0, "strike_high": 1e9, "min_dte": min_dte, "max_dte": max_dte}
-        for fetch in (_fetch_schwab_chain, _fetch_tastytrade_chain, _fetch_alpaca_chain):
+        for fetch in (_fetch_schwab_chain, _fetch_tastytrade_chain):
             if fetch(ticker, intent) and sink.get("grid"):
                 _GRID_CACHE[key] = (time.time(), sink)
                 return sink
@@ -245,7 +254,7 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
         max_dte = int(intent.get("max_dte", 120))
         explicit_exp = intent.get("expiration")
 
-        today = date.today()
+        today = _et_today()
         params = {"limit": 1000}
         if direction in ("CALL", "PUT"):
             params["type"] = "call" if direction == "CALL" else "put"
@@ -253,9 +262,9 @@ def _fetch_alpaca_chain(ticker: str, intent: dict) -> Optional[str]:
             params["strike_price_gte"] = strike_low
         if strike_high and strike_high < 1e9:
             params["strike_price_lte"] = strike_high
-        if min_dte and min_dte > 0:
+        if min_dte is not None and min_dte >= 0:
             params["expiration_date_gte"] = (today + timedelta(days=min_dte)).isoformat()
-        if max_dte:
+        if max_dte is not None and max_dte >= 0:
             params["expiration_date_lte"] = (today + timedelta(days=max_dte)).isoformat()
 
         url = f"{ALPACA_OPTIONS_DATA_HOST}/v1beta1/options/snapshots/{ticker}?{urlencode(params)}"
@@ -345,7 +354,7 @@ def _fetch_yfinance_chain(ticker: str, intent: dict) -> Optional[str]:
             logger.warning(f"[{ticker}] yfinance returned no options expiries.")
             return None
 
-        today = datetime.now().date()
+        today = _et_today()
 
         relevant_expiries = []
         for exp_str in all_expiries:
@@ -451,17 +460,23 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
         direction = str(intent.get("direction", "BOTH")).upper()
         strike_low = float(intent.get("strike_low", 0))
         strike_high = float(intent.get("strike_high", 1e9))
-        today = date.today()
+        today = _et_today()
         client = get_schwab_client()
+        min_d = max(int(intent.get("min_dte", 14)), 0)
+        max_d = max(int(intent.get("max_dte", 120)), min_d)
+        s_count = 60 if min_d == max_d else 40
         import concurrent.futures
         def _call_schwab_chain():
-            return client.get_option_chain(
-                ticker.replace(".", "/"),
-                contract_type=client.Options.ContractType.ALL,
-                strike_count=40,
-                from_date=today + timedelta(days=max(int(intent.get("min_dte", 14)), 1)),
-                to_date=today + timedelta(days=int(intent.get("max_dte", 120))),
-            )
+            # Schwab /chains rejects fromDate <= today with HTTP 400 (see schwab_client.py:559);
+            # omitting from_date when min_d == 0 returns today's 0DTE cleanly, then we filter dte below.
+            kw = {
+                "contract_type": client.Options.ContractType.ALL,
+                "strike_count": s_count,
+                "to_date": today + timedelta(days=max(max_d, 1)),
+            }
+            if min_d >= 1:
+                kw["from_date"] = today + timedelta(days=min_d)
+            return client.get_option_chain(ticker.replace(".", "/"), **kw)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
             r = ex.submit(_call_schwab_chain).result(timeout=2.5)
@@ -475,8 +490,10 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
         for side_key, otype in (("callExpDateMap", "calls"), ("putExpDateMap", "puts")):
             for exp_key, strikes in (data.get(side_key) or {}).items():
                 exp_str = exp_key.split(":")[0]
-                all_expiries.add(exp_str)
                 dte = (date.fromisoformat(exp_str) - today).days
+                if not (min_d <= dte <= max_d):
+                    continue
+                all_expiries.add(exp_str)
                 for strike_s, contracts in strikes.items():
                     strike = float(strike_s)
                     if not contracts or strike < strike_low or strike > strike_high:
@@ -533,14 +550,11 @@ def _fetch_tastytrade_chain(ticker: str, intent: dict) -> Optional[str]:
 
 
 def fetch_targeted_chain(ticker: str, intent: dict) -> Optional[str]:
-    """Fetch live options chain. Schwab first, then Tastytrade, then Alpaca, then yfinance."""
+    """Fetch live options chain. Schwab first, then Tastytrade, then yfinance."""
     result = _fetch_schwab_chain(ticker, intent)
     if result:
         return result
     result = _fetch_tastytrade_chain(ticker, intent)
-    if result:
-        return result
-    result = _fetch_alpaca_chain(ticker, intent)
     if result:
         return result
     logger.info(f"[{ticker}] Falling back to yfinance for options chain.")
@@ -767,12 +781,11 @@ def fetch_options_chain_tool(
 
     if expiration:
         try:
-            from datetime import datetime, date as dt_date
             exp_clean = str(expiration).strip()[:10]
             exp_d = datetime.strptime(exp_clean, "%Y-%m-%d").date()
-            dte = (exp_d - dt_date.today()).days
+            dte = (exp_d - _et_today()).days
             if dte >= 0:
-                min_dte = max(1, dte - 5)
+                min_dte = max(0, dte - 5)
                 max_dte = dte + 5
         except Exception as e_exp:
             logger.debug(f"Could not parse expiration '{expiration}': {e_exp}")
@@ -998,7 +1011,7 @@ def _yf_legs(ticker: str, expiry: str) -> Optional[Dict[str, Any]]:
         if not legs:
             return None
         return {"provider": "yfinance", "spot": None, "expiry": expiry,
-                "dte": max(0, (date.fromisoformat(expiry) - date.today()).days), "legs": legs}
+                "dte": max(0, (date.fromisoformat(expiry) - _et_today()).days), "legs": legs}
     except Exception as e:
         _note_provider_failure("yfinance", e)
         logger.debug(f"[{ticker}] yfinance legs failed for {expiry}: {e}")
@@ -1018,7 +1031,7 @@ def get_option_legs(ticker: str, expiry: str, ttl: float = _LEG_CACHE_TTL) -> Op
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
     try:
-        dte = (date.fromisoformat(expiry) - date.today()).days
+        dte = (date.fromisoformat(expiry) - _et_today()).days
     except Exception:
         return None
     if dte < 0:
@@ -1031,8 +1044,8 @@ def get_option_legs(ticker: str, expiry: str, ttl: float = _LEG_CACHE_TTL) -> Op
     tok = _GRID_SINK.set(sink)
     try:
         intent = {"direction": "BOTH", "strike_low": 0.0, "strike_high": 1e9,
-                  "min_dte": max(dte, 0), "max_dte": max(dte, 1), "expiration": expiry}
-        for fetch in (_fetch_schwab_chain, _fetch_tastytrade_chain, _fetch_alpaca_chain):
+                  "min_dte": dte, "max_dte": dte, "expiration": expiry}
+        for fetch in (_fetch_schwab_chain, _fetch_tastytrade_chain):
             if fetch(ticker, intent) and sink.get("grid"):
                 out = _grid_to_legs(sink, expiry, ticker=ticker)
                 if out:
@@ -1056,7 +1069,7 @@ def _yf_chain_grid(ticker: str, min_dte: int = 0, max_dte: int = 800) -> Optiona
         import yfinance as yf
 
         t = yf.Ticker(ticker.replace(".", "-"))
-        today = date.today()
+        today = _et_today()
         exps = [e for e in (t.options or ()) if min_dte <= (date.fromisoformat(e) - today).days <= max_dte]
         if not exps:
             return None

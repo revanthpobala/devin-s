@@ -121,10 +121,10 @@
         return null;
       }
 
-      const entryPrice = entryHigh || entryLow || spotPrice;
       const side = (sp.side || wl.side || 'LONG').toUpperCase();
       const entryType = (sp.entry_type || '').toUpperCase();
       const isLong = side !== 'SHORT';
+      const entryPrice = (isLong ? (entryHigh || entryLow) : (entryLow || entryHigh)) || spotPrice;
 
       // Mathematical Risk & Reward Calculations
       const riskPerShare = isLong ? (entryPrice - (stop || (entryPrice * 0.95))) : ((stop || (entryPrice * 1.05)) - entryPrice);
@@ -320,18 +320,18 @@
           <!-- ================= SHADED ZONES ================= -->
           ${yT1 ? `
             <!-- Primary Profit Zone (Entry to T1) -->
-            <rect x="${padding.left}" y="${yT1}" width="${chartW}" height="${Math.abs(yEntry - yT1)}" fill="url(#profitGrad1)" />
+            <rect x="${padding.left}" y="${Math.min(yEntry, yT1)}" width="${chartW}" height="${Math.abs(yEntry - yT1)}" fill="url(#profitGrad1)" />
             <line x1="${padding.left}" y1="${yT1}" x2="${padding.left + chartW}" y2="${yT1}" stroke="#10b981" stroke-width="2" stroke-dasharray="4,3" opacity="0.8" />
-            <text x="${padding.left + 14}" y="${yT1 + (yEntry - yT1) / 2 + 4}" fill="#10b981" font-size="11" font-weight="800" opacity="0.85" letter-spacing="0.5">
+            <text x="${padding.left + 14}" y="${Math.min(yEntry, yT1) + Math.abs(yEntry - yT1) / 2 + 4}" fill="#10b981" font-size="11" font-weight="800" opacity="0.85" letter-spacing="0.5">
               PROFIT ZONE 1 (T1: +${plan.reward1Pct.toFixed(1)}% · ${plan.rr1 ? plan.rr1.toFixed(2) + 'R' : '--'})
             </text>
           ` : ''}
 
           ${yT2 && yT1 ? `
             <!-- Extended Runner Zone (T1 to T2) -->
-            <rect x="${padding.left}" y="${yT2}" width="${chartW}" height="${Math.abs(yT1 - yT2)}" fill="url(#profitGrad2)" />
+            <rect x="${padding.left}" y="${Math.min(yT1, yT2)}" width="${chartW}" height="${Math.abs(yT1 - yT2)}" fill="url(#profitGrad2)" />
             <line x1="${padding.left}" y1="${yT2}" x2="${padding.left + chartW}" y2="${yT2}" stroke="#059669" stroke-width="2" stroke-dasharray="2,2" opacity="0.9" />
-            <text x="${padding.left + 14}" y="${yT2 + (yT1 - yT2) / 2 + 4}" fill="#34d399" font-size="10.5" font-weight="800" opacity="0.9" letter-spacing="0.5">
+            <text x="${padding.left + 14}" y="${Math.min(yT1, yT2) + Math.abs(yT1 - yT2) / 2 + 4}" fill="#34d399" font-size="10.5" font-weight="800" opacity="0.9" letter-spacing="0.5">
               EXTENDED RUNNER ZONE (T2: +${plan.reward2Pct.toFixed(1)}% · ${plan.rr2 ? plan.rr2.toFixed(2) + 'R' : '--'})
             </text>
           ` : ''}

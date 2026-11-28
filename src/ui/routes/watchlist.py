@@ -84,6 +84,7 @@ def get_watch_targets(refresh: bool = False):
         from src.ui.state import db_path
 
         conn = get_readonly_connection(db_path(), timeout=2.0)
+        primary_audit_map: Dict[tuple, Dict[str, Any]] = {}
         try:
             c = conn.cursor()
             rows = c.execute(
@@ -92,8 +93,42 @@ def get_watch_targets(refresh: bool = False):
                 f"AND NOT ({placeholder_rows_sql(active_only=False)})"
             ).fetchall()
             raw_items = [dict(r) for r in rows]
+            try:
+                aud_rows = c.execute(
+                    "SELECT ticker, date, trade_type, trade_structure, trade_label, entry_price, "
+                    "status, r_multiple, dollar_pnl, roc_pct, outcome_notes "
+                    "FROM suggested_trades_audit "
+                    "WHERE COALESCE(status, '') != 'INVALID_GEOMETRY' AND COALESCE(trade_type, '') != 'NONE' "
+                    "AND COALESCE(vehicle_tier, '') != 'shadow_short' "
+                    "ORDER BY CASE WHEN trade_type = 'INCOME' THEN 1 ELSE 0 END ASC, "
+                    "CASE WHEN status IN ('IN_TRADE','TARGET_HIT','COMPLETED','RECOVERY_EXIT','TIME_EXIT','STOP_BREACHED','STOPPED','GAP_STOP') THEN 0 ELSE 1 END ASC, "
+                    "COALESCE(is_primary, 0) DESC, id ASC"
+                ).fetchall()
+                for ar in aud_rows:
+                    ad = dict(ar)
+                    ak = ((ad.get("ticker") or "").upper(), str(ad.get("date") or "")[:10])
+                    if ak[0] and ak not in primary_audit_map:
+                        primary_audit_map[ak] = ad
+            except Exception:
+                primary_audit_map = {}
         finally:
             conn.close()
+
+        schwab_held: Dict[str, Dict[str, Any]] = {}
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+            schwab_held = get_held_equity_map()
+        except Exception:
+            schwab_held = {}
+
+        agent_by_id: Dict[int, Dict[str, Any]] = {}
+        agent_by_sym: Dict[str, Dict[str, Any]] = {}
+        try:
+            from src.tracking import agent_trader
+            agent_by_id = agent_trader.by_plan()
+            agent_by_sym = agent_trader.by_ticker()
+        except Exception:
+            pass
 
         if True:
             targets = []
@@ -173,8 +208,24 @@ def get_watch_targets(refresh: bool = False):
                             break
 
                 item["research_timestamp"] = target_mtime or item.get("updated_at") or d_str
-                item["is_open_position"] = False
-                item["trade_ideas"] = generate_trade_ideas_for_target(item)
+                broker_pos = schwab_held.get(sym)
+                is_broker_held = bool(broker_pos)
+                is_manual_taken = bool(item.get("user_taken") or item.get("taken"))
+                item["broker_held"] = is_broker_held
+                item["broker_qty"] = broker_pos["quantity"] if broker_pos else None
+                item["broker_avg_price"] = broker_pos["avg_price"] if broker_pos else None
+                item["is_taken"] = is_manual_taken or is_broker_held
+                item["is_open_position"] = item["is_taken"]
+                if is_broker_held and not is_manual_taken and broker_pos.get("avg_price"):
+                    item["fill_price"] = broker_pos["avg_price"]
+                if is_broker_held and not is_manual_taken:
+                    item["quantity"] = broker_pos["quantity"]
+                item["agent"] = agent_by_id.get(item.get("id")) or agent_by_sym.get(sym)
+                pos_for_ideas = (
+                    {"has_position": True, "quantity": broker_pos["quantity"], "average_price": broker_pos["avg_price"], "side": item.get("side") or "LONG"}
+                    if broker_pos else None
+                )
+                item["trade_ideas"] = generate_trade_ideas_for_target(item, position=pos_for_ideas)
                 targets.append(item)
 
             # Only fetch live quotes for symbols that have actual research/setups (prevents blocking 983 HTTP batch queries)
@@ -199,9 +250,15 @@ def get_watch_targets(refresh: bool = False):
             active_r = []
             actionable_count = 0
 
+            PAPER_STATUSES = {"IN_TRADE", "TARGET_HIT", "COMPLETED", "RECOVERY_EXIT", "TIME_EXIT", "STOP_BREACHED", "STOPPED", "GAP_STOP"}
+            PAPER_TERMINAL = {"TARGET_HIT", "COMPLETED", "RECOVERY_EXIT", "TIME_EXIT", "STOP_BREACHED", "STOPPED", "GAP_STOP"}
+
             for item in targets:
+                sym = (item.get("ticker") or "").upper()
+                d_key = str(item.get("date") or "")[:10]
                 entry_low = item.get("entry_zone_low")
                 entry_high = item.get("entry_zone_high")
+                breakout_lvl = item.get("breakout_level")
                 side = str(item.get("side") or "LONG").upper()
                 tactical_stop = item.get("tactical_stop") or item.get("invalidation_price")
                 target_1 = item.get("target_1")
@@ -212,8 +269,38 @@ def get_watch_targets(refresh: bool = False):
                 opt_act = bool(item.get("options_actionable"))
 
                 raw = item.get("parsed_json") or {}
-                op = raw.get("options_plan") or {}
                 sp = raw.get("shares_plan") or {}
+                verdict_u = str(item.get("verdict") or raw.get("verdict") or "").upper().strip()
+                kind_u = str(item.get("kind") or raw.get("kind") or "").upper().strip()
+                entry_type_u = str(sp.get("entry_type") or item.get("entry_type") or "LIMIT").upper().strip()
+                has_swing_entry = entry_type_u != "NO_ENTRY" and bool((float(entry_low or 0) > 0) or (float(entry_high or 0) > 0) or (float(breakout_lvl or 0) > 0))
+                is_manage_only = (kind_u == "MANAGE" or verdict_u in ("HOLD", "TRIM")) and not has_swing_entry
+                is_shadow = any(w in verdict_u for w in ("SKIP", "CUT", "REJECT", "STAND_ASIDE", "AVOID", "NO_TRADE", "EVENT RISK"))
+                item["is_manage_holding"] = is_manage_only
+
+                aud = primary_audit_map.get((sym, d_key)) if (not is_shadow and not is_manage_only) else None
+                aud_st = str(aud.get("status") or "").upper() if aud else ""
+                if aud_st in PAPER_TERMINAL:
+                    status = "TARGET_HIT" if aud_st in ("TARGET_HIT", "COMPLETED", "RECOVERY_EXIT") else (
+                        "STOP_BREACHED" if aud_st in ("STOP_BREACHED", "STOPPED", "GAP_STOP") else status
+                    )
+                    item["status"] = status
+                elif aud_st == "IN_TRADE" and status in ("LONG_TERM_WATCH", "STALKING", "INVALIDATED"):
+                    status = "IN_TRADE"
+                    item["status"] = status
+                if aud and aud.get("entry_price") and float(aud["entry_price"]) > 0 and aud_st in PAPER_STATUSES:
+                    item["paper_fill"] = round(float(aud["entry_price"]), 2)
+                    if not item.get("fill_price"):
+                        item["fill_price"] = item["paper_fill"]
+
+                is_paper_trade = (not is_shadow and not is_manage_only) and (
+                    (aud_st in PAPER_STATUSES) or (status == "IN_TRADE" and has_swing_entry)
+                )
+                paper_status = aud_st if aud_st in PAPER_STATUSES else ("IN_TRADE" if is_paper_trade else None)
+
+                op = raw.get("options_plan") or {}
+                if isinstance(sp.get("layers"), dict):
+                    item["layers"] = sp["layers"]
                 if not op or str(op.get("structure") or "NONE").upper() in ("", "NONE"):
                     try:
                         from src.logic.options_menu import promote_primary_option
@@ -227,8 +314,22 @@ def get_watch_targets(refresh: bool = False):
                 max_loss = float(op.get("max_loss") or 0.0)
                 is_options = bool(struct and struct != "NONE" and (max_prof > 0 or max_loss > 0))
 
-                trade_type = "OPTIONS" if is_options else "SHARES"
-                trade_label = struct.replace("_", " ").title() if is_options else f"Shares ({sp.get('entry_type', 'Limit')})"
+                trade_type = str(aud.get("trade_type") or ("OPTIONS" if is_options else "SHARES")) if aud else ("OPTIONS" if is_options else "SHARES")
+                use_options_math = trade_type.upper() == "OPTIONS"
+                trade_label = (aud.get("trade_label") if (aud and aud.get("trade_label")) else (
+                    struct.replace("_", " ").title() if is_options else f"Shares ({sp.get('entry_type', 'Limit')})"
+                ))
+
+                # Live quote stop-breach override on equity paper trades so Watchlist never displays stale positive R below stop
+                if not use_options_math and not is_manage_only and status == "IN_TRADE" and live_px and tactical_stop and live_px > 0 and tactical_stop > 0:
+                    if (side == "LONG" and live_px <= tactical_stop) or (side == "SHORT" and live_px >= tactical_stop):
+                        status = "STOP_BREACHED"
+                        paper_status = "STOP_BREACHED"
+                        item["status"] = status
+
+                item["is_paper_trade"] = is_paper_trade
+                item["is_paper_open"] = bool(paper_status == "IN_TRADE")
+                item["paper_status"] = paper_status
 
                 entry_mid = None
                 if entry_low is not None and entry_high is not None and (entry_low > 0 or entry_high > 0):
@@ -241,63 +342,68 @@ def get_watch_targets(refresh: bool = False):
 
                 # 1. Underlying Stock Price Delta %
                 pnl_pct = None
-                if entry_mid and live_px and entry_mid > 0:
+                ref_px = entry_mid or item.get("fill_price")
+                if ref_px and live_px and ref_px > 0:
                     if side == "SHORT":
-                        pnl_pct = round(((entry_mid - live_px) / entry_mid) * 100.0, 2)
+                        pnl_pct = round(((ref_px - live_px) / ref_px) * 100.0, 2)
                     else:
-                        pnl_pct = round(((live_px - entry_mid) / entry_mid) * 100.0, 2)
+                        pnl_pct = round(((live_px - ref_px) / ref_px) * 100.0, 2)
                 item["pnl_pct"] = pnl_pct
 
-                # 2. SUGGESTED TRADE R-MULTIPLE
-                eff_entry = item.get("fill_price") or entry_mid
-                trade_r = None
+                # 2. SUGGESTED TRADE R-MULTIPLE (prefer persistent evaluated audit row when available)
+                eff_entry = item.get("paper_fill") or (item.get("fill_price") if not item.get("broker_held") else None) or entry_mid or item.get("fill_price")
+                aud_r_fresh = bool(aud and aud.get("r_multiple") is not None and (
+                    aud_st in PAPER_TERMINAL or aud_st == status
+                ))
+                trade_r = float(aud["r_multiple"]) if aud_r_fresh else None
                 risk_amt = abs(eff_entry - tactical_stop) if (eff_entry and tactical_stop) else 0.0
 
                 if status in ("TARGET_HIT", "COMPLETED"):
-                    if is_options:
-                        # Options TARGET_HIT unscored until P7 chain pricing exists
-                        trade_r = None
-                    else:
+                    if trade_r is None and not use_options_math:
                         t_exit = target_1
                         if t_exit and eff_entry and risk_amt > 0:
                             gain = (t_exit - eff_entry) if side == "LONG" else (eff_entry - t_exit)
                             trade_r = round(gain / risk_amt, 2)
-                            won_r.append(trade_r)
-                        else:
-                            trade_r = None
+                    if trade_r is not None:
+                        won_r.append(trade_r)
 
                 elif status in ("INVALIDATED", "STOP_BREACHED", "STOPPED"):
-                    was_filled = bool(item.get("fill_price") or item.get("was_filled") or item.get("user_taken"))
+                    was_filled = bool(item.get("paper_fill") or (item.get("fill_price") and not item.get("broker_held")) or item.get("was_filled") or item.get("user_taken") or is_paper_trade)
                     if not was_filled:
                         trade_r = None
                     else:
-                        trade_r = -1.0
+                        if trade_r is None:
+                            trade_r = -1.0
                         lost_r.append(trade_r)
 
                 elif status in ("IN_TRADE", "IN_ZONE") and live_px and live_px > 0:
-                    if is_options:
-                        trade_r = None
-                    else:
-                        if eff_entry and risk_amt > 0:
-                            unrealized_gain = (live_px - eff_entry) if side == "LONG" else (eff_entry - live_px)
-                            trade_r = round(unrealized_gain / risk_amt, 2)
-                            active_r.append(trade_r)
-                        else:
-                            trade_r = None
+                    if trade_r is None and not use_options_math and eff_entry and risk_amt > 0:
+                        unrealized_gain = (live_px - eff_entry) if side == "LONG" else (eff_entry - live_px)
+                        trade_r = round(unrealized_gain / risk_amt, 2)
+                    if trade_r is not None and not is_manage_only:
+                        active_r.append(trade_r)
 
-                # Calculate real dollar P&L and targets (per 100 shares or options contract)
-                trade_dollar_pnl = 0.0
-                target_1_dollar = max_prof if (is_options and max_prof > 0) else None
-                risk_dollar = max_loss if (is_options and max_loss > 0) else None
-                if not is_options:
+                # Calculate real dollar P&L and targets (per 100 shares or options contract, plus broker_pnl_dollar on held shares)
+                qty_mult = float(item.get("quantity") or 100.0)
+                if item.get("broker_held") and item.get("broker_avg_price") and live_px and live_px > 0:
+                    item["broker_pnl_dollar"] = round(((live_px - float(item["broker_avg_price"])) if side == "LONG" else (float(item["broker_avg_price"]) - live_px)) * float(item.get("broker_qty") or qty_mult), 2)
+                else:
+                    item["broker_pnl_dollar"] = None
+                trade_dollar_pnl = float(aud["dollar_pnl"]) if (aud_r_fresh and aud.get("dollar_pnl") is not None and not is_manage_only) else 0.0
+                target_1_dollar = max_prof if (use_options_math and max_prof > 0) else None
+                risk_dollar = max_loss if (use_options_math and max_loss > 0) else None
+                if is_manage_only and item.get("broker_pnl_dollar") is not None:
+                    trade_dollar_pnl = item["broker_pnl_dollar"]
+                elif not use_options_math:
                     if entry_mid and target_1 and entry_mid > 0:
                         target_1_dollar = round(abs(target_1 - entry_mid) * 100.0, 2)
                     if entry_mid and tactical_stop and entry_mid > 0:
                         risk_dollar = round(abs(entry_mid - tactical_stop) * 100.0, 2)
-                    if eff_entry and live_px and eff_entry > 0:
-                        trade_dollar_pnl = round(((live_px - eff_entry) if side == "LONG" else (eff_entry - live_px)) * 100.0, 2)
+                    if trade_dollar_pnl == 0.0 and eff_entry and live_px and eff_entry > 0:
+                        exit_or_live = tactical_stop if status in ("STOP_BREACHED", "STOPPED") and tactical_stop else (target_1 if status in ("TARGET_HIT", "COMPLETED") and target_1 else live_px)
+                        trade_dollar_pnl = round(((exit_or_live - eff_entry) if side == "LONG" else (eff_entry - exit_or_live)) * 100.0, 2)
                 else:
-                    if trade_r is not None and max_loss > 0:
+                    if trade_dollar_pnl == 0.0 and trade_r is not None and max_loss > 0:
                         trade_dollar_pnl = round(max(-max_loss, min(max_prof, trade_r * max_loss)), 2)
 
                 item["trade_type"] = trade_type

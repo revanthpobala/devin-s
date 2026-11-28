@@ -11,6 +11,7 @@ and historical attribution without running on-the-fly calculations on every requ
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -102,10 +103,10 @@ def _get_report_dates_index() -> Dict[str, List[str]]:
 _MULTIPLIER = 100
 
 # Structures whose entry value is a CREDIT received (bull put spreads, CSPs,
-# covered calls). Everything else on the books is a debit paid.
+# covered calls, iron condors). Everything else on the books is a debit paid.
 _CREDIT_STRUCTS = {
     "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "CASH_SECURED_PUT",
-    "COVERED_CALL", "PUT_CREDIT_SPREAD", "CALL_CREDIT_SPREAD",
+    "COVERED_CALL", "PUT_CREDIT_SPREAD", "CALL_CREDIT_SPREAD", "IRON_CONDOR",
 }
 
 _SHADOW_GATES = frozenset({
@@ -114,21 +115,112 @@ _SHADOW_GATES = frozenset({
 })
 
 
+def record_index_trade_to_audit(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, Any]) -> bool:
+    """Persist a TRIGGERED priced Big-4 Index trade (0DTE/Swing Condor or Directional Spread) into
+    `suggested_trades_audit` inside research_watch.db so every live index signal is DB-tracked & scored."""
+    if not isinstance(plan, dict) or plan.get("state") != "TRIGGERED":
+        return False
+    opt = plan.get("option") or {}
+    if not opt.get("priced"):
+        return False
+    rule = str(plan.get("rule") or "INDEX_ENGINE").upper()
+    struct = str(opt.get("structure") or plan.get("structure") or "").upper()
+    spot = float(setup.get("spot") or plan.get("entry") or 0.0)
+    if not struct or spot <= 0:
+        return False
+
+    from src.tracking.watch_manager import init_watch_db
+    init_watch_db()
+    is_ic = (struct == "IRON_CONDOR")
+    trade_type = "INCOME" if struct in _CREDIT_STRUCTS else "OPTIONS"
+    side = "NEUTRAL" if is_ic else str(plan.get("side") or "LONG").upper()
+    t_struct_db = f"{struct}__{rule}"
+    exp = str(opt.get("expiration") or today)[:10]
+    if is_ic:
+        long_k = float(opt.get("put_short_strike") or 0.0)
+        short_k = float(opt.get("call_short_strike") or 0.0)
+        deb_or_cr = float(opt.get("mid_credit") or 0.0)
+        lbl = f"{rule} ({opt.get('legs_label') or f'{long_k:g}/{short_k:g}'})"
+        stop_v = 0.0
+        t1_v = 0.0
+    else:
+        long_k = float(opt.get("long_strike") or opt.get("strike") or 0.0)
+        short_k = float(opt.get("short_strike") or 0.0)
+        deb_or_cr = float(opt.get("mid_debit") or opt.get("mid") or 0.0)
+        lbl = f"{rule} · {struct} ({long_k:g}/{short_k:g})" if short_k else f"{rule} · {struct} (${long_k:g})"
+        stop_v = float(plan.get("stop") or 0.0)
+        t1_v = float(plan.get("target_1") or 0.0)
+    mp = float(opt.get("max_profit") or 0.0)
+    ml = float(opt.get("max_loss") or opt.get("cost_usd") or 0.0)
+
+    try:
+        with _db_lock:
+            with _get_connection() as conn:
+                conn.cursor().execute(
+                    """
+                    INSERT INTO suggested_trades_audit (
+                        ticker, date, side, trade_type, trade_structure, trade_label,
+                        entry_type, entry_price, entry_zone_low, entry_zone_high,
+                        tactical_stop, target_1, target_2, options_expiration,
+                        long_strike, short_strike, target_debit, max_profit, max_loss,
+                        last_price, distance_to_entry_pct, status, is_primary, vehicle_tier, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'MARKET', ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, 0.0, 'IN_TRADE', 1, ?, ?)
+                    ON CONFLICT(ticker, date, trade_type, trade_structure) DO NOTHING
+                    """,
+                    (
+                        sym.upper(), today, side, trade_type, t_struct_db, lbl,
+                        spot, spot, spot, stop_v, t1_v, exp,
+                        long_k, short_k, deb_or_cr, mp, ml, spot,
+                        "index_0dte" if "0DTE" in rule or "INTRADAY" in rule else "index_swing",
+                        _now_iso(),
+                    ),
+                )
+                conn.commit()
+        return True
+    except Exception as e:
+        logger.debug(f"[{sym}] record_index_trade_to_audit skipped: {e}")
+        return False
+
+
 def _base_struct(struct: str) -> str:
     s = (struct or "").upper().split("__", 1)[0]
     return {"LEAPS_CALL": "LONG_CALL", "LEAPS_PUT": "LONG_PUT"}.get(s, s)
 
 
 def _option_structure_net(ticker: str, expiry: Optional[str], long_k: float,
-                          short_k: float, struct: str):
+                          short_k: float, struct: str, wing_width: float = 0.0):
     """Net mid per share to BUY the structure right now, via the 4-provider router.
 
     Long legs count positive, short legs negative -- so a held debit spread reads
     positive and a held credit structure reads negative (cost to close = -net).
+    For IRON_CONDOR, `long_k` stores `put_short_strike` and `short_k` stores `call_short_strike`.
     Returns (net_per_share|None, provider|None)."""
     if not expiry:
         return None, None
-    cp = "P" if "PUT" in (struct or "").upper() else "C"
+    st_u = (struct or "").upper()
+    if st_u == "IRON_CONDOR" and long_k > 0 and short_k > 0:
+        w = wing_width if wing_width > 0 else (2.0 if str(ticker).upper() == "IWM" else 5.0)
+        put_short, call_short = float(long_k), float(short_k)
+        put_long, call_long = round(put_short - w, 2), round(call_short + w, 2)
+        legs = [("P", put_long), ("P", put_short), ("C", call_short), ("C", call_long)]
+        try:
+            from src.clients.options_client import quote_option_legs
+            res = quote_option_legs(ticker, str(expiry)[:10], legs)
+        except Exception:
+            return None, None
+        if not res.get("priced"):
+            return None, res.get("provider")
+        qs = res["quotes"]
+        if len(qs) < 4:
+            return None, res.get("provider")
+        net_ic = (
+            float((qs.get(("P", put_long)) or {}).get("mid") or 0.0)
+            - float((qs.get(("P", put_short)) or {}).get("mid") or 0.0)
+            - float((qs.get(("C", call_short)) or {}).get("mid") or 0.0)
+            + float((qs.get(("C", call_long)) or {}).get("mid") or 0.0)
+        )
+        return net_ic, res.get("provider")
+    cp = "P" if "PUT" in st_u else "C"
     legs = [(cp, k) for k in (long_k, short_k) if k and float(k) > 0]
     if not legs:
         return None, None
@@ -470,7 +562,12 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                             max_loss = excluded.max_loss,
                             last_price = excluded.last_price,
                             distance_to_entry_pct = excluded.distance_to_entry_pct,
-                            status = excluded.status,
+                            status = CASE
+                                WHEN excluded.status = 'INVALID_GEOMETRY' THEN 'INVALID_GEOMETRY'
+                                WHEN suggested_trades_audit.status IN ('TARGET_HIT','COMPLETED','RECOVERY_EXIT','TIME_EXIT','STOP_BREACHED','STOPPED','GAP_STOP','IN_TRADE')
+                                    THEN suggested_trades_audit.status
+                                ELSE excluded.status
+                            END,
                             is_primary = excluded.is_primary
                         """,
                         (
@@ -525,7 +622,12 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                             target_2 = excluded.target_2,
                             last_price = excluded.last_price,
                             distance_to_entry_pct = excluded.distance_to_entry_pct,
-                            status = excluded.status,
+                            status = CASE
+                                WHEN excluded.status = 'INVALID_GEOMETRY' THEN 'INVALID_GEOMETRY'
+                                WHEN suggested_trades_audit.status IN ('TARGET_HIT','COMPLETED','RECOVERY_EXIT','TIME_EXIT','STOP_BREACHED','STOPPED','GAP_STOP','IN_TRADE')
+                                    THEN suggested_trades_audit.status
+                                ELSE excluded.status
+                            END,
                             is_primary = excluded.is_primary
                         """,
                         (
@@ -633,7 +735,12 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                             max_loss = excluded.max_loss,
                             last_price = excluded.last_price,
                             distance_to_entry_pct = excluded.distance_to_entry_pct,
-                            status = excluded.status,
+                            status = CASE
+                                WHEN excluded.status = 'INVALID_GEOMETRY' THEN 'INVALID_GEOMETRY'
+                                WHEN suggested_trades_audit.status IN ('TARGET_HIT','COMPLETED','RECOVERY_EXIT','TIME_EXIT','STOP_BREACHED','STOPPED','GAP_STOP','IN_TRADE')
+                                    THEN suggested_trades_audit.status
+                                ELSE excluded.status
+                            END,
                             is_primary = excluded.is_primary
                         """,
                         (
@@ -671,6 +778,7 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                 layers_obj = sp.get("layers") or {}
                 l_stop = float(layers_obj.get("stop") or tactical_stop or 0.0)
                 l_t1 = float(layers_obj.get("target_1") or target_1 or 0.0)
+                max_tr_n = 0
                 for tr in (layers_obj.get("tranches") or []):
                     try:
                         tn = int(tr.get("n") or 0)
@@ -679,15 +787,23 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                         continue
                     if tn <= 0 or tpx <= 0:
                         continue
+                    max_tr_n = max(max_tr_n, tn)
                     ttype = str(tr.get("type") or "LIMIT").upper()
                     tstruct = f"LAYERED_L{tn}"
-                    tlabel = f"LAYER {tn} {ttype} @ {tpx:.2f} ({int(tr.get('shares') or 0)} sh)"
+                    tr_st = str(tr.get("status") or "ARMED").upper()
+                    tpx_eff = float(tr.get("fill_price") or tpx) if tr_st == "FILLED" else tpx
+                    tlabel = f"LAYER {tn} {ttype} @ {tpx_eff:.2f} ({int(tr.get('shares') or 0)} sh)"
                     bad_rung = (
-                        (side == "LONG" and ((l_stop > 0 and tpx <= l_stop) or (l_t1 > 0 and l_t1 <= tpx)))
-                        or (side == "SHORT" and ((l_stop > 0 and tpx >= l_stop) or (l_t1 > 0 and l_t1 >= tpx)))
+                        (side == "LONG" and ((l_stop > 0 and tpx_eff <= l_stop) or (l_t1 > 0 and l_t1 <= tpx_eff)))
+                        or (side == "SHORT" and ((l_stop > 0 and tpx_eff >= l_stop) or (l_t1 > 0 and l_t1 >= tpx_eff)))
                     )
-                    tstatus = "INVALID_GEOMETRY" if (geo_reasons or bad_rung) else status
-                    tdist = round(((last_price - tpx) / tpx) * 100, 2) if last_price > 0 else None
+                    if tr_st in ("DEFERRED", "CANCELED"):
+                        tstatus = "NOT_FILLED"
+                    elif tr_st == "FILLED":
+                        tstatus = "IN_TRADE"
+                    else:
+                        tstatus = "INVALID_GEOMETRY" if (geo_reasons or bad_rung) else status
+                    tdist = round(((last_price - tpx_eff) / tpx_eff) * 100, 2) if last_price > 0 else None
                     cursor.execute(
                         """
                         INSERT INTO suggested_trades_audit (
@@ -728,6 +844,13 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                         ),
                     )
                     synced_count += 1
+                if max_tr_n > 0:
+                    cursor.execute(
+                        "DELETE FROM suggested_trades_audit WHERE ticker = ? AND date = ? "
+                        "AND trade_structure LIKE 'LAYERED_L%' AND status = 'STALKING' "
+                        "AND CAST(SUBSTR(trade_structure, 10) AS INTEGER) > ?",
+                        (ticker, date_val, max_tr_n),
+                    )
 
             # Every watch target must be accounted for in the audit table: a dossier whose levels fail
             # geometry (or that carries none) records an explicit NO_PLAN row instead of vanishing.
@@ -766,24 +889,37 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
             return synced_count
 
 
+_LAST_HEAVY_BACKFILL_TS: float = 0.0
+
+
 def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 100) -> Dict[str, Any]:
     """
     On-demand calculation and persistent DB update for all suggested trades.
     Computes exact dollar PnL, ROC %, and outcome notes for each trade,
     persisting results to SQLite.
     """
-    # 1. Backfill any missing report menus -> sync watch_targets -> suggested_trades_audit
+    global _LAST_HEAVY_BACKFILL_TS
+    # 0. Persist latest empirical rule & vehicle measurement verdicts into SQLite `empirical_rule_registry`
     try:
-        from src import config as _cfg
-        if str(getattr(__import__("src.tracking.watch_manager", fromlist=["DB_PATH"]), "DB_PATH", "")) == str(_cfg.research_watch_db_path()):
-            backfill_missing_report_menus()
-    except Exception as _e_sr:
-        logger.debug(f"backfill_missing_report_menus notice: {_e_sr}")
-    sync_suggested_trades_from_watch_targets()
+        from src.tracking.forward_log import sync_empirical_registry_to_db
+        sync_empirical_registry_to_db()
+    except Exception:
+        pass
 
-    # Quarantine rows that predate the creation-time spread gate, so they are not re-scored by the
-    # old underlying-scaled clamp on the way through.
-    revalidate_impossible_verticals()
+    # 1. Throttle heavy filesystem report-menu backfill & vertical revalidation to once per 15m (or explicit refresh)
+    now_bf = time.time()
+    run_heavy_maint = refresh_quotes or ((now_bf - _LAST_HEAVY_BACKFILL_TS) >= 900.0)
+    if run_heavy_maint:
+        _LAST_HEAVY_BACKFILL_TS = now_bf
+        try:
+            from src import config as _cfg
+            if str(getattr(__import__("src.tracking.watch_manager", fromlist=["DB_PATH"]), "DB_PATH", "")) == str(_cfg.research_watch_db_path()):
+                backfill_missing_report_menus()
+        except Exception as _e_sr:
+            logger.debug(f"backfill_missing_report_menus notice: {_e_sr}")
+    sync_suggested_trades_from_watch_targets()
+    if run_heavy_maint:
+        revalidate_impossible_verticals()
 
     # Also evaluate append-only suggestions ledger
     try:
@@ -818,13 +954,6 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 lane_map = {}
 
     _quote_memo: Dict[tuple, tuple] = {}
-
-    def _net_cached(ticker: str, expiry, long_k: float, short_k: float, struct: str):
-        key = (ticker, str(expiry or "")[:10], float(long_k or 0), float(short_k or 0), str(struct or ""))
-        if key not in _quote_memo:
-            _quote_memo[key] = _option_structure_net(ticker, expiry, long_k, short_k, struct)
-        return _quote_memo[key]
-
     TERMINAL = ("TARGET_HIT", "COMPLETED", "STOP_BREACHED", "STOPPED", "GAP_STOP", "TIME_EXIT", "RECOVERY_EXIT")
 
     def _expired(expiry, frozen_mid) -> bool:
@@ -832,25 +961,58 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         e = str(expiry or "")[:10]
         return bool(e) and e < today_str and frozen_mid is None
 
-    # Warm the bar cache and the option leg cache in parallel before the sequential row loop.
-    # Bars come from execution_validator's own cache and option legs from options_client._LEG_CACHE,
-    # so this is pure prefetch: the loop below then hits warm caches.
-    import concurrent.futures
+    # Pre-warm unique active (ticker, expiry) option legs concurrently with strict 4s timeout (never 60s+ sequential!)
+    _active_opt_keys = sorted({
+        (str(t.get("ticker") or "").upper(), str(t.get("options_expiration") or "")[:10])
+        for t in rows
+        if (t.get("trade_type") or "").upper() in ("OPTIONS", "INCOME")
+        and (t.get("status") or "").upper() not in (*TERMINAL, "INVALID_GEOMETRY", "NOT_FILLED", "EXPIRED", "MISSED_RUNAWAY")
+        and str(t.get("options_expiration") or "")[:10] >= today_str
+        and not t.get("exit_option_mid")
+    })
+    if _active_opt_keys and not os.getenv("PYTEST_CURRENT_TEST"):
+        import concurrent.futures as _cf_opt
+        from src.clients.options_client import get_option_legs as _gol
 
-    def _warm_bars(tk: str) -> None:
+        _opool = _cf_opt.ThreadPoolExecutor(max_workers=8)
         try:
-            from datetime import timedelta as _td
+            _futs = [_opool.submit(_gol, tk, exp, 120) for tk, exp in _active_opt_keys[:80]]
+            for _f in _futs:
+                try:
+                    _f.result(timeout=4.0)
+                except Exception:
+                    pass
+        finally:
+            _opool.shutdown(wait=False, cancel_futures=True)
 
-            from src.tracking.execution_validator import get_bars_since_date
+    def _net_cached(ticker: str, expiry, long_k: float, short_k: float, struct: str):
+        e_str = str(expiry or "")[:10]
+        if e_str and e_str < today_str:
+            return None, None
+        key = (ticker, e_str, float(long_k or 0), float(short_k or 0), str(struct or ""))
+        if key not in _quote_memo:
+            _quote_memo[key] = _option_structure_net(ticker, expiry, long_k, short_k, struct)
+        return _quote_memo[key]
 
-            get_bars_since_date(tk, (datetime.now() - _td(days=120)).strftime("%Y-%m-%d"))
+    # Warm daily OHLC bars once via batch Alpaca REST (<1s for 400 tickers); DO NOT follow up with
+    # 400 individual _warm_bars calls that fall through to 2.5s yfinance timeouts on unbatchable symbols!
+    live_tickers = {t["ticker"] for t in rows if t.get("ticker") and (t.get("status") or "").upper() != "INVALID_GEOMETRY"}
+    if live_tickers and not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            from datetime import timedelta as _td_b
+            from src.tracking.execution_validator import prefetch_bars_batch
+
+            prefetch_bars_batch(list(live_tickers)[:400], (datetime.now() - _td_b(days=120)).strftime("%Y-%m-%d"))
         except Exception:
             pass
+    # Count LAYERED_L* rungs per (ticker, date) so each 1/N tranche carries 1/N of the position's 1R budget
+    # instead of triple-counting a single 3-tranche stop-out as -3.00R!
+    layer_rung_counts: Dict[Tuple[str, str], int] = {}
+    for _rt in rows:
+        if str(_rt.get("trade_structure") or "").upper().startswith("LAYERED_L"):
+            _rk = ((_rt.get("ticker") or "").upper(), str(_rt.get("date") or "")[:10])
+            layer_rung_counts[_rk] = layer_rung_counts.get(_rk, 0) + 1
 
-    live_tickers = {t["ticker"] for t in rows if t.get("ticker") and (t.get("status") or "").upper() != "INVALID_GEOMETRY"}
-    if live_tickers:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(_warm_bars, list(live_tickers)[:400]))
     updates: List[tuple] = []
 
     for t in rows:
@@ -862,21 +1024,25 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         if status == "INVALID_GEOMETRY":
             if t.get("r_multiple") is not None or float(t.get("dollar_pnl") or 0.0) != 0.0:
                 updates.append(("INVALID_GEOMETRY", None, t.get("outcome_notes") or "QUARANTINED",
-                                eval_time, 0.0, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, None, row_id))
             continue
         if trade_type == "NONE":
             if status == "NO_QUOTE":
                 updates.append(("STALKING", None, "No trade plan (CASH_SKIP / watch-only)",
-                                eval_time, 0.0, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, None, row_id))
             continue
         spot = float(t.get("last_price") or 0.0)
-        if spot <= 0:
+        # Always prefer the latest closed bar close from warm bar cache so last_price is never frozen on a week-old quote
+        if not os.getenv("PYTEST_CURRENT_TEST"):
             try:
-                _b_fb = get_bars_since_date(t["ticker"], (datetime.now() - _td(days=15)).strftime("%Y-%m-%d"))
+                from datetime import timedelta as _td_sp
+                from src.tracking.execution_validator import get_bars_since_date as _gbsd
+
+                _b_fb = _gbsd(t["ticker"], (datetime.now() - _td_sp(days=15)).strftime("%Y-%m-%d"), allow_network=False)
                 if _b_fb is not None and not _b_fb.empty:
                     _c_col = next((c for c in _b_fb.columns if str(c).lower() == "close"), None)
-                    if _c_col is not None:
-                        spot = float(_b_fb[_c_col].iloc[-1] or 0.0)
+                    if _c_col is not None and float(_b_fb[_c_col].iloc[-1] or 0.0) > 0:
+                        spot = float(_b_fb[_c_col].iloc[-1])
             except Exception:
                 pass
 
@@ -911,7 +1077,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         if trade_type == "EQUITY" and ref_ep > 0 and stop > 0:
             if (side == "LONG" and ref_ep <= stop) or (side == "SHORT" and ref_ep >= stop):
                 updates.append(("INVALID_GEOMETRY", None, f"QUARANTINED: {side} entry ${ref_ep:.2f} vs stop ${stop:.2f}",
-                                eval_time, 0.0, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, None, row_id))
                 continue
         if is_options:
             bad_opt = []
@@ -921,15 +1087,15 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 bad_opt.append(f"strike ${long_k:.2f} < 25% of spot ${spot:.2f}")
             if bad_opt:
                 updates.append(("INVALID_GEOMETRY", None, "QUARANTINED: " + "; ".join(bad_opt),
-                                eval_time, 0.0, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, None, row_id))
                 continue
 
-        from src.logic.actionable_gate import MEAN_REVERSION_LANES, MEAN_REVERSION_MAX_BARS
+        from src.logic.actionable_gate import BOTTOM_FISH_HOLD_BARS, BOTTOM_FISH_LANES, MEAN_REVERSION_LANES, MEAN_REVERSION_MAX_BARS
         from src.tracking.execution_validator import evaluate_setup_lifecycle
         e_type = str(t.get("entry_type") or "LIMIT").upper()
         bo_lvl = float(t.get("breakout_level") or 0.0)
         s_lane = lane_map.get((t.get("ticker"), t.get("date")), "").upper().strip()
-        hold_bars = MEAN_REVERSION_MAX_BARS if s_lane in MEAN_REVERSION_LANES else 21
+        hold_bars = MEAN_REVERSION_MAX_BARS if s_lane in MEAN_REVERSION_LANES else (BOTTOM_FISH_HOLD_BARS if s_lane in BOTTOM_FISH_LANES else 21)
         # A defined-risk vertical's loss is capped by its strikes, not by the underlying's intraday
         # wick: 56% of stopped equity longs bounced straight back. Score it on the daily close and on
         # the spread's own max loss. Swing shares get the measured two-stage exit (50% at +1.5R).
@@ -943,23 +1109,33 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             and struct in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD",
                            "LONG_CALL", "LONG_PUT")
         )
+        is_debit_dr = bool(
+            (is_dr_vertical or is_leaps)
+            and struct not in _CREDIT_STRUCTS
+        )
+        is_0dte_idx = str(t.get("vehicle_tier") or "").lower() == "index_0dte"
         eval_res = evaluate_setup_lifecycle(
             ticker=t["ticker"],
             setup_date=t.get("date") or "",
-            side=side,
+            side="LONG" if side == "NEUTRAL" else side,
             entry_type=e_type,
             entry_low=entry_low,
             entry_high=entry_high,
             breakout_level=bo_lvl,
-            stop_loss=stop,
+            # Defined-risk DEBIT verticals, LEAPS, & neutral Iron Condors have strike-capped max loss:
+            # do NOT stop them out early on an underlying equity stop.
+            stop_loss=0.0 if (is_debit_dr or struct == "IRON_CONDOR") else stop,
             target_1=t1,
             target_2=float(t.get("target_2") or 0.0),
             live_price=spot,
             current_status=status,
             max_holding_bars=90 if is_leaps else hold_bars,
-            skip_setup_bar=True,
+            skip_setup_bar=False if is_0dte_idx else True,
             setup_lane=s_lane or None,
-            close_only_stop=(is_dr_vertical or is_leaps),
+            # Swing shares & defined-risk spreads use daily-close stops (with -1.5R intraday circuit breaker
+            # on shares) so 10-minute wick stop-hunts don't shake out winners like WAB/KMI before V-rebounds.
+            close_only_stop=True if (is_dr_vertical or is_leaps or (trade_type == "EQUITY" and s_lane not in MEAN_REVERSION_LANES)) else False,
+            catastrophic_r=1.5 if (trade_type == "EQUITY" and s_lane not in MEAN_REVERSION_LANES) else None,
             scale_at_r=None if (is_options or is_income or s_lane in MEAN_REVERSION_LANES) else 1.5,
         )
         status = eval_res["status"]
@@ -975,7 +1151,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         else:
             risk_amt = None
 
-        was_filled = bool(eval_res.get("was_filled"))
+        was_filled = bool(eval_res.get("was_filled")) or (str(t.get("status") or "").upper() == "IN_TRADE")
         if was_filled and status in ("IN_TRADE", "IN_ZONE") and not is_dr_vertical and not is_leaps and not is_income and spot > 0:
             if stop > 0 and ((side == "LONG" and spot <= stop) or (side == "SHORT" and spot >= stop)):
                 status = "STOP_BREACHED"
@@ -1007,7 +1183,13 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                     buyback, provider = None, "expired"
                 else:
                     settle_px = exit_px if (status in TERMINAL and exit_px and exit_px > 0) else spot
-                    if settle_px > 0 and short_k > 0:
+                    if struct == "IRON_CONDOR" and settle_px > 0 and long_k > 0 and short_k > 0:
+                        # long_k = put_short_strike, short_k = call_short_strike; symmetric wing from credit + max_loss
+                        w_ic = round((max_loss / _MULTIPLIER) + credit, 2) if max_loss > 0 else (2.0 if t["ticker"] == "IWM" else 5.0)
+                        p_intr = max(0.0, long_k - settle_px) - max(0.0, (long_k - w_ic) - settle_px)
+                        c_intr = max(0.0, settle_px - short_k) - max(0.0, settle_px - (short_k + w_ic))
+                        buyback, provider = round(max(0.0, p_intr + c_intr), 2), "expired"
+                    elif settle_px > 0 and short_k > 0:
                         is_call_inc = "CALL" in struct
                         s_intr = max(0.0, (settle_px - short_k) if is_call_inc else (short_k - settle_px))
                         l_intr = (max(0.0, (settle_px - long_k) if is_call_inc else (long_k - settle_px))
@@ -1028,7 +1210,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 captured = round(100.0 * gain / credit, 1) if credit else 0.0
                 if captured >= 50.0:
                     status = "TARGET_HIT"
-                elif captured <= -100.0 or status in ("STOP_BREACHED", "STOPPED", "GAP_STOP"):
+                elif captured <= -100.0 or (status in ("STOP_BREACHED", "STOPPED", "GAP_STOP") and captured < 0):
                     status = "STOP_BREACHED"
                 else:
                     status = "IN_TRADE"
@@ -1044,19 +1226,23 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 if status in TERMINAL and frozen_mid is None:
                     exit_date, exit_mid = today_str, buyback
             else:
+                status = "IN_TRADE" if was_filled else "STALKING"
                 r_mult = None
                 notes = ("Income expired unfilled: the plan was never entered" if provider == "expired"
                          else "Income structure: no provider quote; unpriced")
                 dollar_pnl = 0.0
         elif was_filled:
-            if risk_amt is not None and risk_amt > 0:
+            opt_risk_ps = (max_loss / _MULTIPLIER) if max_loss > 0 else debit
+            eff_risk = risk_amt if (risk_amt is not None and risk_amt > 0) else (opt_risk_ps if (is_options and opt_risk_ps > 0) else None)
+            if eff_risk is not None and eff_risk > 0:
                 if status in TERMINAL:
-                    gain = (exit_px - fill_val) if side == "LONG" else (fill_val - exit_px)
-                    r_mult = round(gain / risk_amt, 2)
-                    notes = f"{status}: {r_mult:+.2f}R at ${exit_px:.2f} vs fill ${fill_val:.2f}"
+                    px_exit_eff = exit_px if (exit_px and exit_px > 0) else spot
+                    gain = (px_exit_eff - fill_val) if side == "LONG" else (fill_val - px_exit_eff)
+                    r_mult = round(gain / eff_risk, 2)
+                    notes = f"{status}: {r_mult:+.2f}R at ${px_exit_eff:.2f} vs fill ${fill_val:.2f}"
                 elif status in ("IN_TRADE", "IN_ZONE"):
                     gain = (spot - fill_val) if side == "LONG" else (fill_val - spot)
-                    r_mult = round(gain / risk_amt, 2)
+                    r_mult = round(gain / eff_risk, 2)
                     notes = f"Active trade: {r_mult:+.2f}R at ${spot:.2f} vs fill ${fill_val:.2f}"
                 else:
                     r_mult = None
@@ -1112,10 +1298,15 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                             hi_cap = max_prof if max_prof > 0 else float("inf")
                             dollar_pnl = round(max(-max_loss, min(hi_cap, est_pnl)), 2) if max_loss > 0 else round(est_pnl, 2)
                             notes += f" (delta ~{delta_est:.2f} est)"
+                        # Settle expired defined-risk debit spreads/LEAPS cleanly at expiry instead of leaving them IN_TRADE forever
+                        if is_debit_dr and status in ("IN_TRADE", "IN_ZONE") and _expired(t.get("options_expiration"), frozen_mid):
+                            status = "TARGET_HIT" if (dollar_pnl or 0.0) > 0 else "STOP_BREACHED"
+                            exit_date = exit_date or str(t.get("options_expiration") or today_str)[:10]
+                            notes += " | settled at expiration"
                     else:
                         import re as _re
                         _m_sh = _re.search(r"\((\d+)\s*sh\)", str(t.get("trade_label") or ""))
-                        _sh_qty = float(_m_sh.group(1)) if _m_sh and int(_m_sh.group(1)) > 0 else 100.0
+                        _sh_qty = float(_m_sh.group(1)) if _m_sh and int(_m_sh.group(1)) > 0 else max(1.0, round(500.0 / risk_amt))
                         dollar_pnl = round(r_mult * risk_amt * _sh_qty, 2)
             else:
                 r_mult = None
@@ -1177,9 +1368,17 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 r_mult = r_calc
             if not is_options and eval_res.get("r_scaled") is not None and status in TERMINAL:
                 r_mult = round(float(eval_res["r_scaled"]), 2)
-                dollar_pnl = round(r_mult * (risk_amt or 0.0) * 100.0, 2)
+                import re as _re2
+                _m_sh2 = _re2.search(r"\((\d+)\s*sh\)", str(t.get("trade_label") or ""))
+                _sh_q2 = float(_m_sh2.group(1)) if _m_sh2 and int(_m_sh2.group(1)) > 0 else (max(1.0, round(500.0 / risk_amt)) if risk_amt and risk_amt > 0 else 100.0)
+                dollar_pnl = round(r_mult * (risk_amt or 0.0) * _sh_q2, 2)
                 if status == "COMPLETED":
                     notes = f"SCALED +1.5R -> BE: {r_mult:+.2f}R net (fill ${fill_val:.2f})"
+            if str(t.get("trade_structure") or "").upper().startswith("LAYERED_L") and r_mult is not None:
+                n_rungs = max(1, layer_rung_counts.get(((t.get("ticker") or "").upper(), str(t.get("date") or "")[:10]), 1))
+                if n_rungs > 1:
+                    r_mult = round(float(r_mult) / n_rungs, 2)
+                    notes += f" | tranche 1/{n_rungs} of 1R budget"
             if is_options and debit > 0:
                 notes += " | R from spread value, not the underlying"
 
@@ -1190,8 +1389,17 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         elif is_leaps and was_filled and dollar_pnl is not None and debit > 0:
             r_mult = round(dollar_pnl / (debit * _MULTIPLIER), 2)
 
-        updates.append((status, r_mult, notes, eval_time, dollar_pnl, exit_date, exit_mid,
-                        mark_provider, row_id))
+        if was_filled and dollar_pnl is not None:
+            cap_base = (
+                max_loss if (is_income and max_loss > 0)
+                else ((debit * _MULTIPLIER) if ((is_options or is_income) and debit > 0)
+                      else (fill_val * 100.0 if fill_val > 0 else 0.0))
+            )
+            if cap_base > 0:
+                roc_pct = round(dollar_pnl / cap_base * 100.0, 2)
+
+        updates.append((status, r_mult, notes, eval_time, dollar_pnl, roc_pct, round(spot, 4) if spot > 0 else 0.0,
+                        exit_date, exit_mid, mark_provider, row_id))
 
     if updates:
         with _db_lock:
@@ -1199,7 +1407,8 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 conn.cursor().executemany(
                     """
                     UPDATE suggested_trades_audit
-                    SET status = ?, r_multiple = ?, outcome_notes = ?, evaluated_at = ?, dollar_pnl = ?,
+                    SET status = ?, r_multiple = ?, outcome_notes = ?, evaluated_at = ?, dollar_pnl = ?, roc_pct = ?,
+                        last_price = COALESCE(NULLIF(?, 0), last_price),
                         exit_date = COALESCE(exit_date, ?), exit_option_mid = COALESCE(exit_option_mid, ?),
                         mark_provider = COALESCE(mark_provider, ?)
                     WHERE id = ?
@@ -1309,7 +1518,13 @@ def backfill_missing_report_menus() -> int:
         plan = payload.get("shares_plan") or payload.get("plan") or {}
         stop = float(plan.get("tactical_stop") or 0.0)
         ver_u = str(payload.get("verdict") or "CASH_SKIP").upper()
-        has_valid_plan = stop > 0 and bool(plan.get("target_1")) and not any(x in ver_u for x in ("SKIP", "CUT", "REJECT"))
+        gate_failed = bool(payload.get("level_gate_rejected") or (payload.get("audit") or {}).get("fails"))
+        has_valid_plan = (
+            stop > 0
+            and bool(plan.get("target_1"))
+            and not gate_failed
+            and not any(x in ver_u for x in ("SKIP", "CUT", "REJECT", "AVOID", "NO_TRADE"))
+        )
         status = "STALKING" if has_valid_plan else ("LONG_TERM_WATCH" if (long_fav and stop > 0) else "SKIPPED_NO_PLAN")
         known_dates[tk] = rep_d
         menu = payload.get("options_menu") or {}
@@ -1435,10 +1650,41 @@ def backfill_missing_report_menus() -> int:
                     )
                 if wt_upserts:
                     cursor.executemany(
-                        "INSERT OR REPLACE INTO watch_targets (ticker, date, verdict, side, entry_type, "
-                        "entry_zone_low, entry_zone_high, tactical_stop, target_1, target_2, status, actionable, "
-                        "options_structure, options_summary, options_actionable, updated_at, is_active, raw_json) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 1, ?)",
+                        """
+                        INSERT INTO watch_targets (ticker, date, verdict, side, entry_type,
+                            entry_zone_low, entry_zone_high, tactical_stop, target_1, target_2, status, actionable,
+                            options_structure, options_summary, options_actionable, updated_at, is_active, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 1, ?)
+                        ON CONFLICT(ticker) DO UPDATE SET
+                            date = excluded.date,
+                            verdict = excluded.verdict,
+                            side = excluded.side,
+                            entry_type = excluded.entry_type,
+                            entry_zone_low = excluded.entry_zone_low,
+                            entry_zone_high = excluded.entry_zone_high,
+                            tactical_stop = excluded.tactical_stop,
+                            target_1 = excluded.target_1,
+                            target_2 = excluded.target_2,
+                            status = CASE
+                                WHEN watch_targets.user_taken = 1 THEN watch_targets.status
+                                WHEN watch_targets.status = 'IN_TRADE'
+                                     AND excluded.status = 'STALKING'
+                                     AND UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%SKIP%'
+                                     AND UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%CUT%'
+                                     AND UPPER(COALESCE(excluded.verdict, '')) NOT LIKE '%REJECT%'
+                                THEN 'IN_TRADE'
+                                ELSE excluded.status
+                            END,
+                            fill_price = CASE
+                                WHEN watch_targets.date != excluded.date AND COALESCE(watch_targets.user_taken, 0) = 0 AND excluded.status != 'IN_TRADE' THEN NULL
+                                ELSE watch_targets.fill_price
+                            END,
+                            options_structure = excluded.options_structure,
+                            options_summary = excluded.options_summary,
+                            updated_at = excluded.updated_at,
+                            is_active = 1,
+                            raw_json = excluded.raw_json
+                        """,
                         wt_upserts,
                     )
                 if shadow_upserts:
@@ -1523,7 +1769,6 @@ def get_audit_summary(
         w_val = int(window) if window is not None else 100
     except Exception:
         w_val = 100
-    window_clause = f"LIMIT {w_val}" if w_val > 0 else ""
 
     def _load_snapshot():
         with _db_lock:
@@ -1531,7 +1776,7 @@ def get_audit_summary(
                 cursor = conn.cursor()
                 trades = [
                     dict(r) for r in cursor.execute(
-                        f"SELECT * FROM suggested_trades_audit ORDER BY date DESC, ticker ASC {window_clause}"
+                        "SELECT * FROM suggested_trades_audit ORDER BY date DESC, ticker ASC"
                     ).fetchall()
                 ]
                 has_prim = any(int(t.get("is_primary") or 0) == 1 for t in trades)
@@ -1641,6 +1886,26 @@ def get_audit_summary(
         if not raw_ln or raw_ln == "WATCH_SHADOW":
             raw_ln = "SHORT_CEILING" if str(tr.get("side") or "").upper() == "SHORT" else "DEEP_DISCRETIONARY"
         tr["setup_lane"] = raw_ln
+        # Heal sync-clobbered rows on read: if sync overwrote a filled trade's status with EXPIRED/INVALIDATED
+        # while evaluate_all_suggested_trades already recorded the terminal outcome in outcome_notes + r_multiple,
+        # restore the true status; otherwise clear phantom dollar_pnl on genuinely unfilled rows.
+        st_cur = str(tr.get("status") or "").upper()
+        onotes = str(tr.get("outcome_notes") or "")
+        if st_cur in ("EXPIRED", "INVALIDATED") and tr.get("r_multiple") is not None:
+            if onotes.startswith("TARGET_HIT:"):
+                tr["status"] = "TARGET_HIT"
+            elif onotes.startswith("RECOVERY_EXIT:"):
+                tr["status"] = "RECOVERY_EXIT"
+            elif onotes.startswith("SCALED"):
+                tr["status"] = "COMPLETED"
+            elif onotes.startswith("TIME_EXIT:"):
+                tr["status"] = "TIME_EXIT"
+            elif onotes.startswith("STOP_BREACHED:"):
+                tr["status"] = "COMPLETED" if float(tr["r_multiple"]) >= 0.1 else "STOP_BREACHED"
+            elif onotes.startswith("Active trade:"):
+                tr["status"] = "IN_TRADE"
+        elif tr.get("r_multiple") is None and st_cur in ("STALKING", "NOT_FILLED", "MISSED_RUNAWAY", "INVALIDATED", "EXPIRED"):
+            tr["dollar_pnl"] = 0.0
 
     # Market-relative alpha: the real test is beating the index over the SAME window, not the sign
     # of a raw R. Shares only -- their R converts to a return exactly through the plan's own risk
@@ -1718,8 +1983,28 @@ def get_audit_summary(
                 tr["origin_pool"] = "DR_APPROVED"
             else:
                 tr["origin_pool"] = "DR_STALK"
+        elif str(tr.get("vehicle_tier") or "").startswith("index_"):
+            # Triggered Big-4 Index Engine trades (e.g. MEASURED 0DTE Condor) belong in the primary approved pool
+            tr["origin_pool"] = "DR_APPROVED"
         else:
             tr["origin_pool"] = "MECH_SCAN"
+
+    tab_upper_kpi = (tab or "ALL").upper()
+    if w_val > 0:
+        seen_by_pool: Dict[str, set] = {}
+        windowed_trades: List[Dict[str, Any]] = []
+        for tr in all_trades:
+            op = str(tr.get("origin_pool") or "DR_APPROVED")
+            bucket = op if tab_upper_kpi in ("DR_APPROVED", "DR_STALK") else ("DR" if op in ("DR_APPROVED", "DR_STALK") else op)
+            ktd = ((tr.get("ticker") or "").upper(), (tr.get("date") or "")[:10])
+            seen_set = seen_by_pool.setdefault(bucket, set())
+            if ktd in seen_set:
+                windowed_trades.append(tr)
+            elif len(seen_set) < w_val:
+                if tr.get("status") != "INVALID_GEOMETRY" and tr.get("trade_type") != "NONE":
+                    seen_set.add(ktd)
+                windowed_trades.append(tr)
+        all_trades = windowed_trades
 
     primary_trades = [t for t in all_trades if int(t.get("is_primary") or 0) == 1] or all_trades
 
@@ -1731,7 +2016,6 @@ def get_audit_summary(
     mech_scan_trades = [t for t in primary_trades if t.get("status") in valid_statuses
                         and t.get("trade_type") not in ("INCOME", "NONE") and t.get("origin_pool") == "MECH_SCAN"]
 
-    tab_upper_kpi = (tab or "ALL").upper()
     if tab_upper_kpi in ("DR_APPROVED", "DR_STALK", "MECH_SCAN", "SHADOW"):
         active_pools = {tab_upper_kpi}
     else:
@@ -1835,9 +2119,10 @@ def get_audit_summary(
         "stalking": stalking_count,
     }
 
-    # Per-vehicle-family KPIs: five vehicles on one thesis are five distinct trades, so
-    # each family reports its own count / win rate / net R instead of one blended number.
+    # Per-vehicle-family KPIs: LAYERED_L1..L3 rungs on the same (ticker, date) represent ONE position
+    # scaled across tranches (total risk = 1R), so group LAYERED by (ticker, date) instead of triple-counting stops!
     by_vehicle: Dict[str, Dict[str, Any]] = {}
+    layered_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for t in all_trades:
         if t.get("trade_type") == "NONE":
             continue
@@ -1845,8 +2130,10 @@ def get_audit_summary(
             continue
         struct = str(t.get("trade_structure") or "").upper()
         if struct.startswith("LAYERED"):
-            fam = "LAYERED"
-        elif t.get("trade_type") == "INCOME":
+            ktd = ((t.get("ticker") or "").upper(), (t.get("date") or "")[:10])
+            layered_groups.setdefault(ktd, []).append(t)
+            continue
+        if t.get("trade_type") == "INCOME":
             fam = "INCOME"
         elif str(t.get("side") or "").upper() == "SHORT":
             fam = "SHORT"
@@ -1872,6 +2159,34 @@ def get_audit_summary(
             else:
                 b["scratch"] += 1
         b["net_dollar"] = round(b["net_dollar"] + float(t.get("dollar_pnl") or 0.0), 2)
+
+    if layered_groups:
+        lb = by_vehicle.setdefault("LAYERED", {"count": 0, "won": 0, "lost": 0, "scratch": 0,
+                                               "active": 0, "net_r": 0.0, "floating_r": 0.0, "net_dollar": 0.0})
+        for _ktd, rungs in layered_groups.items():
+            lb["count"] += 1
+            n_rg = max(1, len(rungs))
+            lb["net_dollar"] = round(lb["net_dollar"] + sum(float(x.get("dollar_pnl") or 0.0) for x in rungs), 2)
+            # Normalize legacy unscaled rungs (where outcome_notes lacks 'tranche 1/') by 1/n_rg so 1 stop = -1R, never -3R
+            def _rung_r(x: Dict[str, Any]) -> float:
+                rv = float(x["r_multiple"])
+                return rv if "tranche 1/" in str(x.get("outcome_notes") or "") else (rv / n_rg)
+            active_rungs = [x for x in rungs if x.get("status") in ("IN_TRADE", "IN_ZONE")]
+            res_rungs = [x for x in rungs if x.get("r_multiple") is not None and x.get("status") in resolved_statuses]
+            if active_rungs:
+                lb["active"] += 1
+                lb["floating_r"] = round(lb["floating_r"] + sum(_rung_r(x) for x in active_rungs if x.get("r_multiple") is not None), 2)
+                if res_rungs:
+                    lb["net_r"] = round(lb["net_r"] + sum(_rung_r(x) for x in res_rungs), 2)
+            elif res_rungs:
+                pos_r = round(sum(_rung_r(x) for x in res_rungs), 2)
+                lb["net_r"] = round(lb["net_r"] + pos_r, 2)
+                if pos_r >= 0.1:
+                    lb["won"] += 1
+                elif pos_r <= -0.1:
+                    lb["lost"] += 1
+                else:
+                    lb["scratch"] += 1
     for fam, b in by_vehicle.items():
         b["net_r"] = round(b["net_r"] + b["floating_r"], 2)
         resolved = b["won"] + b["lost"] + b["scratch"]
@@ -2010,12 +2325,20 @@ def get_audit_summary(
         "window": window,
     }
 
+    forward_lanes = None
+    try:
+        from src.tracking.forward_log import load_forward_lane_scorecard
+        forward_lanes = load_forward_lane_scorecard()
+    except Exception:
+        pass
+
     result = {
         "success": True,
         "summary": summary,
         "tab_counts": tab_counts,
         "by_vehicle": by_vehicle,
         "by_pattern": by_pattern,
+        "forward_lanes": forward_lanes,
         "pagination": pagination,
         "trades": paged_trades,
     }

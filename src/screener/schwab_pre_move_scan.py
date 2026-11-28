@@ -636,7 +636,8 @@ def evaluate_technical_coiling(
     if lane == "BASING" and headroom_pct < 6.0:
         return None
 
-    # 8. Revanth Proxy R:R & Structural Stop (with buffer below support):
+    # 8. Revanth Proxy R:R & Dynamic Structural + Vol-Regime Stop (with buffer below support):
+    from src.tracking.trade_rules import dynamic_swing_atr_floor
     swing_lo = float(lows.iloc[-10:].min()) if len(lows) >= 10 else float(lows.min())
     if lane == "REVERSAL":
         target_hi = round(max(ema20, last_close * 1.10), 2)
@@ -644,7 +645,8 @@ def evaluate_technical_coiling(
     else:
         target_hi = round(high_60d * 1.12, 2) if (lane in ("CONTINUATION", "UNMEASURED") or high_60d <= last_close) else high_60d
         sup_ref = min(s for s in (swing_lo, ema20, sma50) if s is not None and s > 0)
-    stop_calc = round(min(sup_ref - (0.25 * atr20), last_close * 0.95), 2)
+    k_floor = dynamic_swing_atr_floor(atr20 / last_close if last_close > 0 else None, hv20_low=bool(squeeze_on or nr7), close_only=True)
+    stop_calc = round(min(sup_ref - (0.25 * atr20), last_close - (k_floor * atr20)), 2)
     raw_risk = last_close - stop_calc
     long_risk = max(0.50, min(raw_risk, last_close * 0.15)) if raw_risk > 0 else 0.50
     long_reward = max(target_hi - last_close, 0.01)
@@ -1630,8 +1632,8 @@ def run_autonomous_screener_pipeline(
             # =========================================================================
             is_satisfied = send_to_deep
             chart_png = raw_ticker_dir / f"{sym}_chart.png"
-            chart_zoom_png = raw_ticker_dir / f"{sym}_chart_zoom.png"
-            has_charts = chart_png.exists() and chart_zoom_png.exists()
+            dw_csv = raw_ticker_dir / f"{sym}_datawindow.csv"
+            has_charts = chart_png.exists() and (dw_csv.exists() or (raw_ticker_dir / f"{sym}_datawindow.json").exists())
 
             if run_deep and is_satisfied:
                 if not has_charts:
@@ -1892,7 +1894,7 @@ def _run_schwab_pre_move_scan_inner(
     if scan_mode in ("short", "both"):
         short_stage1 = stage1_short_filter(raw_quotes, biotech_set, funnel_tracker=funnel_tracker)
         short_survivors = run_stage2_short_scan(
-            client, short_stage1, spy_ret_20d=tide.get("spy_20d_return") if isinstance(tide, dict) else None
+            client, short_stage1, spy_ret_20d=market_tide.get("spy_20d_return") if isinstance(market_tide, dict) else None
         )
         
         # Quality Gate: Never pad with junk or advancing momentum runners

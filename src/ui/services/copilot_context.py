@@ -1659,12 +1659,32 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
             logger.debug(f"SEC EDGAR fetch error for {ticker_u}: {se}")
         return None
 
-    is_news_req = bool(re.search(r'\b(news|catalyst|headline|rumor|event|article|why\b|drop|rip|fell|jumped|data center|deal|partnership|earnings)\b', question, re.I))
+    is_news_req = bool(re.search(
+        r'\b(news|catalyst|headline|rumor|event|article|why\b|drop|rip|fell|jumped|gap|gapped|crash|dump|flush|'
+        r'bounce|rally|squeeze|exhaustion|reclaim|price action|today|moving|move|happened|going on|data center|deal|'
+        r'partnership|earnings|reinstat|ceo|board)\b',
+        question, re.I,
+    ))
     def _fetch_news_task():
-        if not is_news_req:
+        # Always pull breaking news on price-action/why questions OR whenever the ticker moved >= 2% from baseline!
+        big_move = False
+        try:
+            if live_spot and report_spot and float(report_spot) > 0:
+                big_move = abs(float(live_spot) - float(report_spot)) / float(report_spot) >= 0.02
+        except Exception:
+            big_move = False
+        if not is_news_req and not big_move:
             return None
         try:
             live_news_items = []
+            # 1. Real-time Alpaca/Benzinga wire first (<500ms) so intraday catalysts (CEO changes, M&A, macro) never miss
+            try:
+                from src.clients.alpaca_news_client import fetch_alpaca_news
+                alp_txt = fetch_alpaca_news(ticker_u, limit=4)
+                if alp_txt and "No recent" not in alp_txt and "unavailable" not in alp_txt.lower():
+                    live_news_items.append(alp_txt.strip())
+            except Exception:
+                pass
             from src.clients.search_client import search_web
             search_results = search_web(f"{ticker_u} stock news earnings catalysts latest")
             if search_results and isinstance(search_results, list):
@@ -1866,8 +1886,22 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
             dist_above = ((live_spot - ez_high) / ez_high) * 100
             status_badge = f"⏳ WAITING (+{dist_above:.1f}% ABOVE ENTRY ZONE)"
             res_str = _fmt(breakout_p, default="resistance")
-            status_desc = f"Live spot ({_fmt(live_spot)}) is trading above the entry zone ceiling ({_fmt(ez_high)}). Awaiting pullback or breakout above {res_str}."
-            copilot_instruction = f"Price ({_fmt(live_spot)}) is currently {dist_above:.1f}% above the top of the entry zone ({_fmt(ez_high)}). Await pullback to {_fmt(ez_high)} or breakout above {res_str}."
+            re_eval_note = ""
+            try:
+                from src.tracking.plan_outcome import reevaluate_plan
+
+                rev_p = reevaluate_plan(ticker_u, "LONG", live_price=live_spot)
+                if rev_p and rev_p.get("status") == "RE_ARMED":
+                    status_badge = f"🔄 V-RECOVERY RE-ARMED ({rev_p.get('rr')}R AT MARKET)"
+                    re_eval_note = (f" Re-evaluated plan is RE_ARMED at live spot: stop ${rev_p['stop']:.2f}, "
+                                    f"T1 ${rev_p['target_1']:.2f} ({rev_p['rr']}R) — evaluate defined-risk call spread rather than dismissing as 'missed'.")
+            except Exception:
+                pass
+            status_desc = f"Live spot ({_fmt(live_spot)}) is trading above the entry zone ceiling ({_fmt(ez_high)}). Awaiting pullback or breakout above {res_str}.{re_eval_note}"
+            copilot_instruction = (
+                f"Price ({_fmt(live_spot)}) is currently {dist_above:.1f}% above the top of the entry zone ({_fmt(ez_high)}).{re_eval_note} "
+                f"If a V-shaped recovery reclaimed prior levels after a stop sweep, NEVER rely on a stale [INVALIDATED] watch badge — check `reevaluate_plan('{ticker_u}')` and evaluate a defined-risk debit call spread if R:R clears floor, or name the exact re-entry/breakout level ({res_str})."
+            )
         else:
             status_badge = "⚡ ON-DEMAND QUANTITATIVE AUDIT (QUICK RESEARCH)"
             status_desc = f"Live spot: {_fmt(live_spot)}. No prior deep research levels recorded. Live quote, options flow, and SEC metrics loaded."
@@ -1910,7 +1944,11 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
 
     # Setup Lane & Measurement status
     lane_str = shares_plan.get("setup_lane") or "RR_SETUP"
-    lane_label = "MEASURED" if lane_str in ("CODE20", "RR_SETUP", "RSI2") else "UNMEASURED"
+    try:
+        from src.tracking.forward_log import lane_label as _lane_label
+        lane_label = _lane_label(lane_str)
+    except Exception:
+        lane_label = "UNMEASURED"
     top_card.append(f"• **SETUP LANE:** **{lane_str}** [{lane_label}]")
 
     if ez_low is not None and ez_high is not None:
@@ -3347,6 +3385,7 @@ Guidelines:
    - You MUST recognize that time has elapsed since the previous chat turns and dossier compilation.
    - NEVER speak of prior-day statements as future expectations (e.g. if the prior chat or dossier said 'until NFP data tomorrow' or 'at tomorrow's open', recognize that tomorrow HAS ARRIVED and is TODAY, {calendar_today}).
    - Address how current events, today's macro prints (such as NFP jobs release), breaking news, and live spot prices compare to the setup discussed in the prior chat.
+   - MANDATORY CATALYST-FIRST ATTRIBUTION RULE: Before attributing ANY >= 2% move, gap, crash, or bounce to chart patterns, gamma, or "seller exhaustion," check TODAY'S REAL-TIME BREAKING NEWS (and if no breaking-news block is in context, call `fetch_alpaca_news` or `search_web` in Turn 1 BEFORE answering!). Never invent a chart narrative when a real catalyst drove the gap.
    - Reference exact price changes since the prior chat (spot then vs spot now), whether price reclaimed or rejected the prior levels, and provide updated, current tactical action.
 11. User's Schwab Brokerage Holdings Integration:
    - When the user holds active Schwab positions in the ticker (shares, LEAPS, covered calls, short options), explicitly acknowledge and reference their specific holdings, cost basis, unrealized P&L, and account exposure.
@@ -3434,7 +3473,7 @@ Guidelines:
     - When the user asks about Big 4 Macro ETF flow, dealer Gamma Exposure (GEX), gamma flip inflection, or market-wide regime:
       Call `fetch_macro_etf_flow()` to retrieve the institutional dealer regime across SPY, QQQ, IWM, and SMH.
     - The same tool returns each ETF's Index Trade Structure (VWAP, 15m Opening Range, prior-day levels, RVOL, expected-move guard, timing gate, intraday/swing plan state with entry/stop/target and its MEASURED/UNMEASURED verdict) plus a `Structure:` line with the break state (BROKE_PDL / BROKE_PDL_AND_20D_LOW / INSIDE_PRIOR_RANGE / BROKE_PDH), distance from the prior low, 20-day low, and 200 SMA. Call it when the user asks what the index cards show, whether an index setup is armed/blocked/triggered, whether support broke and what that means, or what the unmeasured levels mean — and relay the verdict labels verbatim; never upgrade an UNMEASURED plan into advice.
-    - When the user says an index "broke support" (or asks what a breakdown means), quote the Structure line and the swing context together: break state, % vs prior low, % vs 20-day low, % vs 200 SMA, GEX bias/flip distance, and the put/call walls. Explain consequence only from those numbers (e.g. below the 200 SMA and below the flip in -GEX means dealer hedging leans with downside and the prior low is now overhead resistance; a put wall sitting at spot means downside targets are already spent). Never state a level that is not in the tool output.
+    - When the user says an index "broke support" (or asks what a breakdown, capitulation, or dead-cat / V-shaped bounce means), quote the Structure line and the swing context together: break state, % vs prior low, % vs 20-day low, % vs 200 SMA, GEX bias/flip distance, and the put/call walls. CRITICAL GEX MECHANICS: `SHORT_GAMMA` (-GEX) is TWO-WAY convexity — it amplifies selloffs while falling AND accelerates violent V-shaped upside squeezes (short-put vanna/charm unwind + dealer delta buying) once selling exhausts (e.g. RSI2 <= 5) and price reclaims VWAP / prior-day low/close; NEVER claim `SHORT_GAMMA` "fades rallies" (`LONG_GAMMA` fades rallies). Always give the exact upside reclaim trigger and defined-risk call-spread expression alongside downside risk rather than dismissing bounces as untradeable. Never state a level that is not in the tool output.
     - A stop touch NEVER retires a researched plan. When the user says a plan/stop was hit, a level broke, or asks whether to still take a setup, call `reevaluate_plan(ticker)` and report its result: RE_ARMED means re-arm at the fresh entry/stop/T1 it returns; WAIT_FOR_LEVEL means the thesis holds but the entry is wrong at this price — quote the level it names. Only say a plan is invalid when the research invalidation rule (not the stop) is breached. These are index/quality names, not lottery tickets: never recommend abandoning a plan because price moved through a stop.
     - Ground your response in the tool's verified volume-to-OI anomalies, whale blocks, and 4-pillar flow intelligence. Inform the user they can also view the dedicated full-screen page at `/options-flow/{primary_ticker or 'SPY'}` or Ctrl/Cmd-click on any flow badge in the UI.
 {desk_directive}

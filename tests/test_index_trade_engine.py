@@ -324,6 +324,68 @@ def test_plan_summary_is_deterministic_and_never_invents_levels():
     assert eng._plan_summary("SPY", {"state": "BLOCKED", "why": "cutoff"}, {}, {}, gate)[1]["text"] == "cutoff"
 
 
+def test_plain_english_summary_avoids_jargon_and_uses_payload_levels():
+    ip = {"state": "ARMED", "side": "LONG", "rvol": 1.1, "gex_bias": "EXPANSION_DOWN", "em_used_pct": 58.0}
+    sw = {"state": "TRIGGERED", "side": "SHORT", "entry": 718.78, "stop": 745.25,
+          "target_1": 679.07, "rr": 1.5, "entry_method": "NEXT_OPEN", "signal_close": 718.78,
+          "sma200": 733.04, "rsi2": 90.2}
+    st = {"last_close": 699.5, "vwap": 701.01}
+    cap = {"verdict": "NEUTRAL_OR_EARLY", "next_trigger": "reclaim VWAP $701.01"}
+    out = eng._plain_english_summary("SPY", ip, sw, st, cap, measurement={"status": "FORWARD_LOG"},
+                                     spot_override=699.5, gate={"min_rvol": 1.5})
+    titles = [b["title"] for b in out]
+    assert titles == ["Bottom line", "What is happening", "What to watch", "Multi-day plan", "Confidence"]
+    joined = " ".join(b["text"] for b in out)
+    assert "trading activity is only 1.1 times its typical level" in joined
+    assert "$733.04" in joined and "$701.01" in joined and "$718.78" in joined and "$745.25" in joined and "$679.07" in joined
+    assert "potential reward is about 1.5 times the risk" in joined
+    for jargon in ("RSI", "GEX", "RVOL", "VWAP", "R:R"):
+        assert jargon not in joined
+
+
+def test_plain_english_summary_handles_bad_numbers_and_prioritizes_branch_trigger():
+    ip = {"state": "NEXT_SESSION", "em_used_pct": float("nan"),
+          "branches": [{"label": "BAD", "side": "LONG", "entry": float("nan")},
+                       {"label": "LONG RECLAIM", "side": "LONG", "entry": 710.8, "stop": 705.0,
+                        "target_1": 722.0, "rr": 2.0}]}
+    sw = {"sma200": float("inf"), "signal_close": 700.0, "rsi2": float("nan")}
+    st = {"last_close": 700.0, "vwap": 701.01}
+    opp = {"status": "RE_ARMED", "side": "LONG", "entry": 698.0, "stop": 690.0, "target_1": 714.0}
+    out = eng._plain_english_summary("SPY", ip, sw, st, opp=opp, spot_override=700.0)
+    titles = [b["title"] for b in out]
+    joined = " ".join(b["text"] for b in out)
+    assert "preparation levels for the next trading session" in joined
+    assert "Watch $710.80. That is the price that activates the idea" in joined
+    assert "Patient plan" in titles and "$698.00" in joined
+    assert "$nan" not in joined.lower() and "$inf" not in joined.lower()
+
+
+def test_plain_english_active_condor_uses_profit_zone_not_breakevens_as_best_case():
+    condor = {"state": "TRIGGERED", "horizon": "0DTE",
+              "option": {"priced": True, "put_short_strike": 695.0, "call_short_strike": 705.0,
+                         "lower_breakeven": 693.5, "upper_breakeven": 706.5}}
+    out = eng._plain_english_summary("SPY", {"state": "WAIT"}, {}, {"last_close": 700.0},
+                                     condor=condor, spot_override=700.0)
+    bottom = out[0]["text"]
+    assert "most money if SPY stays between $695.00 and $705.00" in bottom
+    assert "At expiration, it starts losing money outside $693.50 to $706.50" in bottom
+
+
+def test_plain_english_summary_includes_multi_day_sideways_plan():
+    swing_condor = {"state": "ARMED", "horizon": "14-45 DTE",
+                    "option": {"priced": True, "put_short_strike": 695.0, "call_short_strike": 705.0,
+                               "lower_breakeven": 690.0, "upper_breakeven": 710.0}}
+    out = eng._plain_english_summary(
+        "SPY", {"state": "WAIT"}, {}, {"last_close": 700.0},
+        condor={"state": "WAIT", "option": {"priced": False}},
+        swing_condor=swing_condor, spot_override=700.0,
+    )
+    assert "Multi-day sideways plan" in [b["title"] for b in out]
+    txt = next(b["text"] for b in out if b["title"] == "Multi-day sideways plan")
+    assert "$695.00" in txt and "$705.00" in txt and "$690.00" in txt and "$710.00" in txt
+    assert "not a bet on direction" in txt
+
+
 def test_structure_state_flags_support_breaks():
     # SPY-style: closed a hair under the prior low, well above the 20-day low
     s = eng._structure_state(715.09, 715.65, 739.90, 700.20, 760.0, 732.69, 724.5)
@@ -576,6 +638,43 @@ def test_pre_trade_check_permits_only_priced_defined_risk_plan(monkeypatch):
     assert out["plan"]["risk_usd"] == 599.0 and out["plan"]["stop"] == 606.0
 
 
+def test_next_session_honors_blocking_and_swing_walls_and_closed_session(monkeypatch):
+    gate = eng.timing_gate(datetime(**WED, hour=17, minute=0, tzinfo=ET))
+    # 1. Blocking support wall < 0.5 ATR below short entry rejects the short instead of projecting 1.5ATR through it.
+    iwm_st = _st(vwap=264.85, hod=266.22, lod=262.86, last_close=265.76, session_date="2026-01-07")
+    iwm_plan = eng._intraday_plan(
+        "IWM", 265.76, iwm_st, gate,
+        {"regime": "LONG_GAMMA", "call_wall": 271.0, "put_wall": 260.0},
+        swing={"pdc": 265.76, "pdh": 266.22, "pdl": 262.86, "atr14": 6.76},
+        rth_open=False,
+    )
+    assert "SHORT BREAKDOWN" not in {b["label"] for b in iwm_plan["branches"]}
+    assert any(r["label"] == "SHORT BREAKDOWN" and "blocked by put wall $260" in r["reason"] for r in iwm_plan["rejected"])
+
+    # 2. When 0-1DTE walls sit inside PDH/PDL, 45DTE swing walls still cap next-session targets.
+    spy_st = _st(vwap=722.33, hod=727.98, lod=713.53, last_close=722.42, session_date="2026-01-07")
+    spy_plan = eng._intraday_plan(
+        "SPY", 724.14, spy_st, gate,
+        {"regime": "LONG_GAMMA", "call_wall": 729.0, "put_wall": 717.0},
+        swing={"pdc": 722.42, "pdh": 727.98, "pdl": 713.53, "atr14": 18.45},
+        rth_open=False,
+        swing_gex={"regime": "SHORT_GAMMA", "call_wall": 750.0, "put_wall": 700.0},
+    )
+    by_lbl = {b["label"]: b for b in spy_plan["branches"]}
+    assert by_lbl["LONG RECLAIM"]["target_1"] == 750.0 and by_lbl["SHORT BREAKDOWN"]["target_1"] == 700.0
+
+    # 3. Same-day 5m bars after 16:00 ET keep RTH levels as reference but label session CLOSED.
+    eng._STRUCT_CACHE.clear()
+    monkeypatch.setattr(eng, "_m5_bars", lambda sym, d: ([
+        {"date": d, "session": "RTH", "open": 720.0, "high": 725.0, "low": 718.0, "close": 724.0, "volume": 1000},
+        {"date": d, "session": "RTH", "open": 724.0, "high": 726.0, "low": 721.0, "close": 725.0, "volume": 1000},
+        {"date": d, "session": "RTH", "open": 725.0, "high": 728.0, "low": 723.0, "close": 724.0, "volume": 1000},
+    ], []))
+    monkeypatch.setattr(eng, "_session_em", lambda *a, **k: None)
+    st_closed = eng._structure("SPY", datetime(**WED, hour=17, minute=0, tzinfo=ET), 724.0, force=True)
+    assert st_closed["session"] == "CLOSED" and st_closed["hod"] == 728.0
+
+
 def test_pre_trade_check_guards_unsupported_stale_and_short_structure(monkeypatch):
     # 1. Stale quote is blocked (never enters off an old print).
     monkeypatch.setattr("src.clients.quote_router.get_quote_router",
@@ -598,3 +697,247 @@ def test_pre_trade_check_guards_unsupported_stale_and_short_structure(monkeypatc
     })
     sh = eng.pre_trade_check("QQQ", "SHORT", equity=100000.0)
     assert sh["permitted"] is True and sh["plan"]["structure"] == "LONG_PUT" and sh["plan"]["contracts"] == 2
+
+
+def test_schwab_chain_allows_0dte_min_dte_zero(monkeypatch):
+    """min_dte=0 must query from_date == today so daily-expiry ETFs return today's 0DTE chain."""
+    import sys
+    import types
+    from datetime import date
+    from types import SimpleNamespace
+    from src.clients import options_client as oc
+
+    captured = {}
+
+    def _fake_chain(*a, **kw):
+        captured.update(kw)
+        exp = oc._et_today().isoformat()
+        leg = [{"bid": 1.4, "ask": 1.6, "delta": 0.5, "totalVolume": 100, "openInterest": 500}]
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "underlyingPrice": 722.0,
+            "callExpDateMap": {f"{exp}:0": {"722.0": leg}},
+            "putExpDateMap": {f"{exp}:0": {"722.0": leg}},
+        })
+
+    client = SimpleNamespace(Options=SimpleNamespace(ContractType=SimpleNamespace(ALL="ALL")),
+                             get_option_chain=_fake_chain)
+    stub = types.ModuleType("src.clients.schwab_client")
+    stub.get_schwab_client = lambda force_new=False: client
+    monkeypatch.setitem(sys.modules, "src.clients.schwab_client", stub)
+    monkeypatch.setattr(oc, "_provider_down", lambda p: False)
+    out = oc._fetch_schwab_chain("SPY", {"direction": "BOTH", "min_dte": 0, "max_dte": 0})
+    assert out is not None and oc._et_today().isoformat() in out
+    # min_dte=0 must OMIT from_date (Schwab rejects fromDate <= today with HTTP 400) and set to_date >= tomorrow
+    assert "from_date" not in captured
+    assert captured["to_date"] == oc._et_today() + __import__("datetime").timedelta(days=1)
+    assert captured["strike_count"] == 60
+
+
+def test_condor_math_and_0dte_condor_plan_outside_walls_and_or(monkeypatch):
+    """0DTE Iron Condor anchors short strikes strictly outside Walls + OR, prices 4 legs, and enforces gates."""
+    nums, why = eng.condor_math(708.0, 713.0, 725.0, 730.0, 0.35, 0.95, 1.05, 0.30)
+    assert why is None
+    assert nums["mid_credit"] == 1.35 and nums["max_profit"] == 135.0 and nums["max_loss"] == 365.0
+    assert nums["lower_breakeven"] == 711.65 and nums["upper_breakeven"] == 726.35
+    assert nums["take_profit_debit"] == 0.68
+
+    # Rejects thin credit (<20% of width) and asymmetric wings ($5P vs $7C)
+    bad, bwhy = eng.condor_math(708.0, 713.0, 725.0, 730.0, 0.40, 0.65, 0.60, 0.35)
+    assert bad is None and "below 20%" in bwhy
+    asym, awhy = eng.condor_math(708.0, 713.0, 725.0, 732.0, 0.35, 0.95, 1.05, 0.25)
+    assert asym is None and "asymmetric" in awhy
+
+    fake_legs = {
+        "provider": "schwab", "spot": 721.9, "expiry": "2026-11-23", "dte": 0,
+        "legs": {
+            ("P", 708.0): {"bid": 0.32, "ask": 0.38, "mid": 0.35, "delta": -0.08},
+            ("P", 711.0): {"bid": 0.58, "ask": 0.62, "mid": 0.60, "delta": -0.13},
+            ("P", 713.0): {"bid": 0.90, "ask": 1.00, "mid": 0.95, "delta": -0.18},
+            ("P", 716.0): {"bid": 1.50, "ask": 1.60, "mid": 1.55, "delta": -0.26},
+            ("C", 725.0): {"bid": 1.00, "ask": 1.10, "mid": 1.05, "delta": 0.22},
+            ("C", 727.0): {"bid": 0.68, "ask": 0.72, "mid": 0.70, "delta": 0.14},
+            ("C", 730.0): {"bid": 0.28, "ask": 0.32, "mid": 0.30, "delta": 0.09},
+        },
+    }
+    monkeypatch.setattr("src.clients.options_client.get_option_legs", lambda sym, exp, ttl=60: fake_legs)
+    em = {"priced": True, "dollar": 11.6, "expiration": "2026-11-23", "dte": 0}
+    st = _st(vwap=721.7, or_low=713.53, or_high=724.81, day_open=724.33, em=em)
+    gex_0dte = {"regime": "LONG_GAMMA", "gamma_flip": 703.35, "put_wall": 716.0, "call_wall": 725.0}
+    now_am = datetime(**WED, hour=10, minute=45, tzinfo=ET)
+    gate = eng.timing_gate(now_am)
+
+    cp = eng._condor_0dte_plan("SPY", 721.9, now_am, st, gate, gex_0dte, iv_rank=66.0, equity=160000.0)
+    assert cp["state"] == "TRIGGERED" and cp["horizon"] == "0DTE"
+    # Short put must sit <= min(ORL 713.53, PW 716.0) -> picks 713.0 (not 716.0 inside OR!)
+    assert cp["option"]["put_short_strike"] == 713.0 and cp["option"]["call_short_strike"] == 725.0
+    assert cp["contracts"] == 2 and cp["risk_usd"] == 730.0
+
+    # Small account ($40k -> $200 risk budget): $5 wing ($365 loss) is skipped for $2 wing ($130 loss -> 1 ct)
+    cp_small = eng._condor_0dte_plan("SPY", 721.9, now_am, st, gate, gex_0dte, iv_rank=66.0, equity=40000.0)
+    assert cp_small["state"] == "TRIGGERED" and cp_small["option"]["wing_width"] == 2.0 and cp_small["contracts"] == 1
+
+    # Tiny account ($10k -> $50 risk budget): 0 contracts must NEVER emit TRIGGERED
+    cp_tiny = eng._condor_0dte_plan("SPY", 721.9, now_am, st, gate, gex_0dte, iv_rank=66.0, equity=10000.0)
+    assert cp_tiny["state"] == "STAND_ASIDE" and cp_tiny["contracts"] == 0
+
+    # Spot blown past 0DTE Call Wall inside a wide OR must downgrade to ARMED watch (not TRIGGERED)
+    st_wide = _st(vwap=721.7, or_low=713.5, or_high=725.0, day_open=724.33, em=em)
+    cp_breached = eng._condor_0dte_plan("SPY", 723.5, now_am, st_wide, gate,
+                                        {**gex_0dte, "call_wall": 723.0}, iv_rank=66.0)
+    assert cp_breached["state"] == "ARMED" and "outside 0DTE wall" in cp_breached["why"]
+
+    # Wide 4-leg bid/ask where natural quote is a net debit is rejected even if mid_credit clears 20%
+    debit_nat_legs = {
+        "provider": "schwab", "spot": 721.9, "expiry": "2026-11-23", "dte": 0,
+        "legs": {
+            ("P", 712.0): {"bid": 0.30, "ask": 0.42, "mid": 0.36, "delta": -0.14},
+            ("P", 713.0): {"bid": 0.40, "ask": 0.54, "mid": 0.47, "delta": -0.18},
+            ("C", 725.0): {"bid": 0.40, "ask": 0.54, "mid": 0.47, "delta": 0.18},
+            ("C", 726.0): {"bid": 0.30, "ask": 0.42, "mid": 0.36, "delta": 0.14},
+        },
+    }
+    monkeypatch.setattr("src.clients.options_client.get_option_legs", lambda sym, exp, ttl=60: debit_nat_legs)
+    bad_nat = eng._pick_condor("SPY", "2026-11-23", 721.9, 713.5, 725.0)
+    assert bad_nat["priced"] is False and "natural" in bad_nat["why"]
+    monkeypatch.setattr("src.clients.options_client.get_option_legs", lambda sym, exp, ttl=60: fake_legs)
+
+    # Forward-log ship_date registered honestly for both condor rules
+    from src.tracking.forward_log import UNMEASURED_RULES
+    assert UNMEASURED_RULES["INDEX_0DTE_CONDOR"]["ship_date"] == "2026-11-23"
+    assert UNMEASURED_RULES["INDEX_SWING_CONDOR"]["ship_date"] == "2026-11-23"
+
+    # Late-day (>= 14:00 ET) blocks new 0DTE condor entries even when directional gate is still open
+    now_late = datetime(**WED, hour=14, minute=10, tzinfo=ET)
+    cp_late = eng._condor_0dte_plan("SPY", 721.9, now_late, st, eng.timing_gate(now_late), gex_0dte)
+    assert cp_late["state"] == "BLOCKED" and "14:00" in cp_late["why"]
+
+    # Spot breaking outside OR stands aside on neutral condor
+    cp_out = eng._condor_0dte_plan("SPY", 726.0, now_am, st, gate, gex_0dte)
+    assert cp_out["state"] == "STAND_ASIDE" and "outside OR" in cp_out["why"]
+
+    # Unified active_trades surfaces BOTH the live 0DTE Condor AND the armed directional OR breakout
+    ip = eng._intraday_plan("SPY", 721.9, st, gate, gex_0dte, iv_rank=66.0)
+    all_t = eng._collect_active_trades("SPY", 721.9, ip, cp, {"state": "FLAT"}, {"state": "FLAT"}, None)
+    lanes = [t["lane"] for t in all_t]
+    assert lanes == ["0DTE_CONDOR", "INTRADAY_DIRECTIONAL"]
+    assert all_t[0]["state"] == "TRIGGERED" and all_t[0]["structure"] == "IRON_CONDOR"
+
+    # pre_trade_check("SPY", "CONDOR") permits the priced, sized 0DTE condor
+    monkeypatch.setattr(eng, "get_index_setup", lambda *a, **k: {
+        "timing_gate": gate, "capitulation": {"verdict": "NEUTRAL_OR_EARLY"},
+        "intraday_plan": ip, "condor_plan": cp, "swing_condor": {"state": "FLAT"}, "opportunity": {},
+    })
+    monkeypatch.setattr("src.clients.quote_router.get_quote_router",
+                        lambda: type("R", (), {"get_watchlist_quote": lambda self, s: type("Q", (), {"last_price": 721.9, "source": "SCHWAB"})()})())
+    chk = eng.pre_trade_check("SPY", "CONDOR", equity=160000.0)
+    assert chk["permitted"] is True and chk["plan"]["structure"] == "IRON_CONDOR" and chk["plan"]["contracts"] == 2
+
+
+def test_open_0930_0dte_quotes_v_recovery_and_past_earnings_guard(monkeypatch):
+    """09:30-09:45 ET prices live 0DTE Call/Put + provisional Condor; V-recovery reclaim fires convex longs;
+    and past earnings dates never masquerade as imminent 0-day binaries."""
+    from src.data import etf_flow_engine as efe
+
+    fake_legs = {
+        "provider": "schwab", "spot": 722.0, "expiry": "2026-11-23", "dte": 0,
+        "legs": {
+            ("P", 708.0): {"bid": 0.32, "ask": 0.38, "mid": 0.35, "delta": -0.08},
+            ("P", 713.0): {"bid": 0.90, "ask": 1.00, "mid": 0.95, "delta": -0.18},
+            ("P", 722.0): {"bid": 3.10, "ask": 3.30, "mid": 3.20, "delta": -0.50},
+            ("C", 722.0): {"bid": 3.20, "ask": 3.40, "mid": 3.30, "delta": 0.50},
+            ("C", 727.0): {"bid": 1.05, "ask": 1.15, "mid": 1.10, "delta": 0.22},
+            ("C", 732.0): {"bid": 0.28, "ask": 0.32, "mid": 0.30, "delta": 0.09},
+        },
+    }
+    monkeypatch.setattr("src.clients.options_client.get_option_legs", lambda sym, exp, ttl=60: fake_legs)
+    em = {"priced": True, "dollar": 11.6, "expiration": "2026-11-23", "dte": 0}
+
+    # 1. At 09:35 ET (OR_FORMING): both 0DTE Opening Drive Call/Put menu AND provisional 0DTE Condor are priced!
+    now_open = datetime(**WED, hour=9, minute=35, tzinfo=ET)
+    gate_open = eng.timing_gate(now_open)
+    assert gate_open["code"] == "OR_FORMING"
+    st_open = {"or_defined": False, "vwap": 720.0, "day_open": 719.0, "lod": 717.5, "hod": 723.0, "em": em}
+    gex_open = {"regime": "LONG_GAMMA", "gamma_flip": 703.0, "put_wall": 714.0, "call_wall": 727.0}
+
+    ip_open = eng._intraday_plan("SPY", 722.0, st_open, gate_open, gex_open, iv_rank=35.0)
+    assert ip_open["state"] == "WAIT" and ip_open["setup_type"] == "OPENING_DRIVE"
+    assert ip_open["option"]["priced"] is True and ip_open["zero_dte_menu"]["call"]["priced"] is True
+    assert ip_open["zero_dte_menu"]["put"]["priced"] is True
+
+    cp_open = eng._condor_0dte_plan("SPY", 722.0, now_open, st_open, gate_open, gex_open, iv_rank=66.0)
+    assert cp_open["state"] == "ARMED" and cp_open["setup_type"] == "0DTE_OPENING_CONDOR"
+    assert cp_open["option"]["priced"] is True and cp_open["option"]["legs_label"] == "708/713P · 727/732C"
+
+    trades_open = eng._collect_active_trades("SPY", 722.0, ip_open, cp_open, {"state": "FLAT"}, {"state": "FLAT"}, None)
+    assert len(trades_open) == 2 and {t["lane"] for t in trades_open} == {"0DTE_CONDOR", "INTRADAY_DIRECTIONAL"}
+
+    # /options-flow modal at 09:35 ET (OR_FORMING) surfaces the live 0DTE condor instead of BLOCKED
+    efe._CACHED_MATRIX = {"etfs": {"SPY": {"index_setup": {"timing_gate": gate_open, "condor_plan": cp_open}}}}
+    z_open = efe.extract_0dte_action_setup("SPY", 722.0, [], "LONG_GAMMA", 703.0, 727.0, 714.0, 0.84, 44)
+    assert z_open["verdict"] == "TAKE_CONDOR" and "OR FORMING" in z_open["verdict_label"]
+
+    # 2. V-shaped recovery intraday reclaim: washed-out prior RSI2=0 reclaiming VWAP inside OR triggers V_RECLAIM_LONG
+    now_rth = datetime(**WED, hour=10, minute=15, tzinfo=ET)
+    st_v = _st(vwap=720.0, or_low=713.5, or_high=726.0, range_pos_pct=70.0, rvol=1.6, em=em)
+    ip_v = eng._intraday_plan("SPY", 722.0, st_v, eng.timing_gate(now_rth), gex_open, iv_rank=35.0,
+                              swing={"rsi2": 0.0, "pdc": 689.81})
+    assert ip_v["state"] == "TRIGGERED" and ip_v["setup_type"] == "V_RECLAIM_LONG" and ip_v["option"]["priced"] is True
+
+    # 3. Swing V-shaped capitulation bounce below SMA200 (RSI2 <= 5 reclaiming prior low & close -> BULL_CALL_SPREAD)
+    bars_down = [{"date": f"2024-{(i // 21) % 12 + 1:02d}-{(i % 21) + 1:02d}",
+                  "open": 800.0 - i * 0.5, "high": 801.0 - i * 0.5,
+                  "low": 798.0 - i * 0.5, "close": 799.0 - i * 0.5, "volume": 1000}
+                 for i in range(210)]
+    bars_down[-2].update({"open": 705.0, "high": 706.0, "low": 692.0, "close": 693.0})
+    bars_down[-1].update({"open": 692.0, "high": 694.0, "low": 686.0, "close": 689.0})
+    monkeypatch.setattr(eng, "_daily_bars", lambda s: bars_down)
+    monkeypatch.setattr(eng, "_ivr", lambda s: 70.0)
+    monkeypatch.setattr(eng, "_swing_expiries", lambda s: [])
+    eng._LABELS_CACHE[0], eng._LABELS_CACHE[1] = 0.0, {}
+    sw_v = eng._swing_plan("SPY", 722.0, now_rth, rth_open=True)
+    assert sw_v["state"] == "TRIGGERED" and sw_v["rule"] == "INDEX_CAPITULATION_RECLAIM_LONG"
+    assert sw_v["option"]["structure"] == "BULL_CALL_SPREAD"  # convex debit spread even at IVR 70%
+    assert isinstance(sw_v["structure"], dict) and sw_v["structure"].get("state")  # market-structure dict must survive TRIGGERED
+
+
+def test_negative_ev_rules_blocked_and_synthetic_condor_not_measured(monkeypatch):
+    """MEASURED_NEGATIVE rules demote TRIGGERED -> ARMED + block pre_trade_check, and synthetic BS 0DTE condor stays FORWARD_LOG."""
+    from src.data import etf_flow_engine as efe
+    from src.tracking import forward_log as fl
+
+    fl._LANE_MEASUREMENT_CACHE[0], fl._LANE_MEASUREMENT_CACHE[1] = 0.0, {}
+    eng._LABELS_CACHE[0], eng._LABELS_CACHE[1] = 0.0, {}
+
+    # 1. Synthetic BS 0DTE condor study must NOT promote INDEX_0DTE_CONDOR to MEASURED without n>=200 live observations
+    m_condor = fl.get_lane_measurement("INDEX_0DTE_CONDOR")
+    assert m_condor["status"] == "FORWARD_LOG" and eng.rule_is_measured("INDEX_0DTE_CONDOR") is False
+
+    # 2. Empirically negative INDEX_INTRADAY_STRUCT (n=924, -0.234R) is blocked from emitting TRIGGERED
+    assert eng.rule_is_blocked("INDEX_INTRADAY_STRUCT") is True
+    neg_plan = eng.attach_measurement({
+        "rule": "INDEX_INTRADAY_STRUCT", "state": "TRIGGERED", "side": "SHORT",
+        "entry": 640.0, "stop": 643.0, "target_1": 634.0, "rr": 2.0,
+    })
+    assert neg_plan["state"] == "ARMED" and neg_plan["blocked_by_measurement"] is True
+    assert neg_plan["verdict"] == "MEASURED_NEGATIVE" and neg_plan["armed_entry"] == 640.0
+
+    # 3. pre_trade_check blocks standalone entry on a MEASURED_NEGATIVE intraday short
+    monkeypatch.setattr(eng, "get_index_setup", lambda *a, **k: {
+        "timing_gate": {"allowed": True, "code": "MORNING"},
+        "capitulation": {"direction": "WAIT", "verdict": "WAIT_BUYER_REJECTION"},
+        "intraday_plan": neg_plan, "opportunity": {},
+    })
+    monkeypatch.setattr("src.clients.quote_router.get_quote_router",
+                        lambda: type("R", (), {"get_watchlist_quote": lambda self, s: type("Q", (), {"last_price": 640.0, "source": "SCHWAB"})()})())
+    chk_neg = eng.pre_trade_check("QQQ", "SHORT", equity=100000.0)
+    assert chk_neg["permitted"] is False and chk_neg["verdict"] == "BLOCKED" and "negative OOS" in chk_neg["why"]
+
+    # 4. Null 0DTE gamma_flip in SHORT_GAMMA never claims spot is "below 0-1 DTE Gamma Flip"
+    code, msg = efe._classify_intraday_regime(
+        {"SPY": {"spot": 718.0, "intraday_gex": {"regime": "SHORT_GAMMA", "gamma_flip": None}}},
+        spy_chg=-0.60,
+    )
+    assert code == "EXPANSION_BEARISH" and "no nearby flip" in msg and "below 0-1 DTE Gamma Flip" not in msg
+
+
+

@@ -143,6 +143,10 @@ function sampleMatrix(overrides = {}) {
     },
     swing_plan: { sma200: 680.0, atr14: 8.4, rsi2: 42 },
     opportunity: {},
+    plain_summary: [
+      { title: 'Bottom line', tag: 'TODAY', tone: 'green', text: 'A short-term upside setup is active near $702.50.' },
+      { title: 'What to watch', tag: 'NEXT', tone: 'cyan', text: 'Watch $700.38.' },
+    ],
     ai_summary: [
       { title: 'Dealer regime', tag: 'EXPANSION_UP', tone: 'purple', text: '-GEX above flip.' },
       { title: 'Plan read', tag: 'TRIGGERED', tone: 'cyan', text: 'OR_BREAK LONG live.' },
@@ -185,7 +189,12 @@ function sampleMatrix(overrides = {}) {
     h.AppDesk.openIndexPlanModal('SPY');
     const html = h.els['index-plan-modal'].innerHTML;
     assert.ok(html.includes('discussIndexPlan(\'SPY\',\'discuss\')'), 'header Discuss rendered');
+    assert.ok(html.includes('discussIndexPlan(\'SPY\',\'plain\')'), 'explain-simply chip rendered');
     assert.ok(html.includes('discussIndexPlan(\'SPY\',\'option\')'), 'option chip rendered');
+    assert.ok(html.includes('IN PLAIN ENGLISH'), 'plain-English card rendered');
+    assert.ok(html.includes('A short-term upside setup is active near $702.50.'), 'plain-English text rendered');
+    assert.ok(html.indexOf('IN PLAIN ENGLISH') < html.indexOf('TECHNICAL PLAN READ'), 'plain-English card appears before technical read');
+    assert.ok(html.includes('Proof status is shown separately on each setup'), 'footer avoids one-lane proof generalization');
     assert.strictEqual(h.els['index-plan-modal'].style.display, 'flex');
   });
 
@@ -257,6 +266,11 @@ function sampleMatrix(overrides = {}) {
     assert.ok(sentPrompt.includes('Intraday setup (TRIGGERED OR_BREAK): entry $702.50, stop $700.38, T1 $706.70, R:R 1.98'), 'includes active RTH trigger');
     assert.ok(sentPrompt.includes('Option: BULL_CALL_SPREAD 2026-11-20 702/707 (0DTE), mid $1.85, max loss $185'), 'includes priced option');
     assert.strictEqual(h.els['index-plan-modal'].style.display, 'none', 'closes modal');
+
+    await h.AppDesk.discussIndexPlan('SPY', 'plain');
+    assert.ok(sentPrompt.includes('plain, simple language'), 'plain ask carries the plain-language instruction');
+    assert.ok(sentPrompt.includes('do not invent, round, or estimate any numbers'), 'plain ask pins the LLM to payload levels');
+    assert.ok(sentPrompt.includes('Plain read — Bottom line: A short-term upside setup is active near $702.50.'), 'plain ask feeds the deterministic plain read as grounding');
   });
 
   await test('discussIndexPlan tags off-hours GEX honestly and falls back cleanly on fetch failure', async () => {
@@ -297,6 +311,92 @@ function sampleMatrix(overrides = {}) {
 
     assert.strictEqual(h.AppChat._portfolioMode, false, 'sticky portfolio mode cleared');
     assert.strictEqual(h.win.AppState.revChatFocusTicker, 'SPY', 'focus set to SPY');
+  });
+
+  await test('condor stop strings with < and > are HTML-escaped and formatRegimeLabel reflects 0DTE regime', async () => {
+    const h = createHarness(async () => ({
+      ok: true,
+      json: async () => ({
+        permitted: true, verdict: 'PERMITTED', ticker: 'SPY', requested_side: 'CONDOR', spot: 721.9,
+        why: '0DTE Iron Condor triggered',
+        plan: { structure: 'IRON_CONDOR', entry: 721.9, stop: '<713 / >725 (5m close)', target_1: 0.68, rr: 0.37,
+                contracts: 2, risk_usd: 730, option: { legs_label: '708/713P · 725/730C', mid_credit: 1.35 } },
+      }),
+    }));
+    h.AppDesk._etfFlowData = sampleMatrix();
+    h.AppDesk.openIndexPlanModal('SPY');
+    await h.AppDesk.checkPreTrade('SPY', 'CONDOR');
+    const preHtml = h.els['index-pretrade-result'].innerHTML;
+    assert.ok(preHtml.includes('&lt;713 / &gt;725'), 'angle brackets escaped so DOM never eats <713 / >');
+
+    const flowBody = makeEl('standalone-options-flow-body');
+    h.AppDesk._drawDedicatedOptionsFlow({
+      ticker: 'SPY', underlying_price: 721.9, flow_sentiment: 'Neutral', sentiment_label: 'Balanced',
+      put_to_call: 0.84, total_call_premium: 860e6, total_put_premium: 684e6, anomalies: [],
+      zero_dte_setup: {
+        verdict: 'TAKE_CONDOR', verdict_label: '0DTE IRON CONDOR (UNMEASURED)',
+        play: 'SPY 0DTE 708/713P · 725/730C Iron Condor',
+        entry: '$1.35 net credit', stop: '<$713 or >$725 (5m close)', target1: '50% credit', expiry: '0DTE',
+      },
+    }, flowBody);
+    assert.ok(flowBody.innerHTML.includes('&lt;$713 or &gt;$725'), '0DTE card escapes < and > in stop');
+
+    const lbl = h.AppDesk.formatRegimeLabel({
+      master_regime: 'DEFENSIVE_PULLBACK',
+      intraday_regime: 'PINNED_RANGE',
+      intraday_regime_config: { short_title: 'Pinned Range (+GEX)', icon: '🎯', tone: 'blue' },
+    }, true);
+    assert.strictEqual(lbl, '🎯 0DTE Pinned Range (+GEX)');
+
+    const cardHtml = h.AppDesk.renderEtfFlowTab({
+      master_regime: 'DEFENSIVE_PULLBACK',
+      etfs: {
+        SPY: {
+          spot: 724.14, change_pct_1d: 4.98, is_extended_hours: true, flow_pressure: 'SELL_PRESSURE',
+          options_flow: null,
+          gex: { regime: 'SHORT_GAMMA', gamma_flip: 743.54, call_wall: 750, put_wall: 700 },
+          intraday_gex: { regime: 'UNKNOWN' },
+          index_setup: {
+            symbol: 'SPY', spot: 724.14, session: 'CLOSED',
+            intraday_plan: {
+              state: 'NEXT_SESSION', setup_type: 'NEXT_SESSION',
+              branches: [
+                { label: 'SHORT BREAKDOWN', side: 'SHORT', entry: 710.64, stop: 716.42, target_1: 700.0, rr: 1.84 },
+                { label: 'LONG RECLAIM', side: 'LONG', entry: 730.87, stop: 725.09, target_1: 750.0, rr: 3.31 },
+              ],
+            },
+            active_trades: [
+              { symbol: 'SPY', state: 'ARMED', side: 'LONG', structure: 'LONG RECLAIM' },
+              { symbol: 'SPY', state: 'ARMED', side: 'SHORT', structure: 'SHORT BREAKDOWN' },
+            ],
+          },
+        },
+        QQQ: {}, IWM: {}, SMH: {},
+      },
+    });
+    assert.ok(!cardHtml.includes('Lit Sweeps Tape'), 'static Lit Sweeps Tape badge removed');
+    assert.ok(!cardHtml.includes('Heavy Put Flow') && cardHtml.includes('Chain Flow Unavailable'), 'null options_flow never fabricates Heavy Put Flow');
+    assert.ok(cardHtml.includes('+4.98% EXT'), 'extended-hours percentage tagged');
+    assert.ok(cardHtml.includes('LONG RECLAIM') && cardHtml.includes('SHORT BREAKDOWN'), 'both next-session triggers shown on card');
+    assert.ok(!cardHtml.includes('+1 trade'), 'already-displayed branches do not claim extra hidden trade');
+
+    const boardHtml = h.AppDesk.renderEtfFlowTab({
+      master_regime: 'EXPANSION_BEARISH',
+      intraday_regime: 'EXPANSION_BEARISH',
+      is_rth: false,
+      as_of_et: '09:48:58 AM ET',
+      active_trades: [
+        { symbol: 'QQQ', horizon: '0-2 DTE', state: 'ARMED', side: 'SHORT', structure: 'OR_BREAKOUT_STOP',
+          measured: false, measurement: { status: 'MEASURED_NEGATIVE', badge: 'BLOCKED (NEG EV · -0.23R)', source: 'index_rule_labels' } },
+        { symbol: 'SPY', horizon: '0DTE', state: 'ARMED', side: 'CONDOR', structure: 'IRON_CONDOR',
+          measured: false, measurement: { status: 'FORWARD_LOG', badge: 'FWD LOG · n=1/200', source: 'forward_lane_scorecard' } },
+      ],
+      etfs: { SPY: { spot: 718.12 }, QQQ: { spot: 640.62 }, IWM: {}, SMH: {} },
+    });
+    assert.ok(boardHtml.includes('BLOCKED (NEG EV · -0.23R)'), 'active trades board surfaces negative-EV badge instead of UNMEASURED');
+    assert.ok(boardHtml.includes('FWD LOG · n=1/200'), 'active trades board surfaces forward-log count');
+    assert.ok(boardHtml.includes('0-1DTE NEXT-SESSION GAMMA') && boardHtml.includes('snapshot · 09:48:58 AM ET'),
+      'empty session list obeys is_rth=false and uses server-formatted ET timestamp');
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

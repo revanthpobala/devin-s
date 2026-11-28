@@ -298,8 +298,26 @@ def review_tv_exit(symbol: str, alert: dict) -> dict:
             pass
     exit_why = str(exit_why_raw).lower()
 
-    # 1. Structural / Strategy Exits (bias flipped, chop stall, EOD flat, time stop, runner target, profit lock)
-    # These are deliberate market structure or time-based exits from Pine script, NEVER wick noise.
+    # 1. Structural / Strategy Exits (bias flipped, chop stall, EOD flat, time stop, runner target)
+    # Note: "profit lock" is verified against our actual fill price so entry slippage never locks a loss.
+    if "profit lock" in exit_why:
+        in_profit = entry is None or (side == "LONG" and price > entry) or (side == "SHORT" and price < entry)
+        if in_profit:
+            return {
+                "action": "CONFIRM_EXIT",
+                "reason": f"Confirmed profit lock at ${price:.2f} (above fill ${entry or price:.2f}).",
+                "current_price": price,
+                "stop": stop,
+                "target": target,
+            }
+        return {
+            "action": "VETO_HOLD",
+            "reason": f"Vetoed underwater profit-lock (${price:.2f} vs fill ${entry:.2f}); holding to stop ${stop or 0:.2f}.",
+            "current_price": price,
+            "stop": stop,
+            "target": target,
+        }
+
     structural_triggers = (
         "bias flipped",
         "chop stall",
@@ -307,7 +325,6 @@ def review_tv_exit(symbol: str, alert: dict) -> dict:
         "flat (0dte)",
         "time stop",
         "runner target",
-        "profit lock",
         "catastrophe",
         "flatten",
     )

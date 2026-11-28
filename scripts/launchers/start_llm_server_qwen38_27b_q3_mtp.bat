@@ -26,6 +26,6 @@ REM -ngl 999: 100% GPU Offload across both GPUs
 REM --split-mode layer: Parallel tensor distribution across dual GPUs
 REM Total Footprint: 12.24 GB (Base) + 1.28 GB (MTP) + 0.86 GB (Vision) + 10 GB (Base+MTP KV) = ~24.5 GB (Fits comfortably in 32GB VRAM with ~7.5GB free!)
 
-D:\My-Projects\Stock\llama-cpp-server\llama-server.exe -m "D:\My-Projects\Stock\models\Qwen3.8-27B-UD-Q3_K_XL.gguf" --mmproj "D:\My-Projects\Stock\models\mmproj-Qwen3.8-27B-F16.gguf" -md "D:\My-Projects\Stock\models\MTP\mtp-Qwen3.8-27B-Q4_0.gguf" --spec-type draft-mtp --spec-draft-n-max 2 --host 127.0.0.1 --port 8000 -c 327680 --parallel 3 -kvu --cache-ram 24576 -fa on -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 -ngl 999 --split-mode layer --temp 0.7 --top-p 0.80 --top-k 20 --min-p 0.0 --presence-penalty 1.5 --repeat-penalty 1.0 -a "qwen,gpt-4,qwen-coder,qwen3.8-27b" --jinja --reasoning off -lv 3 --log-file "%LLM_LOG%"
+D:\My-Projects\Stock\llama-cpp-server\llama-server.exe -m "D:\My-Projects\Stock\models\Qwen3.8-27B-UD-Q3_K_XL.gguf" --mmproj "D:\My-Projects\Stock\models\mmproj-Qwen3.8-27B-F16.gguf" -md "D:\My-Projects\Stock\models\MTP\mtp-Qwen3.8-27B-Q4_0.gguf" --spec-type draft-mtp --spec-draft-n-max 2 --host 0.0.0.0 --port 8000 -c 327680 --parallel 3 -kvu --cache-ram 24576 -fa on -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 -ngl 999 --split-mode layer --temp 0.7 --top-p 0.80 --top-k 20 --min-p 0.0 --presence-penalty 1.5 --repeat-penalty 1.0 -a "qwen,gpt-4,qwen-coder,qwen3.8-27b" --jinja --reasoning off -lv 3 --log-file "%LLM_LOG%"
 
 pause

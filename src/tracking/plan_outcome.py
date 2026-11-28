@@ -286,12 +286,18 @@ def _level_outcome(
     elif kind in (KIND_T1, KIND_T2):
         outcome = OUT_TARGET_REACHED
         detail = f"target crossed on {first_cross}"
-    elif kind == KIND_ZONE_TOP and zone_low > 0 and zone_high > 0 and last_close <= level and last_close >= zone_low:
+    elif kind == KIND_ZONE_TOP and is_up and zone_low > 0 and zone_high > 0 and zone_low <= last_close <= level:
         # Ran out of the zone and came back to re-test the entry.
         outcome = OUT_RETEST_ENTRY
         detail = (
             f"crossed the zone top {level:.2f} on {first_cross}, then "
             f"pulled back to ${last_close:.2f} — re-testing the entry zone"
+        )
+    elif kind == KIND_ZONE_LOW and not is_up and zone_low > 0 and zone_high > 0 and level <= last_close <= zone_high:
+        outcome = OUT_RETEST_ENTRY
+        detail = (
+            f"crossed the zone low {level:.2f} on {first_cross}, then "
+            f"retested ${last_close:.2f} — re-testing the short entry zone"
         )
     else:
         # Trigger / zone kinds: the interesting distinction is holding vs failing back.
@@ -487,14 +493,18 @@ def reevaluate_plan(
     min_risk = max(atr, px * 0.01)
     if side_u == "LONG":
         cands = [x for x in (low_20, swing_10, ema) if x and 0 < x < px]
-        support = max(cands) if cands else px - 1.5 * atr
-        stop = round(min(support - 0.25 * atr, px - min_risk), 2)
+        anchor_px = max(cands) if cands else px - 1.5 * atr
+        anchor_lbl = "20-day low" if anchor_px == low_20 else "recent swing low"
+        stop_prep, wait_move = "under", "pullback toward"
+        stop = round(min(anchor_px - 0.25 * atr, px - min_risk), 2)
         res = [x for x in (sma20, sma50, high_20) if x and px < x <= px + 4.0 * atr]
         t1 = round(min(res), 2) if res else round(px + 2.0 * min_risk, 2)
     else:
         cands = [x for x in (high_20, swing_10, ema) if x and x > px]
-        resist = min(cands) if cands else px + 1.5 * atr
-        stop = round(max(resist + 0.25 * atr, px + min_risk), 2)
+        anchor_px = min(cands) if cands else px + 1.5 * atr
+        anchor_lbl = "20-day high" if anchor_px == high_20 else "recent swing high"
+        stop_prep, wait_move = "above", "rally toward"
+        stop = round(max(anchor_px + 0.25 * atr, px + min_risk), 2)
         sup = [x for x in (sma20, sma50, low_20) if x and px - 4.0 * atr <= x < px]
         t1 = round(max(sup), 2) if sup else round(px - 2.0 * min_risk, 2)
 
@@ -506,7 +516,7 @@ def reevaluate_plan(
     out.update({
         "live_price": round(px, 2), "entry": round(px, 2), "stop": stop, "target_1": t1,
         "rr": rr, "rr_floor": floor, "atr14": atr,
-        "support": round(low_20, 2) if side_u == "LONG" else round(high_20, 2),
+        "support": round(anchor_px, 2),
         "low_20": round(low_20, 2), "high_20": round(high_20, 2),
         "sma20": sma20, "sma50": sma50,
         "supersedes": {"stop": old_stop or None, "target_1": old_t1 or None},
@@ -519,8 +529,8 @@ def reevaluate_plan(
     if rr >= floor:
         out["status"] = "RE_ARMED"
         out["why"] = (
-            f"{side_u} re-evaluated at ${px:.2f}: stop ${stop:.2f} under "
-            f"{'20-day low' if support == low_20 else 'recent swing low'} ${support:.2f}, "
+            f"{side_u} re-evaluated at ${px:.2f}: stop ${stop:.2f} {stop_prep} "
+            f"{anchor_lbl} ${anchor_px:.2f}, "
             f"T1 ${t1:.2f} -> {rr:.2f}R (floor {floor:.2f}). The level pays again, so the plan is "
             f"re-armed here rather than retired."
         )
@@ -528,7 +538,7 @@ def reevaluate_plan(
         out["status"] = "WAIT_FOR_LEVEL"
         out["why"] = (
             f"{side_u} at ${px:.2f} only pays {rr:.2f}R to ${t1:.2f} (floor {floor:.2f}). "
-            f"Re-arm on a pullback toward ${support:.2f}; the thesis is not dead, the entry is wrong here."
+            f"Re-arm on a {wait_move} ${anchor_px:.2f}; the thesis is not dead, the entry is wrong here."
         )
     return out
 

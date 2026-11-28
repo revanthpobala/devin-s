@@ -196,8 +196,8 @@ def get_today(force: bool = False):
 @router.get("/etf-flow")
 def get_desk_etf_flow(force: bool = False):
     """Return Big 4 ETF Macro Flow & Dealer Gamma Matrix (SPY, QQQ, IWM, SMH)."""
-    from src.data.etf_flow_engine import get_etf_matrix, get_etf_regime_summary
-    mat = get_etf_matrix(force_refresh=force)
+    from src.data.etf_flow_engine import get_etf_matrix_with_fallback, get_etf_regime_summary
+    mat = get_etf_matrix_with_fallback(force_refresh=force)
     return {
         "status": "ok",
         "matrix": mat,
@@ -818,7 +818,7 @@ def get_record(
                         "scorer_version = 2 AND kind = 'NEW' AND r_net IS NOT NULL AND exit_date IS NOT NULL"
                         " AND source IN ('contract', 'judge', 'rsi2_scan')"
                         " AND (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')"
-                        " AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2')"
+                        " AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'QUALITY_BOTTOM_FISH', 'OVERSOLD', 'RSI2')"
                     )
                     scored_rows = cursor.execute(
                         f"""
@@ -925,12 +925,12 @@ def get_record(
                     """
                     SELECT MIN(date) as first_open_date
                     FROM suggestions
-                    WHERE source = 'judge'
+                    WHERE source IN ('contract', 'judge', 'rsi2_scan')
                       AND gate_status = 'PASS'
                       AND scorer_version = 2
                       AND kind = 'NEW'
-                      AND verdict IN ('ENTER', 'STALK')
-                      AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2')
+                      AND (verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')
+                      AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'QUALITY_BOTTOM_FISH', 'OVERSOLD', 'RSI2')
                       AND fill_date IS NULL
                       AND exit_date IS NULL
                     """

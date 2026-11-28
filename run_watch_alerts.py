@@ -377,6 +377,183 @@ def _has_scenarios(t: Dict[str, Any]) -> bool:
     return bool(data.get("scenarios"))
 
 
+_CATALYST_NEWS_CACHE: Dict[Tuple[str, str], Tuple[float, str]] = {}
+_CATALYST_NEWS_TTL_SEC = 900.0  # throttle Finnhub/Alpaca news HTTP fetches to 15 min per ticker
+
+
+def _run_tranche_recalibration(
+    ticker: str,
+    t: Dict[str, Any],
+    live_price: float,
+    side: str,
+    now_et,
+    rvol: Optional[float],
+    cross_kinds: List[str],
+    etf_matrix: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run deterministic stateful tranche evaluation & level recalibration on LAYER_* touches,
+    overnight gap-downs, active +1.0R/T1/6-bar positions, and unfilled BREAKOUT rebuilds."""
+    if side != "LONG" or live_price <= 0:
+        return None
+    from src.logic.layered_entry import build_layers, evaluate_and_recalibrate_layers
+    from src.tracking.watch_manager import persist_recalibrated_layers
+
+    pv = _plan_view_from_row(t)
+    lay = pv.get("layers") if isinstance(pv.get("layers"), dict) else None
+    sig_day = str(t.get("date") or "")[:10]
+    today_str = now_et.strftime("%Y-%m-%d")
+
+    # Case A: Unfilled BREAKOUT / HIGH_20D runaway -> rebuild pyramid layers on new higher shelf via reevaluate_plan
+    filled_sh = int((lay or {}).get("filled_shares") or 0)
+    if filled_sh == 0 and any(k in ("BREAKOUT", "HIGH_20D") for k in cross_kinds) and (rvol is None or rvol >= 1.2):
+        try:
+            from src.tracking.plan_outcome import reevaluate_plan
+            from src.tracking import trade_rules as _tr
+
+            rev = reevaluate_plan(ticker, side="LONG", live_price=live_price, plan=t)
+            if rev and rev.get("status") == "RE_ARMED":
+                new_stop = float(rev["stop"])
+                new_t1 = float(rev["target_1"])
+                new_atr = float(rev.get("atr14") or t.get("atr_at_signal") or 0.0)
+                if new_stop > 0 and new_t1 > live_price > new_stop:
+                    rebuilt = build_layers(
+                        live_price, max(new_stop + 0.35 * new_atr, live_price - 0.8 * new_atr),
+                        live_price - 0.15 * new_atr, new_stop, new_t1, new_atr,
+                        _tr.DEFAULT_RISK_BUDGET_USD, equity_usd=_tr.ACCOUNT_EQUITY_USD, pyramid=True,
+                    )
+                    if rebuilt:
+                        rebuilt["recalibrated_at"] = now_et.isoformat(timespec="seconds")
+                        persist_recalibrated_layers(ticker, rebuilt, tactical_stop=new_stop, target_1=new_t1)
+                        msg = (f"[{ticker}] BREAKOUT REBUILD @ ${live_price:.2f}: re-armed pyramid layers "
+                               f"(stop ${new_stop:.2f}, T1 ${new_t1:.2f}, {rev.get('rr')}R)")
+                        _emit_level_alert(ticker, "TRANCHE_REBUILD_BREAKOUT", msg, live_price)
+                        return {"layers": rebuilt, "action": "REBUILD_BREAKOUT", "alert_type": "TRANCHE_REBUILD_BREAKOUT", "message": msg, "changed": True}
+        except Exception as e_rb:
+            logger.debug(f"[{ticker}] breakout tranche rebuild skipped: {e_rb}")
+
+    if not lay or not lay.get("tranches"):
+        return None
+    if len(sig_day) == 10 and not entry_open_passed(sig_day, now_et):
+        return None
+
+    has_layer_cross = any(str(k).startswith("LAYER_") for k in cross_kinds)
+    has_gap_hit = any(
+        str(tr.get("status") or "ARMED").upper() == "ARMED" and live_price <= float(tr.get("price") or 0) + 0.005
+        for tr in lay["tranches"]
+    )
+    if not (has_layer_cross or has_gap_hit or filled_sh > 0):
+        return None
+
+    # Gather 5m candles, daily ATR/EMA20, news veto, and actual Schwab holdings safely
+    bars_5m = None
+    if has_layer_cross or has_gap_hit:
+        try:
+            from src.clients.schwab_client import get_intraday_candles
+            from src.tracking.candle_service import _normalize_intraday
+
+            raw_5m = _normalize_intraday(get_intraday_candles(ticker, frequency=5, lookback_bars=80))
+            cut_ts = time.time()
+            # Filter strictly to COMPLETED 5m bars so a still-forming candle never flashes a false pivot
+            bars_5m = [
+                b for b in raw_5m
+                if b.get("date") == today_str and b.get("session") == "RTH"
+                and (not b.get("datetime") or float(b["datetime"]) / 1000.0 + 300.0 <= cut_ts)
+            ]
+        except Exception:
+            bars_5m = None
+
+    # Strict 3-verdict Arrival Catalyst Check: fires on L1/L2/L3 touches AND >=2.5% active-trade shocks
+    # (content-hashed cache -> zero GPU spam on repeated 60s polls; THESIS_BROKEN requires verbatim post-t1 headline!)
+    catalyst_check = None
+    veto_reason = None
+    blended_ref = _f(lay.get("blended_avg")) or _f(t.get("fill_price"))
+    active_shock = bool(filled_sh > 0 and blended_ref > 0 and abs(live_price - blended_ref) / blended_ref >= 0.025)
+    if has_layer_cross or has_gap_hit or active_shock:
+        try:
+            from datetime import date as _d_cat
+            from src.clients.news_client import get_fresh_news
+            from src.logic.layered_entry import arrival_catalyst_check
+
+            p_day = sig_day or today_str
+            days_back = max(1, min(10, (_d_cat.fromisoformat(today_str) - _d_cat.fromisoformat(p_day)).days + 1))
+            _nkey = (ticker.upper(), p_day)
+            _nc = _CATALYST_NEWS_CACHE.get(_nkey)
+            if _nc and (time.time() - _nc[0]) < _CATALYST_NEWS_TTL_SEC:
+                fresh_news = _nc[1]
+            else:
+                fresh_news = get_fresh_news(ticker, p_day, days=days_back) or ""
+                _CATALYST_NEWS_CACHE[_nkey] = (time.time(), fresh_news)
+            raw_obj = _parse_watch_raw(t)
+            thesis_txt = " | ".join(str(b) for b in (raw_obj.get("pm_bullets") or [])[:3]) or str(t.get("invalidation_rationale") or "")
+            etfs_m = (etf_matrix or {}).get("etfs") or {}
+            spy_c = (etfs_m.get("SPY") or {}).get("change_pct_1d")
+            qqq_c = (etfs_m.get("QQQ") or {}).get("change_pct_1d")
+            tape_str = f"SPY {spy_c:+.2f}% / QQQ {qqq_c:+.2f}%" if (spy_c is not None and qqq_c is not None) else "unknown"
+            catalyst_check = arrival_catalyst_check(
+                ticker, p_day, fresh_news,
+                thesis_summary=thesis_txt, market_tape=tape_str, side=side,
+            )
+        except Exception as e_cat:
+            logger.debug(f"[{ticker}] arrival_catalyst_check skipped: {e_cat}")
+
+    real_held = real_basis = None
+    if t.get("user_taken"):
+        try:
+            from src.tracking.position_targets import held_shares
+            real_held = held_shares(ticker)
+            if real_held and real_held > 0:
+                real_basis = _f(t.get("fill_price")) or None
+        except Exception:
+            pass
+
+    daily_atr = _f(t.get("atr_at_signal")) or None
+    daily_ema20 = None
+    try:
+        dw_c = _live_datawindow(t)
+        daily_ema20 = _f(dw_c.get("MA 20 Fast") or dw_c.get("ema20")) or None
+    except Exception:
+        pass
+
+    intra_reg = (etf_matrix or {}).get("intraday_regime")
+    res = evaluate_and_recalibrate_layers(
+        ticker, lay, live_price,
+        bars_5m=bars_5m, daily_atr=daily_atr, daily_ema20=daily_ema20,
+        rvol=rvol, veto_reason=veto_reason, catalyst_check=catalyst_check,
+        intraday_regime=intra_reg,
+        now_et=now_et, real_held_shares=real_held, real_avg_cost=real_basis,
+        target_2=_f(pv.get("target_2")) or None,
+    )
+    if res.get("changed"):
+        nl = res["layers"]
+        act_name = res.get("action")
+        if act_name in ("ABORT_EXIT", "ABORT_CANCEL"):
+            new_st = "INVALIDATED"
+        elif act_name == "SCALE_T1" and int(nl.get("filled_shares") or 0) == 0:
+            new_st = "TARGET_HIT"
+        elif int(nl.get("filled_shares") or 0) > 0:
+            new_st = "IN_TRADE"
+        else:
+            new_st = None
+        persist_recalibrated_layers(
+            ticker, nl,
+            tactical_stop=nl.get("stop"), target_1=nl.get("target_1"),
+            fill_price=nl.get("blended_avg"), quantity=nl.get("filled_shares"),
+            status=new_st,
+        )
+        # Keep in-memory watch row raw_json synchronized within this poll cycle
+        try:
+            _rj = _parse_watch_raw(t)
+            _sp = _rj.get("shares_plan") if isinstance(_rj.get("shares_plan"), dict) else {}
+            _sp["layers"] = nl
+            _rj["shares_plan"] = _sp
+            t["raw_json"] = json.dumps(_rj, default=str)
+        except Exception:
+            pass
+        if res.get("alert_type") and res.get("message"):
+            _emit_level_alert(ticker, res["alert_type"], res["message"], live_price)
+    return res
+
+
 def _scenario_arrival(ticker: str, t: Dict[str, Any], live_price: float, how: str) -> None:
     """A scenario trigger reached: act_on_touch queues the arrival re-research, or tickets after it ran today."""
     try:
@@ -440,6 +617,8 @@ def _plan_view_from_row(t: Dict[str, Any]) -> Dict[str, Any]:
         "targets_rebuilt": t.get("targets_rebuilt") or sp.get("targets_rebuilt"),
         "targets_rebuilt_basis": t.get("targets_rebuilt_basis") or sp.get("targets_rebuilt_basis"),
         "setup_lane": t.get("setup_lane") or t.get("lane") or sp.get("setup_lane"),
+        "close_only_stop": sp.get("close_only_stop") or t.get("close_only_stop"),
+        "catastrophic_r": sp.get("catastrophic_r") or t.get("catastrophic_r"),
         "layers": sp.get("layers"),
     }
 
@@ -772,7 +951,8 @@ def _evaluate_whale_flow(targets: List[Dict[str, Any]]) -> None:
             notification_center.add("FLOW", severity, f"{sym} {sentiment.replace('_', ' ')} ({role})",
                                     msg, ticker=sym, dedupe_key=f"flow:{sym}:{sentiment}:{today}")
             if _notify is not None:
-                _notify.notify("FLOW", f"{sym} unusual options flow", msg,
+                _flow_tier = "RISK" if sentiment == "BEARISH_SWEEPS" else "OPS"
+                _notify.notify(_flow_tier, f"{sym} unusual options flow", msg,
                                dedupe_key=f"flow:{sym}:{sentiment}:{today}")
         except Exception as e:
             logger.debug(f"[{sym}] whale-flow alert emit failed: {e}")
@@ -788,7 +968,7 @@ def _level_cross_message(ticker: str, cross, t: Dict[str, Any], rvol: Optional[f
     """
     side = str(t.get("side") or "LONG").upper()
     vol_txt = f"RVOL {rvol:.2f}" if rvol is not None else "RVOL unmeasured"
-    verb = "crossed up through" if (side == "LONG") == (cross.kind not in ("STOP", "INVALIDATION")) else "crossed down through"
+    verb = "crossed up through" if (side == "LONG") == (cross.kind not in ("STOP", "CATASTROPHIC_STOP", "INVALIDATION")) else "crossed down through"
     head = (
         f"[{ticker}] {cross.kind} {verb} ${cross.price:.2f} "
         f"(${cross.prev_price:.2f} -> ${cross.curr_price:.2f}) | {vol_txt}"
@@ -830,7 +1010,13 @@ def _level_cross_message(ticker: str, cross, t: Dict[str, Any], rvol: Optional[f
         except Exception:
             judge_txt = ""
 
-    return f"{head}{rr_txt}{lane_txt}{judge_txt} | level ARMED for a re-test"
+    if cross.kind == "CATASTROPHIC_STOP":
+        tail = " | MANDATORY INTRABAR EXIT (-1.5R circuit breaker)"
+    elif cross.kind == "STOP" and pv.get("close_only_stop"):
+        tail = " | DAILY-CLOSE STOP PROBE (hold unless daily close <= stop or CATASTROPHIC_STOP hits)"
+    else:
+        tail = " | level ARMED for a re-test"
+    return f"{head}{rr_txt}{lane_txt}{judge_txt}{tail}"
 
 
 _RULE_LABELS_PATH = config.BASE_DIR / "data" / "research" / "rule_labels.json"
@@ -912,8 +1098,12 @@ def _rescore_at_market(
     entry_high = _f(pv.get("entry_zone_high"))
     entry_low = _f(pv.get("entry_zone_low"))
 
+    is_short = str(side or pv.get("side") or "LONG").upper() == "SHORT"
     live_rr = 0.0
-    if 0 < stop < live_price and t1 > live_price:
+    if is_short:
+        if stop > live_price > 0 and 0 < t1 < live_price:
+            live_rr = round((live_price - t1) / (stop - live_price), 2)
+    elif 0 < stop < live_price and t1 > live_price:
         live_rr = round((t1 - live_price) / (live_price - stop), 2)
 
     dw = _live_datawindow(t)
@@ -934,8 +1124,11 @@ def _rescore_at_market(
     in_zone = bool(entry_low > 0 and entry_low <= live_price <= entry_high)
     gate_in["long_in_zone"] = 1.0 if in_zone else 0.0
 
-    _ok, gate_reasons = is_actionable(gate_in, {"side": "long", "entry": live_price})
-    running_reasons = [r for r in gate_reasons if "zone" not in r.lower()]
+    if is_short:
+        running_reasons = ["short side watch-only (defined-risk puts only; naked shares negative EV)"]
+    else:
+        _ok, gate_reasons = is_actionable(gate_in, {"side": "long", "entry": live_price})
+        running_reasons = [r for r in gate_reasons if "zone" not in r.lower()]
     try:
         # EARNINGS_BLOCK_DAYS lives in order_ticket; importing it from level_validation raised
         # ImportError, which the except below swallowed, so this earnings block never ran.
@@ -950,7 +1143,7 @@ def _rescore_at_market(
 
     floor = min_rr()
     gates_clear = not running_reasons
-    stop_is_real = 0 < stop < live_price
+    stop_is_real = (stop > live_price > 0) if is_short else (0 < stop < live_price)
     actionable = gates_clear and stop_is_real and live_rr >= floor
 
     lane_label = _runaway_rule_label(runaway_rule_for(cross_kinds))
@@ -1295,15 +1488,19 @@ def _engine_verdict(
         pv = _plan_view_from_row(t)
         z_low, z_high = _f(pv.get("entry_zone_low")), _f(pv.get("entry_zone_high"))
         in_zone = bool(z_low > 0 and z_low <= live_price <= z_high)
-        above_zone = bool(z_high > 0 and live_price > z_high)
+        ran_from_zone = bool(
+            (z_low > 0 and live_price < z_low)
+            if str(side or "LONG").upper() == "SHORT"
+            else (z_high > 0 and live_price > z_high)
+        )
         if alert_fired in ("RUNNING_ACTIONABLE", "RUNNING_NO_ROOM", "TARGET_HIT_NO_FILL"):
             out["verdict"] = res["outcome"]
         elif in_zone or new_status == "IN_ZONE":
             # A deduped alert must not downgrade the verdict: the gate decides it.
             out["verdict"] = (
-                "ACTIONABLE_BUY" if alert_fired == "ENTRY_ACTIONABLE_BUY" else "IN_ZONE_GATE_VETO"
+                "ACTIONABLE_BUY" if alert_fired in ("ENTRY_ACTIONABLE_BUY", "ENTRY_ACTIONABLE_SHORT") else "IN_ZONE_GATE_VETO"
             )
-        elif above_zone:
+        elif ran_from_zone:
             # The name ran from its zone: the at-market re-score is the verdict even
             # when the alert itself was already fired once today.
             out["verdict"] = res["outcome"]
@@ -1347,8 +1544,9 @@ def _verdict_line(v: Dict[str, Any]) -> str:
     return " | ".join(bits)
 
 
-def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
-    """Run one single price polling and trigger evaluation cycle across all active watch targets."""
+def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Run one single price polling and trigger evaluation cycle (scoped to ticker_filter when set)."""
+    tf_u = str(ticker_filter or "").strip().upper() or None
     # Daily bar stats (20-day high and ADV20) are cached with TTL to avoid redundant fetches across 60s cycles
     global _BARS_STATS_CACHE_TS
     _now = time.time()
@@ -1368,34 +1566,40 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
     except Exception as e_swp:
         logger.debug(f"Sweep expired watch targets exception: {e_swp}")
     targets = get_active_watch_targets()
-    # A5: the armed universe is every name with a recent dossier, not just stored rows. Collected BEFORE the
-    # empty-targets exit so dossiers keep being armed on days when no stored row is active.
-    coverage = _collect_armed_coverage({str(t["ticker"]).upper() for t in targets if t.get("ticker")})
+    if tf_u:
+        targets = [t for t in targets if str(t.get("ticker") or "").upper() == tf_u]
+        coverage = []
+    else:
+        # A5: the armed universe is every name with a recent dossier, not just stored rows. Collected BEFORE the
+        # empty-targets exit so dossiers keep being armed on days when no stored row is active.
+        coverage = _collect_armed_coverage({str(t["ticker"]).upper() for t in targets if t.get("ticker")})
     if not targets and not coverage:
-        logger.info("No active watch targets in SQLite DB and no dossier coverage to arm.")
+        logger.info(f"No active watch targets{f' for {tf_u}' if tf_u else ''} in SQLite DB.")
         return []
 
     logger.info(f"Evaluating {len(targets)} armed name(s) + {len(coverage)} dossier(s) through the level engine...")
     updated_targets = []
 
-    # Update and log Big 4 ETF Macro & Gamma Flow Matrix (SPY, QQQ, IWM, SMH)
+    # Skip global Big-4 ETF matrix + 15-stock whale-flow sweeps during single-ticker post-research syncs
+    # (the background --loop daemon already runs them; running them per-job triggered 40+ Schwab chain calls).
     etf_matrix = None
-    try:
-        from src.data.etf_flow_engine import get_etf_matrix
-        etf_matrix = get_etf_matrix()
-        logger.info(
-            f"[ETF FLOW] Regime: {etf_matrix.get('master_regime')} | "
-            f"SMH-QQQ: {etf_matrix.get('semi_lead_spread', 0.0):+.2f}% | "
-            f"IWM-SPY: {etf_matrix.get('breadth_lead_spread', 0.0):+.2f}%"
-        )
-    except Exception as e_etf:
-        logger.debug(f"ETF flow check failed: {e_etf}")
+    if not tf_u:
+        try:
+            from src.data.etf_flow_engine import get_etf_matrix
+            etf_matrix = get_etf_matrix()
+            logger.info(
+                f"[ETF FLOW] Regime: {etf_matrix.get('master_regime')} | "
+                f"SMH-QQQ: {etf_matrix.get('semi_lead_spread', 0.0):+.2f}% | "
+                f"IWM-SPY: {etf_matrix.get('breadth_lead_spread', 0.0):+.2f}%"
+            )
+        except Exception as e_etf:
+            logger.debug(f"ETF flow check failed: {e_etf}")
 
-    # Whale/Sweep flow on held or IN_ZONE names (self-throttled to 10 min)
-    try:
-        _evaluate_whale_flow(targets)
-    except Exception as e_wf:
-        logger.debug(f"whale-flow check failed: {e_wf}")
+        # Whale/Sweep flow on held or IN_ZONE names (self-throttled to 10 min)
+        try:
+            _evaluate_whale_flow(targets)
+        except Exception as e_wf:
+            logger.debug(f"whale-flow check failed: {e_wf}")
 
     target_syms = [t["ticker"] for t in targets if t.get("ticker")]
     coverage_syms = [c["ticker"] for c in coverage]
@@ -1500,6 +1704,33 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
         # it re-arms immediately (intraday), so tomorrow's session can fire it again and a
         # failed breakout is recognised the moment price gives the level back.
         state.rearm_on_close(live_price)
+
+        # Phase 1.5: Stateful Tranche Re-Evaluation & Dynamic Level Recalibration (L1/L2/L3, +1R BE, T1 scale, breakout rebuild)
+        tranche_in_trade = False
+        tranche_target_done = False
+        inferred_fill = float(t.get("fill_price") or 0.0) or None
+        try:
+            tr_res = _run_tranche_recalibration(ticker, t, live_price, side, now_et, rvol, cross_kinds, etf_matrix)
+            if tr_res and tr_res.get("changed") and isinstance(tr_res.get("layers"), dict):
+                nl = tr_res["layers"]
+                if nl.get("stop"):
+                    tactical_stop = float(nl["stop"])
+                    inv_price = tactical_stop
+                    t["tactical_stop"] = tactical_stop
+                    t["invalidation_price"] = tactical_stop
+                if nl.get("target_1"):
+                    target_1 = float(nl["target_1"])
+                    t["target_1"] = target_1
+                if int(nl.get("filled_shares") or 0) > 0:
+                    old_status = "IN_TRADE"
+                    tranche_in_trade = True
+                    if nl.get("blended_avg") and float(nl["blended_avg"]) > 0:
+                        inferred_fill = float(nl["blended_avg"])
+                elif tr_res.get("action") == "SCALE_T1":
+                    # Single-share position trimmed 100% at T1 -> mark TARGET_HIT cleanly
+                    tranche_target_done = True
+        except Exception as e_tr:
+            logger.debug(f"[{ticker}] tranche recalibration skipped: {e_tr}")
 
         # 3. Evaluate State Transitions & Alerts
         new_status = "STALKING"
@@ -1614,6 +1845,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
                 )
                 if eval_res["was_filled"]:
                     new_status = "TARGET_HIT"
+                    inferred_fill = inferred_fill or float(eval_res.get("fill_price") or 0.0) or None
                     if old_status != "TARGET_HIT":
                         alert_fired = "TARGET_2_REACHED"
                         msg = f"[{ticker}] Price ${live_price:.2f} reached Target 2 (${target_2:.2f}) after filling entry (${eval_res['fill_price']:.2f})! Full profit target met."
@@ -1651,6 +1883,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
                 )
                 if eval_res["was_filled"]:
                     new_status = "TARGET_HIT"
+                    inferred_fill = inferred_fill or float(eval_res.get("fill_price") or 0.0) or None
                     if old_status != "TARGET_HIT":
                         alert_fired = "TARGET_1_REACHED"
                         msg = f"[{ticker}] Price ${live_price:.2f} reached Target 1 (${target_1:.2f}) after filling entry (${eval_res['fill_price']:.2f}). Consider trimming."
@@ -1745,7 +1978,11 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
             elif old_status in ("INVALIDATED", "STOP_BREACHED") and not is_stop_breached:
                 new_status = "STALKING"
                 alert_fired = "SUPPORT_RECLAIMED"
-                msg = f"[{ticker}] Bullish Reclaim! Price ${live_price:.2f} dipped and recovered above support level (${inv_price:.2f}). Thesis restored."
+                msg = (
+                    f"[{ticker}] Resistance Rejected! Price ${live_price:.2f} fell back below invalidation level (${inv_price:.2f}). Short thesis restored."
+                    if side == "SHORT"
+                    else f"[{ticker}] Bullish Reclaim! Price ${live_price:.2f} dipped and recovered above support level (${inv_price:.2f}). Thesis restored."
+                )
                 log_trigger_alert(ticker, alert_fired, msg, live_price)
             else:
                 setup_date_str = str(t.get("date") or "")
@@ -1763,6 +2000,12 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
                     except Exception:
                         pass
                 new_status = "EXPIRED" if is_expired else "STALKING"
+
+        # Never let IN_ZONE downgrade a newly filled stateful tranche back from IN_TRADE
+        if tranche_target_done:
+            new_status = "TARGET_HIT"
+        elif tranche_in_trade and new_status == "IN_ZONE":
+            new_status = "IN_TRADE"
 
         # Determine if target should remain actionable or be reset
         target_actionable = None
@@ -1785,6 +2028,12 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
             target_actionable = 1
             eval_verdict = "TAKE"
 
+        if new_status == "IN_TRADE" and not inferred_fill:
+            if old_status == "IN_ZONE" and entry_low and entry_high and float(entry_low) > 0 and float(entry_high) > 0:
+                inferred_fill = min(float(live_price), float(entry_high)) if side == "LONG" else max(float(live_price), float(entry_low))
+            elif live_price and float(live_price) > 0:
+                inferred_fill = float(live_price)
+
         # Update SQLite DB
         update_target_live_state(
             ticker,
@@ -1794,6 +2043,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True) -> List[Dict[str, Any]]:
             alert_type=alert_fired,
             is_actionable_now=target_actionable,
             evaluation_verdict=eval_verdict,
+            fill_price=inferred_fill,
         )
 
         t_copy = dict(t)
@@ -1991,7 +2241,7 @@ if __name__ == "__main__":
     if args.loop:
         run_watch_loop(poll_interval=args.interval, sync_sheets=not args.no_sheets)
     else:
-        results = evaluate_watch_cycle(sync_sheets=not args.no_sheets)
+        results = evaluate_watch_cycle(sync_sheets=not args.no_sheets, ticker_filter=args.ticker)
         print("\n" + "=" * 60)
         print(f"WATCHLIST EVALUATION COMPLETE ({len(results)} targets evaluated)")
         print("=" * 60)

@@ -9,7 +9,18 @@ from src.ui.services.research_queue import (
     is_research_process_alive,
     reconcile_stale_running_jobs,
     get_active_local_research_count,
+    _detect_stage_detail,
 )
+
+
+def test_stage_detector_ignores_dual_report_startup_banner():
+    line = "[CRDO] Starting Agentic Deep Research Phase for 1 tickers (Dual Report Mode: Proprietary + Independent)..."
+    assert _detect_stage_detail(line) is None
+
+
+def test_stage_detector_distinguishes_sequential_model_b_launch():
+    line = "[CRDO] Pass 2 — launching Model B sequentially on Local GPU (max tool batches: 3)..."
+    assert _detect_stage_detail(line) == "Pass 2-IND — Independent"
 
 
 def test_is_research_process_alive_rejects_non_research_process():

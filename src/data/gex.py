@@ -13,7 +13,7 @@ import math
 import os
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -137,25 +137,17 @@ def build_gex(contracts: List[dict], spot: float, source: str, now_et: Optional[
     }
 
 
-def _schwab_contracts(ticker: str) -> Optional[tuple]:
-    from src.clients.schwab_client import get_schwab_client
-    client = get_schwab_client()
+def _schwab_contracts(ticker: str, force_refresh: bool = False) -> Optional[tuple]:
+    # Shares the same bounded /chains fetch (100-strike ETF / 80-strike equity, 45d) as
+    # session options flow so +/-10% gamma-flip coverage stays intact on 1 shared request.
+    from src.clients.schwab_client import fetch_schwab_option_chain_raw
     sym = ticker.upper().replace(".", "/")
-    etf = sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
-    r = None
-    # ponytail: step down strike_count on daily-expiry ETFs if Schwab gateway overflows
-    for sc in ((100, 60, 40) if etf else (80, 50)):
-        r = client.get_option_chain(
-            sym,
-            contract_type=client.Options.ContractType.ALL,
-            strike_count=sc,
-            to_date=(date.today() + timedelta(days=SWING_MAX_DTE)),
-        )
-        if r.status_code == 200:
-            break
-    if r is None or r.status_code != 200:
+    try:
+        data = fetch_schwab_option_chain_raw(sym, strike_count=80, days_out=SWING_MAX_DTE,
+                                             force_refresh=force_refresh)
+    except Exception as e:
+        logger.debug(f"[{ticker}] schwab chain fetch failed: {e}")
         return None
-    data = r.json()
     if data.get("status") != "SUCCESS":
         return None
     spot = float(data.get("underlyingPrice") or 0.0)
@@ -227,7 +219,8 @@ def fetch_gex(ticker: str, force_refresh: bool = False) -> dict:
         hit = _CACHE.get(sym)
         if hit and not force_refresh and now - hit[0] < _CACHE_TTL:
             return hit[1]
-    for name, fn in (("schwab", _schwab_contracts), ("yfinance", _yfinance_contracts)):
+    for name, fn in (("schwab", lambda s: _schwab_contracts(s, force_refresh=force_refresh)),
+                     ("yfinance", _yfinance_contracts)):
         # Keep recent Schwab GEX over downgrading to delayed yfinance IVs on a single transient timeout
         if name == "yfinance" and hit and not force_refresh and hit[1].get("source") == "schwab" and now - hit[0] < 3 * _CACHE_TTL:
             return hit[1]

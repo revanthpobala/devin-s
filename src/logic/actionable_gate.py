@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 STOP_ATR_MIN: float = rr_config.STOP_ATR_MIN
 
 MEAN_REVERSION_LANES = frozenset({"RSI2", "RSI2_PULLBACK", "OVERSOLD"})
+BOTTOM_FISH_LANES = frozenset({"QUALITY_BOTTOM_FISH"})
+BOTTOM_FISH_HOLD_BARS: int = 42
 MEAN_REVERSION_MAX_RR: float = 2.0
 MEAN_REVERSION_MAX_BARS: int = 5
 
@@ -325,12 +327,25 @@ def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> 
         fails.append("ATR <= 0")
 
     if entry is not None and stop is not None and atr is not None and atr > 0:
-        width = (entry - stop) / atr
-        if width < STOP_ATR_MIN:
-            fails.append(
-                f"stop width {width:.3f} ATR < {STOP_ATR_MIN} floor "
-                "(inside noise: setup has no room to be wrong; widen stop + shrink size, convert to defined-risk, or pass)"
-            )
+        try:
+            e_num, s_num, a_num = float(entry), float(stop), float(atr)
+        except (TypeError, ValueError):
+            e_num = s_num = a_num = 0.0
+        if e_num > 0 and a_num > 0:
+            width = (e_num - s_num) / a_num
+            eff_floor = STOP_ATR_MIN
+            if plan_dict.get("close_only_stop"):
+                from src.tracking import trade_rules as _tr
+                eff_floor = _tr.dynamic_swing_atr_floor(
+                    a_num / e_num,
+                    hv20_low=_tr._is_compressed_dw(dw if isinstance(dw, dict) else None),
+                    close_only=True,
+                )
+            if width < eff_floor - 1e-6:
+                fails.append(
+                    f"stop width {width:.3f} ATR < {eff_floor} floor "
+                    "(inside noise: setup has no room to be wrong; widen stop + shrink size, convert to defined-risk, or pass)"
+                )
 
     # PB bit (Signal Pack bit 5).
     sig_pack = g.get("signal_pack")
@@ -387,7 +402,7 @@ def is_actionable(dw: Dict[str, Any], plan: Optional[Dict[str, Any]] = None) -> 
         rel10_f = float(rel10) if rel10 is not None else None
     except (TypeError, ValueError):
         rel10_f = None
-    if rel10_f is not None and rel10_f <= -0.05 and lane not in MEAN_REVERSION_LANES:
+    if rel10_f is not None and rel10_f <= -0.05 and lane not in (MEAN_REVERSION_LANES | BOTTOM_FISH_LANES):
         fails.append(f"falling knife: 10d rel strength {rel10_f*100:.1f}% <= -5% vs SPY")
 
     return (not fails), fails

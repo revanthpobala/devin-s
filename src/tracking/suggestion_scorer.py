@@ -110,13 +110,14 @@ def score_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
             bars_after_signal += 1
 
     # 9. RSI2 / OVERSOLD mean-reversion: <= 2.0R T1 cap + 5-bar exit; RSI2 passes opening_ceiling
-    from src.logic.actionable_gate import MEAN_REVERSION_MAX_BARS, clamp_mean_reversion_t1
+    from src.logic.actionable_gate import BOTTOM_FISH_HOLD_BARS, BOTTOM_FISH_LANES, MEAN_REVERSION_MAX_BARS, clamp_mean_reversion_t1
     setup_lane = row.get("setup_lane") or ""
     is_rsi2 = (setup_lane == "RSI2")
     is_oversold = (setup_lane == "OVERSOLD")
+    is_bf = (setup_lane in BOTTOM_FISH_LANES)
     is_drift = (setup_lane == "EARNINGS_DRIFT")  # PEAD: next-open entry, no target, 21-bar time exit
     is_cat1w = (setup_lane == "CATALYST_1W")     # Day-0 catalyst: next-open entry, 5-bar time exit
-    holding_bars = MEAN_REVERSION_MAX_BARS if (is_cat1w or is_rsi2 or is_oversold) else (21 if is_drift else MAX_HOLDING_BARS)
+    holding_bars = MEAN_REVERSION_MAX_BARS if (is_cat1w or is_rsi2 or is_oversold) else (BOTTOM_FISH_HOLD_BARS if is_bf else (21 if is_drift else MAX_HOLDING_BARS))
     if (is_rsi2 or is_oversold) and (entry_high or entry_low) and stop > 0 and target_1 > 0:
         target_1 = clamp_mean_reversion_t1(entry_high or entry_low, stop, target_1, side)
     e_type = "NEXT_OPEN" if (is_rsi2 or is_drift or is_cat1w) else entry_type
@@ -135,6 +136,7 @@ def score_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
         if ceil_candidates:
             opening_ceiling = min(ceil_candidates)
 
+    is_mean_rev = bool(is_rsi2 or is_oversold or is_cat1w)
     eval_res = evaluate_setup_lifecycle_bars(
         bars=bars,
         setup_date=date_str,
@@ -152,6 +154,9 @@ def score_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
         live_price=0.0,
         max_holding_bars=holding_bars,
         skip_setup_bar=True,
+        close_only_stop=not is_mean_rev,
+        catastrophic_r=1.5 if not is_mean_rev else None,
+        scale_at_r=1.5 if not (is_mean_rev or is_drift) else None,
     )
 
     was_filled = eval_res.get("was_filled", False)
@@ -242,8 +247,10 @@ def score_suggestion(row: Dict[str, Any]) -> Dict[str, Any]:
     exit_reason = eval_res.get("exit_reason") or eval_res.get("status") or "MAX_HOLDING_EXPIRED"
 
     # Compute gross R, fee, and net R
-    # Filled trade that gaps through the stop gets real R at the open
-    if side == "LONG":
+    # Filled trade that gaps through the stop gets real R at the open; scaled swing shares honor +1.5R scale-out
+    if eval_res.get("r_scaled") is not None:
+        gross_r = float(eval_res["r_scaled"])
+    elif side == "LONG":
         gross_r = (exit_price - fill_price) / risk
     else:
         gross_r = (fill_price - exit_price) / risk
@@ -295,6 +302,19 @@ def evaluate_all_suggestions(force: bool = False) -> Dict[str, Any]:
         with _db_lock, _get_connection() as conn:
             conn.execute("UPDATE suggestions SET r_net = gross_r WHERE gross_r IS NOT NULL AND r_net IS NOT NULL AND r_net != gross_r")
             conn.commit()
+    # Batch-warm daily OHLC bars once via Alpaca REST (<1s for 100+ tickers) instead of N sequential yfinance calls
+    if rows:
+        try:
+            from datetime import timedelta
+            from src.tracking.execution_validator import prefetch_bars_batch
+
+            uniq_syms = sorted({str(r.get("ticker") or "").upper().strip() for r in rows if r.get("ticker")})
+            dates = [str(r.get("date") or "")[:10] for r in rows if r.get("date")]
+            if uniq_syms and dates:
+                min_dt = datetime.strptime(min(dates), "%Y-%m-%d") - timedelta(days=45)
+                prefetch_bars_batch(uniq_syms[:400], min_dt.strftime("%Y-%m-%d"))
+        except Exception as e_pre:
+            logger.debug(f"suggestion_scorer batch prefetch notice: {e_pre}")
     scored_count = 0
     errors = []
 
@@ -463,7 +483,7 @@ def get_main_record_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
                       AND scorer_version = 2
                       AND kind = 'NEW'
                       AND (verdict IS NULL OR verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%')
-                      AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2')
+                      AND setup_lane IN ('RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'QUALITY_BOTTOM_FISH', 'OVERSOLD', 'RSI2')
                       AND date >= ?
                       AND r_net IS NOT NULL
                     """,
@@ -480,7 +500,7 @@ def get_main_record_stats(min_date: Optional[str] = None) -> Dict[str, Any]:
 
         # Breakdown by lane
         lanes_stats = {}
-        for lane in ['RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'OVERSOLD', 'RSI2']:
+        for lane in ['RR_SETUP', 'RR_SETUP_STRONG', 'CODE20', 'QUALITY_BOTTOM_FISH', 'OVERSOLD', 'RSI2']:
             l_rows = [r for r in rows if r["setup_lane"] == lane]
             l_r_vals = [float(r["r_net"]) for r in l_rows if r["r_net"] is not None]
             l_wins = sum(1 for r in l_r_vals if r > 0)

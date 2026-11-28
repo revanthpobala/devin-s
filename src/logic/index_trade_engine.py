@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -28,6 +29,13 @@ from src import config
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
+
+
+def _as_et(dt: Optional[datetime] = None) -> datetime:
+    """Normalize optional/naive datetimes into America/New_York without host-timezone shift."""
+    if dt is None:
+        return datetime.now(ET)
+    return dt.replace(tzinfo=ET) if dt.tzinfo is None else dt.astimezone(ET)
 
 INDEX_ETFS = ("SPY", "QQQ", "IWM", "SMH")
 
@@ -230,7 +238,8 @@ def _swing_expiries(sym: str) -> List[str]:
     return exps
 
 
-def _session_em(sym: str, spot: float, anchor: Optional[float] = None) -> Optional[Dict[str, Any]]:
+def _session_em(sym: str, spot: float, anchor: Optional[float] = None,
+                now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
     """Live 0DTE/1DTE ATM straddle expected move; session [low, high] anchored to day_open."""
     if spot <= 0:
         return None
@@ -241,25 +250,34 @@ def _session_em(sym: str, spot: float, anchor: Optional[float] = None) -> Option
         exps = get_option_expiries(sym, 0, 1)
         if not exps:
             return None
-        exp = exps[0]
-        legs = get_option_legs(sym, exp)
-        if not legs or not legs.get("legs"):
-            return {"expiration": exp, "dte": None, "priced": False}
-        strikes = sorted({k for (cp, k) in legs["legs"]})
-        if not strikes:
-            return {"expiration": exp, "dte": legs.get("dte"), "priced": False}
-        atm = min(strikes, key=lambda k: abs(k - spot))
-        cm = (legs["legs"].get(("C", atm)) or {}).get("mid") or 0.0
-        pm = (legs["legs"].get(("P", atm)) or {}).get("mid") or 0.0
-        if cm <= 0 or pm <= 0:
-            return {"expiration": exp, "dte": legs.get("dte"), "strike": atm, "priced": False}
-        em = round(cm + pm, 2)
-        return {
-            "expiration": exp, "dte": legs.get("dte"), "strike": atm, "priced": True,
-            "dollar": em, "anchor": round(base_px, 2),
-            "low": round(base_px - em, 2), "high": round(base_px + em, 2),
-            "call_mid": cm, "put_mid": pm,
-        }
+        now_et = _as_et(now)
+        after_settle = (now_et.hour, now_et.minute) >= (16, 15)
+        fallback_unpriced: Optional[Dict[str, Any]] = None
+        for exp in exps:
+            legs = get_option_legs(sym, exp)
+            if not legs or not legs.get("legs"):
+                fallback_unpriced = fallback_unpriced or {"expiration": exp, "dte": None, "priced": False}
+                continue
+            if after_settle and legs.get("dte") == 0:
+                continue
+            strikes = sorted({k for (cp, k) in legs["legs"]})
+            if not strikes:
+                fallback_unpriced = fallback_unpriced or {"expiration": exp, "dte": legs.get("dte"), "priced": False}
+                continue
+            atm = min(strikes, key=lambda k: abs(k - spot))
+            cm = (legs["legs"].get(("C", atm)) or {}).get("mid") or 0.0
+            pm = (legs["legs"].get(("P", atm)) or {}).get("mid") or 0.0
+            if cm <= 0 or pm <= 0:
+                fallback_unpriced = {"expiration": exp, "dte": legs.get("dte"), "strike": atm, "priced": False}
+                continue
+            em = round(cm + pm, 2)
+            return {
+                "expiration": exp, "dte": legs.get("dte"), "strike": atm, "priced": True,
+                "dollar": em, "anchor": round(base_px, 2),
+                "low": round(base_px - em, 2), "high": round(base_px + em, 2),
+                "call_mid": cm, "put_mid": pm,
+            }
+        return fallback_unpriced
     except Exception as e:
         logger.debug(f"[{sym}] session EM pricing failed: {e}")
         return None
@@ -322,13 +340,71 @@ def rule_is_measured(rule: str) -> bool:
     return bool((load_rule_labels().get("rules") or {}).get(rule, {}).get("measured"))
 
 
+def rule_is_blocked(rule: str) -> bool:
+    """True when the empirical replay proved this rule NEGATIVE out-of-sample.
+
+    A rule with a MEASURED_NEGATIVE verdict (e.g. `INDEX_0DTE_CONDOR` at -0.257R over 611 Alpaca
+    5m sessions, or `INDEX_RSI2_PULLBACK_LONG` at a -1.02R median over 3,319 fills) must never
+    emit TRIGGERED. Fail-closed: only an explicit measured=False + enough sample blocks it.
+    """
+    blk = (load_rule_labels().get("rules") or {}).get(rule) or {}
+    if blk.get("measured") is True:
+        return False
+    ov = blk.get("overall") or {}
+    n = int(ov.get("n") or 0)
+    mean_r = ov.get("mean_r")
+    return bool(n >= 200 and mean_r is not None and float(mean_r) <= 0)
+
+
+def attach_measurement(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the unified empirical measurement badge ({status, badge, n, win_rate, mean_r}) to a plan.
+
+    Reads `index_rule_labels.json` / `vehicle_rule_labels.json` / `forward_lane_scorecard.json` via
+    `forward_log.get_lane_measurement()` so the UI shows real `MEASURED · 65%W · +0.86R · n=822`
+    numbers instead of a hardcoded UNMEASURED pill.
+    """
+    if not isinstance(plan, dict):
+        return plan
+    rule = str(plan.get("rule") or plan.get("setup_type") or "").upper()
+    if not rule:
+        return plan
+    try:
+        from src.tracking.forward_log import get_lane_measurement
+
+        plan["measurement"] = get_lane_measurement(rule)
+        # Only let the label claim MEASURED when the registry proved it.
+        if plan["measurement"].get("status") == "MEASURED":
+            plan["measured"] = True
+            plan["verdict"] = "MEASURED"
+            plan["conviction"] = max(int(plan.get("conviction") or 4), 8)
+        elif plan["measurement"].get("status") == "MEASURED_NEGATIVE" or rule_is_blocked(rule):
+            # Proven negative-EV OOS rules never emit TRIGGERED or auto-push; keep reference levels visible as ARMED.
+            plan["measured"] = False
+            plan["verdict"] = "MEASURED_NEGATIVE"
+            plan["conviction"] = min(int(plan.get("conviction") or 4), 2)
+            if plan.get("state") == "TRIGGERED":
+                plan["state"] = "ARMED"
+                plan["blocked_by_measurement"] = True
+                if plan.get("entry") is not None:
+                    plan.setdefault("armed_entry", plan["entry"])
+                if plan.get("side"):
+                    plan.setdefault("armed_side", plan["side"])
+    except Exception as e:
+        logger.debug(f"[{rule}] measurement attach skipped: {e}")
+    return plan
+
+
 # ---------------------------------------------------------------- structure
 
 def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dict[str, Any]:
     """5m session structure (30s cache): VWAP, 15m OR, HOD/LOD, RVOL, 15m trend, session EM."""
     hit = _STRUCT_CACHE.get(sym)
     if hit and not force and (time.time() - hit[0]) < STRUCT_TTL_SEC:
-        return hit[1]
+        st_hit = hit[1]
+        # Same-day RTH structure stays as reference after 16:00 ET, but the session itself is closed.
+        if st_hit.get("session") == "RTH" and not _is_rth(now):
+            st_hit = {**st_hit, "session": "CLOSED"}
+        return st_hit
 
     today_str = now.strftime("%Y-%m-%d")
     st: Dict[str, Any] = {"symbol": sym, "asof": now.isoformat(), "session": "CLOSED"}
@@ -375,17 +451,31 @@ def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dic
         if len(today_bars) >= 6:
             recent = sum(b["volume"] for b in today_bars[-6:-1]) / 5.0
             st["vol_expanding"] = bool(recent > 0 and today_bars[-1]["volume"] > 1.2 * recent)
+        seq_5m = (prev_bars[-12:] if prev_bars else []) + today_bars
+        if len(seq_5m) >= 2:
+            trs_5m = [
+                max(seq_5m[i]["high"] - seq_5m[i]["low"],
+                    abs(seq_5m[i]["high"] - seq_5m[i - 1]["close"]),
+                    abs(seq_5m[i]["low"] - seq_5m[i - 1]["close"]))
+                for i in range(1, len(seq_5m))
+            ]
+            w_5m = trs_5m[-12:]
+            st["atr_5m"] = round(sum(w_5m) / len(w_5m), 4)
         st["session"] = "RTH"
         st["session_date"] = today_str
     elif hit and hit[1].get("session_date") == today_str and hit[1].get("or_high"):
         # Preserve same-day RTH structure across transient 5m bar timeouts instead of wiping OR/VWAP
         for k in ("vwap", "day_open", "hod", "lod", "last_close", "session_volume", "or_defined",
-                  "or_high", "or_low", "rvol", "trend_15m", "vol_expanding", "session", "session_date"):
+                  "or_high", "or_low", "rvol", "trend_15m", "vol_expanding", "atr_5m", "session", "session_date"):
             if k in hit[1]:
                 st[k] = hit[1][k]
 
+    if st.get("session") == "RTH" and not _is_rth(now):
+        # Today's bars exist but RTH has ended: keep levels, label the session honestly.
+        st["session"] = "CLOSED"
+
     try:
-        st["em"] = _session_em(sym, spot, anchor=st.get("day_open"))
+        st["em"] = _session_em(sym, spot, anchor=st.get("day_open"), now=now)
     except Exception:
         st["em"] = None
 
@@ -496,7 +586,8 @@ def _is_rth(now_et: datetime) -> bool:
 
 
 def _next_session_plan(sym: str, spot: float, st: Dict[str, Any], gx: Dict[str, Any],
-                       swing: Dict[str, Any], gate: Dict[str, Any], rth_open: bool) -> Dict[str, Any]:
+                       swing: Dict[str, Any], gate: Dict[str, Any], rth_open: bool,
+                       sgx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Conditional level branches for the NEXT session (after-close / pre-market prep).
 
     Every branch is anchored to a real level -- last session's H/L/C, its VWAP, or a GEX wall --
@@ -528,21 +619,26 @@ def _next_session_plan(sym: str, spot: float, st: Dict[str, Any], gx: Dict[str, 
     buf = max(0.20 * (float(pdh) - float(pdl)), float(atr) * 0.10, float(pdc) * 0.0035)
     max_target = max(float(atr) * 4.0, float(pdc) * 0.06)
     pw, cw = gx.get("put_wall"), gx.get("call_wall")
+    spw, scw = (sgx or {}).get("put_wall"), (sgx or {}).get("call_wall")
     bias = gx.get("bias")
 
-    def _target(side: str, entry: float, wall: Optional[float]) -> Tuple[Optional[float], str]:
-        """Wall when it has room to be a real target, else an honest 1.5 ATR volatility projection."""
-        if wall is not None:
-            w = float(wall)
-            if abs(w - entry) >= float(atr) * 0.5 and (w - entry) * (1 if side == "LONG" else -1) > 0:
-                return w, "wall"
+    def _target(side: str, entry: float, wall: Optional[float],
+                swing_wall: Optional[float] = None) -> Tuple[Optional[float], str]:
+        """Any GEX wall (0-1DTE or 45DTE swing) strictly in the trade's path blocks further
+        projection: cap at the nearest wall in front of entry instead of projecting through it."""
+        dir_sign = 1 if side == "LONG" else -1
+        in_path = [float(w) for w in (wall, swing_wall)
+                   if w is not None and (float(w) - entry) * dir_sign > 0]
+        if in_path:
+            return min(in_path, key=lambda w: abs(w - entry)), "wall"
         proj = entry + 1.5 * float(atr) if side == "LONG" else entry - 1.5 * float(atr)
         return proj, "1.5ATR"
 
-    def _add(label: str, side: str, entry: float, stop: float, wall: Optional[float], note: str) -> None:
+    def _add(label: str, side: str, entry: float, stop: float, wall: Optional[float],
+             swing_wall: Optional[float], wall_name: str, note: str) -> None:
         if entry is None or stop is None:
             return
-        t1, kind = _target(side, entry, wall)
+        t1, kind = _target(side, entry, wall, swing_wall)
         if t1 is None:
             return
         risk = abs(entry - stop)
@@ -557,24 +653,25 @@ def _next_session_plan(sym: str, spot: float, st: Dict[str, Any], gx: Dict[str, 
             out["rejected"].append({**row, "reason": "target too far to be a real level"})
             return
         if rr < min_rr:
-            out["rejected"].append({**row, "reason": f"R:R {rr} < {min_rr} floor"})
+            reason = (f"blocked by {wall_name} ${float(t1):g}; R:R {rr} < {min_rr} floor"
+                      if kind == "wall" else f"R:R {rr} < {min_rr} floor")
+            out["rejected"].append({**row, "reason": reason})
             return
-        out["branches"].append({**row, "why": f"{note}; target {kind}" if kind == "1.5ATR" else note})
+        target_txt = f"target {wall_name} ${float(t1):g}" if kind == "wall" else "target 1.5ATR projection"
+        out["branches"].append({**row, "why": f"{note}; {target_txt}"})
 
-    # 1. Fade the retest of last session's VWAP (target: put wall when it has room, else 1.5 ATR)
+    # 1. Fade the retest of last session's VWAP (target: nearest put wall in path, else 1.5 ATR)
     if vwap and float(vwap) > float(pdc):
-        _add("SHORT RETEST", "SHORT", float(vwap), float(pdh) + buf, pw,
-             f"fade retest of VWAP ${float(vwap):.2f}; invalidation above PDH ${float(pdh):.2f}"
-             + (f"; target put wall ${float(pw):g}" if pw else ""))
+        _add("SHORT RETEST", "SHORT", float(vwap), float(pdh) + buf, pw, spw, "put wall",
+             f"fade retest of VWAP ${float(vwap):.2f}; invalidation above PDH ${float(pdh):.2f}")
     # 2. Breakdown continuation through last session's low
-    _add("SHORT BREAKDOWN", "SHORT", float(pdl) - buf, float(pdl) + buf, pw,
-         f"break below PDL ${float(pdl):.2f}; fail-back stop above it"
-         + (f"; target put wall ${float(pw):g}" if pw else ""))
+    _add("SHORT BREAKDOWN", "SHORT", float(pdl) - buf, float(pdl) + buf, pw, spw, "put wall",
+         f"break below PDL ${float(pdl):.2f}; fail-back stop above it")
     # 3. Reclaim of last session's high (counter-regime note when dealers are in -GEX downside)
-    note = f"reclaim above PDH ${float(pdh):.2f}" + (f"; target call wall ${float(cw):g}" if cw else "")
+    note = f"reclaim above PDH ${float(pdh):.2f}"
     if bias == "EXPANSION_DOWN":
         note += "; counter-regime (-GEX downside tailwind)"
-    _add("LONG RECLAIM", "LONG", float(pdh) + buf, float(pdh) - buf, cw, note)
+    _add("LONG RECLAIM", "LONG", float(pdh) + buf, float(pdh) - buf, cw, scw, "call wall", note)
     if not out["branches"]:
         out["why"] = (f"No next-session branch clears {min_rr}R from PDC ${float(pdc):.2f} "
                       f"(PDH ${float(pdh):.2f} / PDL ${float(pdl):.2f}, walls {pw}/{cw})")
@@ -582,7 +679,8 @@ def _next_session_plan(sym: str, spot: float, st: Dict[str, Any], gx: Dict[str, 
 
 def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, Any],
                    gex: Optional[Dict[str, Any]] = None, iv_rank: Optional[float] = None,
-                   swing: Optional[Dict[str, Any]] = None, rth_open: bool = False) -> Dict[str, Any]:
+                   swing: Optional[Dict[str, Any]] = None, rth_open: bool = False,
+                   swing_gex: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     measured = rule_is_measured("INDEX_INTRADAY_STRUCT")
     gx = _gex_bias(spot, gex)
     em = st.get("em") or {}
@@ -613,8 +711,56 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     }
     if not gate["allowed"]:
         if gate["code"] in ("CUTOFF", "PRE_MARKET", "CLOSED") and swing:
-            return {**base, **_next_session_plan(sym, spot, st, gx, swing, gate, rth_open)}
-        if gate["code"] == "OR_FORMING" and not st.get("or_defined"):
+            sgx = _gex_bias(spot, swing_gex) if swing_gex else {}
+            return {**base, **_next_session_plan(sym, spot, st, gx, swing, gate, rth_open, sgx=sgx)}
+        if gate["code"] == "OR_FORMING":
+            exp_open = em.get("expiration")
+            if not exp_open and spot > 0 and not _os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from src.clients.options_client import get_option_expiries
+
+                    exps_o = get_option_expiries(sym, 0, 1)
+                    exp_open = exps_o[0] if exps_o else None
+                except Exception:
+                    exp_open = None
+            vwap_o = st.get("vwap")
+            d_open = st.get("day_open")
+            fav_o = "LONG" if ((vwap_o and spot >= float(vwap_o)) or (d_open and spot >= float(d_open)) or spot > 0) else "SHORT"
+            if vwap_o and spot < float(vwap_o) and (not d_open or spot < float(d_open)):
+                fav_o = "SHORT"
+            if spot > 0:
+                a5_open = st.get("atr_5m")
+                em_d_open = float(em["dollar"]) if (em.get("priced") and em.get("dollar")) else 0.0
+                if a5_open:
+                    from src.tracking.trade_rules import compute_dynamic_stop
+                    dyn_o = compute_dynamic_stop(
+                        entry=spot, atr=float(a5_open), side=fav_o, horizon="INTRADAY",
+                        vwap=vwap_o, session_lod=st.get("lod"), session_hod=st.get("hod"),
+                        em_dollar=em_d_open, setup_type="OPENING_DRIVE",
+                    )
+                    o_stop, o_basis = dyn_o["stop"], dyn_o["basis"]
+                else:
+                    raw_stop = (min(float(vwap_o or spot), float(st.get("lod") or spot * 0.996)) if fav_o == "LONG"
+                                else max(float(vwap_o or spot), float(st.get("hod") or spot * 1.004)))
+                    if abs(spot - raw_stop) < spot * 0.003:
+                        raw_stop = spot * (0.996 if fav_o == "LONG" else 1.004)
+                    o_stop, o_basis = round(raw_stop, 2), "OPEN_LOD_VWAP (5m close)"
+                o_risk = abs(spot - o_stop)
+                o_raw_t1 = spot + (2.0 * o_risk if fav_o == "LONG" else -2.0 * o_risk)
+                o_t1, _ = _cap_t1(fav_o, spot, o_raw_t1, em, gx)
+                o_rr = round(abs(o_t1 - spot) / o_risk, 2) if o_risk > 0 else None
+                o_trig = round(float((st.get("hod") if fav_o == "LONG" else st.get("lod")) or spot), 2)
+                o_opt = _intraday_option(sym, fav_o, spot, o_t1, o_stop, exp_open, iv_rank) if exp_open else None
+                menu = ({"call": _atm_leg(sym, spot, exp_open, "C"), "put": _atm_leg(sym, spot, exp_open, "P")}
+                        if exp_open else None)
+                return {
+                    **base, "state": "WAIT", "setup_type": "OPENING_DRIVE",
+                    "armed_side": fav_o, "armed_entry": o_trig,
+                    "stop": o_stop, "stop_basis": o_basis, "stop_mode": "5M_CLOSE", "catastrophic_r": 1.75,
+                    "target_1": o_t1, "rr": o_rr,
+                    "option": o_opt, "zero_dte_menu": menu,
+                    "why": "15m Opening Range still forming (09:30-09:45 ET); live 0DTE Opening Drive contracts priced",
+                }
             return {**base, "why": "15m Opening Range still forming"}
         return {**base, "state": "BLOCKED", "gate_code": gate["code"], "why": gate["why"]}
     if not st.get("or_defined"):
@@ -630,7 +776,7 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     exp = em.get("expiration")
     base.update({"trigger_long": orh, "trigger_short": orl})
 
-    # 1. Inside Opening Range: check +GEX Pinned Wall Fade, else pre-arm conditional OR break
+    # 1. Inside Opening Range: check +GEX Pinned Wall Fade, V-Shaped Capitulation Reclaim, else pre-arm OR break
     if orl < spot <= orh:
         pw, cw = gx.get("put_wall"), gx.get("call_wall")
         if gx["bias"] == "PINNED" and rvol is not None and rvol >= gate["min_rvol"]:
@@ -651,9 +797,54 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
                         "option": _intraday_option(sym, fade_side, f_entry, f_t1, f_stop, exp, iv_rank),
                         "why": f"+GEX pinned wall fade at {'put' if fade_side == 'LONG' else 'call'} wall ${w_val:g} toward VWAP ${vwap:.2f} (RVOL {rvol:.1f}x)",
                     }
+        # V-shaped recovery reclaim: washed-out prior daily RSI(2) <= 10 reclaiming VWAP + upper range / prior close
+        sw_rsi2 = (swing or {}).get("rsi2")
+        sw_pdc = (swing or {}).get("pdc")
+        v_reclaim = (
+            sw_rsi2 is not None and float(sw_rsi2) <= 10.0
+            and spot > vwap
+            and ((st.get("range_pos_pct") or 0) >= 55.0 or (sw_pdc and spot > float(sw_pdc) * 1.005))
+            and (rvol is not None and rvol >= gate["min_rvol"])
+        )
+        if v_reclaim:
+            v_entry = round(spot, 2)
+            if st.get("atr_5m"):
+                from src.tracking.trade_rules import compute_dynamic_stop
+                dyn_v = compute_dynamic_stop(
+                    entry=v_entry, atr=float(st["atr_5m"]), side="LONG", horizon="INTRADAY",
+                    or_low=orl, or_high=orh, vwap=vwap, session_lod=st.get("lod"),
+                    em_dollar=float(em["dollar"]) if (em.get("priced") and em.get("dollar")) else None,
+                    wall=gx.get("put_wall"), setup_type="V_RECLAIM_LONG",
+                )
+                v_stop = dyn_v["stop"]
+            else:
+                v_stop = round(min(vwap, or_mid), 2)
+            v_risk = v_entry - v_stop
+            if v_risk >= MIN_STOP_PCT * v_entry:
+                v_t1, _ = _cap_t1("LONG", v_entry, v_entry + 2.0 * v_risk, em, gx)
+                v_rr = round((v_t1 - v_entry) / v_risk, 2)
+                if v_rr >= gate["min_rr"]:
+                    return {
+                        **base, "state": "TRIGGERED", "setup_type": "V_RECLAIM_LONG", "side": "LONG",
+                        "entry": v_entry, "trigger": round(vwap, 2), "stop": v_stop,
+                        "stop_mode": "5M_CLOSE", "catastrophic_r": 1.75,
+                        "target_1": v_t1, "rr": v_rr,
+                        "option": _intraday_option(sym, "LONG", v_entry, v_t1, v_stop, exp, iv_rank),
+                        "why": f"V-shaped recovery reclaim above VWAP ${vwap:.2f} off RSI(2)={float(sw_rsi2):.0f} washout (RVOL {rvol:.1f}x)",
+                    }
         fav = gx["tailwind"] if gx["tailwind"] in ("LONG", "SHORT") else ("LONG" if spot >= or_mid else "SHORT")
         trig = round(orh if fav == "LONG" else orl, 2)
-        p_stop = round(min(vwap, or_mid) if fav == "LONG" else max(vwap, or_mid), 2)
+        if st.get("atr_5m"):
+            from src.tracking.trade_rules import compute_dynamic_stop
+            dyn_p = compute_dynamic_stop(
+                entry=trig, atr=float(st["atr_5m"]), side=fav, horizon="INTRADAY",
+                or_low=orl, or_high=orh, vwap=vwap,
+                em_dollar=float(em["dollar"]) if (em.get("priced") and em.get("dollar")) else None,
+                setup_type="OR_BREAK",
+            )
+            p_stop = dyn_p["stop"]
+        else:
+            p_stop = round(min(vwap, or_mid) if fav == "LONG" else max(vwap, or_mid), 2)
         p_risk = (trig - p_stop) if fav == "LONG" else (p_stop - trig)
         preview: Dict[str, Any] = {"setup_type": "OR_BREAK_ARMED", "armed_side": fav, "armed_entry": trig}
         if p_risk >= MIN_STOP_PCT * trig:
@@ -661,7 +852,8 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
             p_t1, _ = _cap_t1(fav, trig, p_raw, em, gx)
             p_rr = round(((p_t1 - trig) if fav == "LONG" else (trig - p_t1)) / p_risk, 2)
             if p_rr >= gate["min_rr"]:
-                preview.update({"stop": p_stop, "target_1": p_t1, "rr": p_rr})
+                preview.update({"stop": p_stop, "target_1": p_t1, "rr": p_rr,
+                                "option": _intraday_option(sym, fav, trig, p_t1, p_stop, exp, iv_rank) if exp else None})
         return {**base, **preview, "state": "ARMED",
                 "why": f"Inside OR ${orl:.2f}-${orh:.2f}; armed {fav} break {'above' if fav == 'LONG' else 'below'} ${trig:.2f} on RVOL >= {gate['min_rvol']}x"}
 
@@ -710,12 +902,22 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
         return {
             **base, "state": st_code, "setup_type": "VWAP_RETEST",
             "retest_entry": retest, "stop": r_stop, "target_1": r_t1, "rr": r_rr,
+            "option": _intraday_option(sym, side, retest, r_t1, r_stop, exp, iv_rank) if exp else None,
             "why": f"{why_prefix}; wait for retest near ${retest:.2f} (stop ${r_stop:.2f}, T1 ${r_t1:.2f})",
         }
 
     # 4. Actionable OR Breakout inside chase band & session EM
     entry = round(spot, 2)
-    stop = round(min(vwap, or_mid), 2) if side == "LONG" else round(max(vwap, or_mid), 2)
+    if st.get("atr_5m"):
+        from src.tracking.trade_rules import compute_dynamic_stop
+        dyn_b = compute_dynamic_stop(
+            entry=entry, atr=float(st["atr_5m"]), side=side, horizon="INTRADAY",
+            or_low=orl, or_high=orh, vwap=vwap, em_dollar=em_dollar or None, setup_type="OR_BREAK",
+        )
+        stop, stop_basis = dyn_b["stop"], dyn_b["basis"]
+    else:
+        stop = round(min(vwap, or_mid), 2) if side == "LONG" else round(max(vwap, or_mid), 2)
+        stop_basis = "VWAP_OR_MID (5m close)"
     risk = (entry - stop) if side == "LONG" else (stop - entry)
     if risk <= 0 or risk < MIN_STOP_PCT * entry:
         return {**base, "state": "STAND_ASIDE", "side": side,
@@ -745,7 +947,8 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     return {
         **base, "state": "TRIGGERED", "setup_type": "OR_BREAK", "entry": entry,
         "trigger": orh if side == "LONG" else orl,
-        "stop": stop, "target_1": t1, "rr": rr,
+        "stop": stop, "stop_basis": stop_basis, "stop_mode": "5M_CLOSE", "catastrophic_r": 1.75,
+        "target_1": t1, "rr": rr,
         "wall_capped": wall_capped,
         "em_low": em.get("low"), "em_high": em.get("high"),
         "em_dollar": em.get("dollar"), "em_priced": bool(em.get("priced")),
@@ -757,10 +960,147 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     }
 
 
-# ---------------------------------------------------------------- swing plan
+# ---------------------------------------------------------------- swing & condor pricing
+
+def condor_math(
+    put_long_k: float, put_short_k: float, call_short_k: float, call_long_k: float,
+    mid_pl: float, mid_ps: float, mid_cs: float, mid_cl: float,
+    min_credit_pct: float = 0.20,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """4-leg Iron Condor math from live leg mids: (numbers, None) or (None, reason)."""
+    if not (put_long_k < put_short_k < call_short_k < call_long_k):
+        return None, f"bad condor ordering: {put_long_k:g}/{put_short_k:g}P · {call_short_k:g}/{call_long_k:g}C"
+    put_w = round(put_short_k - put_long_k, 4)
+    call_w = round(call_long_k - call_short_k, 4)
+    if abs(put_w - call_w) > 1e-4:
+        return None, f"asymmetric condor wings ({put_w:g}P vs {call_w:g}C)"
+    max_w = max(put_w, call_w)
+    put_cr = mid_ps - mid_pl
+    call_cr = mid_cs - mid_cl
+    credit = put_cr + call_cr
+    if put_cr <= 0 or call_cr <= 0:
+        return None, f"wing credit non-positive (put {put_cr:.2f}, call {call_cr:.2f})"
+    if not (0 < credit < max_w):
+        return None, f"bad condor credit {credit:.2f} vs width {max_w:.2f}"
+    if credit / max_w < min_credit_pct:
+        return None, f"credit/width {credit / max_w:.0%} below {min_credit_pct:.0%}"
+    max_loss = round((max_w - credit) * 100, 2)
+    return {
+        "put_long_strike": put_long_k,
+        "put_short_strike": put_short_k,
+        "call_short_strike": call_short_k,
+        "call_long_strike": call_long_k,
+        "legs_label": f"{put_long_k:g}/{put_short_k:g}P · {call_short_k:g}/{call_long_k:g}C",
+        "wing_width": round(max_w, 2),
+        "put_credit": round(put_cr, 2),
+        "call_credit": round(call_cr, 2),
+        "mid_credit": round(credit, 2),
+        "take_profit_debit": round(credit * 0.50, 2),
+        "max_profit": round(credit * 100, 2),
+        "max_loss": max_loss,
+        "cost_usd": max_loss,
+        "lower_breakeven": round(put_short_k - credit, 2),
+        "upper_breakeven": round(call_short_k + credit, 2),
+        "credit_pct_width": round(credit / max_w * 100, 1),
+        "r_at_t1": round(credit / (max_w - credit), 2),
+    }, None
+
+
+def _pick_condor(
+    sym: str, exp: str, spot: float, floor_px: float, ceiling_px: float,
+    min_credit_pct: float = 0.20, max_loss_cap: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Choose symmetric 4-leg Iron Condor strikes strictly outside [floor_px, ceiling_px] and price live."""
+    from src.clients.options_client import get_option_legs
+
+    legs = get_option_legs(sym, exp)
+    if not legs or not legs.get("legs"):
+        return {"structure": "IRON_CONDOR", "expiration": exp, "priced": False, "why": "no chain"}
+    strikes = sorted({k for (_, k) in legs["legs"]})
+
+    def _quote_ok(cp: str, k: float) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+        q = legs["legs"].get((cp, k)) or {}
+        m = float(q.get("mid") or 0.0)
+        if m <= 0:
+            return None, None, None, None
+        b, a = q.get("bid"), q.get("ask")
+        bf = af = None
+        if b is not None and a is not None:
+            bf, af = float(b or 0.0), float(a or 0.0)
+            if bf <= 0 or af <= 0 or af < bf or (af - bf) / m > 0.35:
+                return None, None, None, None
+        d = q.get("delta")
+        return m, (float(d) if d is not None else None), bf, af
+
+    put_cands = [k for k in strikes if k <= floor_px and _quote_ok("P", k)[0] is not None]
+    call_cands = [k for k in strikes if k >= ceiling_px and _quote_ok("C", k)[0] is not None]
+    if len(put_cands) < 2 or len(call_cands) < 2:
+        return {"structure": "IRON_CONDOR", "expiration": exp, "dte": legs.get("dte"),
+                "priced": False, "why": f"insufficient strikes outside ${floor_px:.2f}-${ceiling_px:.2f}"}
+
+    # Step outward (up to 3 strikes) if short leg delta exceeds 0.30 so tight walls never sell ATM gamma
+    min_ps_idx = max(1, len(put_cands) - 4)
+    ps_idx = len(put_cands) - 1
+    while ps_idx > min_ps_idx:
+        _, d_p, _, _ = _quote_ok("P", put_cands[ps_idx])
+        if d_p is None or abs(d_p) <= 0.30:
+            break
+        ps_idx -= 1
+    max_cs_idx = min(len(call_cands) - 2, 3)
+    cs_idx = 0
+    while cs_idx < max_cs_idx:
+        _, d_c, _, _ = _quote_ok("C", call_cands[cs_idx])
+        if d_c is None or abs(d_c) <= 0.30:
+            break
+        cs_idx += 1
+
+    ps, cs = put_cands[ps_idx], call_cands[cs_idx]
+    mps, _, bps, _ = _quote_ok("P", ps)
+    mcs, _, bcs, _ = _quote_ok("C", cs)
+    if mps is None or mcs is None or ps >= cs:
+        return {"structure": "IRON_CONDOR", "expiration": exp, "dte": legs.get("dte"),
+                "priced": False, "why": "short wings unpriced or crossed"}
+
+    widths = (5.0, 2.5, 3.0, 2.0, 1.0, 10.0) if spot >= 350 else (2.0, 2.5, 3.0, 1.0, 5.0)
+    last_why = "no matching symmetric long wings"
+    over_budget_fallback: Optional[Dict[str, Any]] = None
+    for w in widths:
+        pl = next((k for k in reversed(put_cands[:ps_idx]) if abs((ps - k) - w) < 1e-4), None)
+        cl = next((k for k in call_cands[cs_idx + 1:] if abs((k - cs) - w) < 1e-4), None)
+        if pl is None or cl is None:
+            continue
+        mpl, _, _, apl = _quote_ok("P", pl)
+        mcl, _, _, acl = _quote_ok("C", cl)
+        if mpl is None or mcl is None:
+            continue
+        nat_cr = None
+        if bps is not None and apl is not None and bcs is not None and acl is not None:
+            nat_cr = round((bps - apl) + (bcs - acl), 2)
+            if nat_cr <= 0:
+                last_why = f"natural 4-leg bid/ask credit non-positive (${nat_cr:.2f})"
+                continue
+        nums, why = condor_math(pl, ps, cs, cl, mpl, mps, mcs, mcl, min_credit_pct=min_credit_pct)
+        if nums is not None:
+            if nat_cr is not None:
+                nums["natural_credit"] = nat_cr
+            cand = {"structure": "IRON_CONDOR", "expiration": exp, "dte": legs.get("dte"), **nums, "priced": True}
+            if max_loss_cap is None or float(nums["max_loss"]) <= max_loss_cap:
+                return cand
+            over_budget_fallback = over_budget_fallback or cand
+        else:
+            last_why = why or last_why
+
+    if over_budget_fallback is not None:
+        return over_budget_fallback
+    return {"structure": "IRON_CONDOR", "expiration": exp, "dte": legs.get("dte"),
+            "put_short_strike": ps, "call_short_strike": cs, "priced": False, "why": last_why}
+
 
 def _pick_spread(sym: str, exp: str, structure: str, spot: float, t1: float, stop: float) -> Dict[str, Any]:
-    """Choose strikes for a 14-45 DTE defined-risk structure and price both legs live."""
+    """Choose strikes for a defined-risk structure (verticals or 4-leg IRON_CONDOR) and price live."""
+    if str(structure or "").upper() == "IRON_CONDOR":
+        lo, hi = (min(stop, t1), max(stop, t1))
+        return _pick_condor(sym, exp, spot, lo, hi)
     from src.clients.options_client import get_option_legs
     from src.logic.order_ticket import spread_math
 
@@ -900,6 +1240,7 @@ def _swing_plan(sym: str, spot: float, now: datetime, rth_open: bool,
         return {**base, "state": "WAIT", "why": "ATR/RSI2 unavailable on daily bars"}
 
     rule = side = None
+    entry_override = None
     stop = t1 = 0.0
     if sma200 and c > sma200 and rsi2 < 10:
         rule, side = "INDEX_RSI2_PULLBACK_LONG", "LONG"
@@ -907,6 +1248,12 @@ def _swing_plan(sym: str, spot: float, now: datetime, rth_open: bool,
     elif sma50 and sma200 and c > sma50 > sma200 and lo <= ema20 and ema20 > ema20_prev and rsi2 < 25:
         rule, side = "INDEX_20EMA_TREND_LONG", "LONG"
         stop, t1 = c - 1.25 * atr, c + 2.0 * atr
+    elif sma200 and c < sma200 and rsi2 <= 5.0 and spot > c * 1.005 and spot > pdl_prev:
+        # V-shaped capitulation reclaim: extreme 2-bar washout (RSI2 <= 5) below SMA200 actively reclaiming prior low & close
+        rule, side = "INDEX_CAPITULATION_RECLAIM_LONG", "LONG"
+        entry_override = round(spot, 2)
+        stop = min(lo, float(low_20 or lo)) - 0.5 * atr
+        t1 = max(ema20, spot + 1.5 * max(spot - stop, atr))
     elif sma200 and c < sma200 and (rsi2 > 85 or (h >= ema20 and ema20 < ema20_prev and c < ema20)):
         rule, side = "INDEX_BEAR_RALLY_SHORT", "SHORT"
         stop, t1 = c + 1.5 * atr, c - 2.25 * atr
@@ -914,13 +1261,17 @@ def _swing_plan(sym: str, spot: float, now: datetime, rth_open: bool,
         ctx = f"RSI2 {rsi2:.0f}, close ${c:.2f} vs SMA200 ${sma200:.2f}" if sma200 else "no SMA200"
         watch = ""
         if sma200 and c < sma200:
-            watch = (f"; watch: rally into EMA20 ${ema20:.2f} with rejection (RSI2 > 85 or high >= EMA20 while falling)"
-                     f" -> bear-rally short; reclaim of SMA200 ${sma200:.2f} flips bias")
+            if rsi2 <= 10.0:
+                watch = (f"; capitulation watch (RSI2 {rsi2:.0f}): reclaim above prior low ${pdl_prev:.2f} & close ${c:.2f}"
+                         f" -> V-recovery call spread toward EMA20 ${ema20:.2f}; failed rally into EMA20 -> bear-rally short")
+            else:
+                watch = (f"; watch: rally into EMA20 ${ema20:.2f} with rejection (RSI2 > 85 or high >= EMA20 while falling)"
+                         f" -> bear-rally short; reclaim of SMA200 ${sma200:.2f} flips bias")
         elif sma200:
             watch = f"; watch: RSI2 < 10 pullback holding SMA200 ${sma200:.2f} -> pullback long"
         return {**base, "why": f"No index swing signal on last closed bar ({ctx}){watch}"}
 
-    entry = round(c, 2)
+    entry = entry_override if entry_override is not None else round(c, 2)
     stop, t1 = round(stop, 2), round(t1, 2)
     risk = (entry - stop) if side == "LONG" else (stop - entry)
     # Never emit a plan whose levels cannot exist (zero/garbage bar, inverted stop/target)
@@ -931,7 +1282,8 @@ def _swing_plan(sym: str, spot: float, now: datetime, rth_open: bool,
     rr = round(abs(t1 - entry) / risk, 2) if risk > 0 else 0.0
     measured = rule_is_measured(rule)
     ivr = base["iv_rank"]
-    credit = bool(ivr is not None and ivr >= 50)
+    # V-recovery capitulation bounce always buys convex BULL_CALL_SPREAD upside rather than capping gain with short puts
+    credit = bool(ivr is not None and ivr >= 50) and rule != "INDEX_CAPITULATION_RECLAIM_LONG"
     structure = (("BULL_PUT_SPREAD" if credit else "BULL_CALL_SPREAD") if side == "LONG"
                  else ("BEAR_CALL_SPREAD" if credit else "BEAR_PUT_SPREAD"))
     option: Dict[str, Any] = {"structure": structure, "priced": False, "why": "no expiry in 14-45 DTE"}
@@ -943,17 +1295,429 @@ def _swing_plan(sym: str, spot: float, now: datetime, rth_open: bool,
         **base, "rule": rule, "state": "TRIGGERED", "side": side,
         "measured": measured, "verdict": "MEASURED" if measured else "UNMEASURED",
         "conviction": 8 if measured else 4,
-        "entry": entry, "entry_method": "NEXT_OPEN",
+        "entry": entry,
+        "entry_method": "INTRADAY_RECLAIM" if rule == "INDEX_CAPITULATION_RECLAIM_LONG" else "NEXT_OPEN",
         "stop": stop, "target_1": t1, "rr": rr,
-        "structure": structure, "iv_rank": ivr,
+        # NOTE: do not clobber base["structure"] (the market-structure dict) with the spread
+        # name — the spread name already lives in option["structure"].
+        "iv_rank": ivr,
         "option": option,
-        "exit_rule": "next-open entry; stop/T1 or 21 bars",
+        "exit_rule": "reclaim entry; stop/T1 (EMA20) or 14 bars" if rule == "INDEX_CAPITULATION_RECLAIM_LONG" else "next-open entry; stop/T1 or 21 bars",
         "why": f"{rule.replace('INDEX_', '').replace('_', ' ')} on {sig['date']} close "
                f"(RSI2 {rsi2:.0f}, {'credit' if credit else 'debit'} structure, IVR {ivr if ivr is not None else 'n/a'})",
     }
 
 
 # ---------------------------------------------------------------- orchestration
+
+def _size_option_contracts(
+    max_loss_usd: float, equity: Optional[float] = None,
+    dry_powder: Optional[float] = None, vix: Optional[float] = None,
+) -> Tuple[Optional[int], Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Shared risk-budget sizer: returns (contracts, risk_usd, budget_usd, tranche_usd, deploy_pct)."""
+    deploy_pct = None
+    try:
+        from src.ui.services.deploy_planner import vix_pace
+
+        pace = vix_pace(vix)
+        deploy_pct = (pace or {}).get("deploy_pct")
+    except Exception:
+        pass
+    tranche = round(dry_powder * deploy_pct, 2) if (dry_powder and deploy_pct) else None
+    limits = [x for x in ((equity * 0.005) if equity else None, (equity * 0.025) if equity else None, tranche) if x]
+    budget = round(min(limits), 2) if limits else None
+    if max_loss_usd <= 0:
+        return None, None, budget, tranche, deploy_pct
+    if budget is not None:
+        cts = max(0, int(budget // max_loss_usd))
+    else:
+        cts = 1
+    return cts, round(cts * max_loss_usd, 2), budget, tranche, deploy_pct
+
+
+def _condor_0dte_plan(
+    sym: str, spot: float, now: datetime, st: Dict[str, Any], gate: Dict[str, Any],
+    gex: Optional[Dict[str, Any]] = None, iv_rank: Optional[float] = None,
+    vix: Optional[float] = None, equity: Optional[float] = None, dry_powder: Optional[float] = None,
+) -> Dict[str, Any]:
+    """0DTE (or 1DTE fallback) Iron Condor plan anchored strictly outside 0DTE Call/Put Walls + 15m OR."""
+    measured = rule_is_measured("INDEX_0DTE_CONDOR")
+    gx = _gex_bias(spot, gex)
+    em = st.get("em") or {}
+    day_open = st.get("day_open")
+    em_dollar = float(em["dollar"]) if (em.get("priced") and em.get("dollar")) else 0.0
+    em_used_pct = round(abs(spot - day_open) / em_dollar * 100, 0) if (em_dollar > 0 and day_open) else None
+    exp = em.get("expiration")
+    dte = em.get("dte")
+    horizon = "1DTE" if dte == 1 else "0DTE"
+    hm = now.hour * 60 + now.minute
+
+    base: Dict[str, Any] = {
+        "rule": "INDEX_0DTE_CONDOR", "horizon": horizon, "measured": measured,
+        "verdict": "MEASURED" if measured else "UNMEASURED",
+        "conviction": 7 if measured else 4, "state": "WAIT", "side": "CONDOR",
+        "structure": "IRON_CONDOR", "time_box": "50% credit take-profit or flat by 15:30 ET",
+        "gex_bias": gx["bias"], "gex_regime": gx["regime"], "gamma_flip": gx["gamma_flip"],
+        "call_wall": gx["call_wall"], "put_wall": gx["put_wall"],
+        "or_high": st.get("or_high"), "or_low": st.get("or_low"), "em_used_pct": em_used_pct,
+        "iv_rank": iv_rank,
+    }
+    if not gate.get("allowed"):
+        if gate.get("code") == "OR_FORMING" and spot > 0:
+            # 09:30-09:45 ET at the open: price provisional 0DTE condor wings outside early range + walls so contracts are visible right at the bell
+            pw_o, cw_o = gx.get("put_wall"), gx.get("call_wall")
+            open_buf = max(spot * 0.004, 0.35 * em_dollar)
+            lod_o = float(st["lod"]) if st.get("lod") else (spot - open_buf)
+            hod_o = float(st["hod"]) if st.get("hod") else (spot + open_buf)
+            fl_o = round(min([lod_o, spot - open_buf] + ([float(pw_o)] if pw_o is not None and float(pw_o) <= spot else [])), 2)
+            ce_o = round(max([hod_o, spot + open_buf] + ([float(cw_o)] if cw_o is not None and float(cw_o) >= spot else [])), 2)
+            _, _, pre_b, _, _ = _size_option_contracts(1.0, equity, dry_powder, vix)
+            exp_o = exp
+            if not exp_o and not os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from src.clients.options_client import get_option_expiries
+
+                    exps_o = get_option_expiries(sym, 0, 1)
+                    exp_o = exps_o[0] if exps_o else None
+                except Exception:
+                    exp_o = None
+            opt_o = (_pick_condor(sym, exp_o, spot, fl_o, ce_o, min_credit_pct=0.20, max_loss_cap=pre_b)
+                     if exp_o else {"structure": "IRON_CONDOR", "priced": False, "why": "no 0DTE/1DTE expiry"})
+            if opt_o.get("dte") is not None:
+                base["horizon"] = "1DTE" if int(opt_o["dte"]) == 1 else f"{int(opt_o['dte'])}DTE"
+            base.update({"floor_anchor": fl_o, "ceiling_anchor": ce_o, "option": opt_o})
+            if opt_o.get("priced"):
+                cts_o, risk_o, bgt_o, tr_o, _ = _size_option_contracts(float(opt_o["max_loss"]), equity, dry_powder, vix)
+                ps_o, cs_o = opt_o["put_short_strike"], opt_o["call_short_strike"]
+                return {
+                    **base, "state": "ARMED", "setup_type": "0DTE_OPENING_CONDOR",
+                    "entry": round(spot, 2), "stop_low": ps_o, "stop_high": cs_o,
+                    "stop": f"<{ps_o:g} / >{cs_o:g} (5m close)",
+                    "target_1": opt_o["take_profit_debit"], "rr": opt_o["r_at_t1"],
+                    "contracts": cts_o, "risk_usd": risk_o, "budget_usd": bgt_o, "tranche_usd": tr_o,
+                    "why": (f"09:30-09:45 OR forming: provisional {base['horizon']} condor {opt_o['legs_label']} "
+                            f"@ ${opt_o['mid_credit']:.2f} credit (finalizes OR wings at 09:45 ET)"),
+                }
+            return {**base, "state": "WAIT", "why": "15m Opening Range forming (09:30-09:45 ET); awaiting 0DTE wing quotes"}
+        st_code = "WAIT" if gate.get("code") == "OR_FORMING" else "BLOCKED"
+        return {**base, "state": st_code, "why": gate.get("why") or "Outside permitted RTH window"}
+    if hm >= 840:
+        return {**base, "state": "BLOCKED",
+                "why": "0DTE Iron Condor cutoff (>= 14:00 ET): late-day gamma pin risk outweighs remaining theta"}
+    orl, orh = st.get("or_low"), st.get("or_high")
+    if not st.get("or_defined") or not orl or not orh or float(orl) >= float(orh):
+        return {**base, "state": "WAIT", "why": "Waiting for 15m Opening Range to anchor condor wings"}
+    orl_f, orh_f = float(orl), float(orh)
+    if not (orl_f <= spot <= orh_f):
+        return {**base, "state": "STAND_ASIDE",
+                "why": f"Spot ${spot:.2f} broke outside OR ${orl_f:.2f}-${orh_f:.2f}; directional move active — skip 0DTE condor"}
+    if em_used_pct is not None and em_used_pct >= 85:
+        return {**base, "state": "STAND_ASIDE",
+                "why": f"{em_used_pct:.0f}% of session EM (${em_dollar:.2f}) already traveled — range expanded, skip 0DTE condor"}
+
+    pw, cw = gx.get("put_wall"), gx.get("call_wall")
+    min_buf = spot * 0.002
+    floor_cands = [orl_f, spot - min_buf] + ([float(pw)] if pw is not None and float(pw) <= spot else [])
+    ceil_cands = [orh_f, spot + min_buf] + ([float(cw)] if cw is not None and float(cw) >= spot else [])
+    floor_px, ceiling_px = round(min(floor_cands), 2), round(max(ceil_cands), 2)
+    base.update({"floor_anchor": floor_px, "ceiling_anchor": ceiling_px})
+
+    _, _, pre_budget, _, _ = _size_option_contracts(1.0, equity, dry_powder, vix)
+    if not exp:
+        try:
+            from src.clients.options_client import get_option_expiries
+
+            exps = get_option_expiries(sym, 0, 1)
+            exp = exps[0] if exps else None
+        except Exception:
+            exp = None
+    option = (_pick_condor(sym, exp, spot, floor_px, ceiling_px, min_credit_pct=0.20, max_loss_cap=pre_budget)
+              if exp else {"structure": "IRON_CONDOR", "priced": False, "why": "no 0DTE/1DTE expiry"})
+    if option.get("dte") is not None:
+        base["horizon"] = "1DTE" if int(option["dte"]) == 1 else f"{int(option['dte'])}DTE"
+    base["option"] = option
+
+    rvol = st.get("rvol")
+    if gx["regime"] == "SHORT_GAMMA" and (rvol or 0) >= 1.3:
+        return {**base, "state": "STAND_ASIDE",
+                "why": f"0DTE SHORT_GAMMA with RVOL {float(rvol):.1f}x — volatility expansion headwind for 0DTE condor"}
+
+    in_0dte_walls = (pw is None or float(pw) <= spot) and (cw is None or spot <= float(cw))
+    if (gx["regime"] == "LONG_GAMMA" or gx["bias"] == "PINNED") and in_0dte_walls:
+        if not option.get("priced"):
+            return {**base, "state": "ARMED", "setup_type": "0DTE_CONDOR_BOX",
+                    "why": f"0DTE +GEX box (${floor_px:.2f}-${ceiling_px:.2f}) intact inside OR, but condor {option.get('why', 'unpriced')}"}
+        cts, risk_usd, budget, tranche, _ = _size_option_contracts(float(option["max_loss"]), equity, dry_powder, vix)
+        if budget is not None and not cts:
+            return {**base, "state": "STAND_ASIDE", "contracts": 0, "risk_usd": 0.0, "budget_usd": budget,
+                    "why": f"Priced condor max loss ${float(option['max_loss']):.0f} exceeds per-name risk budget ${budget:.0f}"}
+        ps, cs = option["put_short_strike"], option["call_short_strike"]
+        return {
+            **base, "state": "TRIGGERED", "setup_type": "0DTE_IRON_CONDOR",
+            "entry": round(spot, 2), "stop_low": ps, "stop_high": cs,
+            "stop": f"<{ps:g} / >{cs:g} (5m close)",
+            "target_1": option["take_profit_debit"], "rr": option["r_at_t1"],
+            "contracts": cts, "risk_usd": risk_usd, "budget_usd": budget, "tranche_usd": tranche,
+            "why": (f"0DTE +GEX ({gx['bias']}) inside OR ${orl_f:.2f}-${orh_f:.2f}: sell {option['legs_label']} "
+                    f"for ${option['mid_credit']:.2f} credit ({option['credit_pct_width']:.0f}% of ${option['wing_width']:g}w, "
+                    f"BE ${option['lower_breakeven']:.2f}-${option['upper_breakeven']:.2f})"),
+        }
+
+    if option.get("priced"):
+        cts, risk_usd, budget, tranche, _ = _size_option_contracts(float(option["max_loss"]), equity, dry_powder, vix)
+        ps, cs = option["put_short_strike"], option["call_short_strike"]
+        gex_tag = (
+            "spot outside 0DTE wall (reclaim needed)" if not in_0dte_walls
+            else ("0DTE -GEX (flip reclaim needed)" if gx["regime"] == "SHORT_GAMMA" else "0DTE GEX unconfirmed")
+        )
+        return {
+            **base, "state": "ARMED", "setup_type": "0DTE_CONDOR_WATCH",
+            "entry": round(spot, 2), "stop_low": ps, "stop_high": cs,
+            "stop": f"<{ps:g} / >{cs:g} (5m close)",
+            "target_1": option["take_profit_debit"], "rr": option["r_at_t1"],
+            "contracts": cts, "risk_usd": risk_usd, "budget_usd": budget, "tranche_usd": tranche,
+            "why": (f"Inside OR ${orl_f:.2f}-${orh_f:.2f} ({gex_tag}): reference {option['legs_label']} "
+                    f"at ${option['mid_credit']:.2f} credit — wait for 0DTE +GEX pin before selling"),
+        }
+    wall_note = " (spot outside 0DTE wall — reclaim needed)" if not in_0dte_walls else ""
+    return {**base, "state": "WAIT",
+            "why": f"Inside OR ${orl_f:.2f}-${orh_f:.2f}, {gx['regime']}{wall_note} — {option.get('why', 'no priced condor')}"}
+
+
+def _swing_condor_plan(
+    sym: str, spot: float, now: datetime, swing: Dict[str, Any],
+    swing_gex: Optional[Dict[str, Any]] = None, vix: Optional[float] = None,
+    equity: Optional[float] = None, dry_powder: Optional[float] = None,
+) -> Dict[str, Any]:
+    """14-45 DTE Iron Condor when index is range-bound inside 20d bounds with elevated IV (IVR >= 40)."""
+    measured = rule_is_measured("INDEX_SWING_CONDOR")
+    sgx = _gex_bias(spot, swing_gex)
+    ivr = swing.get("iv_rank")
+    atr = float(swing.get("atr14") or 0.0)
+    low_20, high_20 = swing.get("low_20"), swing.get("high_20")
+    stx = (swing.get("structure") or {}).get("state")
+    base: Dict[str, Any] = {
+        "rule": "INDEX_SWING_CONDOR", "horizon": "14-45 DTE", "measured": measured,
+        "verdict": "MEASURED" if measured else "UNMEASURED",
+        "conviction": 7 if measured else 4, "state": "FLAT", "side": "CONDOR",
+        "structure": "IRON_CONDOR", "time_box": "50% credit take-profit or 21 DTE roll/close",
+        "gex_bias": sgx["bias"], "gex_regime": sgx["regime"], "iv_rank": ivr,
+    }
+    if swing.get("state") == "TRIGGERED":
+        return {**base, "why": f"Directional swing signal ({swing.get('rule')}) active; skip neutral swing condor"}
+    if atr <= 0 or not low_20 or not high_20:
+        return {**base, "state": "WAIT", "why": "Daily 20d range / ATR unavailable for swing condor"}
+    if not (float(low_20) < spot < float(high_20)):
+        return {**base, "state": "STAND_ASIDE",
+                "why": f"Spot ${spot:.2f} outside 20d range (${float(low_20):.2f}-${float(high_20):.2f}); trending — skip swing condor"}
+    vol_ok = (ivr is not None and float(ivr) >= 40.0) or (ivr is None and vix is not None and float(vix) >= 20.0)
+    if not vol_ok:
+        return {**base, "why": f"IVR {f'{float(ivr):.0f}%' if ivr is not None else 'n/a'} < 40% floor for 30-DTE condor premium"}
+
+    pw, cw = sgx.get("put_wall"), sgx.get("call_wall")
+    floor_cands = [spot - 1.25 * atr, float(low_20)] + ([float(pw)] if pw is not None and float(pw) < spot else [])
+    ceil_cands = [spot + 1.25 * atr, float(high_20)] + ([float(cw)] if cw is not None and float(cw) > spot else [])
+    floor_px, ceiling_px = round(min(floor_cands), 2), round(max(ceil_cands), 2)
+    _, _, pre_budget, _, _ = _size_option_contracts(1.0, equity, dry_powder, vix)
+    exps = _swing_expiries(sym)
+    exp = min(exps, key=lambda e: abs((date.fromisoformat(e) - now.date()).days - 30)) if exps else None
+    option = (_pick_condor(sym, exp, spot, floor_px, ceiling_px, min_credit_pct=0.20, max_loss_cap=pre_budget)
+              if exp else {"structure": "IRON_CONDOR", "priced": False, "why": "no expiry in 14-45 DTE"})
+    base.update({"floor_anchor": floor_px, "ceiling_anchor": ceiling_px, "option": option})
+    if not option.get("priced"):
+        return {**base, "state": "WAIT", "why": f"30-DTE condor outside ${floor_px:.2f}-${ceiling_px:.2f}: {option.get('why', 'unpriced')}"}
+
+    cts, risk_usd, budget, tranche, _ = _size_option_contracts(float(option["max_loss"]), equity, dry_powder, vix)
+    if budget is not None and not cts:
+        return {**base, "state": "STAND_ASIDE", "contracts": 0, "risk_usd": 0.0, "budget_usd": budget,
+                "why": f"30-DTE condor max loss ${float(option['max_loss']):.0f} exceeds per-name risk budget ${budget:.0f}"}
+    ps, cs = option["put_short_strike"], option["call_short_strike"]
+    is_trig = sgx["regime"] == "LONG_GAMMA" or stx == "INSIDE_PRIOR_RANGE"
+    return {
+        **base, "state": "TRIGGERED" if is_trig else "ARMED", "setup_type": "SWING_IRON_CONDOR",
+        "entry": round(spot, 2), "stop_low": ps, "stop_high": cs,
+        "stop": f"<{ps:g} / >{cs:g} (daily close)",
+        "target_1": option["take_profit_debit"], "rr": option["r_at_t1"],
+        "contracts": cts, "risk_usd": risk_usd, "budget_usd": budget, "tranche_usd": tranche,
+        "why": (f"Range-bound inside 20d (${float(low_20):.2f}-${float(high_20):.2f}) with IVR "
+                f"{f'{float(ivr):.0f}%' if ivr is not None else 'elevated'}: {option['legs_label']} "
+                f"({option.get('expiration')}) @ ${option['mid_credit']:.2f} credit "
+                f"(BE ${option['lower_breakeven']:.2f}-${option['upper_breakeven']:.2f})"),
+    }
+
+
+def _fmt_opt_summary(opt: Optional[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[float]]:
+    """Return (legs_text, pricing_text, max_profit_usd, max_loss_usd) for 1-, 2-, or 4-leg options."""
+    if not opt or not opt.get("priced"):
+        return None, (f"unpriced ({opt.get('why')})" if opt and opt.get("why") else None), None, None
+    if opt.get("structure") == "IRON_CONDOR":
+        legs = opt.get("legs_label") or (
+            f"{opt.get('put_long_strike'):g}/{opt.get('put_short_strike'):g}P · "
+            f"{opt.get('call_short_strike'):g}/{opt.get('call_long_strike'):g}C"
+        )
+        pr = f"credit ${float(opt['mid_credit']):.2f} ({opt.get('credit_pct_width', 0):.0f}%w)"
+        return legs, pr, opt.get("max_profit"), opt.get("max_loss")
+    legs = (f"{opt.get('long_strike'):g}/{opt.get('short_strike'):g}"
+            if opt.get("long_strike") is not None and opt.get("short_strike") is not None
+            else f"{opt.get('strike') or opt.get('long_strike'):g}")
+    if opt.get("mid_credit") is not None:
+        pr = f"credit ${float(opt['mid_credit']):.2f}"
+    else:
+        deb = opt.get("mid_debit") if opt.get("mid_debit") is not None else opt.get("mid")
+        pr = f"debit ${float(deb):.2f}" if deb is not None else None
+    max_loss = opt.get("max_loss") if opt.get("max_loss") is not None else opt.get("cost_usd")
+    return legs, pr, opt.get("max_profit"), max_loss
+
+
+def _collect_active_trades(
+    sym: str, spot: float, intraday: Dict[str, Any], condor_0dte: Dict[str, Any],
+    swing: Dict[str, Any], swing_condor: Dict[str, Any], opp: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Unified trade book across 0DTE Condor, 0DTE Directional, Swing Directional, Swing Condor, and Re-armed Plans."""
+    trades: List[Dict[str, Any]] = []
+
+    # 1. 0DTE / 1DTE Iron Condor
+    if condor_0dte and condor_0dte.get("state") in ("TRIGGERED", "ARMED"):
+        c_opt = condor_0dte.get("option") or {}
+        legs, pr, mp, ml = _fmt_opt_summary(c_opt)
+        be = (f"${c_opt['lower_breakeven']:.2f}–${c_opt['upper_breakeven']:.2f}"
+              if c_opt.get("priced") and c_opt.get("lower_breakeven") else None)
+        trades.append({
+            "symbol": sym, "lane": "0DTE_CONDOR", "horizon": condor_0dte.get("horizon") or "0DTE",
+            "state": condor_0dte["state"], "side": "CONDOR", "structure": "IRON_CONDOR",
+            "measured": bool(condor_0dte.get("measured")), "verdict": condor_0dte.get("verdict", "UNMEASURED"),
+            "measurement": condor_0dte.get("measurement"),
+            "legs_text": legs or f"outside ${condor_0dte.get('floor_anchor', 0):.2f}-${condor_0dte.get('ceiling_anchor', 0):.2f}",
+            "expiration": c_opt.get("expiration"), "dte": c_opt.get("dte"),
+            "entry_text": f"Spot ${spot:.2f}" + (f" · BE {be}" if be else ""),
+            "stop_text": str(condor_0dte.get("stop") or f"<${condor_0dte.get('floor_anchor', 0):.2f} / >${condor_0dte.get('ceiling_anchor', 0):.2f}"),
+            "target_text": (f"TP @ ${c_opt['take_profit_debit']:.2f} (50% cr)" if c_opt.get("take_profit_debit") else "50% credit"),
+            "pricing_text": pr, "max_profit_usd": mp, "max_loss_usd": ml,
+            "rr": condor_0dte.get("rr"), "contracts": condor_0dte.get("contracts"),
+            "risk_usd": condor_0dte.get("risk_usd"), "time_box": condor_0dte.get("time_box"),
+            "why": condor_0dte.get("why"),
+        })
+
+    # 2. Intraday 0-2 DTE Directional (OR_BREAK, GEX_WALL_FADE, VWAP_RETEST, or best NEXT_SESSION branch)
+    if intraday:
+        ist = intraday.get("state")
+        i_opt = intraday.get("option") or {}
+        legs, pr, mp, ml = _fmt_opt_summary(i_opt)
+        if ist == "TRIGGERED":
+            trades.append({
+                "symbol": sym, "lane": "INTRADAY_DIRECTIONAL", "horizon": intraday.get("horizon", "0-2 DTE"),
+                "state": "TRIGGERED", "side": intraday.get("side"), "structure": i_opt.get("structure") or "INTRADAY_OPTION",
+                "measured": bool(intraday.get("measured")), "verdict": intraday.get("verdict", "UNMEASURED"),
+                "measurement": intraday.get("measurement"),
+                "legs_text": legs, "expiration": i_opt.get("expiration"), "dte": i_opt.get("dte"),
+                "entry_text": f"${float(intraday['entry']):.2f} ({intraday.get('setup_type', 'OR_BREAK')})",
+                "stop_text": f"${float(intraday['stop']):.2f}", "target_text": f"${float(intraday['target_1']):.2f}",
+                "pricing_text": pr, "max_profit_usd": mp, "max_loss_usd": ml,
+                "rr": intraday.get("rr"), "contracts": 1 if i_opt.get("priced") else None,
+                "risk_usd": ml, "time_box": intraday.get("time_box"), "why": intraday.get("why"),
+            })
+        elif (ist in ("ARMED", "EXHAUSTED_EM") or (ist == "WAIT" and intraday.get("setup_type") == "OPENING_DRIVE")) and (
+            intraday.get("armed_entry") or intraday.get("retest_entry")
+        ):
+            is_ret = intraday.get("retest_entry") is not None
+            is_open_drv = intraday.get("setup_type") == "OPENING_DRIVE"
+            epx = intraday["retest_entry"] if is_ret else intraday["armed_entry"]
+            side_i = intraday.get("side") or intraday.get("armed_side")
+            trades.append({
+                "symbol": sym, "lane": "INTRADAY_DIRECTIONAL",
+                "horizon": "0DTE OPEN" if is_open_drv else intraday.get("horizon", "0-2 DTE"),
+                "state": "ARMED", "side": side_i,
+                "structure": i_opt.get("structure") if i_opt.get("priced") else (
+                    "OPENING_DRIVE" if is_open_drv else ("RETEST_WAIT" if is_ret else "OR_BREAKOUT_STOP")
+                ),
+                "measured": bool(intraday.get("measured")), "verdict": intraday.get("verdict", "UNMEASURED"),
+                "measurement": intraday.get("measurement"),
+                "legs_text": legs, "expiration": i_opt.get("expiration"), "dte": i_opt.get("dte"),
+                "entry_text": f"{'Open Drive' if is_open_drv else ('Retest' if is_ret else 'Break')} ${float(epx):.2f}",
+                "stop_text": f"${float(intraday['stop']):.2f}" if intraday.get("stop") else "–",
+                "target_text": f"${float(intraday['target_1']):.2f}" if intraday.get("target_1") else "–",
+                "pricing_text": pr, "max_profit_usd": mp, "max_loss_usd": ml,
+                "rr": intraday.get("rr"), "contracts": 1 if i_opt.get("priced") else None, "risk_usd": ml,
+                "time_box": intraday.get("time_box"), "why": intraday.get("why"),
+            })
+        elif ist == "NEXT_SESSION" and intraday.get("branches"):
+            # Both conditional triggers are live plans -- rank by proximity to spot
+            # (most actionable first), never collapse to a single favored branch.
+            for br in sorted(intraday["branches"],
+                             key=lambda b: abs(float(b.get("entry") or 0) - spot)):
+                trades.append({
+                    "symbol": sym, "lane": "NEXT_SESSION_PREP", "horizon": "NEXT RTH",
+                    "state": "ARMED", "side": br.get("side"), "structure": br.get("label"),
+                    "measured": False, "verdict": "CONTEXT",
+                    "measurement": {"status": "CONTEXT", "badge": "NEXT-SESSION LEVEL"},
+                    "legs_text": None, "expiration": None, "dte": None,
+                    "entry_text": f"${float(br['entry']):.2f}", "stop_text": f"${float(br['stop']):.2f}",
+                    "target_text": f"${float(br['target_1']):.2f}", "pricing_text": None,
+                    "max_profit_usd": None, "max_loss_usd": None, "rr": br.get("rr"),
+                    "contracts": None, "risk_usd": None, "time_box": "Next session RTH", "why": br.get("why"),
+                })
+
+    # 3. Swing 14-45 DTE Directional
+    if swing and swing.get("state") == "TRIGGERED":
+        s_opt = swing.get("option") or {}
+        legs, pr, mp, ml = _fmt_opt_summary(s_opt)
+        trades.append({
+            "symbol": sym, "lane": "SWING_DIRECTIONAL", "horizon": "14-45 DTE",
+            "state": "TRIGGERED", "side": swing.get("side"), "structure": s_opt.get("structure") or "OPTION_SPREAD",
+            "measured": bool(swing.get("measured")), "verdict": swing.get("verdict", "UNMEASURED"),
+            "measurement": swing.get("measurement"),
+            "legs_text": legs, "expiration": s_opt.get("expiration"), "dte": s_opt.get("dte"),
+            "entry_text": f"${float(swing['entry']):.2f} ({swing.get('entry_method', 'NEXT_OPEN')})",
+            "stop_text": f"${float(swing['stop']):.2f}", "target_text": f"${float(swing['target_1']):.2f}",
+            "pricing_text": pr, "max_profit_usd": mp, "max_loss_usd": ml,
+            "rr": swing.get("rr"), "contracts": 1 if s_opt.get("priced") else None,
+            "risk_usd": ml, "time_box": swing.get("exit_rule"), "why": swing.get("why"),
+        })
+
+    # 4. Swing 14-45 DTE Iron Condor
+    if swing_condor and swing_condor.get("state") in ("TRIGGERED", "ARMED"):
+        sc_opt = swing_condor.get("option") or {}
+        legs, pr, mp, ml = _fmt_opt_summary(sc_opt)
+        be = (f"${sc_opt['lower_breakeven']:.2f}–${sc_opt['upper_breakeven']:.2f}"
+              if sc_opt.get("priced") and sc_opt.get("lower_breakeven") else None)
+        trades.append({
+            "symbol": sym, "lane": "SWING_CONDOR", "horizon": "14-45 DTE",
+            "state": swing_condor["state"], "side": "CONDOR", "structure": "IRON_CONDOR",
+            "measured": bool(swing_condor.get("measured")), "verdict": swing_condor.get("verdict", "UNMEASURED"),
+            "measurement": swing_condor.get("measurement"),
+            "legs_text": legs, "expiration": sc_opt.get("expiration"), "dte": sc_opt.get("dte"),
+            "entry_text": f"Spot ${spot:.2f}" + (f" · BE {be}" if be else ""),
+            "stop_text": str(swing_condor.get("stop") or "–"),
+            "target_text": (f"TP @ ${sc_opt['take_profit_debit']:.2f} (50% cr)" if sc_opt.get("take_profit_debit") else "50% credit"),
+            "pricing_text": pr, "max_profit_usd": mp, "max_loss_usd": ml,
+            "rr": swing_condor.get("rr"), "contracts": swing_condor.get("contracts"),
+            "risk_usd": swing_condor.get("risk_usd"), "time_box": swing_condor.get("time_box"),
+            "why": swing_condor.get("why"),
+        })
+
+    # 5. Re-evaluated Dossier Plan Opportunity (30-DTE Spread / Shares)
+    if opp and opp.get("status") == "RE_ARMED":
+        o_opt = opp.get("option") or {}
+        legs, pr, mp, ml = _fmt_opt_summary(o_opt)
+        trades.append({
+            "symbol": sym, "lane": "RE_ARMED_PLAN", "horizon": "30 DTE",
+            "state": "RE_ARMED", "side": opp.get("side", "LONG"),
+            "structure": opp.get("structure") if o_opt.get("priced") else "SHARES",
+            "measured": False, "verdict": "UNMEASURED",
+            "measurement": opp.get("measurement") or {"status": "FORWARD_LOG", "badge": "FWD LOG · RE-ARMED"},
+            "legs_text": legs or (f"{opp.get('shares')} sh" if opp.get("shares") else None),
+            "expiration": o_opt.get("expiration"), "dte": o_opt.get("dte"),
+            "entry_text": f"${float(opp['entry']):.2f}", "stop_text": f"${float(opp['stop']):.2f}",
+            "target_text": f"${float(opp['target_1']):.2f}", "pricing_text": pr,
+            "max_profit_usd": mp, "max_loss_usd": ml, "rr": opp.get("rr"),
+            "contracts": opp.get("contracts"), "risk_usd": opp.get("risk_usd"),
+            "time_box": "Plan horizon", "why": opp.get("why"),
+        })
+
+    rank = {"TRIGGERED": 0, "RE_ARMED": 1, "ARMED": 2}
+    trades.sort(key=lambda t: (rank.get(t["state"], 9), 0 if t["side"] == "CONDOR" else 1))
+    return trades
+
 
 def build_index_opportunity(sym: str, setup: Dict[str, Any], ivr: Optional[float] = None,
                             vix: Optional[float] = None, equity: Optional[float] = None,
@@ -985,7 +1749,8 @@ def build_index_opportunity(sym: str, setup: Dict[str, Any], ivr: Optional[float
         return None
 
     exps = _swing_expiries(sym)
-    exp = min(exps, key=lambda e: abs((date.fromisoformat(e) - date.today()).days - 30)) if exps else None
+    today_et = datetime.now(ET).date()
+    exp = min(exps, key=lambda e: abs((date.fromisoformat(e) - today_et).days - 30)) if exps else None
     structure, option = None, None
     if exp:
         if ivr is not None and ivr >= 50:
@@ -1050,6 +1815,7 @@ def pre_trade_check(sym: str, side: str = "LONG", vehicle: str = "OPTION_SPREAD"
     triggered short plan. Both are blocked outside the timing window or when the quote is stale.
     """
     side = str(side or "LONG").upper()
+    is_condor = side in ("CONDOR", "IRON_CONDOR", "NEUTRAL")
     is_long = side in ("LONG", "CALL", "CALLS", "BUY")
     out: Dict[str, Any] = {"ticker": sym.upper(), "requested_side": side,
                            "vehicle": vehicle, "permitted": False, "verdict": "BLOCKED"}
@@ -1072,8 +1838,38 @@ def pre_trade_check(sym: str, side: str = "LONG", vehicle: str = "OPTION_SPREAD"
     gate = setup.get("timing_gate") or {}
     cap = setup.get("capitulation") or {}
     ip = setup.get("intraday_plan") or {}
+    cp = setup.get("condor_plan") or {}
+    scp = setup.get("swing_condor") or {}
     opp = setup.get("opportunity") or {}
     out.update({"spot": spot, "gate": gate.get("code"), "capitulation": cap.get("verdict")})
+
+    if is_condor:
+        active_cp = cp if cp.get("state") == "TRIGGERED" else (scp if scp.get("state") == "TRIGGERED" else cp)
+        c_meas = (active_cp or {}).get("measurement") or {}
+        if c_meas.get("status") == "MEASURED_NEGATIVE" or (active_cp or {}).get("blocked_by_measurement"):
+            return {**out, "why": f"{(active_cp or {}).get('rule', 'CONDOR')} is empirically negative OOS ({c_meas.get('badge', 'NEG EV')}); standalone entry blocked.",
+                    "next_trigger": "wait for 200+ positive forward-log fills"}
+        c_opt = (active_cp or {}).get("option") or {}
+        if not active_cp or active_cp.get("state") != "TRIGGERED" or not c_opt.get("priced"):
+            return {
+                **out,
+                "why": (active_cp or {}).get("why") or gate.get("why") or "No triggered Iron Condor at current levels.",
+                "next_trigger": "wait for 09:45-14:00 ET RTH + 0DTE LONG_GAMMA pin inside Opening Range & walls",
+            }
+        if not (active_cp.get("contracts") or 0):
+            return {**out, "why": "The priced Iron Condor exceeds the per-name risk budget; no valid size.",
+                    "next_trigger": "use a narrower wing width or wait for higher credit/width"}
+        return {
+            **out, "permitted": True, "verdict": "PERMITTED",
+            "why": f"{active_cp.get('horizon', '0DTE')} Iron Condor triggered outside walls & OR; conditional plan (unmeasured).",
+            "plan": {
+                "entry": active_cp.get("entry"), "stop": active_cp.get("stop"),
+                "target_1": active_cp.get("target_1"), "rr": active_cp.get("rr"),
+                "structure": "IRON_CONDOR", "option": c_opt,
+                "contracts": active_cp.get("contracts"), "shares": None,
+                "risk_usd": active_cp.get("risk_usd"), "tranche_usd": active_cp.get("tranche_usd"),
+            },
+        }
 
     if not gate.get("allowed"):
         return {**out, "why": gate.get("why") or "Outside the permitted entry window.",
@@ -1087,6 +1883,10 @@ def pre_trade_check(sym: str, side: str = "LONG", vehicle: str = "OPTION_SPREAD"
             return {**out, "why": opp.get("why") or "No re-armed long plan at current levels.",
                     "next_trigger": "wait for a re-evaluated level that clears R:R"}
     else:
+        i_meas = ip.get("measurement") or {}
+        if i_meas.get("status") == "MEASURED_NEGATIVE" or ip.get("blocked_by_measurement"):
+            return {**out, "why": f"{ip.get('rule', 'INDEX_INTRADAY_STRUCT')} is empirically negative OOS ({i_meas.get('badge', 'NEG EV')}); standalone short entry blocked.",
+                    "next_trigger": "require an independent catalyst or measured setup"}
         if ip.get("state") != "TRIGGERED" or ip.get("side") != "SHORT":
             return {**out, "why": ip.get("why") or "No live short trigger; do not chase the dump.",
                     "next_trigger": "wait for a bearish retest/trigger with volume"}
@@ -1119,16 +1919,217 @@ def pre_trade_check(sym: str, side: str = "LONG", vehicle: str = "OPTION_SPREAD"
                     "this is a conditional plan, not a guarantee."), "plan": plan}
 
 
+def _plain_english_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
+                           st: Dict[str, Any], cap: Optional[Dict[str, Any]] = None,
+                           opp: Optional[Dict[str, Any]] = None,
+                           condor: Optional[Dict[str, Any]] = None,
+                           measurement: Optional[Dict[str, Any]] = None,
+                           spot_override: float = 0.0,
+                           gate: Optional[Dict[str, Any]] = None,
+                           swing_condor: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Non-technical modal read. Uses only payload levels so it cannot invent a price."""
+    def num(v: Any) -> Optional[float]:
+        try:
+            fv = float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+        return fv if fv is not None and math.isfinite(fv) else None
+
+    def money(v: Any) -> str:
+        fv = num(v)
+        return f"${fv:.2f}" if fv is not None else "n/a"
+
+    def direction(side: Any) -> str:
+        return {"LONG": "upside", "SHORT": "downside"}.get(str(side or "").upper(), "sideways")
+
+    spot = num(spot_override or st.get("last_close") or swing.get("pdc") or st.get("day_open")) or 0.0
+    branches = [b for b in (ip.get("branches") or []) if isinstance(b, dict) and num(b.get("entry")) is not None]
+    cp = condor or {}
+    condor_plans = [p for p in (cp, swing_condor or {}) if p]
+    out: List[Dict[str, Any]] = []
+
+    def nearest_branch() -> Optional[Dict[str, Any]]:
+        if not branches:
+            return None
+        return min(branches, key=lambda b: abs((num(b.get("entry")) or spot) - spot)) if spot else branches[0]
+
+    def priced_range(plan: Dict[str, Any]) -> bool:
+        opt = plan.get("option") or {}
+        keys = ("put_short_strike", "call_short_strike", "lower_breakeven", "upper_breakeven")
+        return bool(opt.get("priced") and all(num(opt.get(k)) is not None for k in keys))
+
+    triggered_condor = next((p for p in condor_plans if p.get("state") == "TRIGGERED" and priced_range(p)), None)
+
+    if ip.get("state") == "TRIGGERED" and ip.get("entry") is not None:
+        side = str(ip.get("side") or "").upper()
+        rr = num(ip.get("rr"))
+        rr_txt = f" The potential reward is about {rr:.1f} times the risk." if rr and rr > 0 else ""
+        bottom = (f"A short-term {direction(side)} setup is active near {money(ip.get('entry'))}. "
+                  f"The planned exit if the trade goes wrong is {money(ip.get('stop'))} and the first target is {money(ip.get('target_1'))}.{rr_txt}")
+        bottom_tone = "green"
+    elif triggered_condor:
+        co = triggered_condor.get("option") or {}
+        bottom = (f"A sideways-market options setup is active. It makes the most money if {sym} stays between "
+                  f"{money(co.get('put_short_strike'))} and {money(co.get('call_short_strike'))}. "
+                  f"At expiration, it starts losing money outside {money(co.get('lower_breakeven'))} to {money(co.get('upper_breakeven'))}.")
+        bottom_tone = "green"
+    elif branches:
+        best = nearest_branch() or {}
+        if ip.get("state") == "NEXT_SESSION" or ip.get("setup_type") == "NEXT_SESSION":
+            bottom = (f"These are preparation levels for the next trading session. The nearest price to watch is "
+                      f"{money(best.get('entry'))} for a {direction(best.get('side'))} idea; price has to reach it before the idea counts.")
+        else:
+            bottom = (f"No short-term entry yet. The nearest price to watch is {money(best.get('entry'))} for a "
+                      f"{direction(best.get('side'))} idea; price has to reach it before the idea counts.")
+        bottom_tone = "muted"
+    elif opp and opp.get("status") == "RE_ARMED" and opp.get("entry") is not None:
+        oside = str(opp.get("side") or "LONG").upper()
+        bottom = (f"A patient {direction(oside)} entry is being watched near {money(opp.get('entry'))}. "
+                  f"The planned exit if the trade goes wrong is {money(opp.get('stop'))} and the first target is {money(opp.get('target_1'))}.")
+        bottom_tone = "cyan"
+    elif ip.get("retest_entry") is not None:
+        bottom = (f"No new entry yet. The better plan is to wait for a pullback near {money(ip.get('retest_entry'))} "
+                  f"rather than chasing the current price.")
+        bottom_tone = "muted"
+    elif ip.get("state") == "ARMED" and ip.get("side"):
+        side = str(ip.get("side") or "").upper()
+        rvol = num(ip.get("rvol"))
+        min_rvol = num((gate or {}).get("min_rvol"))
+        move = "upward" if side == "LONG" else "downward"
+        if rvol is not None and min_rvol is not None and rvol < min_rvol:
+            bottom = (f"Price is trying to move {move}, but trading activity is only {rvol:.1f} times its typical level. "
+                      f"The setup requires at least {min_rvol:.1f} times typical activity before acting.")
+        else:
+            bottom = f"Price is trying to move {move}, but it has not confirmed strongly enough yet."
+        bottom_tone = "muted"
+    elif ip.get("armed_entry") is not None:
+        bottom = (f"No short-term trade yet. The system is waiting for price to reach {money(ip.get('armed_entry'))} "
+                  f"before a {direction(ip.get('armed_side'))} idea becomes active.")
+        bottom_tone = "muted"
+    else:
+        bottom = "No valid short-term trade is available right now. Doing nothing today is the plan."
+        bottom_tone = "muted"
+    out.append({"title": "Bottom line", "tag": "TODAY", "tone": bottom_tone, "text": bottom})
+
+    context: List[str] = []
+    close = num(swing.get("signal_close") or swing.get("pdc"))
+    sma200 = num(swing.get("sma200"))
+    if close is not None and sma200 is not None:
+        if close < sma200:
+            context.append(f"The bigger trend is still weak because the last daily close is below the long-term trend line at {money(sma200)}.")
+        else:
+            context.append(f"The bigger trend is supportive because the last daily close is above the long-term trend line at {money(sma200)}.")
+    rsi2 = num(swing.get("rsi2"))
+    if rsi2 is not None:
+        if rsi2 >= 85.0:
+            context.append("The recent bounce is stretched, so chasing upside is risky.")
+        elif rsi2 <= 10.0:
+            context.append("The recent drop is stretched, so panic selling is risky.")
+    em_used = num(ip.get("em_used_pct"))
+    if em_used is not None and em_used >= 100.0:
+        context.append("Today's expected price move has already been used up, leaving little room for a fresh entry.")
+    elif em_used is not None and em_used >= 50.0:
+        context.append(f"About {em_used:.0f}% of today's expected price move has already happened, leaving less room for a fresh entry.")
+    cap_verdict = str((cap or {}).get("verdict") or "").upper()
+    if (cap or {}).get("direction") == "LONG_BOUNCE":
+        context.append("Buyers have stepped in strongly enough to allow a defined-risk bounce.")
+    elif cap_verdict == "WAIT_BUYER_REJECTION":
+        context.append("The market is stretched down, but buyers have not clearly defended the low yet.")
+    elif cap_verdict == "NEUTRAL_OR_EARLY" and rsi2 is not None and rsi2 <= 50.0:
+        context.append("There is no clear panic-selling-then-rebound pattern yet.")
+    elif cap_verdict == "WAIT_OPEX_GAMMA_FLUSH":
+        context.append("Monthly options settlement is distorting the close, so do not treat the move as a normal signal.")
+    bias = ip.get("gex_bias")
+    if bias == "EXPANSION_DOWN":
+        context.append("The options market is positioned in a way that can make downward moves accelerate.")
+    elif bias == "EXPANSION_UP":
+        context.append("The options market is positioned in a way that can make upward moves accelerate.")
+    elif bias == "PINNED":
+        context.append("The options market is positioned in a way that favors sideways movement.")
+    out.append({"title": "What is happening", "tag": "CONTEXT", "tone": "amber",
+                "text": " ".join(context[:5]) if context else "There is not enough market context for a confident read yet."})
+
+    vwap = num(st.get("vwap") or ip.get("vwap"))
+    if branches:
+        best = nearest_branch() or {}
+        watch = f"Watch {money(best.get('entry'))}. That is the price that activates the idea, not an instruction to act early."
+    elif vwap is not None and spot > 0:
+        if spot < vwap:
+            watch = (f"Watch {money(vwap)}. If {sym} gets back above it and holds, buyers are regaining control; "
+                     "repeated failure there keeps the bounce weak.")
+        else:
+            watch = (f"Watch {money(vwap)}. Holding above it keeps buyers in control; "
+                     "losing it weakens the intraday picture.")
+    elif cap and cap.get("next_trigger"):
+        watch = "Wait for a clear reclaim or rejection at the marked level before acting."
+    else:
+        watch = "Wait for price to reach a marked level; until then there is nothing to act on."
+    out.append({"title": "What to watch", "tag": "NEXT", "tone": "cyan", "text": watch})
+
+    for plan in condor_plans:
+        if plan is triggered_condor or plan.get("state") not in ("TRIGGERED", "ARMED") or not priced_range(plan):
+            continue
+        co = plan.get("option") or {}
+        multi_day = "14-45" in str(plan.get("horizon") or "")
+        title = "Multi-day sideways plan" if multi_day else "Sideways plan"
+        horizon = "multi-day " if multi_day else ""
+        out.append({"title": title, "tag": "OPTIONS", "tone": "cyan",
+                    "text": (f"The {horizon}sideways-market plan makes its most money if {sym} stays between "
+                             f"{money(co.get('put_short_strike'))} and {money(co.get('call_short_strike'))}. "
+                             f"At expiration, it starts losing money outside {money(co.get('lower_breakeven'))} to {money(co.get('upper_breakeven'))}; "
+                             "it is not a bet on direction.")})
+
+    if (branches and opp and opp.get("status") == "RE_ARMED"
+            and num(opp.get("entry")) is not None and num(opp.get("stop")) is not None
+            and num(opp.get("target_1")) is not None):
+        oside = str(opp.get("side") or "LONG").upper()
+        out.append({"title": "Patient plan", "tag": "30 DAYS", "tone": "purple",
+                    "text": (f"A patient {direction(oside)} plan is also being watched near {money(opp.get('entry'))}. "
+                             f"The planned exit if the trade goes wrong is {money(opp.get('stop'))}; "
+                             f"the first target is {money(opp.get('target_1'))}.")})
+
+    if (swing.get("state") == "TRIGGERED" and num(swing.get("entry")) is not None
+            and num(swing.get("stop")) is not None and num(swing.get("target_1")) is not None):
+        side = str(swing.get("side") or "").upper()
+        txt = (f"The multi-day {direction(side)} plan came from a signal near {money(swing.get('entry'))}. "
+               f"The planned exit if the trade goes wrong is {money(swing.get('stop'))}; "
+               f"the first target is {money(swing.get('target_1'))}.")
+        rr = num(swing.get("rr"))
+        if rr and rr > 0:
+            txt += f" The potential reward is about {rr:.1f} times the risk."
+        if swing.get("entry_method") == "NEXT_OPEN":
+            txt += " It is a next-open plan, not a reason to chase the current price."
+        out.append({"title": "Multi-day plan", "tag": "14-45 DAYS", "tone": "purple", "text": txt})
+
+    status = str((measurement or {}).get("status") or "").upper()
+    if status == "MEASURED_NEGATIVE":
+        proof = ("The main setup performed poorly in historical testing, so the system blocks standalone entries. "
+                 "Treat the levels as reference only.")
+        proof_tone = "rose"
+    elif status == "MEASURED":
+        proof = ("The main setup has passed the system's historical checks, but the levels are still conditional "
+                 "rather than guaranteed.")
+        proof_tone = "green"
+    else:
+        proof = ("The main setup does not yet have enough completed historical examples behind it. "
+                 "Treat it as unproven rather than as a high-confidence signal.")
+        proof_tone = "amber"
+    out.append({"title": "Confidence", "tag": "PROOF", "tone": proof_tone, "text": proof})
+    return out
+
+
 def _plan_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
                   st: Dict[str, Any], gate: Dict[str, Any],
-                  opp: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """Plain-English read of the plan for the modal. Deterministic from the payload -- no model,
+                  opp: Optional[Dict[str, Any]] = None,
+                  condor: Optional[Dict[str, Any]] = None,
+                  spot_override: float = 0.0) -> List[Dict[str, Any]]:
+    """Technical read of the plan for the modal. Deterministic from the payload -- no model,
     so it can never invent a level that is not on the card."""
     out: List[Dict[str, Any]] = []
     bias = ip.get("gex_bias")
     flip_d = ip.get("flip_dist_pct")
     pw, cw = ip.get("put_wall"), ip.get("call_wall")
-    spot = float(st.get("last_close") or st.get("day_open") or 0.0)
+    spot = float(spot_override or st.get("last_close") or ip.get("pdc") or swing.get("pdc") or st.get("day_open") or 0.0)
 
     if bias == "EXPANSION_DOWN":
         txt = f"-GEX with spot {abs(float(flip_d or 0)):.1f}% below the flip: dealer hedging leans with downside moves."
@@ -1151,10 +2152,11 @@ def _plan_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
                f"stop ${float(ip.get('stop') or 0):.2f}, target ${float(ip.get('target_1') or 0):.2f} "
                f"({ip.get('rr')}R). {ip.get('why') or ''}")
     elif branches:
-        best = max(branches, key=lambda b: float(b.get("rr") or 0))
-        txt = (f"{len(branches)} conditional branch{'es' if len(branches) > 1 else ''} armed. Best is "
-               f"{best.get('label')} at ${float(best.get('entry') or 0):.2f} -> ${float(best.get('target_1') or 0):.2f} "
-               f"({best.get('rr')}R). Nothing counts until price reaches a trigger.")
+        parts = " · ".join(
+            f"{b.get('label')} ${float(b.get('entry') or 0):.2f} -> ${float(b.get('target_1') or 0):.2f} ({b.get('rr')}R)"
+            for b in sorted(branches, key=lambda b: abs(float(b.get("entry") or 0) - spot)))
+        txt = (f"{len(branches)} conditional branch{'es' if len(branches) > 1 else ''} armed: {parts}. "
+               "Nothing counts until price reaches a trigger.")
     else:
         txt = ip.get("why") or "No branch clears the R:R floor from these levels."
     if rejected:
@@ -1178,10 +2180,11 @@ def _plan_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
                 "text": "; ".join(bits) + "." if bits else "Volatility context unavailable."})
 
     if branches:
-        best = max(branches, key=lambda b: float(b.get("rr") or 0))
-        todo = (f"Work the {best.get('label')} only: buy/sell stop at ${float(best.get('entry') or 0):.2f}, "
-                f"invalidation ${float(best.get('stop') or 0):.2f}, first target ${float(best.get('target_1') or 0):.2f}. ")
-        todo += "If price is between triggers, do nothing — that is the trade."
+        todo = "Conditional triggers armed: " + "; ".join(
+            f"{b.get('label')} — stop order ${float(b.get('entry') or 0):.2f}, "
+            f"invalidation ${float(b.get('stop') or 0):.2f}, first target ${float(b.get('target_1') or 0):.2f}"
+            for b in sorted(branches, key=lambda b: abs(float(b.get("entry") or 0) - spot)))
+        todo += ". If price is between triggers, do nothing — that is the trade."
     elif opp and opp.get("status") == "RE_ARMED":
         todo = (f"Re-evaluated long: enter near ${float(opp['entry']):.2f}, stop ${float(opp['stop']):.2f}, "
                 f"first target ${float(opp['target_1']):.2f} ({opp.get('rr')}R). The stop is at least one ATR away; "
@@ -1214,6 +2217,20 @@ def _plan_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
                     "text": (f"Buy {size} near ${float(opp['entry']):.2f}, stop ${float(opp['stop']):.2f}, "
                              f"T1 ${float(opp['target_1']):.2f} ({opp.get('rr')}R), risk ${float(opp.get('risk_usd') or 0):,.0f}. "
                              "Option legs unavailable; this is the share-expression fallback, not a fabricated spread quote.")})
+    if condor and condor.get("state") in ("TRIGGERED", "ARMED"):
+        co = condor.get("option") or {}
+        if co.get("priced"):
+            cts = condor.get("contracts")
+            sz = f" · {cts} contract(s), risk ${float(condor.get('risk_usd') or 0):,.0f}" if cts is not None else ""
+            out.append({
+                "title": f"{condor.get('horizon', '0DTE')} Iron Condor",
+                "tag": condor["state"],
+                "tone": "green" if condor["state"] == "TRIGGERED" else "amber",
+                "text": (f"IRON_CONDOR {co.get('legs_label')} ({co.get('expiration')}) — credit ${float(co['mid_credit']):.2f}, "
+                         f"max profit ${float(co['max_profit']):.0f}, max loss ${float(co['max_loss']):.0f}, "
+                         f"BE ${float(co['lower_breakeven']):.2f}–${float(co['upper_breakeven']):.2f}{sz}. "
+                         f"Exit at 50% credit (${float(co['take_profit_debit']):.2f}) or flat by 15:30 ET."),
+            })
     return out
 
 
@@ -1236,7 +2253,7 @@ def _capitulation_state(sym: str, st: Dict[str, Any], swing: Dict[str, Any],
     base = {"rsi2": rsi2, "rvol": rvol, "range_pos_pct": pos,
             "vwap": vwap, "lod": lod, "put_wall": put_wall}
 
-    now_et = (now or datetime.now(ET)).astimezone(ET)
+    now_et = _as_et(now)
     hm = now_et.hour * 60 + now_et.minute
     rsi2_s = f"{float(rsi2):.0f}" if rsi2 is not None else "n/a"
     rvol_s = f"{float(rvol):.1f}x" if rvol else "n/a"
@@ -1262,37 +2279,63 @@ def _capitulation_state(sym: str, st: Dict[str, Any], swing: Dict[str, Any],
                         "Bounce is allowed only as a defined-risk spread, never a naked 0DTE call.")}
     return {**base, "verdict": "NEUTRAL_OR_EARLY", "direction": "WAIT",
             "next_trigger": f"reclaim VWAP {vwap_s}" if vwap_s else "wait for structure",
-            "why": f"RSI2={rsi2_s}, range position {pos_s}% — no climax-plus-rejection combination yet."}
+            "why": (f"RSI2={rsi2_s}, range position {pos_s}% — no climax-plus-rejection combination yet."
+                    if pos is not None else
+                    f"RSI2={rsi2_s} — no climax-plus-rejection combination yet.")}
 
 
 def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
                     force: bool = False, gex: Optional[Dict[str, Any]] = None,
+                    swing_gex: Optional[Dict[str, Any]] = None,
                     vix: Optional[float] = None, equity: Optional[float] = None,
                     dry_powder: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """Full index structure + intraday/swing plans for one Big 4 ETF. `gex` is the
-    resolved descriptive profile {regime, gamma_flip, call_wall, put_wall} when the
-    caller already computed it (etf_flow_engine poll); fetched lazily otherwise."""
+    """Full index structure + intraday/condor/swing plans for one Big 4 ETF. `gex` is the
+    resolved 0-1 DTE profile {regime, gamma_flip, call_wall, put_wall}; `swing_gex` is the <=45 DTE profile."""
     sym = str(sym or "").upper().strip()
     if sym not in INDEX_ETFS:
         return None
-    now = now or datetime.now(ET)
+    now = _as_et(now)
     st = _structure(sym, now, spot, force=force)
     gate = timing_gate(now, st.get("trend_15m"), bool(st.get("vol_expanding")), st.get("range_pos_pct"))
     rth_open = _is_rth(now)
     swing = _swing_plan(sym, spot, now, rth_open, st)
-    if gex is None:
+    if gex is None or swing_gex is None:
         try:
             from src.data.gex import fetch_gex
             from src.data.etf_flow_engine import _resolve_gex_profile
 
-            reg, flip, cw, pw, _ = _resolve_gex_profile(fetch_gex(sym), prefer_intraday=True)
-            gex = {"regime": reg, "gamma_flip": flip, "call_wall": cw, "put_wall": pw}
+            raw_gex = fetch_gex(sym)
+            if gex is None:
+                reg, flip, cw, pw, _ = _resolve_gex_profile(raw_gex, prefer_intraday=True)
+                gex = {"regime": reg, "gamma_flip": flip, "call_wall": cw, "put_wall": pw}
+            if swing_gex is None:
+                sreg, sflip, scw, spw, _ = _resolve_gex_profile(raw_gex, prefer_intraday=False)
+                swing_gex = {"regime": sreg, "gamma_flip": sflip, "call_wall": scw, "put_wall": spw}
         except Exception:
-            gex = None
+            pass
     ivr = swing.get("iv_rank") if "iv_rank" in swing else _ivr(sym)
-    intraday = _intraday_plan(sym, spot, st, gate, gex, iv_rank=ivr, swing=swing, rth_open=rth_open)
+    intraday = attach_measurement(_intraday_plan(sym, spot, st, gate, gex, iv_rank=ivr, swing=swing,
+                                                 rth_open=rth_open, swing_gex=swing_gex))
+    condor_0dte = attach_measurement(_condor_0dte_plan(sym, spot, now, st, gate, gex, iv_rank=ivr,
+                                                       vix=vix, equity=equity, dry_powder=dry_powder))
+    swing = attach_measurement(swing)
+    swing_condor = attach_measurement(_swing_condor_plan(sym, spot, now, swing, swing_gex or gex,
+                                                         vix=vix, equity=equity, dry_powder=dry_powder))
+    # Headline modal measurement summarizes the primary active/measured lane (never hardcoded UNMEASURED)
+    primary_plan = next(
+        (p for p in (swing_condor, swing, condor_0dte, intraday)
+         if isinstance(p, dict) and p.get("state") in ("TRIGGERED", "ARMED") and p.get("measured")),
+        next(
+            (p for p in (intraday, condor_0dte, swing_condor, swing)
+             if isinstance(p, dict) and p.get("state") in ("TRIGGERED", "ARMED") and p.get("measurement")),
+            intraday,
+        ),
+    )
+    top_meas = (primary_plan or {}).get("measurement") or {"status": "FORWARD_LOG", "badge": "FWD LOG · n<200"}
     out: Dict[str, Any] = {
         "symbol": sym,
+        "measured": bool((primary_plan or {}).get("measured")),
+        "measurement": top_meas,
         "asof_et": now.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "session": st.get("session", "CLOSED"),
         "spot": round(float(spot or 0.0), 2),
@@ -1308,7 +2351,9 @@ def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
         "iv_rank": ivr,
         "timing_gate": gate,
         "intraday_plan": intraday,
+        "condor_plan": condor_0dte,
         "swing_plan": swing,
+        "swing_condor": swing_condor,
         "structure": swing.get("structure"),
         "pdh": swing.get("pdh"), "pdl": swing.get("pdl"), "pdc": swing.get("pdc"),
     }
@@ -1319,8 +2364,16 @@ def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
     except Exception as e:
         logger.debug(f"[{sym}] opportunity synthesis failed: {e}")
         out["opportunity"] = None
+    out["active_trades"] = _collect_active_trades(
+        sym, out["spot"], intraday, condor_0dte, swing, swing_condor, out.get("opportunity")
+    )
     out["capitulation"] = _capitulation_state(sym, st, swing, gate, gex or {}, now=now)
-    out["ai_summary"] = _plan_summary(sym, intraday, swing, st, gate, out.get("opportunity"))
+    out["plain_summary"] = _plain_english_summary(sym, intraday, swing, st, out["capitulation"],
+                                                  out.get("opportunity"), condor_0dte, top_meas,
+                                                  spot_override=out["spot"], gate=gate,
+                                                  swing_condor=swing_condor)
+    out["ai_summary"] = _plan_summary(sym, intraday, swing, st, gate, out.get("opportunity"), condor_0dte,
+                                      spot_override=out["spot"])
     cap = out["capitulation"]
     out["ai_summary"].append({"title": "Capitulation read", "tag": cap["verdict"],
                               "tone": "green" if cap["direction"] == "LONG_BOUNCE" else "amber",
@@ -1336,11 +2389,19 @@ def _playbook_text(sym: str, plan: Dict[str, Any]) -> str:
     ]
     opt = plan.get("option") or {}
     if opt.get("priced"):
-        legs = f"{opt.get('long_strike') or opt.get('strike'):g}"
-        if opt.get("short_strike"):
-            legs += f"/{opt['short_strike']:g}"
-        parts.append(f"{opt.get('structure')} {opt.get('expiration')} {legs} "
-                     f"max loss ${opt.get('cost_usd') or opt.get('max_loss') or 0:.0f}")
+        if opt.get("structure") == "IRON_CONDOR":
+            legs = opt.get("legs_label") or (
+                f"{opt.get('put_long_strike'):g}/{opt.get('put_short_strike'):g}P · "
+                f"{opt.get('call_short_strike'):g}/{opt.get('call_long_strike'):g}C"
+            )
+            parts.append(f"IRON_CONDOR {opt.get('expiration')} {legs} credit ${opt.get('mid_credit', 0):.2f} "
+                         f"max loss ${opt.get('max_loss') or 0:.0f}")
+        else:
+            legs = f"{opt.get('long_strike') or opt.get('strike'):g}"
+            if opt.get("short_strike"):
+                legs += f"/{opt['short_strike']:g}"
+            parts.append(f"{opt.get('structure')} {opt.get('expiration')} {legs} "
+                         f"max loss ${opt.get('cost_usd') or opt.get('max_loss') or 0:.0f}")
     parts.append(plan.get("why") or "")
     return " | ".join(p for p in parts if p)
 
@@ -1382,7 +2443,8 @@ def dispatch_signals(sym: str, setup: Dict[str, Any]) -> None:
     MEASURED swing trigger a persisted spread ticket + one ENTRY push. Idempotent per
     (symbol, rule, side, day) via in-process _FIRED plus the alert message_id."""
     today = datetime.now(ET).strftime("%Y-%m-%d")
-    for plan in (setup.get("intraday_plan"), setup.get("swing_plan")):
+    for plan in (setup.get("intraday_plan"), setup.get("condor_plan"),
+                 setup.get("swing_plan"), setup.get("swing_condor")):
         if not plan or plan.get("state") != "TRIGGERED" or not plan.get("rule"):
             continue
         side = str(plan.get("side") or "LONG").upper()
@@ -1406,9 +2468,10 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
     playbook = _playbook_text(sym, plan)
     stype = str(plan.get("setup_type") or "")
     mid = f"idxeng-{sym}-{plan['rule']}{'-' + stype if stype else ''}-{side}-{today}"
+    action_lbl = "CONDOR" if side == "CONDOR" else ("LONG" if side == "LONG" else "SHORT")
     record_alert({
         "symbol": sym,
-        "action": "LONG" if side == "LONG" else "SHORT",
+        "action": action_lbl,
         "strategy": ALERT_STRATEGY,
         "timestamp": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S"),
         "alert_price": plan.get("entry"),
@@ -1421,7 +2484,23 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
     })
     update_alert_llm(mid, f"{'MEASURED' if measured else 'UNMEASURED'} INDEX ENGINE", playbook)
 
-    if measured and plan.get("horizon") == "14-45 DTE":
+    # Always record triggered priced index setups into SQLite `suggested_trades_audit` + forward log
+    try:
+        from src.tracking.suggested_trades_auditor import record_index_trade_to_audit
+        record_index_trade_to_audit(sym, today, setup, plan)
+    except Exception as e_aud:
+        logger.debug(f"[{sym}] index audit DB write skipped: {e_aud}")
+
+    obs_bucket = (
+        plan["rule"] if plan.get("rule") in ("INDEX_0DTE_CONDOR", "INDEX_SWING_CONDOR")
+        else ("INDEX_INTRADAY_STRUCT" if plan.get("horizon") == "0-2 DTE" else "INDEX_SWING_UNMEASURED")
+    )
+    try:
+        record_forward_observation(obs_bucket, sym, plan)
+    except Exception:
+        pass
+
+    if measured and plan.get("horizon") == "14-45 DTE" and side != "CONDOR":
         ticket = _swing_ticket(sym, plan, today)
         if ticket:
             from src.logic.order_ticket import persist_ticket, ticket_text
@@ -1435,7 +2514,7 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
             except Exception as e:
                 logger.warning(f"[{sym}] index ticket notify failed: {e}")
             return
-    if measured and plan.get("horizon") == "0-2 DTE":
+    if measured and (plan.get("horizon") in ("0-2 DTE", "0DTE", "1DTE", "2DTE") or plan.get("rule") == "INDEX_0DTE_CONDOR"):
         try:
             from src.tracking.notify import notify
 
@@ -1443,8 +2522,3 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
                    dedupe_key=f"idxintra:{sym}:{plan['rule']}:{today}")
         except Exception as e:
             logger.warning(f"[{sym}] index intraday notify failed: {e}")
-        return
-    record_forward_observation(
-        "INDEX_INTRADAY_STRUCT" if plan.get("horizon") == "0-2 DTE" else "INDEX_SWING_UNMEASURED",
-        sym, plan,
-    )

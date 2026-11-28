@@ -115,3 +115,29 @@ def test_no_profiles_at_all_is_not_an_error(tmp_path, monkeypatch):
     assert signed_in_profiles() == []
     assert usable_profiles() == []
     assert rank_profiles_signed_in_first([]) == []
+
+
+def test_sync_spreads_session_to_profiles_that_lack_one(tmp_path, monkeypatch):
+    from src.data.tv_scraper import sync_session_to_signed_out
+
+    monkeypatch.setattr("src.config.BASE_DIR", tmp_path)
+    _write_cookies(tmp_path / "tv_chrome_profile_1", [TV_COOKIE])      # source
+    _write_cookies(tmp_path / "tv_chrome_profile_2", [TV_COOKIE])      # already in
+    _write_cookies(tmp_path / "tv_chrome_profile_3", [ANALYTICS])      # signed out
+    (tmp_path / "tv_chrome_profile_4").mkdir()                         # never launched
+
+    assert sync_session_to_signed_out() == ["tv_chrome_profile_3", "tv_chrome_profile_4"]
+    assert profile_tv_session_state(tmp_path / "tv_chrome_profile_3") == "in"
+    assert profile_tv_session_state(tmp_path / "tv_chrome_profile_4") == "in"
+
+    # Second run is a no-op: everything is signed in now.
+    assert sync_session_to_signed_out() == []
+
+
+def test_sync_without_a_signed_in_source_does_nothing(tmp_path, monkeypatch):
+    from src.data.tv_scraper import sync_session_to_signed_out
+
+    monkeypatch.setattr("src.config.BASE_DIR", tmp_path)
+    _write_cookies(tmp_path / "tv_chrome_profile_1", [ANALYTICS])
+    assert sync_session_to_signed_out() == []
+    assert profile_tv_session_state(tmp_path / "tv_chrome_profile_1") == "out"

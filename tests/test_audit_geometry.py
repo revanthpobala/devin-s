@@ -214,3 +214,157 @@ def test_veto_lift_scores_rejected_dossiers_and_measures_lift():
     vl = get_audit_summary(tab="ALL", force_sync=False)["summary"]["veto_lift"]
     assert vl["approved_n"] == 1 and vl["vetoed_n"] == 1
     assert vl["lift_r"] == pytest.approx(2.5, abs=0.01) and vl["ready"] is False
+
+
+def test_window_slices_theses_per_pool_and_separates_paper_from_broker(tmp_path, monkeypatch):
+    from src.tracking import agent_trader as ag, schwab_portfolio_manager as spm, suggested_trades_auditor as sta, watch_manager as wm
+    from src.ui.routes import trades as tr_mod, watchlist as wl_mod
+    from src.ui import state as ui_state
+
+    # 1. Multi-leg + shadow dilution must never starve `window=2` of resolved DR setups
+    with _db_lock, _get_connection() as conn:
+        for i in range(6):
+            conn.execute(
+                "INSERT INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, trade_label, "
+                "entry_price, tactical_stop, target_1, last_price, status, r_multiple, is_primary, created_at) "
+                "VALUES (?, '2026-11-26', 'LONG', 'EQUITY', 'SHARES', 'SHARES', 100, 95, 110, 100, 'STALKING', NULL, 1, '2026-11-26')",
+                (f"SHAD_{i}",),
+            )
+            conn.execute("INSERT INTO watch_targets (ticker, date, verdict, status, updated_at) VALUES (?, '2026-11-26', 'CASH_SKIP', 'STALKING', '2026-11-26')", (f"SHAD_{i}",))
+        # Two DR theses, first one has 4 vehicle legs + second one is a resolved TARGET_HIT (+2.0R)
+        for st_name, prim in (("BULL_CALL_SPREAD", 1), ("SHARES", 0), ("LAYERED_L1", 0), ("LAYERED_L2", 0)):
+            conn.execute(
+                "INSERT INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, trade_label, "
+                "entry_price, tactical_stop, target_1, last_price, status, r_multiple, dollar_pnl, is_primary, created_at) "
+                "VALUES ('DR_OPEN', '2026-11-25', 'LONG', 'EQUITY', ?, ?, 50, 47, 56, 52, 'IN_TRADE', 0.67, 200.0, ?, '2026-11-25')",
+                (st_name, st_name, prim),
+            )
+        conn.execute(
+            "INSERT INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, trade_label, "
+            "entry_price, tactical_stop, target_1, last_price, status, r_multiple, dollar_pnl, is_primary, created_at) "
+            "VALUES ('DR_WIN', '2026-11-20', 'LONG', 'EQUITY', 'SHARES', 'SHARES', 80, 75, 90, 90, 'TARGET_HIT', 2.0, 1000.0, 1, '2026-11-20')"
+        )
+        conn.execute("INSERT INTO watch_targets (ticker, date, verdict, side, entry_zone_low, entry_zone_high, tactical_stop, target_1, last_price, status, is_active, updated_at) "
+                     "VALUES ('DR_OPEN', '2026-11-25', 'ENTER', 'LONG', 49.5, 50.5, 47.0, 56.0, 52.0, 'LONG_TERM_WATCH', 1, '2026-11-25')")
+        conn.execute("INSERT INTO watch_targets (ticker, date, verdict, side, entry_zone_low, entry_zone_high, tactical_stop, target_1, last_price, status, is_active, updated_at) "
+                     "VALUES ('AMZN', '2026-11-27', 'HOLD', 'LONG', 0.0, 0.0, 185.0, 240.0, 210.0, 'IN_TRADE', 1, '2026-11-27')")
+        conn.commit()
+
+    sta._AUDIT_CACHE.clear()
+    monkeypatch.setattr(sta, "_get_dr_verdict_index", lambda: {("DR_OPEN", "2026-11-25"): ("ENTER", "LONG"), ("DR_WIN", "2026-11-20"): ("ARMED", "LONG")})
+    s2 = get_audit_summary(tab="ALL", window=2, force_sync=False)["summary"]
+    assert s2["won_count"] == 1 and s2["active_count"] == 1 and s2["resolved_win_rate"] == 100.0
+
+    # 2. Separate Broker Held ('AMZN') vs Auto Paper ('DR_OPEN') + surface Agent stance + protect auto IN_TRADE from untake
+    port_db = tmp_path / "schwab_test.db"
+    monkeypatch.setattr(spm, "DB_PATH", port_db)
+    spm._HELD_EQUITY_CACHE = (0.0, "", {})
+    spm.init_portfolio_db()
+    with spm.get_db_connection() as pconn:
+        pconn.execute(
+            "INSERT INTO schwab_positions (account_id, account_number_masked, account_type, symbol, underlying_symbol, "
+            "asset_type, quantity, current_price, average_price, market_value, cost_basis, unrealized_profit_loss, last_synced) "
+            "VALUES ('1', 'X1', 'MARGIN', 'AMZN', 'AMZN', 'EQUITY', 100, 210.0, 170.0, 21000.0, 17000.0, 4000.0, '2026-11-27')"
+        )
+        pconn.commit()
+
+    ag_db = tmp_path / "agent_test.db"
+    monkeypatch.setattr(ag, "db_path", lambda: ag_db)
+    with ag._conn() as aconn:
+        aconn.execute("INSERT INTO agent_order (plan_id, ticker, plan_date, state, kind, limit_px, stop, t1, qty, fill_px, created_at) "
+                      "VALUES (9999, 'DR_OPEN', '2026-11-25', 'OPEN', 'LIMIT', 50.0, 47.0, 56.0, 100, 50.0, '2026-11-25')")
+        aconn.commit()
+
+    monkeypatch.setattr(ui_state, "db_path", lambda: wm.DB_PATH)
+    wl_mod._WATCH_TARGETS_CACHE.clear()
+    tr_mod._SUGGESTED_CACHE.clear()
+    wt_res = wl_mod.get_watch_targets(refresh=True)["targets"]
+    by_tk = {x["ticker"]: x for x in wt_res}
+    assert by_tk["AMZN"]["is_taken"] is True and by_tk["AMZN"]["is_paper_trade"] is False and by_tk["AMZN"]["fill_price"] == 170.0
+    assert by_tk["DR_OPEN"]["is_paper_trade"] is True and by_tk["DR_OPEN"]["is_paper_open"] is True and by_tk["DR_OPEN"]["is_taken"] is False
+    assert by_tk["DR_OPEN"]["r_multiple"] == pytest.approx(0.67) and by_tk["DR_OPEN"]["agent"]["stance"] == "OPEN"
+    assert by_tk["SHAD_0"]["is_paper_trade"] is False
+
+    # Calling untake on an auto-paper row (user_taken=0) must NOT wipe status to 'WATCH'
+    dr_rowid = by_tk["DR_OPEN"]["id"]
+    with _db_lock, _get_connection() as conn:
+        conn.execute("UPDATE watch_targets SET status='IN_TRADE', fill_price=50.0 WHERE rowid=?", (dr_rowid,))
+        conn.commit()
+    tr_mod.untake_trade_endpoint({"ticker": "DR_OPEN", "id": dr_rowid})
+    with _db_lock, _get_connection() as conn:
+        st_after, fp_after = conn.execute("SELECT status, fill_price FROM watch_targets WHERE rowid=?", (dr_rowid,)).fetchone()
+    assert st_after == "IN_TRADE" and fp_after == 50.0
+
+
+def test_six_workstreams_bottom_fish_tight_stop_agent_constant_r_intraday_and_cc(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.logic.data_window_filter import run_data_window_filter, triage_ticker
+    from src.logic.trade_ideas_generator import generate_trade_ideas_for_target
+    from src.tracking import agent_trader as ag, alert_evaluator as ae, position_monitor as pm, position_state as ps
+
+    # W1a: 1-cent MA20 stop ($64.88 vs $64.89) must widen to >= max(0.75*ATR, 1.5% of spot)
+    dw_penny = {
+        "price": 64.89, "ma20": 64.88, "ma50": 62.0, "ma200": 58.0, "weinstein": 60.0,
+        "atr": 1.20, "buy": 70.0, "sell": 30.0, "stage": 2, "regime": 1,
+        "long_zbot": 62.5, "long_ztop": 63.5, "long_stop_loss": 61.0, "long_target": 72.0,
+        "exhaustion": 0.0, "ext_pct": 4.0, "ext_z_self": 0.5,
+    }
+    res_penny = triage_ticker("BALL", dw_penny, fetch_news=False)
+    assert res_penny["tight_stop"] <= round(64.89 - 64.89 * 0.015, 2)
+
+    # W1b: Quality Oversold (Stage 2 / >=0.9*MA200 in flush) -> PASS (QUALITY_BOTTOM_FISH); Broken Stage-4 knife -> WATCH
+    dw_qual_bf = {
+        "price": 180.0, "open": 178.5, "ma20": 192.0, "ma50": 195.0, "ma200": 185.0, "weinstein": 188.0,
+        "buy": 65.0, "sell": 35.0, "stage": 2, "dir_prob": 55.0, "regime": 0,
+        "ext_pct": -6.0, "exhaustion": 0.0, "rev_l": 4.0, "rev_s": 0.0,
+        "long_zbot": 178.0, "long_ztop": 182.0, "long_stop_loss": 172.0, "long_target": 205.0,
+        "atr": 5.0, "ext_z_self": -2.3,
+    }
+    res_bf = triage_ticker("WAB", dw_qual_bf, fetch_news=False)
+    assert res_bf["triage"] == "PASS" and res_bf["setup_lane"] == "QUALITY_BOTTOM_FISH"
+
+    dw_knife = {**dw_qual_bf, "ma200": 240.0, "stage": 4}
+    res_knife = triage_ticker("MRVL", dw_knife, fetch_news=False)
+    assert res_knife["triage"] == "WATCH"
+
+    # W3: agent_trader.thesis_text resolves _report.json / prior dates and parse() handles <think> + fences
+    rep_dir = tmp_path / "2026-11-20"
+    rep_dir.mkdir()
+    (rep_dir / "CAT_report.json").write_text('{"verdict":"ENTER","thesis":["Strong backlog"]}', encoding="utf-8")
+    monkeypatch.setattr("src.config.BASE_DIR", tmp_path.parent)
+    assert "Strong backlog" in ag.thesis_text("CAT", "2026-11-20", root=tmp_path)
+    parsed = ag.parse('<think>pondering</think>\n```json\n{"decision":"TAKE","technical":"ok","fundamental":"ok","reason":"edge"}\n```')
+    assert parsed and parsed["decision"] == "TAKE"
+
+    # W4: Constant-$500/1R equity share sizing in suggested_trades_auditor ($700 stock w/ $25 risk -> 20 sh = +$500 at +1R, not +$2500)
+    _insert_suggestion("GS_EQ", "LONG", "EQUITY", "SHARES", "IN_TRADE", spot=725.0, fill=700.0, is_primary=1)
+    with _db_lock, _get_connection() as conn:
+        conn.execute("UPDATE suggested_trades_audit SET entry_price=700.0, tactical_stop=675.0, target_1=750.0, trade_label='EQUITY SHARES (LIMIT)' WHERE ticker='GS_EQ'")
+        conn.commit()
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle",
+               return_value={"status": "TARGET_HIT", "was_filled": True, "fill_price": 700.0, "exit_price": 725.0}), \
+         patch("src.tracking.suggestion_scorer.evaluate_all_suggestions", return_value={}):
+        evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+    with _db_lock, _get_connection() as conn:
+        r_gs, pnl_gs = conn.execute("SELECT r_multiple, dollar_pnl FROM suggested_trades_audit WHERE ticker='GS_EQ'").fetchone()
+    assert r_gs == pytest.approx(1.0, abs=0.05) and pnl_gs == pytest.approx(500.0, abs=25.0)
+
+    # W5: Single-stock micro-stop (<0.45%) veto + underwater "profit lock" VETO_HOLD
+    dt_et = datetime(2026, 11, 27, 10, 15, tzinfo=ZoneInfo("America/New_York"))
+    v_micro = ae.evaluate_risk_vetoes("COST", "BUY", 90, "10:15 ET", dt_et, grade="A", entry_price=1095.30, stop_price=1092.50)
+    assert v_micro is not None and "MICRO-STOP" in v_micro[0]
+    monkeypatch.setattr(pm, "list_open", lambda: {"AMZN": {"side": "LONG", "entry_price": 259.60, "stop": 257.00, "target": 263.00}})
+    monkeypatch.setattr(pm, "get_current_price", lambda *a, **k: 259.40)
+    ex_dec = pm.review_tv_exit("AMZN", {"action": "EXIT", "exit_why": "profit lock"})
+    assert ex_dec["action"] == "VETO_HOLD"
+
+    # W6: 100+ share core compounder surfaces Covered Call ticket with <=0.15 delta guard
+    ideas = generate_trade_ideas_for_target(
+        {"ticker": "AMZN", "last_price": 255.0, "tactical_stop": 220.0, "target_1": 275.0, "is_open_position": True},
+        position={"has_position": True, "quantity": 133, "average_price": 144.60, "side": "LONG"},
+    )
+    cc_idea = next((x for x in ideas if x["id"] == "options_yield"), None)
+    assert cc_idea is not None and "COVERED CALL (1x)" in cc_idea["badge"] and "0.15Δ" in cc_idea["action"]
+
+

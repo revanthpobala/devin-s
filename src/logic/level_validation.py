@@ -327,6 +327,12 @@ def _pine_drift(
             except (ValueError, TypeError):
                 continue
         if pine_val > 0 and llm_val:
+            # Never penalize a stop widened (lower on LONG, higher on SHORT) to satisfy the dynamic noise/structural floor
+            if plan_key == "stop":
+                side_u = str(side or "LONG").upper()
+                widened_ok = (llm_val < pine_val and pine_val - llm_val <= 2.5 * atr) if side_u == "LONG" else (llm_val > pine_val and llm_val - pine_val <= 2.5 * atr)
+                if widened_ok and (plan.get("stop_widened_for_floor") or plan.get("close_only_stop")):
+                    continue
             diff = abs(llm_val - pine_val)
             if atr > 0 and diff > LEVEL_PINE_DRIFT_ATR * atr:
                 drifts.append({
@@ -616,7 +622,12 @@ def validate_levels(
         if pine_stop <= 0 or pine_target <= 0:
             reasons.append(f"pine_levels_missing: {setup_lane} lane requires Pine Long Stop Loss and Long Target, but levels are missing in Data Window (stop={pine_stop}, target={pine_target})")
         else:
-            if abs(stop - pine_stop) > 0.05:
+            widened_ok = (
+                stop < pine_stop
+                and (plan.get("stop_widened_for_floor") or plan.get("close_only_stop"))
+                and (atr <= 0 or (pine_stop - stop) <= 2.5 * atr)
+            )
+            if abs(stop - pine_stop) > 0.05 and not widened_ok:
                 reasons.append(
                     f"{setup_lane} lane requires stop to match Pine Long Stop Loss (${pine_stop:.2f}), got ${stop:.2f}"
                 )
@@ -646,7 +657,11 @@ def validate_levels(
         # Judge-invented levels (FLOOR_DEFENSE, BREAKOUT, WATCH_SHADOW, JUDGE): the stop may not be tighter than
         # Pine's own stop (the geometry the measured edge was earned with). With no Pine stop the floor is the
         # measured minimum width, STOP_ATR_MIN (0.7 ATR), below the fill.
-        fill = breakout_level if (entry_type == "BREAKOUT" and breakout_level > 0) else (entry_low if entry_low > 0 else entry_high)
+        fill = (
+            breakout_level if (entry_type == "BREAKOUT" and breakout_level > 0)
+            else (_zone_midpoint(entry_low, entry_high) if (plan.get("close_only_stop") and entry_low > 0 and entry_high > 0)
+                  else (entry_low if entry_low > 0 else entry_high))
+        )
         if atr > 0 and fill > 0:
             pine_stop = _dw_num(dw, "Long Stop Loss", "long_stop_loss")
             has_entry_keys = any(k in dw for k in ("Long Entry Zone Bot", "long_entry_zone_bot", "Long Entry Zone Top", "long_entry_zone_top"))
@@ -657,9 +672,16 @@ def validate_levels(
                 if (has_entry_keys and not has_pine_zone) or (fill - pine_stop) > 2.5 * atr or pine_stop < fill * 0.75:
                     pine_stop = 0.0
 
-            from src.tracking.rr_config import STOP_ATR_MIN
-            max_allowed_stop = trade_rules.max_allowed_stop(fill, atr, pine_stop)
-            basis = "Pine stop" if (pine_stop > 0 and pine_stop <= max_allowed_stop + 0.01) else f"fill - {STOP_ATR_MIN:.2f}*ATR ({STOP_ATR_MIN:g} ATR noise floor)"
+            close_only_p = bool(plan.get("close_only_stop"))
+            horizon_p = str(plan.get("horizon") or ("LEAPS" if str((plan.get("options_plan") or {}).get("structure") or "").upper() == "LEAPS" else "SWING"))
+            max_allowed_stop, basis = trade_rules.dynamic_max_allowed_stop(
+                fill, atr, pine_stop=pine_stop,
+                dw=(dw if close_only_p else None),
+                close_only=close_only_p,
+                lane=setup_lane,
+                zone_low=entry_low if close_only_p else 0.0,
+                horizon=horizon_p,
+            )
             if stop > max_allowed_stop + 0.005:
                 reasons.append(
                     f"stop ${stop:.4f} exceeds max allowed stop ${max_allowed_stop:.4f} (must be <= {basis})"

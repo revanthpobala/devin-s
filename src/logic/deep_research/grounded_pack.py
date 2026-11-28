@@ -1,4 +1,4 @@
-"""grounded_pack.py — six targeted Google-grounded research questions per ticker.
+"""grounded_pack.py — targeted Google-grounded research questions per ticker.
 
 Each question is its own titled, citable SOURCES section. They run in parallel and are
 disk-cached under the ticker's raw artifact dir so a re-run spends no grounding quota.
@@ -9,6 +9,8 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -46,6 +48,186 @@ TOPICS: List[Tuple[str, str, str]] = [
      "named key suppliers and customers with their tickers. " + _TAIL),
 ]
 
+PLANNER_VERSION = 1
+PLANNER_MAX_QUERIES = int(os.getenv("GROUNDED_PLANNER_MAX_QUERIES", "5"))
+_BASELINE_TOPIC_KEYS = {topic for topic, _, _ in TOPICS}
+
+_PLANNER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "queries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "title": {"type": "string"},
+                    "question": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["topic", "title", "question"],
+            },
+        }
+    },
+    "required": ["queries"],
+}
+
+
+def _planner_enabled() -> bool:
+    return os.getenv("GROUNDED_DYNAMIC_PLANNER", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _compact(value: Any, depth: int = 0) -> Any:
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    if isinstance(value, str):
+        return value[:700]
+    if isinstance(value, dict):
+        if depth >= 2:
+            return str(value)[:500]
+        return {str(k)[:60]: _compact(v, depth + 1) for k, v in list(value.items())[:40]}
+    if isinstance(value, (list, tuple)):
+        if depth >= 2:
+            return [str(v)[:100] for v in value[:5]]
+        return [_compact(v, depth + 1) for v in value[:8]]
+    return str(value)[:300]
+
+
+def _plan_path(cache_dir: Path, ticker: str) -> Path:
+    return Path(cache_dir) / f"{ticker.replace(':', '_')}_grounded_plan.json"
+
+
+def _topic_slug(value: Any, idx: int) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(value or "").lower()).strip("_")[:32]
+    if not slug:
+        slug = f"query_{idx + 1}"
+    if slug not in _BASELINE_TOPIC_KEYS and not slug.startswith("dyn_"):
+        slug = f"dyn_{slug}"
+    return slug[:44]
+
+
+def _validate_plan(data: Any, max_queries: int = PLANNER_MAX_QUERIES) -> List[Tuple[str, str, str]]:
+    if not isinstance(data, dict) or not isinstance(data.get("queries"), list):
+        return []
+    out: List[Tuple[str, str, str]] = []
+    seen = set()
+    for idx, item in enumerate(data["queries"]):
+        if not isinstance(item, dict):
+            continue
+        question = re.sub(r"\s+", " ", str(item.get("question") or "")).strip()
+        if len(question) < 35:
+            continue
+        if len(question) > 2200:
+            question = question[:2200]
+        if "{t}" not in question:
+            question = "{t}: " + question
+        title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:90]
+        slug = _topic_slug(item.get("topic"), idx)
+        base = slug
+        n = 2
+        while slug in seen:
+            slug = f"{base}_{n}"[:44]
+            n += 1
+        seen.add(slug)
+        out.append((slug, title or f"Research query {idx + 1}", question))
+        if len(out) >= max_queries:
+            break
+    return out if len(out) >= 2 else []
+
+
+def _cached_plan(path: Path, date_str: str) -> List[Tuple[str, str, str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("planner_version") != PLANNER_VERSION:
+            return []
+        if date_str and str(data.get("date") or "") != str(date_str):
+            return []
+        return _validate_plan(data)
+    except Exception:
+        return []
+
+
+def plan_grounded_queries(
+    ticker: str,
+    cache_dir: Path,
+    date_str: str,
+    dw_dict: dict | None,
+    planner_context: dict | None,
+) -> List[Tuple[str, str, str]]:
+    """Use the local LLM to merge/replace the fixed grounded topics for this ticker.
+
+    The selected plan is disk-cached so reruns ask the same questions without spending
+    another planning inference. Any planner failure falls back to the static TOPICS.
+    """
+    if not _planner_enabled():
+        return []
+    path = _plan_path(cache_dir, ticker)
+    if path.exists():
+        cached = _cached_plan(path, date_str)
+        if cached:
+            logger.info(f"[{ticker}] Dynamic grounded planner cache hit ({len(cached)} queries).")
+            return cached
+
+    try:
+        from src.clients.llm_client import _extract_json_response, local_llm_ready, query_local_llm
+
+        if not local_llm_ready(timeout=1.0):
+            logger.info(f"[{ticker}] Dynamic grounded planner skipped: local LLM unavailable; using static topics.")
+            return []
+
+        context_blob = json.dumps({
+            "ticker": ticker,
+            "date": date_str,
+            "technical_data_window": _compact(dw_dict or {}),
+            "research_context": _compact(planner_context or {}),
+        }, default=str, ensure_ascii=False)[:7000]
+        checklist = "\n".join(f"- {title}" for _, title, _ in TOPICS)
+        system_prompt = (
+            "You plan targeted Google-grounded research queries for one stock before deep research. "
+            "Output JSON only. Produce 3 to 5 self-contained queries. Merge related baseline topics when natural, "
+            "but preserve coverage of latest financial results/guidance, forward catalysts, valuation/market context, "
+            "and key risks. Add ticker-specific angles suggested by the context, such as earnings proximity, customer/supplier "
+            "concentration, regulation, litigation, debt, tariffs, or a short/management thesis. Each question must request "
+            "dated facts and numbers, include the literal ticker placeholder {t}, and avoid opinions or recommendations."
+        )
+        user_prompt = (
+            f"TICKER: {ticker}\nDATE: {date_str}\n\n"
+            f"BASELINE COVERAGE CHECKLIST:\n{checklist}\n\n"
+            f"CONTEXT:\n{context_blob}"
+        )
+        logger.info(f"[{ticker}] Dynamic grounded planner running on local LLM...")
+        raw = query_local_llm(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_mode=True,
+            json_schema=_PLANNER_SCHEMA,
+            use_openrouter=False,
+            use_tools=False,
+            disable_thinking=True,
+            max_tokens=1000,
+        ) or ""
+        data = _extract_json_response(raw)
+        topics = _validate_plan(data)
+        if not topics:
+            logger.warning(f"[{ticker}] Dynamic grounded planner returned no usable queries; using static topics.")
+            return []
+        payload = {
+            "planner_version": PLANNER_VERSION,
+            "ticker": ticker,
+            "date": date_str,
+            "queries": [{"topic": t, "title": title, "question": q} for t, title, q in topics],
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.debug(f"[{ticker}] dynamic grounded plan cache write failed: {e}")
+        logger.info(f"[{ticker}] Dynamic grounded planner selected {len(topics)} queries: {', '.join(t for t, _, _ in topics)}")
+        return topics
+    except Exception as e:
+        logger.warning(f"[{ticker}] Dynamic grounded planner failed ({e}); using static topics.")
+        return []
+
 
 def _cache_path(cache_dir: Path, ticker: str, topic: str) -> Path:
     return Path(cache_dir) / f"{ticker.replace(':', '_')}_grounded_{topic}.json"
@@ -62,9 +244,10 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
                 return out
         except Exception:
             pass
+    logger.info(f"[{ticker}] Grounded {topic} fetch started.")
     res: Dict[str, Any] = {}
     try:
-        res = ask_grounded(question.format(t=ticker)) or {}
+        res = ask_grounded(question.replace("{t}", ticker)) or {}
     except Exception as e:
         logger.debug(f"[{ticker}] grounded {topic} failed: {e}")
     out = {"topic": topic, "title": title, "text": str(res.get("text") or ""),
@@ -74,7 +257,7 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
     if not out["text"].strip():
         try:
             from src.clients.search_client import ask_brave_answers
-            formatted_q = question.format(t=ticker)
+            formatted_q = question.replace("{t}", ticker)
             res_brave = ask_brave_answers(formatted_q)
             if res_brave and res_brave.get("text", "").strip():
                 out["text"] = res_brave["text"].strip()
@@ -108,6 +291,7 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
         except Exception as e_fb:
             logger.debug(f"[{ticker}] search_web fallback for {topic} failed: {e_fb}")
 
+    logger.info(f"[{ticker}] Grounded {topic} fetch finished ({len(out['text'].strip())} chars).")
     if out["text"].strip():
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,10 +303,21 @@ def _ask_one(ticker: str, cache_dir: Path, topic: str, title: str, question: str
     return out
 
 
-def fetch_grounded_pack(ticker: str, cache_dir: Path) -> List[Dict[str, Any]]:
-    """Ask the six questions with controlled concurrency (max 2 parallel workers). Returns one dict per topic."""
+def fetch_grounded_pack(
+    ticker: str,
+    cache_dir: Path,
+    date_str: str = "",
+    dw_dict: dict | None = None,
+    planner_context: dict | None = None,
+) -> List[Dict[str, Any]]:
+    """Ask grounded questions with controlled concurrency (max 2 parallel workers)."""
+    topics = TOPICS
+    if planner_context is not None:
+        planned = plan_grounded_queries(ticker, Path(cache_dir), date_str, dw_dict, planner_context)
+        if planned:
+            topics = planned
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        return list(ex.map(lambda a: _ask_one(ticker, cache_dir, *a), TOPICS))
+        return list(ex.map(lambda a: _ask_one(ticker, cache_dir, *a), topics))
 
 
 def pack_sections(pack: List[Dict[str, Any]]) -> List[Tuple[str, str]]:

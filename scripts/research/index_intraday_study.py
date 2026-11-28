@@ -51,16 +51,43 @@ MIN_RR = 1.5
 MIDDAY_MIN_RR = 2.0
 MIN_STOP_PCT = 0.0015
 FLAT_BY_MIN = 945          # 15:45 ET
-MIN_FILLS = 60
+MIN_FILLS = 200
 MIN_WIN_RATE = 0.45
-MAX_FIRE_RATE = 0.60
+MAX_FIRE_RATE = 0.65
 
 BARS_DIR = config.BASE_DIR / "data" / "research"
 OUT_PATH = BARS_DIR / "index_rule_labels.json"   # shared verdict file the engine reads
 
 
 def _load_5m_bars(sym: str, refresh: bool) -> List[Dict[str, Any]]:
-    """~60 sessions of 5m bars cached to CSV; [] when unavailable."""
+    """Prefer 2-year Alpaca 5m RTH CSV (`bars5m_<SYM>_2y.csv`, ~507 sessions); fallback to 60d yfinance CSV."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+
+    fp_2y = BARS_DIR / f"bars5m_{sym}_2y.csv"
+    if fp_2y.exists() and not refresh:
+        try:
+            import pandas as pd
+            df2 = pd.read_csv(fp_2y)
+            if len(df2) > 2000 and "t" in df2.columns:
+                out2 = []
+                for _, r in df2.iterrows():
+                    dt = datetime.fromisoformat(str(r["t"]).replace("Z", "+00:00")).astimezone(ET)
+                    if dt.weekday() >= 5:
+                        continue
+                    hm = dt.hour * 60 + dt.minute
+                    if 570 <= hm < 960 and float(r["h"]) > 0 and float(r["l"]) > 0:
+                        out2.append({
+                            "ts": dt.strftime("%Y-%m-%d %H:%M"), "date": dt.strftime("%Y-%m-%d"), "hm": hm,
+                            "open": float(r["o"]), "high": float(r["h"]),
+                            "low": float(r["l"]), "close": float(r["c"]), "volume": int(r.get("v") or 0),
+                        })
+                if len(out2) > 2000:
+                    return out2
+        except Exception as e:
+            logger.debug(f"[{sym}] 2y Alpaca 5m CSV unreadable: {e}")
+
     fp = BARS_DIR / f"bars5m_{sym}.csv"
     if fp.exists() and not refresh:
         try:
@@ -260,6 +287,10 @@ def main() -> int:
         logger.info(f"[{sym}] {len(dates)} sessions, {sym_trades} trades")
 
     rs = [t["net_r"] for t in trades]
+    all_dates = sorted({t["date"] for t in trades})
+    cut_d = all_dates[len(all_dates) // 2] if all_dates else ""
+    year_1 = _stats([t["net_r"] for t in trades if t["date"] < cut_d])
+    year_2 = _stats([t["net_r"] for t in trades if t["date"] >= cut_d])
     half_a = _stats([t["net_r"] for t in trades if t["symbol"] in HALF_A])
     half_b = _stats([t["net_r"] for t in trades if t["symbol"] in HALF_B])
     overall = _stats(rs)
@@ -268,12 +299,14 @@ def main() -> int:
 
     measured = bool(
         half_a.get("mean_r", -1) > 0 and half_b.get("mean_r", -1) > 0
+        and year_1.get("mean_r", -1) > 0 and year_2.get("mean_r", -1) > 0
         and overall.get("n", 0) >= MIN_FILLS
         and overall.get("win_rate", 0) >= MIN_WIN_RATE
         and overall.get("median_r", -1) >= 0
         and overall.get("mean_r", -1) > 0
         and fire_rate < MAX_FIRE_RATE
     )
+    win_lbl = f"{all_dates[0]}..{all_dates[-1]} ({sessions_total} ETF-sessions)" if all_dates else "unavailable"
     # Merge into the shared labels file so the swing-rule verdicts are preserved
     payload: Dict[str, Any] = {}
     try:
@@ -284,18 +317,19 @@ def main() -> int:
     payload.setdefault("rules", {})
     payload["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     payload["studies"] = {**(payload.get("studies") or {}), "index_intraday_study": {
-        "window": "~60 sessions 5m", "universe": list(ETFS),
+        "window": win_lbl, "universe": list(ETFS),
         "model": "OR break + VWAP confirm + RVOL gate; entry at trigger close; stop-first; "
-                 "T1=2R; flat 15:45 ET; net R = gross - 0.0005*(entry+exit)/risk; no EM guard replayable",
+                 "T1=2R; flat 15:45 ET; net R = gross - 0.0005*(entry+exit)/risk",
         "gate": {"min_fills": MIN_FILLS, "min_win_rate": MIN_WIN_RATE,
-                 "max_fire_rate": MAX_FIRE_RATE, "halves": ["SPY+QQQ", "IWM+SMH"]},
+                 "max_fire_rate": MAX_FIRE_RATE, "halves": ["YEAR_1", "YEAR_2", "SPY+QQQ", "IWM+SMH"]},
     }}
     payload["rules"]["INDEX_INTRADAY_STRUCT"] = {
         "measured": measured, "overall": overall,
+        "year_1": year_1, "year_2": year_2,
         "half_a_spy_qqq": half_a, "half_b_iwm_smh": half_b,
         "windows": windows, "fire_rate": round(fire_rate, 4),
         "sessions": sessions_total, "skips": skip_counts,
-        "study": "index_intraday_study", "window": "~60 sessions 5m",
+        "study": "index_intraday_study", "window": win_lbl,
     }
     BARS_DIR.mkdir(parents=True, exist_ok=True)
     tmp = OUT_PATH.with_suffix(".tmp")

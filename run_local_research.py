@@ -169,6 +169,9 @@ def _run_local_research_body(
     logger.info("STARTING LOCAL-LLM RESEARCH PHASE (News + Triage, FREE)")
     logger.info("=" * 60)
 
+    from src.clients.llm_client import assert_local_llm_ready
+    assert_local_llm_ready()
+
     force_tickers = {t.upper() for t in (force_tickers or set())}
     tgt = target_ticker.upper() if target_ticker else None
     today_str = target_date or datetime.now().strftime("%Y-%m-%d")

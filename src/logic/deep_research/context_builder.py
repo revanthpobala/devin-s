@@ -465,7 +465,16 @@ def build_user_prompt(
     prior_plan_outcome_block: str = "",
     darkpool_block: str = "",
     sec_block: str = "",
+    use_vision: bool = False,
+    doc_side: str | None = None,
 ) -> str:
+    side_directive = (
+        "\n        ⚠️ CODE-LOCKED DOCUMENT SIDE: SHORT (SHADOW_SHORT — defined-risk put / fade-short research).\n"
+        "        The deterministic pre-gate rejected the LONG lane on this bar. Evaluate the SHORT / defined-risk\n"
+        "        bearish setup (or recommend CASH_SKIP / standing aside if short R:R or structure fails); do NOT pitch a fresh LONG entry.\n"
+        if str(doc_side or "").upper() == "SHORT"
+        else ""
+    )
     prior_plan_section = (
         f"""
 --- 0a. PRIOR PLAN OUTCOME (what the previous plan's levels actually did) ---
@@ -485,7 +494,7 @@ Data Window below; never conclude a level was untriggered from the spot price al
         prior-session news is current.
 
         I am requesting a Deep Research Validation for the ticker: {ticker}.
-
+{side_directive}
         {active_pos_block}
 
 {prior_plan_section}
@@ -555,9 +564,12 @@ Data Window below; never conclude a level was untriggered from the spot price al
 
         {daily_alerts_block}
 
-        ## 2B. MULTIMODAL CHART STATE (2 High-Resolution Vision Images Provided)
-        - Image 1 (Plain Chart: `{ticker}_chart_plain.png`): Clean naked Japanese candlesticks & raw volume sub-pane. Use this to visually identify swing pivot highs/lows, rejection tails (pin bars), and gap boundaries without indicator clutter.
-        - Image 2 (Indicator Overlay: `{ticker}_chart_zoom.png`): 90-day technical view displaying Darvas compression boxes, Volume Profile POC/VAH/VAL, and Anchored VWAPs.
+        {(f"## 2B. MULTIMODAL CHART STATE (Vision Chart Images Attached)\n"
+          f"- Image 1 (`{ticker}_chart_plain.png`): Clean naked candlesticks & volume sub-pane for swing pivots, pin bars, and gaps.\n"
+          f"- Image 2 (`{ticker}_chart_zoom.png`): 90-day indicator overlay with Darvas boxes, VP POC/VAH/VAL, and AVWAPs.")
+         if use_vision else
+         ("## 2B. PRICE ACTION & STRUCTURE SOURCE (Deterministic 340-Bar OHLCV CSV + Plugins)\n"
+          "- All swing pivots, rejection tails (pin bars), Darvas compression boxes, zone dwell/touch counts, Volume Profile POC/VAH/VAL/HVN, and Anchored VWAPs are provided deterministically in the Data Window, Analytics Plugins, and `df` CSV (`get_candles` / `execute_python_code`) — use those exact numeric series directly.")}
 
         --- 2g. QUANTITATIVE SANDBOX & 1-YEAR HISTORICAL DATA DICTIONARY (`df` & `dw`) ---
         The quantitative sandbox (`execute_python_code`) automatically pre-loads:

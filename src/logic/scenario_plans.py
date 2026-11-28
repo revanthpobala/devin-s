@@ -63,7 +63,15 @@ def touch_odds(spot: float, trigger: float, sigma_d: float, sessions: int) -> Tu
     return round(100 * min(p, 1.0), 1), max(1, round((d / (sigma_d * 0.6745)) ** 2))
 
 
-def _default_confirm(kind: str, stop: float, trigger: float) -> List[str]:
+def _default_confirm(kind: str, stop: float, trigger: float, side: str = "LONG") -> List[str]:
+    is_short = str(side or "LONG").upper() == "SHORT"
+    if is_short:
+        base = [f"daily close stays below stop {stop:.2f}", "no new fundamental squeeze catalyst since this research"]
+        if kind == "BREAKOUT":
+            return [f"daily close below {trigger:.2f} on RVOL >= 1.0"] + base
+        if kind == "POST_EARNINGS":
+            return ["earnings reaction does not close above the stop", "bearish thesis intact"] + base
+        return ["rally into resistance stalls on volume below the 20-day average"] + base
     base = [f"daily close holds above stop {stop:.2f}", "no new fundamental negative since this research"]
     if kind == "BREAKOUT":
         return [f"daily close above {trigger:.2f} on RVOL >= 1.0"] + base
@@ -72,10 +80,19 @@ def _default_confirm(kind: str, stop: float, trigger: float) -> List[str]:
     return ["pullback on volume below the 20-day average (no distribution)"] + base
 
 
-def seed_from_plan(sp: Dict[str, Any], spot: float) -> List[Dict[str, Any]]:
+def seed_from_plan(sp: Dict[str, Any], spot: float, side: str = "LONG") -> List[Dict[str, Any]]:
     """Scenarios implied by the plan's own levels, used when the judge wrote none."""
     out = []
     hi, lo, stop, t1 = _f(sp.get("entry_zone_high")), _f(sp.get("entry_zone_low")), _f(sp.get("tactical_stop")), _f(sp.get("target_1"))
+    is_short = str(side or sp.get("side") or "LONG").upper() == "SHORT"
+    if is_short:
+        if 0 < spot < lo <= hi and stop > hi and 0 < t1 < lo:
+            out.append({"kind": "PULLBACK", "trigger": hi, "zone_low": lo, "stop": stop, "target": t1, "origin": "seeded"})
+        bo, bs = _f(sp.get("breakout_level")), _f(sp.get("breakout_stop")) or stop
+        bt = _f(sp.get("breakout_target_1")) or (t1 if 0 < t1 < bo else 0)
+        if 0 < bt < bo < spot and bs > bo:
+            out.append({"kind": "BREAKOUT", "trigger": bo, "stop": bs, "target": bt, "origin": "seeded"})
+        return out
     if 0 < hi < spot and stop and t1:
         out.append({"kind": "PULLBACK", "trigger": hi, "zone_low": lo, "stop": stop, "target": t1, "origin": "seeded"})
     bo, bs = _f(sp.get("breakout_level")), _f(sp.get("breakout_stop")) or stop
@@ -96,68 +113,121 @@ def _rr_floor() -> float:
 
 
 def normalize(s: Dict[str, Any], spot: float, atr: float, em_pct: float, today: date,
-              earnings: Optional[str], pine_stop: float = 0.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+              earnings: Optional[str], pine_stop: float = 0.0, side: str = "LONG") -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Same stop and target rules the level gate applies to judge plans, so an armed scenario survives it."""
     kind = str(s.get("kind") or "").upper().replace(" ", "_")
     trig, stop, tgt = _f(s.get("trigger")), _f(s.get("stop")), _f(s.get("target"))
+    is_short = str(side or s.get("side") or "LONG").upper() == "SHORT"
     if kind not in KINDS:
         return None, f"unknown kind {kind!r}"
-    if not (trig > 0 and tgt > trig and spot > 0 and atr > 0):
-        return None, f"{kind}: needs trigger, target above it, spot and ATR"
-    if kind == "PULLBACK" and trig >= spot:
-        return None, f"PULLBACK trigger {trig} not below spot {spot}"
-    if kind == "BREAKOUT" and trig <= spot:
-        return None, f"BREAKOUT trigger {trig} not above spot {spot}"
     notes = []
-    if em_pct > 0:
-        t_cap = round(spot * (1 + T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100), 2)
-        if tgt > t_cap + 0.05:
-            notes.append(f"target {tgt} clamped to {t_cap} ({T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move)")
-            tgt = t_cap
-            if tgt <= trig:
-                return None, f"{kind}: expected-move cap {t_cap} leaves no room above the trigger {trig}"
-    entry = "LIMIT" if trig < spot else "STOP"
-    zlo = _f(s.get("zone_low"))
-    if entry == "LIMIT":
-        zlo = zlo if trig - 1.5 * atr < zlo < trig else round(trig - 0.25 * atr, 2)
-        fill = zlo
-    else:
-        zlo, fill = trig, trig
-
-    def _stop_cap(f: float) -> float:
-        c = round(f - STOP_ATR_MIN * atr, 2)
-        if 0 < pine_stop < c:
-            # Outlier protection: ignore phantom / ancient Pine stop (> 2.5 ATR or > 25% below fill)
-            if (f - pine_stop) <= 2.5 * atr and pine_stop >= f * 0.75:
-                return round(pine_stop, 2)
-        return c
-
-    if not stop or stop > _stop_cap(fill):
-        cap = _stop_cap(fill)
-        notes.append(f"stop {stop or 'missing'} is {(fill - stop) / atr:.2f} ATR below the fill {fill}, under the {STOP_ATR_MIN:g} ATR minimum; moved to {cap}" if stop
-                     else f"stop missing; set to {cap} ({STOP_ATR_MIN:g} ATR below the fill {fill})")
-        stop = _stop_cap(fill)
     floor = _rr_floor()
-    if entry == "LIMIT" and stop < zlo and (tgt - trig) / (trig - stop) < floor:
-        # The idea is fine, the price is not: the trade starts where R:R reaches the floor (the same repair the plan gate makes).
-        old, t = trig, trig
-        # Lowering the trigger lowers the stop cap, which lowers the stop, which lowers the trigger again: it converges
-        # at a 2/3 rate, so iterate to the fixed point and keep a cent of margin against rounding below the floor.
-        for _ in range(80):
-            t = math.floor(((tgt + (floor + 0.01) * stop) / (1 + floor + 0.01)) * 100) / 100
-            zl = round(t - 0.25 * atr, 2)
-            if stop <= _stop_cap(zl):
-                break
-            stop = _stop_cap(zl)
-        if (spot - t) / atr > MAX_TRIGGER_ATR_BELOW_SPOT or t <= stop or zl <= stop:
-            return None, f"{kind} {old}: R:R floor {floor:g} needs a trigger at {t}, {(spot - t) / atr:.1f} ATR below spot; unlikely to fill"
-        notes.append(f"trigger lowered {old} to {t}: R:R at the original trigger was below {floor:g}")
-        trig, zlo = t, zl
-    if stop >= zlo:
-        return None, f"{kind}: stop {stop} not below the zone"
-    rr = (tgt - trig) / (trig - stop)
-    if rr < floor:
-        return None, f"{kind} {trig}: R:R {rr:.2f} at the trigger below {floor:g}"
+    if is_short:
+        if not (trig > 0 and 0 < tgt < trig and spot > 0 and atr > 0):
+            return None, f"{kind}: needs trigger, target below it, spot and ATR"
+        if kind == "PULLBACK" and trig <= spot:
+            return None, f"PULLBACK short rally trigger {trig} not above spot {spot}"
+        if kind == "BREAKOUT" and trig >= spot:
+            return None, f"BREAKOUT breakdown trigger {trig} not below spot {spot}"
+        if em_pct > 0:
+            t_floor = round(spot * (1 - T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100), 2)
+            if tgt < t_floor - 0.05:
+                notes.append(f"target {tgt} clamped to {t_floor} ({T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move)")
+                tgt = t_floor
+                if tgt >= trig:
+                    return None, f"{kind}: expected-move floor {t_floor} leaves no room below the trigger {trig}"
+        entry = "LIMIT" if trig > spot else "STOP"
+        zlo = _f(s.get("zone_low"))
+        if entry == "LIMIT":
+            zlo = zlo if trig - 1.5 * atr < zlo < trig and zlo > spot else round(max(spot + 0.01, trig - 0.25 * atr), 2)
+            fill = trig  # highest (worst-case) fill for short stop width
+        else:
+            zlo, fill = trig, trig
+
+        def _short_stop_floor(f: float) -> float:
+            c = round(f + STOP_ATR_MIN * atr, 2)
+            if pine_stop > c and (pine_stop - f) <= 2.5 * atr and pine_stop <= f * 1.25:
+                return round(pine_stop, 2)
+            return c
+
+        if not stop or stop < _short_stop_floor(fill):
+            cap = _short_stop_floor(fill)
+            notes.append(f"stop {stop or 'missing'} is {(stop - fill) / atr:.2f} ATR above the fill {fill}, under the {STOP_ATR_MIN:g} ATR minimum; moved to {cap}" if stop
+                         else f"stop missing; set to {cap} ({STOP_ATR_MIN:g} ATR above the fill {fill})")
+            stop = cap
+        rr_ref = zlo if entry == "LIMIT" else trig
+        if entry == "LIMIT" and stop > rr_ref and (rr_ref - tgt) / (stop - rr_ref) < floor:
+            old, t = trig, trig
+            for _ in range(80):
+                zl = math.ceil(((tgt + (floor + 0.01) * stop) / (1 + floor + 0.01)) * 100) / 100
+                t = round(zl + 0.25 * atr, 2)
+                if stop >= _short_stop_floor(t):
+                    break
+                stop = _short_stop_floor(t)
+            if (zl - spot) / atr > 2.5 or stop <= t or zl <= spot:
+                return None, f"{kind} {old}: R:R floor {floor:g} needs a rally to {zl}, {(zl - spot) / atr:.1f} ATR above spot; unlikely to fill"
+            notes.append(f"trigger raised {old} to {t}: R:R at the original trigger was below {floor:g}")
+            trig, zlo, rr_ref = t, zl, zl
+        if stop <= trig:
+            return None, f"{kind}: stop {stop} not above the zone"
+        rr = (rr_ref - tgt) / (stop - rr_ref)
+        if rr < floor:
+            return None, f"{kind} {trig}: R:R {rr:.2f} at the trigger below {floor:g}"
+    else:
+        if not (trig > 0 and tgt > trig and spot > 0 and atr > 0):
+            return None, f"{kind}: needs trigger, target above it, spot and ATR"
+        if kind == "PULLBACK" and trig >= spot:
+            return None, f"PULLBACK trigger {trig} not below spot {spot}"
+        if kind == "BREAKOUT" and trig <= spot:
+            return None, f"BREAKOUT trigger {trig} not above spot {spot}"
+        if em_pct > 0:
+            t_cap = round(spot * (1 + T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100), 2)
+            if tgt > t_cap + 0.05:
+                notes.append(f"target {tgt} clamped to {t_cap} ({T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move)")
+                tgt = t_cap
+                if tgt <= trig:
+                    return None, f"{kind}: expected-move cap {t_cap} leaves no room above the trigger {trig}"
+        entry = "LIMIT" if trig < spot else "STOP"
+        zlo = _f(s.get("zone_low"))
+        if entry == "LIMIT":
+            zlo = zlo if trig - 1.5 * atr < zlo < trig else round(trig - 0.25 * atr, 2)
+            fill = zlo
+        else:
+            zlo, fill = trig, trig
+
+        def _stop_cap(f: float) -> float:
+            c = round(f - STOP_ATR_MIN * atr, 2)
+            if 0 < pine_stop < c:
+                # Outlier protection: ignore phantom / ancient Pine stop (> 2.5 ATR or > 25% below fill)
+                if (f - pine_stop) <= 2.5 * atr and pine_stop >= f * 0.75:
+                    return round(pine_stop, 2)
+            return c
+
+        if not stop or stop > _stop_cap(fill):
+            cap = _stop_cap(fill)
+            notes.append(f"stop {stop or 'missing'} is {(fill - stop) / atr:.2f} ATR below the fill {fill}, under the {STOP_ATR_MIN:g} ATR minimum; moved to {cap}" if stop
+                         else f"stop missing; set to {cap} ({STOP_ATR_MIN:g} ATR below the fill {fill})")
+            stop = _stop_cap(fill)
+        if entry == "LIMIT" and stop < zlo and (tgt - trig) / (trig - stop) < floor:
+            # The idea is fine, the price is not: the trade starts where R:R reaches the floor (the same repair the plan gate makes).
+            old, t = trig, trig
+            # Lowering the trigger lowers the stop cap, which lowers the stop, which lowers the trigger again: it converges
+            # at a 2/3 rate, so iterate to the fixed point and keep a cent of margin against rounding below the floor.
+            for _ in range(80):
+                t = math.floor(((tgt + (floor + 0.01) * stop) / (1 + floor + 0.01)) * 100) / 100
+                zl = round(t - 0.25 * atr, 2)
+                if stop <= _stop_cap(zl):
+                    break
+                stop = _stop_cap(zl)
+            if (spot - t) / atr > MAX_TRIGGER_ATR_BELOW_SPOT or t <= stop or zl <= stop:
+                return None, f"{kind} {old}: R:R floor {floor:g} needs a trigger at {t}, {(spot - t) / atr:.1f} ATR below spot; unlikely to fill"
+            notes.append(f"trigger lowered {old} to {t}: R:R at the original trigger was below {floor:g}")
+            trig, zlo = t, zl
+        if stop >= zlo:
+            return None, f"{kind}: stop {stop} not below the zone"
+        rr = (tgt - trig) / (trig - stop)
+        if rr < floor:
+            return None, f"{kind} {trig}: R:R {rr:.2f} at the trigger below {floor:g}"
     not_before = None
     if kind == "POST_EARNINGS":
         if not earnings:
@@ -173,13 +243,15 @@ def normalize(s: Dict[str, Any], spot: float, atr: float, em_pct: float, today: 
             end = end_default
     except (TypeError, ValueError):
         end = end_default
-    p, med = touch_odds(spot, trig, daily_sigma(spot, em_pct, atr), _sessions_between(today, end))
+    touch_ref = (zlo if entry == "LIMIT" else trig) if is_short else trig
+    p, med = touch_odds(spot, touch_ref, daily_sigma(spot, em_pct, atr), _sessions_between(today, end))
     out = {
-        "kind": kind, "trigger": round(trig, 2), "zone_low": round(zlo, 2),
+        "kind": kind, "side": "SHORT" if is_short else "LONG",
+        "trigger": round(trig, 2), "zone_low": round(zlo, 2),
         "stop": stop, "target": round(tgt, 2), "rr_at_trigger": round(rr, 2), "window_end": str(end),
         "not_before": not_before, "p_touch_pct": p, "median_sessions_to_touch": med,
         "entry": entry,
-        "confirm": [str(c) for c in (s.get("confirm") or [])][:4] or _default_confirm(kind, stop, trig),
+        "confirm": [str(c) for c in (s.get("confirm") or [])][:4] or _default_confirm(kind, stop, trig, side="SHORT" if is_short else "LONG"),
         "thesis": str(s.get("thesis") or "")[:240], "notes": notes, "status": "ARMED",
         "origin": s.get("origin") or "judge",
     }
@@ -206,11 +278,12 @@ def price_options(ticker: str, scenarios: List[Dict[str, Any]], spot: float, em_
     for sc in scenarios:
         day = _arrival_day(sc, today)
         earn = earnings if earnings and str(day) <= earnings[:10] else None
+        sc_side = str(sc.get("side") or "LONG").upper()
         try:
             exps, fetch = shifted_chain(chain, spot, sc["trigger"], today, day)
             menu = build_options_menu(ticker, sc["trigger"], {"tactical_stop": sc["stop"], "target_1": sc["target"]},
                                       em_pct, earn, today=day, chain=(exps, fetch, f"{chain[2] if len(chain) > 2 else 'chain'} repriced"),
-                                      tactical_lo=21)
+                                      tactical_lo=21, side=sc_side)
             menu["priced_at"] = {"spot": sc["trigger"], "on": str(day)}
             sc["options"] = menu
         except Exception as e:
@@ -305,17 +378,18 @@ def attach_scenarios(watch_data: Dict[str, Any], ticker: str, spot: float, atr: 
     today = today or date.today()
     if persist:
         cancel_unfilled(ticker, str(today))
-    if str(watch_data.get("side") or "LONG").upper() != "LONG" or spot <= 0:
+    side_u = str(watch_data.get("side") or "LONG").upper()
+    if side_u not in ("LONG", "SHORT") or spot <= 0:
         return []
     veto = str(watch_data.get("veto") or "NONE").upper()
     if veto in HARD_VETOES:
         watch_data["scenarios"] = []
         return []
     sp = watch_data.setdefault("shares_plan", {})
-    raw = [s for s in (watch_data.get("scenarios") or []) if isinstance(s, dict)] or seed_from_plan(sp, spot)
+    raw = [s for s in (watch_data.get("scenarios") or []) if isinstance(s, dict)] or seed_from_plan(sp, spot, side=side_u)
     kept, rejected = [], []
     for s in raw:
-        sc, why = normalize(s, spot, atr, em_pct, today, earnings, pine_stop)
+        sc, why = normalize(s, spot, atr, em_pct, today, earnings, pine_stop, side=side_u)
         if sc:
             kept.append(sc)
         else:
@@ -328,10 +402,20 @@ def attach_scenarios(watch_data: Dict[str, Any], ticker: str, spot: float, atr: 
             sc.setdefault("notes", []).append(
                 f"stop {sc['stop']} moved to the plan stop {plan_stop} (the scenario uses the plan's zone)")
             sc["stop"] = plan_stop
-            sc["rr_at_trigger"] = round((sc["target"] - sc["trigger"]) / max(sc["trigger"] - plan_stop, 1e-9), 2)
+            if side_u == "SHORT":
+                sc["rr_at_trigger"] = round((sc["zone_low"] - sc["target"]) / max(plan_stop - sc["zone_low"], 1e-9), 2)
+            else:
+                sc["rr_at_trigger"] = round((sc["target"] - sc["trigger"]) / max(sc["trigger"] - plan_stop, 1e-9), 2)
     if not kept:
         return []
     price_options(ticker, kept, spot, em_pct, earnings, today, chain)
+    if side_u == "SHORT":
+        # Empirical OOS: naked Stage-4 equity shorts average -0.21R..-0.29R (n=6,953), whereas 30-DTE
+        # defined-risk Bear Put Spreads average +0.032R (n=2,034). Keep scenarios priced for puts only; never arm shares.
+        for s in kept:
+            s["paper_only"] = True
+            s.setdefault("notes", []).append("defined-risk put spread @ trigger only (naked equity shorts negative EV)")
+        return kept
     skipped = "CASH_SKIP" in str(watch_data.get("verdict") or "").upper()
     if skipped and not allow_unskip:
         return kept
@@ -369,9 +453,11 @@ def scenario_markdown(scenarios: List[Dict[str, Any]], spot: float) -> str:
     lines = [f"## 🧭 CONDITIONAL SCENARIOS (spot {spot:.2f}; paper, no measured edge)"]
     for s in scenarios:
         odds = f"{s['p_touch_pct']}% touch odds, median {s['median_sessions_to_touch']} sessions" if s.get("p_touch_pct") is not None else "touch odds n/a"
-        q_tag = " · ⛔ QUARANTINED (paper only, negative replay)" if s.get("paper_only") else ""
+        is_sh = str(s.get("side") or "LONG").upper() == "SHORT"
+        q_tag = (" · 🛡️ DEFINED-RISK PUTS ONLY" if is_sh else " · ⛔ QUARANTINED (paper only, negative replay)") if s.get("paper_only") else ""
+        ord_lbl = ("sell/put limit" if s["entry"] == "LIMIT" else "breakdown stop") if is_sh else ("buy limit" if s["entry"] == "LIMIT" else "buy stop")
         lines.append(
-            f"- **{s['kind']}** {'buy limit' if s['entry'] == 'LIMIT' else 'buy stop'} {s['trigger']} "
+            f"- **{s['kind']}** {ord_lbl} {s['trigger']} "
             f"(zone {s['zone_low']}-{s['trigger']}) · stop {s['stop']} · target {s['target']} · R:R {s['rr_at_trigger']} · "
             f"window to {s['window_end']}{' from ' + s['not_before'] if s.get('not_before') else ''} · {odds}{q_tag}")
         if s.get("thesis"):

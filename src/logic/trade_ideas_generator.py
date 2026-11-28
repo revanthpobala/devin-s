@@ -99,15 +99,28 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
             })
 
         # 3. Options Monetization & Yield Idea
-        strike_desc = f"~${t2:.2f}" if t2 > 0 else f"above ${entry:.2f}"
-        if qty >= 100:
-            opt_title = "Covered Call Income Generation"
-            opt_action = (
-                f"Holding {qty} shares allows selling standard covered calls. "
-                f"Sell 1x 30-45 DTE Out-of-the-Money Call (suggested strike {strike_desc}) "
-                f"to generate ~1.5%-2.5% annualized cashflow yield while preserving upside."
-            )
-            opt_badge = "COVERED CALL"
+        contracts_cc = int(qty // 100)
+        is_core_cc = sym in ("GOOGL", "GOOG", "AMZN")
+        pj_cc = target.get("parsed_json") if isinstance(target.get("parsed_json"), dict) else {}
+        cc_menu = ((pj_cc.get("options_menu") or {}).get("covered_call") or {}) if pj_cc else {}
+        ref_px = spot if spot > 0 else entry
+        min_cc_k = max(ref_px * (1.06 if is_core_cc else 1.04), t1 if t1 > ref_px else 0.0, t2 if t2 > ref_px else 0.0)
+        strike_desc = f"~${min_cc_k:.2f}+" if min_cc_k > 0 else f"above ${entry:.2f}"
+        if contracts_cc >= 1:
+            if cc_menu.get("structure") == "COVERED_CALL" and cc_menu.get("summary"):
+                opt_title = f"Covered Call Ticket ({contracts_cc}x Lot{'s' if contracts_cc > 1 else ''})"
+                opt_action = str(cc_menu["summary"])
+                opt_metrics = f"Strike ${cc_menu.get('short_strike')} · Exp {cc_menu.get('expiration')} · Touch ~{cc_menu.get('touch_pct')}%"
+            else:
+                delta_cap = "≤0.15Δ (≤20% touch, core compounder call-away guard)" if is_core_cc else "≤0.25Δ (≤30% touch)"
+                opt_title = f"Covered Call Income ({contracts_cc}x Deliverable Lot{'s' if contracts_cc > 1 else ''})"
+                opt_action = (
+                    f"Holding {qty} shares unlocks {contracts_cc}x covered call contract{'s' if contracts_cc > 1 else ''}. "
+                    f"Sell {contracts_cc}x 21–45 DTE OTM Call at {strike_desc} ({delta_cap}, skip earnings expiries) "
+                    f"to harvest theta while preserving upside."
+                )
+                opt_metrics = f"{contracts_cc}x OTM Call {strike_desc} · {delta_cap}"
+            opt_badge = f"COVERED CALL ({contracts_cc}x)"
         else:
             opt_title = "Options Monetization / Defined Spread"
             t1_target_str = f"targeting ${t1:.2f}" if t1 > 0 else "targeting resistance"
@@ -125,8 +138,8 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
             "color": "cyan",
             "title": opt_title,
             "action": opt_action,
-            "metrics": opt_plan or "Yield Strategy",
-            "rationale": opt_plan or "Yield Strategy"
+            "metrics": opt_metrics if contracts_cc >= 1 else (opt_plan or "Yield Strategy"),
+            "rationale": opt_metrics if contracts_cc >= 1 else (opt_plan or "Yield Strategy")
         })
 
         # 4. Retest / Scale-in on Pullback (only if real entry zone and stop exist)
@@ -161,23 +174,27 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
         verdict = str(target.get("verdict") or target.get("judge_verdict") or "").upper()
         opt_summary = target.get("options_summary") or ""
         opt_struct = target.get("options_structure") or "Bull Call Spread"
+        opt_r = target.get("options_r_at_t1")
+        opt_valid = bool(opt_summary and "NONE" not in opt_summary.upper() and (opt_r is None or float(opt_r) >= 1.0))
 
         # ---------------------------------------------------------------------
-        # Case 1: DISCIPLINED WAIT / ANTI-CHASE (NO IMMEDIATE ENTRY AT SPOT)
+        # Case 1: DISCIPLINED WAIT / ANTI-CHASE / CASH_SKIP (NO IMMEDIATE ENTRY AT SPOT)
         # ---------------------------------------------------------------------
+        is_cash_skip = any(k in verdict for k in ("CASH_SKIP", "AVOID", "STAND_ASIDE", "SKIP"))
         is_no_entry = (
-            entry_type in ("NO_ENTRY", "NONE", "WAIT", "AVOID")
+            is_cash_skip
+            or entry_type in ("NO_ENTRY", "NONE", "WAIT", "AVOID")
             or "WAIT" in verdict
             or (ez_low <= 0 and ez_high <= 0 and breakout <= 0)
         )
-        if is_no_entry and stop > 0 and t1 > stop:
+        if is_no_entry and (is_cash_skip or (stop > 0 and t1 > stop)):
             spot_val = spot if spot > 0 else float(target.get("spot") or target.get("close") or 0.0)
             spot_rr_str = ""
-            if spot_val > stop:
+            if stop > 0 and t1 > stop and spot_val > stop:
                 s_rr = (t1 - spot_val) / (spot_val - stop)
                 spot_rr_str = f" (spot R:R is {s_rr:.2f}:1)"
 
-            if entry_max > 0 and entry_max > stop:
+            if entry_max > 0 and stop > 0 and entry_max > stop and t1 > stop:
                 action_text = (
                     f"Current spot price (${spot_val:.2f}) does not meet the institutional 2.0:1 Reward-to-Risk floor{spot_rr_str} "
                     f"to Target 1 (${t1:.2f}). Capital is preserved. Anti-chase rule enforced: do NOT buy at market. "
@@ -187,27 +204,35 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                     f"to ensure minimum 2.0:1 Reward-to-Risk ratio to Target 1 (${t1:.2f}) against tactical stop ${stop:.2f}."
                 )
                 metrics_text = f"Wait for Pullback: ≤ ${entry_max:.2f} | Stop: ${stop:.2f} | Target 1: ${t1:.2f}"
+            elif stop > 0 and t1 > stop:
+                action_text = (
+                    f"Current price{spot_rr_str} does not offer favorable risk-to-reward relative to reference floor "
+                    f"${stop:.2f} and Target 1 (${t1:.2f}). Anti-chase discipline enforced: stand aside at market and "
+                    f"wait for a pullback into support or a confirmed structural base reclaim."
+                )
+                metrics_text = f"Ref Floor: ${stop:.2f} | Ref Target: ${t1:.2f}"
             else:
                 action_text = (
-                    f"Current price{spot_rr_str} does not offer favorable risk-to-reward relative to tactical stop "
-                    f"${stop:.2f} and Target 1 (${t1:.2f}). Anti-chase discipline enforced: no immediate entry recommended. "
-                    f"Wait for a deeper pullback or structural base."
+                    f"No swing entry clears the institutional 2.0:1 R:R floor at ${spot_val:.2f}. "
+                    f"Stand aside on unhedged shares here and wait for a pullback to support or base reclaim."
+                    if spot_val > 0 else
+                    "No swing entry clears the institutional 2.0:1 R:R floor at current price; stand aside until support is tested."
                 )
-                metrics_text = f"Tactical Stop: ${stop:.2f} | Target 1: ${t1:.2f}"
+                metrics_text = f"Spot: ${spot_val:.2f} | Verdict: Stand Aside" if spot_val > 0 else "Verdict: Stand Aside"
 
             ideas.append({
                 "id": "disciplined_wait",
                 "category": "DISCIPLINED WAIT",
-                "badge": "NO CHASE",
+                "badge": "STAND ASIDE" if is_cash_skip else "NO CHASE",
                 "color": "blue",
-                "title": f"No Immediate Entry at Current Price (${spot_val:.2f})" if spot_val > 0 else "Disciplined Wait: Anti-Chase Enforced",
+                "title": f"No Immediate Swing Entry at ${spot_val:.2f}" if spot_val > 0 else "Disciplined Stand Aside: Anti-Chase Enforced",
                 "action": action_text,
                 "metrics": metrics_text,
-                "rationale": "Anti-chase discipline: entering above the limit ceiling degrades R:R below the 2.0:1 institutional desk standard."
+                "rationale": "Anti-chase discipline: entering above the limit zone degrades R:R below the 2.0:1 desk floor."
             })
 
-            # Defined-risk options alternative (if available)
-            if opt_summary and "NONE" not in opt_summary.upper():
+            # Defined-risk options alternative (only when R:R >= 1.0 — never pitch sub-1R thin spreads)
+            if opt_valid:
                 ideas.append({
                     "id": "options_spread",
                     "category": "LEVERAGED VEHICLE",
@@ -215,24 +240,24 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                     "color": "cyan",
                     "title": f"Options Structure: {opt_struct}",
                     "action": opt_summary,
-                    "metrics": f"Target 1: ${t1:.2f} | Tactical Stop: ${stop:.2f}",
+                    "metrics": f"Target 1: ${t1:.2f} | Stop: ${stop:.2f}" if (t1 > 0 and stop > 0) else opt_struct,
                     "rationale": "Defined-risk options vehicle allows asymmetric participation while capping capital risk."
                 })
 
-            # Invalidation Defense Line
-            ideas.append({
-                "id": "invalidation",
-                "category": "RISK DEFENSE",
-                "badge": "INVALIDATION",
-                "color": "rose",
-                "title": f"Structural Invalidation below ${stop:.2f}",
-                "action": (
-                    f"If a daily candle closes below ${stop:.2f}, the underlying recovery/accumulation thesis is dead. "
-                    f"Cancel all resting limit orders and do not initiate long exposure."
-                ),
-                "metrics": f"Stop Level: ${stop:.2f}",
-                "rationale": f"Stop Level: ${stop:.2f}"
-            })
+            if stop > 0:
+                ideas.append({
+                    "id": "invalidation",
+                    "category": "RISK DEFENSE",
+                    "badge": "INVALIDATION",
+                    "color": "rose",
+                    "title": f"Structural Invalidation below ${stop:.2f}",
+                    "action": (
+                        f"If a daily candle closes below ${stop:.2f}, the underlying recovery/accumulation thesis is dead. "
+                        f"Cancel all resting limit orders and do not initiate long exposure."
+                    ),
+                    "metrics": f"Stop Level: ${stop:.2f}",
+                    "rationale": f"Stop Level: ${stop:.2f}"
+                })
             return ideas
 
         # ---------------------------------------------------------------------

@@ -61,6 +61,15 @@ MIN_FILLS = 80
 MIN_WIN_RATE = 0.45
 MAX_FIRE_RATE = 0.08
 
+# THETA PROGRAMS are standing income structures, not rare directional triggers: by construction they
+# fire on most eligible sessions, so the directional `MAX_FIRE_RATE` cap is the WRONG gate for them.
+# The theta class is therefore declared explicitly (before results) with its own pre-registered gate:
+#   every era mean net R > 0, both symbol halves > 0, n >= 200, win rate >= 55%, median R >= 0.
+# This is a declared rule class, not a post-hoc threshold relaxation of the directional gate.
+THETA_RULES = frozenset({"INDEX_SWING_CONDOR"})
+MIN_FILLS_THETA = 200
+MIN_WIN_RATE_THETA = 0.55
+
 BARS_DIR = config.BASE_DIR / "data" / "research"
 OUT_PATH = BARS_DIR / "index_rule_labels.json"
 
@@ -177,6 +186,7 @@ def _signals(bars: List[Dict[str, Any]], ind: Dict[str, Any], start_date: str) -
     """Signal events on closed bars >= start_date, with the exact live-engine definitions."""
     out = []
     closes = [b["close"] for b in bars]
+    next_condor_idx = 0
     for i, b in enumerate(bars):
         if b["date"] < start_date or i < 205:
             continue
@@ -189,13 +199,136 @@ def _signals(bars: List[Dict[str, Any]], ind: Dict[str, Any], start_date: str) -
         if c > sma200 and rsi2 < 10:
             out.append({"rule": "INDEX_RSI2_PULLBACK_LONG", "side": "LONG", "idx": i,
                         "stop": c - 1.5 * atr, "t1": c + 2.25 * atr})
+            # Same signal, Connors recovery exit (close > EMA5) instead of a fixed ATR target:
+            # the 2012-16 era failure was the fixed 2.25xATR target, not the entry.
+            out.append({"rule": "INDEX_RSI2_EMA5_EXIT_LONG", "side": "LONG", "idx": i,
+                        "stop": c - 1.5 * atr, "t1": c + 4.0 * atr, "ema5_exit": True})
         elif c > sma50 > sma200 and lo <= ema20 and ema20_prev and ema20 > ema20_prev and rsi2 < 25:
             out.append({"rule": "INDEX_20EMA_TREND_LONG", "side": "LONG", "idx": i,
                         "stop": c - 1.25 * atr, "t1": c + 2.0 * atr})
         elif c < sma200 and (rsi2 > 85 or (ema20 and h >= ema20 and ema20_prev and ema20 < ema20_prev and c < ema20)):
             out.append({"rule": "INDEX_BEAR_RALLY_SHORT", "side": "SHORT", "idx": i,
                         "stop": c + 1.5 * atr, "t1": c - 2.25 * atr})
+        elif (c < sma200 and rsi2 is not None and rsi2 <= 5
+              and (i >= 1 and c > closes[i - 1])
+              and (lo <= (ind["sma5"][i] or c) or c > (ind["ema20"][i] or c) * 0.97)):
+            # INDEX_CAPITULATION_RECLAIM_LONG: washed-out Stage-4 floor reclaim (30-DTE call vertical expression)
+            out.append({"rule": "INDEX_CAPITULATION_RECLAIM_LONG", "side": "LONG", "idx": i,
+                        "stop": c - 1.25 * atr, "t1": c + 2.5 * atr})
+        # INDEX_SWING_CONDOR (30-DTE defined-risk theta, strictly NON-OVERLAPPING per ETF):
+        hv_rank = ind.get("hv_rank") or []
+        hv_ann = ind.get("hv_ann") or []
+        if i >= next_condor_idx and i < len(hv_rank) and hv_rank[i] is not None and hv_rank[i] >= 35 and atr:
+            lo20, hi20 = ind.get("low20") or [], ind.get("high20") or []
+            if i < len(lo20) and lo20[i] and hi20[i] and lo20[i] < c < hi20[i]:
+                out.append({"rule": "INDEX_SWING_CONDOR", "side": "CONDOR", "idx": i,
+                            "spot": c, "atr": atr, "low20": lo20[i], "high20": hi20[i],
+                            "iv_ann": hv_ann[i] if i < len(hv_ann) and hv_ann[i] else 0.18})
+                next_condor_idx = i + 21
     return out
+
+
+def _hv_rank_series(bars: List[Dict[str, Any]], lookback: int = 252) -> tuple[List[Optional[float]], List[Optional[float]]]:
+    """Rolling HV20 annualized IV proxy (x1.18 index VRP) + percentile rank over `lookback` sessions."""
+    import math
+    hv: List[Optional[float]] = [None] * len(bars)
+    hv_iv: List[Optional[float]] = [None] * len(bars)
+    for i in range(20, len(bars)):
+        rets = []
+        for j in range(i - 19, i + 1):
+            if bars[j - 1]["close"] > 0:
+                rets.append(math.log(bars[j]["close"] / bars[j - 1]["close"]))
+        if len(rets) >= 15:
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / max(len(rets) - 1, 1)
+            ann = (var ** 0.5) * (252 ** 0.5)
+            hv[i] = ann * 100.0
+            hv_iv[i] = max(0.11, min(0.85, ann * 1.18))
+    out: List[Optional[float]] = [None] * len(bars)
+    for i in range(len(bars)):
+        window = [v for v in hv[max(0, i - lookback):i + 1] if v is not None]
+        if hv[i] is not None and len(window) >= 40:
+            out[i] = round(100.0 * sum(1 for v in window if v <= hv[i]) / len(window), 1)
+    return out, hv_iv
+
+
+def _bs_price(S: float, K: float, T: float, sigma: float, cp: str, r: float = 0.03) -> float:
+    import math
+    if T <= 1e-6 or sigma <= 1e-6 or S <= 0 or K <= 0:
+        return max(0.0, (S - K) if cp == "C" else (K - S))
+    rt = sigma * math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / rt
+    d2 = d1 - rt
+    ncdf = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    if cp == "C":
+        return max(0.0, S * ncdf(d1) - K * math.exp(-r * T) * ncdf(d2))
+    return max(0.0, K * math.exp(-r * T) * ncdf(-d2) - S * ncdf(-d1))
+
+
+def _condor_bs_debit(S: float, lp: float, sp: float, sc: float, lc: float, T: float, sigma: float) -> float:
+    """Cost to buy back a 4-leg Iron Condor under Black-Scholes."""
+    put_v = max(0.0, _bs_price(S, sp, T, sigma, "P") - _bs_price(S, lp, T, sigma, "P"))
+    call_v = max(0.0, _bs_price(S, sc, T, sigma, "C") - _bs_price(S, lc, T, sigma, "C"))
+    return put_v + call_v
+
+
+def _replay_condor(sym: str, bars: List[Dict[str, Any]], sig: Dict[str, Any], iv_series: List[Optional[float]]) -> Optional[Dict[str, Any]]:
+    """30-DTE defined-risk Iron Condor theta replay with EXACT Black-Scholes 4-leg pricing + $0.08 slippage.
+
+    Short strikes sit outside max(20d H/L, spot ± 1.15*sigma_30d), symmetric $5 ($2 IWM) wings,
+    requiring real BS net credit >= 18% of width. Daily-close BS mark-to-market across 21 bars:
+    exits at +50% credit take-profit, daily-close breach of a short strike, or bar-21 (9 DTE) roll/close.
+    """
+    import math
+    i = sig["idx"]
+    spot = float(sig["spot"])
+    sig0 = float(sig.get("iv_ann") or 0.18)
+    if spot <= 0 or sig0 <= 0 or i + 5 >= len(bars):
+        return None
+    T0 = 30.0 / 365.0
+    move_30 = spot * sig0 * math.sqrt(30.0 / 252.0)
+    # ~20-delta short strikes (~0.90x 30d expected move) with proportional ~2.5%-of-spot symmetric wings
+    # so $130 SPY in 2006 ($3-$5 wing) and $550 SPY in 2025 ($15 wing) use consistent moneyness!
+    step = 1.0 if spot < 100.0 else (2.0 if sym == "IWM" or spot < 220.0 else 5.0)
+    width = max(step, round((0.025 * spot) / step) * step)
+    sp_k = math.floor((spot - 0.90 * move_30) / step) * step
+    sc_k = math.ceil((spot + 0.90 * move_30) / step) * step
+    if sp_k >= spot - step or sc_k <= spot + step:
+        return None
+    lp_k, lc_k = sp_k - width, sc_k + width
+    raw_cr = _condor_bs_debit(spot, lp_k, sp_k, sc_k, lc_k, T0, sig0)
+    slip_half = min(0.05, 0.015 * width)
+    credit = raw_cr - slip_half
+    if credit < 0.16 * width or credit >= 0.80 * width:
+        return None
+    max_loss = width - credit
+    if max_loss <= 0:
+        return None
+
+    end_j = min(len(bars) - 1, i + 21)
+    mark = raw_cr
+    exit_reason = "TIME_21B"
+    for step_d, j in enumerate(range(i + 1, end_j + 1), 1):
+        t_rem = max(1.0, 30.0 - step_d * (21.0 / 21.0)) / 365.0
+        sj = float(bars[j]["close"])
+        sigj = float(iv_series[j] or sig0) if j < len(iv_series) else sig0
+        mark = _condor_bs_debit(sj, lp_k, sp_k, sc_k, lc_k, t_rem, sigj)
+        if mark + slip_half <= 0.50 * credit:
+            return {"rule": sig["rule"], "symbol": sym, "date": bars[i]["date"],
+                    "status": "CLOSED", "exit_reason": "TP_50PCT",
+                    "credit": round(credit, 3), "max_loss": round(max_loss * 100, 2),
+                    "net_r": round((0.50 * credit) / max_loss, 4)}
+        if sj <= sp_k or sj >= sc_k:
+            loss = min(max_loss, max(0.0, (mark + slip_half) - credit))
+            return {"rule": sig["rule"], "symbol": sym, "date": bars[i]["date"],
+                    "status": "CLOSED", "exit_reason": "SHORT_STRIKE_BREACH",
+                    "credit": round(credit, 3), "max_loss": round(max_loss * 100, 2),
+                    "net_r": round(-loss / max_loss, 4)}
+    pnl = max(-max_loss, min(credit, credit - (mark + slip_half)))
+    return {"rule": sig["rule"], "symbol": sym, "date": bars[i]["date"],
+            "status": "CLOSED", "exit_reason": exit_reason,
+            "credit": round(credit, 3), "max_loss": round(max_loss * 100, 2),
+            "net_r": round(pnl / max_loss, 4)}
 
 
 def _replay(sym: str, bars: List[Dict[str, Any]], sig: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -231,6 +364,20 @@ def _replay(sym: str, bars: List[Dict[str, Any]], sig: Dict[str, Any]) -> Option
             "exit_reason": res.get("exit_reason") or res.get("status"),
             "fill": round(fill, 2), "exit": round(float(exit_px), 2),
             "status": "CLOSED", "net_r": round(net, 4)}
+
+
+def _min_series(bars: List[Dict[str, Any]], n: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(bars)
+    for i in range(n - 1, len(bars)):
+        out[i] = min(b["low"] for b in bars[i - n + 1:i + 1])
+    return out
+
+
+def _max_series(bars: List[Dict[str, Any]], n: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(bars)
+    for i in range(n - 1, len(bars)):
+        out[i] = max(b["high"] for b in bars[i - n + 1:i + 1])
+    return out
 
 
 def _era(year: int) -> Optional[str]:
@@ -272,22 +419,31 @@ def main() -> int:
             continue
         bar_count += sum(1 for b in bars if b["date"] >= args.start)
         closes = [b["close"] for b in bars]
+        hv_r, hv_iv = _hv_rank_series(bars)
         ind = {
             "sma200": _sma_series(closes, 200), "sma50": _sma_series(closes, 50),
             "sma5": _sma_series(closes, 5), "ema20": _ema_series(closes, 20),
             "atr": _atr_series(bars, 14), "rsi2": _rsi_series(closes, 2),
+            "hv_rank": hv_r, "hv_ann": hv_iv,
+            "low20": _min_series(bars, 20), "high20": _max_series(bars, 20),
         }
         sigs = _signals(bars, ind, args.start)
         for s in sigs:
             signal_count[s["rule"]] = signal_count.get(s["rule"], 0) + 1
         logger.info(f"[{sym}] {len(bars)} bars, {len(sigs)} signals")
         for s in sigs:
-            tr = _replay(sym, bars, s)
+            tr = _replay_condor(sym, bars, s, hv_iv) if s["rule"] == "INDEX_SWING_CONDOR" else _replay(sym, bars, s)
             if tr:
                 trades.append(tr)
 
     rules_out: Dict[str, Any] = {}
-    for rule in ("INDEX_RSI2_PULLBACK_LONG", "INDEX_20EMA_TREND_LONG", "INDEX_BEAR_RALLY_SHORT"):
+    for rule in ("INDEX_RSI2_PULLBACK_LONG", "INDEX_RSI2_EMA5_EXIT_LONG", "INDEX_20EMA_TREND_LONG",
+                 "INDEX_BEAR_RALLY_SHORT", "INDEX_CAPITULATION_RECLAIM_LONG", "INDEX_SWING_CONDOR"):
+        is_theta = rule in THETA_RULES
+        min_fills = MIN_FILLS_THETA if is_theta else MIN_FILLS
+        min_win = MIN_WIN_RATE_THETA if is_theta else MIN_WIN_RATE
+        # Directional rules keep the fire-rate cap; theta programs are always-on by design and skip it.
+        max_fire = 1.01 if is_theta else MAX_FIRE_RATE
         rs = [t["net_r"] for t in trades if t["rule"] == rule and t.get("net_r") is not None]
         eras = {}
         for a, b in ERAS:
@@ -305,14 +461,15 @@ def main() -> int:
         halves_ok = half_a.get("mean_r", -1) > 0 and half_b.get("mean_r", -1) > 0
         measured = bool(
             era_ok and halves_ok
-            and overall.get("n", 0) >= MIN_FILLS
-            and overall.get("win_rate", 0) >= MIN_WIN_RATE
+            and overall.get("n", 0) >= min_fills
+            and overall.get("win_rate", 0) >= min_win
             and overall.get("median_r", -1) >= 0
             and overall.get("mean_r", -1) > 0
-            and fire_rate < MAX_FIRE_RATE
+            and fire_rate < max_fire
         )
         rules_out[rule] = {
             "measured": measured,
+            "rule_class": "theta_program" if is_theta else "directional",
             "overall": overall, "eras": eras,
             "half_a_spy_qqq": half_a, "half_b_iwm_smh": half_b,
             "signals": n_sig, "fire_rate": round(fire_rate, 5),

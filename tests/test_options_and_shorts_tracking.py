@@ -646,7 +646,7 @@ def test_catalyst_lanes_macro_surprise_day0_and_0dte_confluence(audit_db, tmp_pa
     monkeypatch_targets = {"_spot": lambda s: 100.0,
                            "_structure": lambda s, n, p, **k: {"trend_15m": "UP", "vol_expanding": True},
                            "_ivr": lambda s: 40.0}
-    saved = {k: getattr(eng, k) for k in ("_structure", "_ivr")}
+    saved = {k: getattr(eng, k) for k in ("_structure", "_ivr", "_intraday_plan")}
     try:
         for k in ("_structure", "_ivr"):
             setattr(eng, k, monkeypatch_targets[k])
@@ -756,6 +756,70 @@ def test_choose_side_picks_short_on_stage4_two_sided_card_and_keeps_held_long():
     # Stage 2 card with identical levels keeps LONG
     stage2_dw = {**spx_dw, "Context Stage Age Pack": 8 * 12 + 2}
     assert choose_side(stage2_dw, "RR_SETUP", held=False, allow_shadow_short=True) == "LONG"
+
+
+def test_stage4_bear_put_coil_call_spread_and_no_stage4_layers(audit_db):
+    from src.logic.deep_research.deterministic import choose_side
+    from src.logic.layered_entry import build_layers
+    from src.logic.options_menu import evaluate_option_actionability
+    from src.tracking.suggested_trades_auditor import get_audit_summary, sync_suggested_trades_from_watch_targets
+
+    # 1. SPY <= 20 EMA blocks bullish CSP/bull-put premium selling ONLY — defined-risk debit BULL_CALL_SPREAD stays actionable!
+    call_ok = evaluate_option_actionability(
+        _menu(r=2.1), side="LONG", horizons={"3M": {"stance": "FAVORABLE"}, "1W": {"stance": "NEUTRAL"}},
+        risk_budget_usd=500.0, spy_above_ema20=False,
+    )
+    assert call_ok["actionable"] is True and call_ok["tier"] == "tactical_spread"
+
+    put_sell_blocked = evaluate_option_actionability(
+        {"tactical_spread": {"structure": "BULL_PUT_SPREAD", "r_at_t1": 2.1, "max_loss": 250.0}},
+        side="LONG", horizons={"1W": {"stance": "FAVORABLE"}}, risk_budget_usd=500.0, spy_above_ema20=False,
+    )
+    assert put_sell_blocked["actionable"] is False and "SPY below 20 EMA" in put_sell_blocked["reason"]
+
+    # 2. Stage-4 card in SPY <= 20 EMA routes automatically to SHORT (BEAR_PUT_SPREAD) even with allow_shadow_short=False
+    st4_dw = {
+        "close": 100.0, "Context Stage Age Pack": 8 * 10 + 4, "spy_above_ema20": False,
+        "Short Entry Zone Bot": 101.0, "Short Entry Zone Top": 103.0,
+        "Short Stop Loss": 108.0, "Short Target": 88.0,
+    }
+    assert choose_side(st4_dw, "STAGE4_BEAR_PUT", held=False, allow_shadow_short=False) == "SHORT"
+    assert choose_side(st4_dw, "WATCH_SHADOW", held=False, allow_shadow_short=False) == "SHORT"
+
+    # 3. Trader-style Pyramid Layering: Stage 4 keeps LIMITS_ONLY (no market starter), enforces real ATR spacing
+    # (never $0.36 penny-bunching!), and inverse-pyramids shares (25%/35%/40%) within the 1R $500 risk budget!
+    lay_st4 = build_layers(53.82, 52.40, 53.37, 51.04, 63.12, atr=2.5, risk_budget_usd=500, stage=4, pyramid=True)
+    assert lay_st4 is not None and lay_st4["mode"] == "LIMITS_ONLY"
+    assert all(t["type"] == "LIMIT" for t in lay_st4["tranches"])
+    assert lay_st4["risk_usd_if_all_fill"] <= 500.0
+
+    lay_pyr = build_layers(105.0, 97.68, 98.40, 93.00, 115.0, atr=3.0, risk_budget_usd=500, stage=2, pyramid=True)
+    assert len(lay_pyr["tranches"]) == 3
+    shs = [t["shares"] for t in lay_pyr["tranches"]]
+    pxs = [t["price"] for t in lay_pyr["tranches"]]
+    assert shs[0] <= shs[1] <= shs[2], f"inverse pyramid must add bigger size lower: {shs}"
+    assert pxs[0] - pxs[1] >= 0.30 * 3.0 and pxs[1] - pxs[2] >= 0.25 * 3.0, f"rungs must not penny-bunch: {pxs}"
+    assert lay_pyr["risk_usd_if_all_fill"] <= 500.0
+
+    # 4. Syncing an EXPIRED watch_target never clobbers TARGET_HIT, and 3 stopped LAYERED rungs count as 1 (-1.0R) loss, NOT -3.0R!
+    for i in (1, 2, 3):
+        _seed(audit_db, ticker="FCX_TEST", date="2099-01-01", trade_type="EQUITY", trade_structure=f"LAYERED_L{i}",
+              status="STOP_BREACHED", r_multiple=-1.0, dollar_pnl=-66.0, is_primary=0, outcome_notes="STOP_BREACHED: -1.00R")
+    _seed(audit_db, ticker="WIN", date="2026-11-10", trade_type="EQUITY", trade_structure="SHARES",
+          status="TARGET_HIT", r_multiple=1.8, dollar_pnl=900.0, outcome_notes="TARGET_HIT: +1.80R")
+    conn = sqlite3.connect(str(audit_db))
+    conn.execute(
+        "INSERT INTO watch_targets (ticker, date, verdict, status, side, entry_type, "
+        "entry_zone_low, entry_zone_high, tactical_stop, target_1, updated_at, is_active) "
+        "VALUES ('WIN', '2026-11-10', 'ENTER', 'EXPIRED', 'LONG', 'LIMIT', 99, 101, 95, 110, '2026-11-20T12:00:00', 1)"
+    )
+    conn.commit()
+    conn.close()
+    sync_suggested_trades_from_watch_targets(ticker="WIN")
+    rep = get_audit_summary(tab="ALL", window=100, _from_evaluate=True)
+    assert rep["summary"]["won_count"] >= 1
+    assert rep["by_vehicle"]["LAYERED"]["lost"] == 1 and rep["by_vehicle"]["LAYERED"]["net_r"] == -1.0
+
 
 
 def test_app_lifecycle_never_kills_live_daemons_under_pytest(monkeypatch):

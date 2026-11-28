@@ -227,7 +227,7 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         '  },\n'
         '  "earnings_stance": "HOLD_THROUGH|EXIT_BEFORE|EARNINGS_PLAY|NONE",\n'
         '  "earnings_rationale": "one line from the packet",\n'
-        '  "setup_lane": "RR_SETUP_STRONG|RR_SETUP|CODE20|OVERSOLD|RSI2|LLM_DISCRETIONARY",\n'
+        '  "setup_lane": "RR_SETUP_STRONG|RR_SETUP|CODE20|QUALITY_BOTTOM_FISH|OVERSOLD|RSI2|LLM_DISCRETIONARY",\n'
         '  "lane_prior_win": 0.0,\n'
         '  "lane_prior_ev": 0.0\n'
         '}\n'
@@ -548,7 +548,7 @@ def run_arbitration(
                 _atr = _dw_num(dw_dict, "RSI2 ATR14", "rsi2_atr14", "atr14", "ATR 14", "atr_14", "ATR", "wilder_atr14") or _compute_atr14_from_bars(ticker, date_str)
                 watch_data["atr14"] = _atr
                 _sp = watch_data.setdefault("shares_plan", {})
-                _notes = repair_long_shares_plan(_sp, spot_num, _atr, pine_stop=watch_data.get("levels_source") == "pine")
+                _notes = repair_long_shares_plan(_sp, spot_num, _atr, pine_stop=watch_data.get("levels_source") == "pine", dw=dw_dict)
                 try:
                     from src.clients.earnings_client import resolve_next_earnings_date
 
@@ -594,6 +594,7 @@ def run_arbitration(
                     except (TypeError, ValueError):
                         _em21 = 0.0
                     _gap = round(2 * _em21, 2) if _em21 > 0 else None
+                from src.logic.deep_research.deterministic import _dw_stage
                 _layers = build_layers(
                     spot_num, _sp_l.get("entry_zone_low"), _sp_l.get("entry_zone_high"),
                     _sp_l.get("tactical_stop"), _sp_l.get("target_1"), watch_data.get("atr14"),
@@ -601,6 +602,8 @@ def run_arbitration(
                     implied_move_pct=_im, gap_pct=_gap,
                     equity_usd=_tr.ACCOUNT_EQUITY_USD,
                     event_risk=str(watch_data.get("veto") or "").upper() == "EVENT_RISK",
+                    stage=_dw_stage(dw_dict) if isinstance(dw_dict, dict) else None,
+                    pyramid=True,
                 )
                 if _layers:
                     # Held name: size the layers as the gap to the per-ticker target position

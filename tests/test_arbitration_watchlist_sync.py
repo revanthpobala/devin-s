@@ -118,7 +118,7 @@ def test_extract_prioritizes_arbitration_over_summary(tmp_path, monkeypatch):
 """
     (rep_dir / f"{test_ticker}_summary.md").write_text(summary_md, encoding="utf-8")
 
-    # Binding Arbitration has valid stop 137.0 (<= 145 - 0.7*10 = 138.0 noise floor)
+    # Binding Arbitration has valid stop 132.0 (<= 145 - 1.25*10 = 132.5 noise floor)
     arb_md = f"""# {test_ticker} | ⚖️ SENIOR PM ARBITRATION
 ```json:watch_levels
 {{
@@ -129,8 +129,8 @@ def test_extract_prioritizes_arbitration_over_summary(tmp_path, monkeypatch):
   "shares_plan": {{
     "entry_zone_low": 145.0,
     "entry_zone_high": 148.0,
-    "tactical_stop": 137.0,
-    "target_1": 170.0
+    "tactical_stop": 132.0,
+    "target_1": 175.0
   }},
   "level_gate_rejected": false,
   "gate_reasons": []
@@ -145,7 +145,7 @@ def test_extract_prioritizes_arbitration_over_summary(tmp_path, monkeypatch):
     extracted = extract_watch_levels_from_report(test_ticker, test_date, overwrite=True)
 
     assert extracted is not None
-    # Must use Arbitration's stop 137.0, NOT Model A's 147.0
-    assert extracted["shares_plan"]["tactical_stop"] == 137.0
+    # Must use Arbitration's stop 132.0, NOT Model A's 147.0
+    assert extracted["shares_plan"]["tactical_stop"] == 132.0
     assert extracted.get("level_gate_rejected") is False
 

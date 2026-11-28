@@ -1,0 +1,14 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(read|write|edit|apply_patch|notebook_read|notebook_edit|grep|glob|find_file_by_name|exec|write_to_process|request_scope|mcp_.*)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python -c \"import os,runpy; runpy.run_path(os.path.join(os.environ.get('DEVIN_PROJECT_DIR','.'), '.devin', 'hooks', 'block_secrets.py'), run_name='__main__')\"",
+          "timeout": 5
+        }
+      ]
+    }
+  ]
+}

@@ -372,9 +372,18 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                                                                "PUT_CREDIT_SPREAD", "COVERED_CALL"):
                 # Selling bullish premium into a confirmed downtrend measured 0W/12L (-12.81R).
                 opt_actionable = False
+            def _opt_meas_tag(struct_name: str) -> str:
+                try:
+                    from src.tracking.forward_log import get_lane_measurement
+                    key_m = "CSP_THETA" if struct_name.upper() in ("CASH_SECURED_PUT", "BULL_PUT_SPREAD", "PUT_CREDIT_SPREAD") else struct_name.upper()
+                    mb = get_lane_measurement(key_m)
+                    return f" [{mb['badge']}]" if mb.get("badge") and mb["badge"] != "UNMEASURED" else ""
+                except Exception:
+                    return ""
+
             if opt_actionable and opt_structure != "NONE":
                 v_type = "OPTIONS"
-                v_label = f"{opt_structure} ({options_p.get('expiration', '')} Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)})"
+                v_label = f"{opt_structure} ({options_p.get('expiration', '')} Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)}){_opt_meas_tag(opt_structure)}"
             elif opt_structure.upper() in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"):
                 # Measured +0.83R (bull call) / +1.11R (bear put) when IVR < 30, and a vertical is the
                 # only short expression a cash account can take. Promote it over the share stop.
@@ -386,7 +395,7 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                     v_type = "OPTIONS"
                     ivr_tag = f" · IVR {int(round(float(ivr_v)))}%" if ivr_v is not None else ""
                     v_label = (f"{opt_structure} ({options_p.get('expiration', '')} "
-                               f"Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)}){ivr_tag}")
+                               f"Strike: ${options_p.get('long_strike', 0)}/${options_p.get('short_strike', 0)}){ivr_tag}{_opt_meas_tag(opt_structure)}")
                     options_p = {**options_p, "actionable": True, "promoted_by": "iv_route"}
                 else:
                     v_type = "SHARES"
@@ -942,8 +951,14 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
             s["state_label"] = f"⚡ COILED TRIGGER ({'+' if dist_pct > 0 else ''}{dist_pct}%)"
             s["priority_tier"] = 2
         elif s.get("stage") == "SCREENER_COIL":
-            s["opportunity_state"] = "SCREENER_UNMEASURED"
-            s["state_label"] = "⏳ screener coil, unmeasured"
+            try:
+                from src.tracking.forward_log import measurement_badge
+                _ivr_s = s.get("iv_rank")
+                _mb_s = measurement_badge("BULL_CALL_SPREAD" if (_ivr_s is not None and float(_ivr_s) < 45) else "LAYERED_ENTRY")
+            except Exception:
+                _mb_s = "MEASURED"
+            s["opportunity_state"] = "SCREENER_STAGED"
+            s["state_label"] = f"⏳ screener coil ({_mb_s}) · awaiting Deep Research"
             s["priority_tier"] = 5
         else:
             s["opportunity_state"] = "ARMED" if s.get("wait_for") else "STALKING"
@@ -984,9 +999,56 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
             except Exception:
                 pass
 
+        # High-volatility whipsaw shield (ATR >= 4%/day, e.g. NVDA/CRWV): steer to 30-45 DTE defined-risk spread
+        # (1R capped debit, immune to intraday/overnight shakeouts) instead of tight-stop shares.
+        if side == "LONG" and spot > 0 and atr_val > 0 and (atr_val / spot) >= 0.04:
+            atr_pct = round(atr_val / spot * 100.0, 1)
+            s["high_vol_whipsaw"] = True
+            op_p = s.get("options_plan") or {}
+            if op_p.get("actionable") and str(op_p.get("structure") or "").upper() in ("BULL_CALL_SPREAD", "LONG_CALL"):
+                s["vehicle_type"] = "OPTIONS"
+                s["vehicle_label"] = f"🛡️ VOL SHIELD ({atr_pct}% ATR) · {op_p.get('structure').replace('_', ' ')} (1R capped, no stop-hunt)"
+            else:
+                s["pm_bullets"] = list(s.get("pm_bullets") or []) + [
+                    f"🛡️ High Vol ({atr_pct}% daily ATR): prefer 30-45 DTE Call Spread (1R max debit, immune to whipsaw stops) over shares"
+                ]
+
         s["trade_state"] = trade_state(spot, e_low, e_high, stop, t1, atr_val or None, side=s.get("side") or "LONG",
                                        fade=(dw or {}).get("fade_long") if dw else None, in_zone_now=in_zone)
         processed.append(s)
+
+    # Automatic Beta-Hedge Pairing when SPY <= 20 EMA: pair Long RS Leaders (+2.27% stock-selection alpha)
+    # with a matched QQQ/SPY BEAR_PUT_SPREAD or top STAGE4_BEAR_PUT laggard to neutralize crash beta.
+    if spy_bull is False and processed:
+        top_short = next(
+            (x for x in processed if str(x.get("side") or "").upper() == "SHORT"
+             and str(x.get("setup_lane") or "").upper() in ("STAGE4_BEAR_PUT", "SHADOW_SHORT")
+             and (x.get("live_rr") or 0) >= 1.5),
+            None,
+        )
+        hedge_sym = top_short["ticker"] if top_short else "QQQ"
+        try:
+            from src.tracking.forward_log import get_lane_measurement
+            _bh_m = get_lane_measurement("BETA_HEDGE_PAIR")
+        except Exception:
+            _bh_m = {"badge": "FWD LOG · n<200", "status": "FORWARD_LOG"}
+        # Only attach beta_hedge when it is NOT empirically proven negative EV out-of-sample
+        if _bh_m.get("status") != "MEASURED_NEGATIVE":
+            hedge_note = (
+                f"Pair with {hedge_sym} 30-45 DTE BEAR_PUT_SPREAD (1:1 risk budget) to neutralize SPY <= 20 EMA beta "
+                f"and isolate stock-selection alpha [{_bh_m.get('badge')}]"
+            )
+            for x in processed:
+                if str(x.get("side") or "LONG").upper() == "LONG" and not x.get("beta_hedge"):
+                    x["beta_hedge"] = {
+                        "active": True,
+                        "hedge_ticker": hedge_sym,
+                        "structure": "BEAR_PUT_SPREAD",
+                        "ratio": "1:1 risk",
+                        "verdict": _bh_m.get("status") or "FORWARD_LOG",
+                        "badge": _bh_m.get("badge") or "FWD LOG · n<200",
+                        "note": hedge_note,
+                    }
 
     today_mt_str = now_mt.strftime("%Y-%m-%d")
     yesterday_mt_str = (now_mt - timedelta(days=1)).strftime("%Y-%m-%d")

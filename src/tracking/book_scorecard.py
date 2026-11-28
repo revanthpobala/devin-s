@@ -13,7 +13,7 @@ from src.tracking.watch_manager import _db_lock, _get_connection
 
 logger = logging.getLogger(__name__)
 
-PINE_LANES = ("RR_SETUP", "RR_SETUP_STRONG", "CODE20", "OVERSOLD", "RSI2")
+PINE_LANES = ("RR_SETUP", "RR_SETUP_STRONG", "CODE20", "QUALITY_BOTTOM_FISH", "OVERSOLD", "RSI2")
 MIN_N = 30
 MAX_RESCORE = 40
 
@@ -38,8 +38,21 @@ def _judge_verdict_col(conn) -> str:
     return "judge_verdict" if any(r[1] == "judge_verdict" for r in conn.execute("PRAGMA table_info(suggestions)")) else "NULL"
 
 
+_SOURCE_PREC = {"contract": 0, "judge": 1, "rsi2_scan": 2}
+
+
+def _dedupe_by_td(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    best: Dict[tuple, Dict[str, Any]] = {}
+    for r in rows:
+        k = (str(r.get("ticker") or "").upper(), str(r.get("date") or "")[:10])
+        cur = best.get(k)
+        if cur is None or _SOURCE_PREC.get(r.get("source") or "", 9) < _SOURCE_PREC.get(cur.get("source") or "", 9):
+            best[k] = r
+    return list(best.values())
+
+
 def _vetoed_scores() -> List[float]:
-    """Score plans the judge vetoed (its own word CASH_SKIP, even when code re-armed a scenario) that carried a complete,
+    """Score plans the judge/contract vetoed (its own word CASH_SKIP, even when code re-armed a scenario) that carried a complete,
     gate-passing plan. Closed results are cached, open ones rescored."""
     cp = _cache_path()
     try:
@@ -50,11 +63,13 @@ def _vetoed_scores() -> List[float]:
         with _get_connection() as conn:
             conn.row_factory = sqlite3.Row
             jv = _judge_verdict_col(conn)
-            rows = [dict(r) for r in conn.execute(
-                f"""SELECT * FROM suggestions WHERE source = 'judge' AND COALESCE({jv}, verdict) = 'CASH_SKIP' AND gate_status = 'PASS'
+            raw_rows = [dict(r) for r in conn.execute(
+                f"""SELECT * FROM suggestions WHERE source IN ('contract', 'judge')
+                   AND (COALESCE({jv}, verdict) = 'CASH_SKIP' OR gate_status = 'CASH_SKIP')
                    AND (kind IS NULL OR kind = 'NEW') AND entry_low IS NOT NULL AND stop IS NOT NULL AND target_1 IS NOT NULL
                    ORDER BY date DESC"""
             )]
+    rows = _dedupe_by_td(raw_rows)
     todo = 0
     for r in rows:
         key = f"{r['ticker']}|{r['date']}"
@@ -98,11 +113,13 @@ def book_stats() -> Dict[str, Dict[str, Any]]:
         with _get_connection() as conn:
             conn.row_factory = sqlite3.Row
             jv = _judge_verdict_col(conn)
-            rows = [dict(r) for r in conn.execute(
-                f"""SELECT setup_lane, r_net FROM suggestions WHERE source = 'judge' AND gate_status = 'PASS' AND kind = 'NEW'
-                   AND scorer_version = 2 AND verdict IN ('ENTER', 'STALK') AND r_net IS NOT NULL
+            raw_rows = [dict(r) for r in conn.execute(
+                f"""SELECT ticker, date, source, setup_lane, r_net FROM suggestions
+                   WHERE source IN ('contract', 'judge', 'rsi2_scan') AND gate_status = 'PASS' AND COALESCE(kind, 'NEW') = 'NEW'
+                   AND scorer_version = 2 AND (verdict IN ('STALK', 'ARMED') OR verdict LIKE 'ENTER%') AND r_net IS NOT NULL
                    AND COALESCE({jv}, '') != 'CASH_SKIP'"""
             )]
+    rows = _dedupe_by_td(raw_rows)
     pine = [float(r["r_net"]) for r in rows if r["setup_lane"] in PINE_LANES]
     disc = [float(r["r_net"]) for r in rows if r["setup_lane"] == "LLM_DISCRETIONARY"]
     return {"USER": _stats(_user_scores()), "PINE_LANE": _stats(pine), "LLM_DISCRETIONARY": _stats(disc),

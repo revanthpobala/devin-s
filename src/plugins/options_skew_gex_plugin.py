@@ -140,41 +140,62 @@ class OptionsSkewGEXPlugin(BaseAnalyticsPlugin):
         return self._calc_heuristic_skew(safe_ticker, spot_price, dw)
 
     def _calc_alpaca_skew_gex(self, ticker: str, spot: float) -> Optional[Dict[str, Any]]:
-        key, secret = _alpaca_creds()
-        if not key or not secret:
-            return None
-
-        today = date.today()
-        # Look 20 to 60 days out (standard 30-45 DTE institutional trading horizon)
-        exp_min = (today + timedelta(days=20)).isoformat()
-        exp_max = (today + timedelta(days=60)).isoformat()
-        strike_min = round(spot * 0.75, 2)
-        strike_max = round(spot * 1.25, 2)
-
+        """Primary live options skew & OI walls via Schwab Options -> Tastytrade (fetch_chain_grid)."""
         try:
-            params = {
-                "limit": 1000,
-                "expiration_date_gte": exp_min,
-                "expiration_date_lte": exp_max,
-                "strike_price_gte": strike_min,
-                "strike_price_lte": strike_max,
-            }
-            url = f"{ALPACA_OPTIONS_DATA_HOST}/v1beta1/options/snapshots/{ticker}?{urlencode(params)}"
-            r = requests.get(
-                url,
-                headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-                timeout=12,
+            from src.clients.options_client import fetch_chain_grid
+
+            chain = fetch_chain_grid(ticker, min_dte=20, max_dte=60)
+            grid = (chain or {}).get("grid") or {}
+            if not grid:
+                return None
+            calls_by_strike: Dict[float, float] = {}
+            puts_by_strike: Dict[float, float] = {}
+            target_call_iv = None
+            target_put_iv = None
+            min_c_dist = 999.0
+            min_p_dist = 999.0
+            for (_exp, strike), row in grid.items():
+                if not strike or not (spot * 0.75 <= strike <= spot * 1.25):
+                    continue
+                for otype, key_s, bucket in (("CALL", "calls", calls_by_strike), ("PUT", "puts", puts_by_strike)):
+                    leg = row.get(key_s) or {}
+                    if not leg:
+                        continue
+                    wt = max(_safe_int(leg.get("oi")), _safe_int(leg.get("vol")), 1)
+                    bucket[strike] = bucket.get(strike, 0.0) + float(wt)
+                    delta = _safe_float(leg.get("delta"))
+                    iv = _safe_float(leg.get("iv")) or 0.0
+                    if 0 < iv < 2.0:
+                        iv *= 100.0
+                    if delta is not None and iv > 0:
+                        dist = abs((delta if otype == "CALL" else abs(delta)) - 0.25)
+                        if otype == "CALL" and dist < min_c_dist:
+                            min_c_dist, target_call_iv = dist, iv
+                        elif otype == "PUT" and dist < min_p_dist:
+                            min_p_dist, target_put_iv = dist, iv
+            if not calls_by_strike and not puts_by_strike:
+                return None
+            call_wall = max(calls_by_strike.items(), key=lambda x: x[1])[0] if calls_by_strike else spot * 1.10
+            put_wall = max(puts_by_strike.items(), key=lambda x: x[1])[0] if puts_by_strike else spot * 0.90
+            skew_25d = round(target_put_iv - target_call_iv, 2) if (target_put_iv and target_call_iv) else 0.0
+            zero_gamma = round((call_wall * 0.4 + put_wall * 0.6), 2)
+            regime = (
+                "LONG_GAMMA (Vol-Dampening Floor Defense)"
+                if spot >= zero_gamma
+                else "SHORT_GAMMA (Vol-Accelerating Cascade Risk)"
             )
-            if r.status_code != 200:
-                return None
-
-            snapshots = r.json().get("snapshots", {})
-            if not snapshots:
-                return None
-
-            return self._process_chain_snapshots(snapshots, spot)
+            return {
+                "options_skew_25d": skew_25d,
+                "options_skew_regime": self._classify_skew(skew_25d),
+                "options_call_wall": round(call_wall, 2),
+                "options_put_wall": round(put_wall, 2),
+                "options_zero_gamma_flip": zero_gamma,
+                "options_net_gex_regime": regime,
+                "options_gamma_pin_zone": f"${put_wall:.2f} - ${call_wall:.2f}",
+                "options_source": str(chain.get("source") or "schwab").lower(),
+            }
         except Exception as e:
-            logger.debug(f"Alpaca Skew/GEX calculation failed for {ticker}: {e}")
+            logger.debug(f"Schwab/Tastytrade Skew/GEX calculation failed for {ticker}: {e}")
             return None
 
     def _calc_yfinance_skew_gex(self, ticker: str, spot: float) -> Optional[Dict[str, Any]]:

@@ -713,7 +713,12 @@ MAX_LIMIT_DISTANCE_ATR = 1.5
 
 
 def repair_long_shares_plan(
-    sp: Dict[str, Any], close: float, atr: float, pine_stop: bool = False, rr: Optional[float] = None
+    sp: Dict[str, Any],
+    close: float,
+    atr: float,
+    pine_stop: bool = False,
+    rr: Optional[float] = None,
+    dw: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Mutates sp in place. Returns notes; sets sp['repair_rejected'] when no fillable limit exists."""
     notes: List[str] = []
@@ -723,15 +728,24 @@ def repair_long_shares_plan(
     lo, hi = _f(sp.get("entry_zone_low")), _f(sp.get("entry_zone_high"))
     fill = hi if hi > 0 else close
 
-    # The stop floor is measured from the LOWEST planned fill (zone low), the same fill
-    # level_validation's gate uses. Measuring from the zone top let a stop pass here and fail
-    # the gate (GOOGL 2026-10-29: 260.30 ok vs 268.31, rejected vs 265.64 -> 258.17), and the
-    # layered entry fills down to the zone low anyway.
+    # The stop floor is measured from the LOWEST planned fill (zone low) on wick stops, or via
+    # compute_dynamic_stop (structural MA/AVWAP/HVN + vol-regime floor) when DataWindow context is supplied.
     floor_fill = lo if lo > 0 else fill
-    cap = trade_rules.max_allowed_stop(floor_fill, atr, pine_stop=stop if pine_stop else 0.0)
+    close_only = bool(sp.get("close_only_stop") or dw is not None)
+    if dw is not None:
+        dyn = trade_rules.compute_dynamic_stop(
+            entry=(0.5 * (lo + hi) if (lo > 0 and hi > 0) else fill),
+            atr=atr, side="LONG", horizon="SWING", dw=dw,
+            zone_low=lo, zone_high=hi, pine_stop=stop if pine_stop else 0.0, close_only=True,
+        )
+        cap = dyn["stop"]
+        sp["close_only_stop"] = True
+        sp["stop_basis"] = dyn["basis"]
+    else:
+        cap = trade_rules.max_allowed_stop(floor_fill, atr, pine_stop=stop if pine_stop else 0.0, close_only=close_only)
     if stop > cap:
         sp["tactical_stop"] = stop = round(cap, 2)
-        notes.append(f"stop widened to {trade_rules.STOP_ATR_MIN:g} ATR below the lowest fill {floor_fill:.2f}: {stop}")
+        notes.append(f"stop widened to {sp.get('stop_basis') or f'{trade_rules.STOP_ATR_MIN:g} ATR'} below the lowest fill {floor_fill:.2f}: {stop}")
 
     sp["recommended_shares"] = trade_rules.compute_position_shares(fill, stop)
 
@@ -751,11 +765,20 @@ def repair_long_shares_plan(
         sp["limit_price"] = sp["trigger_price"] = sp["entry_zone_high"]
         sp["wait_for"] = f"resting limit {entry_max:.2f} (R:R floor)"
         notes.append(f"converted to resting limit at {entry_max:.2f}")
-        # The conversion can lower the zone low; keep the stop 0.7 ATR under the new lowest fill.
-        cap2 = trade_rules.max_allowed_stop(sp["entry_zone_low"], atr, pine_stop=stop if pine_stop else 0.0)
+        # The conversion can lower the zone low; keep the stop under the dynamic/noise floor of the new lowest fill.
+        if dw is not None:
+            dyn2 = trade_rules.compute_dynamic_stop(
+                entry=(0.5 * (sp["entry_zone_low"] + sp["entry_zone_high"])),
+                atr=atr, side="LONG", horizon="SWING", dw=dw,
+                zone_low=sp["entry_zone_low"], zone_high=sp["entry_zone_high"],
+                pine_stop=stop if pine_stop else 0.0, close_only=True,
+            )
+            cap2 = dyn2["stop"]
+        else:
+            cap2 = trade_rules.max_allowed_stop(sp["entry_zone_low"], atr, pine_stop=stop if pine_stop else 0.0, close_only=close_only)
         if stop > cap2:
             sp["tactical_stop"] = round(cap2, 2)
-            notes.append(f"stop widened to {trade_rules.STOP_ATR_MIN:g} ATR below the new zone low: {sp['tactical_stop']}")
+            notes.append(f"stop widened to {sp.get('stop_basis') or f'{trade_rules.STOP_ATR_MIN:g} ATR'} below the new zone low: {sp['tactical_stop']}")
     return notes
 
 

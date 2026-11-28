@@ -146,14 +146,13 @@ def test_scorecard_rules_fire_on_veto_loss_and_weak_discretion(monkeypatch):
 
 def test_local_slot_cap_uses_idle_deep_slots(monkeypatch):
     from src.ui.services import research_queue as rq
-    monkeypatch.setattr("src.data.tv_scraper.signed_in_profiles", lambda names=None: ["a", "b"])
-    monkeypatch.setattr(rq, "chat_reserve_count", lambda: 1)
+    monkeypatch.setattr("src.data.tv_scraper.signed_in_profiles", lambda names=None: ["a", "b", "c"])
+    monkeypatch.setattr(rq, "chat_reserve_count", lambda: 0)
     monkeypatch.setattr(rq, "get_active_deep_research_count", lambda: 0)
-    assert rq.local_slot_cap() == 2
+    assert rq.local_slot_cap() == 3  # 0 deep -> all 3 slots run local research
     monkeypatch.setattr(rq, "get_active_deep_research_count", lambda: 1)
-    assert rq.local_slot_cap() == 1
-    monkeypatch.setattr(rq, "get_active_deep_research_count", lambda: 2)
-    assert rq.local_slot_cap() == 0
+    assert rq.local_slot_cap() == 1  # 1 deep (uses 2 GPU slots for A||B) -> 1 local slot open
+    assert rq.local_slot_cap(has_queued_deep=True, queued_deep_count=5) == 1  # 1 deep + backlog -> 1 local slot ALWAYS open
 
 
 def test_spread_math_debit_credit_and_rules():
@@ -247,6 +246,7 @@ def test_chain_prefers_schwab_over_alpaca(monkeypatch):
     from datetime import date, timedelta
     from types import SimpleNamespace
     from src.clients import options_client as oc
+    oc._PROVIDER_COOLDOWN_UNTIL.clear()
     exp = (date.today() + timedelta(days=20)).isoformat()
     leg = lambda b, a, d: [{"bid": b, "ask": a, "delta": d, "totalVolume": 10, "openInterest": 50}]
     payload = {"underlyingPrice": 100.0, "callExpDateMap": {f"{exp}:20": {"100.0": leg(3.0, 3.2, 0.5)}},
@@ -262,6 +262,7 @@ def test_chain_prefers_schwab_over_alpaca(monkeypatch):
 def test_chain_falls_back_to_tastytrade(monkeypatch):
     from types import SimpleNamespace
     from src.clients import options_client as oc
+    oc._PROVIDER_COOLDOWN_UNTIL.clear()
     monkeypatch.setattr(oc, "_fetch_schwab_chain", lambda *a, **k: None)
     monkeypatch.setattr(oc, "_fetch_alpaca_chain", lambda *a, **k: (_ for _ in ()).throw(AssertionError("alpaca used")))
     rows = [{"exp": "2026-11-20", "dte": 35, "strike": 100.0, "calls": {"bid": 3.0, "ask": 3.2, "mid": 3.1, "vol": 7}, "puts": {"bid": 2.8, "ask": 3.0, "mid": 2.9, "vol": 4}}]

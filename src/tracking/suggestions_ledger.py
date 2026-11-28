@@ -332,7 +332,9 @@ def ensure_suggestions_schema(conn: sqlite3.Connection) -> None:
             ("breakout_target_2", "REAL"),
             ("judge_verdict", "TEXT"),
             ("macro_regime", "TEXT"),
+            ("intraday_regime", "TEXT"),
             ("spy_gex_regime", "TEXT"),
+            ("spy_above_ema20", "INTEGER"),
             ("options_flow_sentiment", "TEXT"),
         ]:
             try:
@@ -526,22 +528,27 @@ def append_suggestion(data: Dict[str, Any]) -> int:
                 # Market-context snapshot: stamp regime/flow the moment the
                 # suggestion is written. NULL-safe: a cold cache keeps prior
                 # values rather than wiping them.
-                _ctx = {"macro_regime": None, "spy_gex_regime": None, "options_flow_sentiment": None}
+                _ctx = {"macro_regime": None, "intraday_regime": None, "spy_gex_regime": None,
+                        "spy_above_ema20": None, "options_flow_sentiment": None}
                 try:
                     from src.tracking.regime_snapshot import current_context
                     _ctx.update(current_context(ticker) or {})
                 except Exception:
                     pass
-                _ctx = {k: data.get(k) or v for k, v in _ctx.items()}
+                _ctx = {k: (data[k] if data.get(k) is not None else v) for k, v in _ctx.items()}
+                _spy_i = (1 if _ctx.get("spy_above_ema20") is True else (0 if _ctx.get("spy_above_ema20") is False else None))
                 cursor.execute(
                     """UPDATE suggestions SET breakout_target_1 = ?, breakout_target_2 = ?, judge_verdict = ?,
                        macro_regime = COALESCE(?, macro_regime),
+                       intraday_regime = COALESCE(?, intraday_regime),
                        spy_gex_regime = COALESCE(?, spy_gex_regime),
+                       spy_above_ema20 = COALESCE(?, spy_above_ema20),
                        options_flow_sentiment = COALESCE(?, options_flow_sentiment)
                        WHERE ticker = ? AND date = ? AND source = ?""",
                     (_to_num(shares_plan.get("breakout_target_1")), _to_num(shares_plan.get("breakout_target_2")),
                      data.get("judge_verdict"),
-                     _ctx.get("macro_regime"), _ctx.get("spy_gex_regime"), _ctx.get("options_flow_sentiment"),
+                     _ctx.get("macro_regime"), _ctx.get("intraday_regime"),
+                     _ctx.get("spy_gex_regime"), _spy_i, _ctx.get("options_flow_sentiment"),
                      ticker, date_str, source),
                 )
                 conn.commit()

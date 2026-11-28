@@ -307,7 +307,7 @@ def test_floor_proximity_buffer(tmp_path):
                 "side": "LONG",
                 "entry_zone_low": 300.0,
                 "entry_zone_high": 301.5,
-                "tactical_stop": 298.0,
+                "tactical_stop": 296.0,
                 "target_1": 316.0,
                 "target_2": 320.0,
             },
@@ -317,7 +317,7 @@ def test_floor_proximity_buffer(tmp_path):
                 "actionable": True,
                 "entry_trigger": "AT_FLOOR_LIMIT",
             },
-            "invalidation": {"condition": "DAILY_CLOSE_BELOW", "price_level": 298.0, "rationale": "Floor break"},
+            "invalidation": {"condition": "DAILY_CLOSE_BELOW", "price_level": 296.0, "rationale": "Floor break"},
             "status": "STALKING",
             "signal_pack": 36,
             "fade": 0.0,
@@ -989,7 +989,8 @@ def test_sync_gives_rsi2_a_stop_to_ceiling_zone_for_one_session(tmp_path):
             conn.commit()
         assert watch_manager.sync_active_suggestions_to_watch_targets() == 1
         row = {t["ticker"]: t for t in watch_manager.get_all_watch_targets()}["AAA"]
-        assert row["entry_zone_low"] == 46.01 and row["entry_zone_high"] == 50 and row["expires_on"] > day
+        # watch_manager guards against 0.00-ATR stop traps by keeping >= 1.0x ATR (or >= 2%) above stop, capped at entry_high * 0.985
+        assert row["entry_zone_low"] == 49.25 and row["entry_zone_high"] == 50 and row["expires_on"] > day
 
 
 def test_sync_never_moves_levels_of_an_open_trade(tmp_path):

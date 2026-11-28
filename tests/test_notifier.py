@@ -92,10 +92,40 @@ def test_trust_report_splits_groups_and_pending():
     rep = build_trust_report([
         row(1, "PASS", 2.0), row(2, "PASS", -1.0, taken=1), row(3, "PASS", None), row(4, "REJECTED_BY_GATE", -1.0),
         row(5, "PASS", 1.0, v="WATCH"),
+        row(6, "PASS", 1.5, v="ENTER (Limit @ Floor)"),
+        row(7, "PASS", 0.5, v="ARMED"),
+        row(8, "REJECTED_BY_GATE", -1.0, v="CASH_SKIP"),
     ])
-    assert rep["gated"]["n"] == 2 and rep["rejected"]["n"] == 1 and rep["taken"]["n"] == 1
+    assert rep["gated"]["n"] == 4 and rep["rejected"]["n"] == 2 and rep["taken"]["n"] == 1
     assert rep["pending_gated"] == 1 and rep["taken_total"] == 1
     assert trust_event(rep, "2026-10-13")["key"] == "TRUST:2026-10-13"
+
+
+def test_forward_log_dedupes_same_day_polls_and_scores_short_and_neg_ev(tmp_path, monkeypatch):
+    import pandas as pd
+    from src.tracking import execution_validator as ev, forward_log as fl
+
+    f_path = tmp_path / "fwd_test.json"
+    s_path = tmp_path / "fwd_score.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl, "get_scorecard_path", lambda: s_path)
+    monkeypatch.setattr(ev, "prefetch_bars_batch", lambda *a, **k: None)
+
+    fl.record_forward_observation("RUNAWAY_AT_MARKET", "EL", {"date": "2026-11-10", "spot": 100.0, "stop": 95.0, "target_1": 110.0})
+    fl.record_forward_observation("RUNAWAY_AT_MARKET", "EL", {"date": "2026-11-10", "spot": 100.0, "stop": 95.0, "target_1": 110.0})
+    assert fl.get_rule_forward_stats("RUNAWAY_AT_MARKET")["observations"] == 1
+
+    fl.record_forward_observation("INDEX_SWING_UNMEASURED", "IWM", {"signal_date": "2026-11-10", "side": "SHORT", "entry": 200.0, "stop": 205.0, "target_1": 190.0})
+    df_iwm = pd.DataFrame(
+        [{"open": 200.0, "high": 201.0, "low": 199.0, "close": 200.0},
+         {"open": 200.0, "high": 201.0, "low": 189.0, "close": 191.0}],
+        index=["2026-11-10", "2026-11-12"],
+    )
+    monkeypatch.setattr(ev, "get_bars_since_date", lambda sym, dt, allow_network=False: df_iwm if sym == "IWM" else None)
+    monkeypatch.setitem(ev._BARS_CACHE, "IWM", (9e9, df_iwm))
+    sc = fl.score_forward_lanes(write_output=False)
+    assert sc["lanes"]["INDEX_SWING_UNMEASURED"]["scored_n"] == 1
+    assert sc["lanes"]["INDEX_SWING_UNMEASURED"]["avg_r"] == 2.0
 
 
 def test_notifications_api(store, monkeypatch):

@@ -660,6 +660,7 @@ def get_suggested_trades_endpoint():
                 return _cached_result
 
         rep_root = config.BASE_DIR / "reports"
+        primary_audit_map: dict = {}
         with get_db() as conn:
             c = conn.cursor()
             try:
@@ -688,6 +689,23 @@ def get_suggested_trades_endpoint():
                     ORDER BY date DESC, updated_at DESC
                     """
                 ).fetchall()
+            try:
+                for ar in c.execute(
+                    "SELECT ticker, date, trade_type, trade_structure, trade_label, entry_price, "
+                    "status, r_multiple, dollar_pnl "
+                    "FROM suggested_trades_audit "
+                    "WHERE COALESCE(status, '') != 'INVALID_GEOMETRY' AND COALESCE(trade_type, '') != 'NONE' "
+                    "AND COALESCE(vehicle_tier, '') != 'shadow_short' "
+                    "ORDER BY CASE WHEN trade_type = 'INCOME' THEN 1 ELSE 0 END ASC, "
+                    "CASE WHEN status IN ('IN_TRADE','TARGET_HIT','COMPLETED','RECOVERY_EXIT','TIME_EXIT','STOP_BREACHED','STOPPED','GAP_STOP') THEN 0 ELSE 1 END ASC, "
+                    "COALESCE(is_primary, 0) DESC, id ASC"
+                ).fetchall():
+                    ad = dict(ar)
+                    ak = ((ad.get("ticker") or "").upper(), str(ad.get("date") or "")[:10])
+                    if ak[0] and ak not in primary_audit_map:
+                        primary_audit_map[ak] = ad
+            except Exception:
+                primary_audit_map = {}
 
         trades = []
         from src.tracking import decision_log, zone_ledger
@@ -695,6 +713,13 @@ def get_suggested_trades_endpoint():
         zstate = zone_ledger._load_state()
         from src.tracking import agent_trader
         agent_rows = agent_trader.by_plan()
+        agent_by_sym = agent_trader.by_ticker()
+        schwab_held: dict = {}
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+            schwab_held = get_held_equity_map()
+        except Exception:
+            schwab_held = {}
         company_names = get_company_names_dict()
 
         missing_syms = [dict(r)["ticker"] for r in rows if dict(r).get("ticker") and not dict(r).get("last_price")]
@@ -792,10 +817,44 @@ def get_suggested_trades_endpoint():
             if target_1_pct is not None and stop_risk_pct is not None and stop_risk_pct > 0:
                 rr_ratio = round(abs(target_1_pct) / max(0.01, stop_risk_pct), 2)
 
-            # User taken trade execution tracking
-            is_taken = bool(t.get("user_taken") or t.get("taken"))
-            user_fill = float(t["your_fill"]) if (t.get("your_fill") and float(t["your_fill"]) > 0) else (entry_mid or last_price or 0.0)
-            user_qty = 100.0
+            # User / Broker taken trade & Deterministic Paper trade tracking
+            broker_pos = schwab_held.get(sym)
+            is_broker_held = bool(broker_pos)
+            is_manual_taken = bool(t.get("user_taken") or t.get("taken"))
+            is_taken = is_manual_taken or is_broker_held
+            t["broker_held"] = is_broker_held
+            t["broker_qty"] = broker_pos["quantity"] if broker_pos else None
+            t["broker_avg_price"] = broker_pos["avg_price"] if broker_pos else None
+
+            verdict_u = str(t.get("verdict") or raw.get("verdict") or "").upper().strip()
+            kind_u = str(t.get("kind") or raw.get("kind") or "").upper().strip()
+            entry_type_u = str((t.get("shares_plan") or {}).get("entry_type") or t.get("entry_type") or "LIMIT").upper().strip()
+            has_swing_entry = entry_type_u != "NO_ENTRY" and bool((float(entry_low or 0) > 0) or (float(entry_high or 0) > 0) or (float(t.get("breakout_level") or 0) > 0))
+            is_manage_only = (kind_u == "MANAGE" or verdict_u in ("HOLD", "TRIM")) and not has_swing_entry
+            is_dr_live = verdict_u.startswith("ENTER") or verdict_u in ("ARMED", "STALK", "PASS")
+            is_shadow = any(w in verdict_u for w in ("SKIP", "CUT", "REJECT", "STAND_ASIDE", "AVOID", "NO_TRADE", "EVENT RISK")) or (
+                not is_dr_live and str(t.get("gate_status") or "").upper() in ("REJECTED_BY_GATE", "WATCH_SHADOW", "CASH_SKIP")
+            )
+            aud = primary_audit_map.get((sym, d_str[:10])) if (not is_shadow and not is_manage_only) else None
+            aud_st = str(aud.get("status") or "").upper() if aud else ""
+            PAPER_STATUSES = {"IN_TRADE", "TARGET_HIT", "COMPLETED", "RECOVERY_EXIT", "TIME_EXIT", "STOP_BREACHED", "STOPPED", "GAP_STOP"}
+            is_paper_trade = (not is_shadow and not is_manage_only) and (
+                (aud_st in PAPER_STATUSES) or (status_str == "IN_TRADE" and has_swing_entry)
+            )
+            paper_status = aud_st if aud_st in PAPER_STATUSES else ("IN_TRADE" if is_paper_trade else None)
+            paper_fill = (
+                float(aud["entry_price"]) if (aud and aud_st in PAPER_STATUSES and aud.get("entry_price") and float(aud["entry_price"]) > 0)
+                else (float(t["fill_price"]) if (t.get("fill_price") and float(t["fill_price"]) > 0 and not is_broker_held) else entry_mid)
+            )
+
+            user_fill = (
+                float(t["your_fill"]) if (t.get("your_fill") and float(t["your_fill"]) > 0)
+                else (float(t["fill_price"]) if (is_manual_taken and t.get("fill_price") and float(t["fill_price"]) > 0)
+                      else (float(broker_pos["avg_price"]) if (broker_pos and broker_pos.get("avg_price")) else (entry_mid or last_price or 0.0)))
+            )
+            user_qty = float(t["quantity"]) if (is_manual_taken and t.get("quantity") and float(t["quantity"]) > 0) else (
+                float(broker_pos["quantity"]) if broker_pos else 100.0
+            )
             user_pnl_dollar = None
             user_pnl_pct = None
             if is_taken and user_fill > 0 and last_price:
@@ -813,6 +872,16 @@ def get_suggested_trades_endpoint():
             t["rr_ratio"] = rr_ratio
             t["has_report"] = has_report
             t["is_taken"] = is_taken
+            t["is_paper_trade"] = is_paper_trade
+            t["is_paper_open"] = bool(paper_status == "IN_TRADE")
+            t["paper_status"] = paper_status
+            t["paper_fill"] = paper_fill if is_paper_trade else None
+            t["paper_r_multiple"] = float(aud["r_multiple"]) if (aud and aud_st in PAPER_STATUSES and aud.get("r_multiple") is not None) else None
+            if is_paper_trade and t["paper_r_multiple"] is None and paper_fill and last_price and stop_loss:
+                from src.tracking.r_calculator import compute_r
+                t["paper_r_multiple"] = compute_r(unit="share", entry=paper_fill, exit_px=last_price, stop=stop_loss, side=side)
+            t["r_multiple"] = t["paper_r_multiple"]
+            t["paper_dollar_pnl"] = float(aud["dollar_pnl"]) if (aud and aud_st in PAPER_STATUSES and aud.get("dollar_pnl") is not None) else None
             t["user_fill"] = user_fill if is_taken else None
             t["user_qty"] = user_qty if is_taken else None
             t["user_pnl_dollar"] = user_pnl_dollar
@@ -854,40 +923,64 @@ def get_suggested_trades_endpoint():
 
             # Dynamic state transition verification against live price
             status_str = (t.get("status") or "STALKING").upper()
-            is_filled = status_str == "IN_TRADE" or bool(t.get("fill_price")) or bool(t.get("user_taken"))
-            hit_target = False
-            if target_1 and last_price and is_filled:
-                if side == "LONG" and last_price >= target_1:
-                    hit_target = True
-                elif side == "SHORT" and last_price <= target_1:
-                    hit_target = True
-            if target_2 and last_price and is_filled:
-                if side == "LONG" and last_price >= target_2:
-                    hit_target = True
-                elif side == "SHORT" and last_price <= target_2:
-                    hit_target = True
+            paper_terminal = paper_status in ("TARGET_HIT", "COMPLETED", "RECOVERY_EXIT", "TIME_EXIT", "STOP_BREACHED", "STOPPED", "GAP_STOP")
+            if paper_status == "IN_TRADE" and status_str in ("LONG_TERM_WATCH", "STALKING"):
+                status_str = "IN_TRADE"
+            elif paper_status in ("TARGET_HIT", "COMPLETED", "RECOVERY_EXIT", "TIME_EXIT"):
+                status_str = "TARGET_HIT" if paper_status != "TIME_EXIT" else "TIME_EXIT"
+            elif paper_status in ("STOP_BREACHED", "STOPPED", "GAP_STOP"):
+                status_str = "STOP_BREACHED"
+            is_filled = bool((status_str == "IN_TRADE" and not is_manage_only) or is_paper_trade or t.get("fill_price") or is_taken)
+            t["was_filled"] = is_filled
 
-            hit_stop = False
-            if stop_loss and last_price:
-                if side == "LONG" and last_price <= stop_loss:
-                    hit_stop = True
-                elif side == "SHORT" and last_price >= stop_loss:
-                    hit_stop = True
+            if not paper_terminal:
+                hit_target = False
+                if target_1 and last_price and is_filled and not is_manage_only:
+                    if side == "LONG" and last_price >= target_1:
+                        hit_target = True
+                    elif side == "SHORT" and last_price <= target_1:
+                        hit_target = True
+                if target_2 and last_price and is_filled and not is_manage_only:
+                    if side == "LONG" and last_price >= target_2:
+                        hit_target = True
+                    elif side == "SHORT" and last_price <= target_2:
+                        hit_target = True
 
-            if hit_target:
-                status_str = "TARGET_HIT"
-            elif hit_stop:
-                status_str = "INVALIDATED"
-            elif not is_filled and target_1 and last_price and ((side == "LONG" and last_price >= target_1) or (side == "SHORT" and last_price <= target_1)):
-                status_str = "MISSED_RUNAWAY"
-            elif entry_low and entry_high and entry_low > 0 and entry_high > 0 and last_price:
-                if entry_low <= last_price <= entry_high:
-                    if status_str not in ("IN_TRADE",):
-                        status_str = "IN_ZONE"
-                elif status_str == "IN_ZONE":
-                    status_str = "STALKING"
+                hit_stop = False
+                if stop_loss and last_price and not is_manage_only:
+                    if is_filled and t.get("setup_lane") not in ("RSI2", "RSI2_PULLBACK", "OVERSOLD"):
+                        # Swing shares honor daily-close stops with -1.5R intraday circuit breaker
+                        ref_f = paper_fill or entry_mid or last_price
+                        rk_f = abs(ref_f - stop_loss)
+                        cat_px = (ref_f - 1.5 * rk_f) if side == "LONG" else (ref_f + 1.5 * rk_f)
+                        hit_stop = (last_price <= cat_px) if side == "LONG" else (last_price >= cat_px)
+                    elif side == "LONG" and last_price <= stop_loss:
+                        hit_stop = True
+                    elif side == "SHORT" and last_price >= stop_loss:
+                        hit_stop = True
+
+                if hit_target:
+                    status_str = "TARGET_HIT"
+                    if is_paper_trade:
+                        t["paper_status"] = "TARGET_HIT"
+                        t["is_paper_open"] = False
+                elif hit_stop:
+                    status_str = "STOP_BREACHED" if is_filled else "INVALIDATED"
+                    if is_paper_trade and (not aud or str(aud.get("trade_type") or "").upper() != "OPTIONS"):
+                        t["paper_status"] = "STOP_BREACHED"
+                        t["is_paper_open"] = False
+                        t["paper_r_multiple"] = -1.0
+                        t["r_multiple"] = -1.0
+                elif not is_filled and not is_manage_only and target_1 and last_price and ((side == "LONG" and last_price >= target_1) or (side == "SHORT" and last_price <= target_1)):
+                    status_str = "MISSED_RUNAWAY"
+                elif entry_low and entry_high and entry_low > 0 and entry_high > 0 and last_price:
+                    if entry_low <= last_price <= entry_high:
+                        if status_str not in ("IN_TRADE",):
+                            status_str = "IN_ZONE"
+                    elif status_str == "IN_ZONE":
+                        status_str = "STALKING"
             t["status"] = status_str
-            if last_price and (r["last_price"] is None or status_str != (r["status"] or "")):
+            if not paper_terminal and last_price and not is_manage_only and (r["last_price"] is None or status_str != (r["status"] or "")):
                 try:
                     from src.tracking.watch_manager import update_target_live_state
                     update_target_live_state(sym, last_price, status=status_str, distance_to_entry_pct=t.get("distance_to_entry_pct"))
@@ -958,7 +1051,7 @@ def get_suggested_trades_endpoint():
                               opt_actionable=opt_act_flag, opt_summary=opt_sum_str)
             t["action"] = act
             t["rr_live"] = act["rr_live"]
-            t["agent"] = agent_rows.get(t.get("id"))
+            t["agent"] = agent_rows.get(t.get("id")) or agent_by_sym.get(sym)
             t["my_decision"] = (my_decisions.get(t.get("id")) or {}).get("decision")
             t["missed_reason"] = _missed_reason(t, zstate) if act["label"] == "MISSED" else None
             from src.logic.trade_state import trade_state
@@ -975,6 +1068,8 @@ def get_suggested_trades_endpoint():
             "target_hit": sum(1 for tr in trades if tr.get("status") in ("TARGET_HIT", "COMPLETED")),
             "stopped": sum(1 for tr in trades if tr.get("status") in ("STOP_BREACHED", "STOPPED") or (tr.get("status") in ("INVALIDATED", "GAP_STOP") and tr.get("was_filled"))),
             "user_taken": sum(1 for tr in trades if tr.get("is_taken")),
+            "paper_open": sum(1 for tr in trades if tr.get("is_paper_open")),
+            "paper_total": sum(1 for tr in trades if tr.get("is_paper_trade")),
             "missed_touched": sum(1 for tr in trades if (tr.get("missed_reason") or "").startswith("touched")),
             "missed_never": sum(1 for tr in trades if (tr.get("missed_reason") or "").startswith("no touch")),
         }
@@ -1168,7 +1263,7 @@ def untake_trade_endpoint(data: dict):
                 c.execute("""
                     UPDATE watch_targets 
                     SET user_taken = 0, status = 'WATCH', fill_price = NULL, quantity = NULL, updated_at = datetime('now')
-                    WHERE rowid = ?
+                    WHERE rowid = ? AND COALESCE(user_taken, 0) = 1
                 """, (row_id,))
 
             elif ticker:

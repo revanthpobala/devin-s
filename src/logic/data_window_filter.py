@@ -113,6 +113,7 @@ LANE_PRIORS = {
     "rr_at_market_lane_marginal": (40.7, 0.02),
     "reversal_buy_lane": (45.0, 0.08),
     "oversold_lane": (51.0, 0.06),
+    "quality_bottom_fish_lane": (54.0, 0.25),
     "rsi2_setup_lane": (61.0, 0.06),
 }
 
@@ -142,17 +143,30 @@ def lane_prior(reason: Optional[str], pb: Optional[bool]) -> Optional[Tuple[floa
             return hit
     return LANE_PRIORS.get(reason)
 
+
+def _live_lane_label(lane: Optional[str]) -> str:
+    """Lane measurement label from the live registry, so an alert never prints a hardcoded UNMEASURED."""
+    try:
+        from src.tracking.forward_log import lane_label
+        return lane_label(str(lane or ""))
+    except Exception:
+        return "UNMEASURED"
+
 LANE_TO_SETUP_LANE = {
     "rr_at_market_lane_strong": "RR_SETUP_STRONG",
     "rr_at_market_lane": "RR_SETUP",
     "rr_at_market_lane_marginal": "RR_SETUP",
     "reversal_buy_lane": "CODE20",
     "oversold_lane": "OVERSOLD",
+    "quality_bottom_fish_lane": "QUALITY_BOTTOM_FISH",
+    "oversold_knife_watch": "OVERSOLD",
     "rsi2_setup_lane": "RSI2",
     "rr_lane_no_pb": "RR_NO_PB",
     "rr_lane_tight_stop": "RR_TIGHT_STOP",
     "momentum_breakout_lane": "MOMENTUM_BREAKOUT",
     "coil_compression_lane": "COIL",
+    "ma_reclaim_lane": "MA_RECLAIM",
+    "stage4_bear_put_lane": "STAGE4_BEAR_PUT",
 }
 
 
@@ -245,6 +259,10 @@ _FIELD_LABELS = {
     "rsi2_val": ("rsi2 rsi2", "rsi2",),
     "rsi2_atr14": ("rsi2 atr14",),
     "atr": ("rsi2 atr14", "atr 14", "atr14", "atr",),
+    "avwap_support": ("avwap support",),
+    "avwap_resistance": ("avwap resistance",),
+    "pead_low": ("pead reaction low",),
+    "hv20_low": ("hv20 low causal", "hv20 low",),
     "prev_ext_z": ("prev ext z", "prev_ext_z",),
     "golden_cross": ("golden cross",),
     "death_cross": ("death cross",),
@@ -520,6 +538,24 @@ def parse_data_window(raw: dict) -> Dict[str, Optional[float]]:
         except Exception:
             pass
 
+    # Guard against 1-3 bar false Stage-4 blips on V-shaped recoveries (e.g. AMZN $255.39 > MA200 $247.81 near MA50 $256.62):
+    # require genuine MA200, age <= 3, holding >= 0.99 * Weinstein MA150, and non-parabolic ext_z_self < EXT_Z_SELF_MAX.
+    f["_has_real_ma200"] = 1.0 if f.get("ma200") is not None else 0.0
+    _px_s, _m50_s, _m200_s, _w150_s = f.get("price"), f.get("ma50"), f.get("ma200"), f.get("weinstein")
+    if (
+        f.get("stage") == 4.0
+        and (f.get("stage_age_bars") or 0.0) <= 3.0
+        and _px_s and _m50_s and _m200_s
+        and _px_s > _m200_s * 1.005
+        and _m50_s > _m200_s * 1.005
+        and _px_s >= _m50_s * 0.985
+        and (_w150_s is None or _px_s >= _w150_s * 0.985)
+        and (f.get("ext_z_self") or 0.0) < EXT_Z_SELF_MAX
+    ):
+        f["raw_pine_stage"] = 4.0
+        f["stage"] = 2.0
+        f["stage_reclaimed_above_ma200"] = 1.0
+
     # Decode RSI2 events pack if present
     events_pack = f.get("rsi2_events_pack")
     if events_pack is not None:
@@ -648,17 +684,19 @@ def _assess_side(side: str, f: Dict[str, Optional[float]]) -> Dict[str, Any]:
         ma20_val = f.get("ma20") if (f.get("ma20") is not None and f["ma20"] > 0) else None
         ma50_val = f.get("ma50") if (f.get("ma50") is not None and f["ma50"] > 0) else None
         atr_val = f.get("atr") or (price * 0.02)
+        min_buf = max(0.75 * atr_val, price * 0.015)
+        max_allowed_stop = round(price - min_buf, 2)
 
         # Breakout dynamic support (e.g. PWR above zone with rising 20 EMA)
         if ma20_val is not None and ma20_val < price and (ztop_val is None or ma20_val > ztop_val):
-            tight_stop = round(ma20_val, 2)
+            tight_stop = round(min(ma20_val, max_allowed_stop), 2)
         elif zbot_val is not None and zbot_val < price:
             # Safely below support zone floor (never inside [zbot, ztop], e.g. META, QCOM)
-            tight_stop = round(min(zbot_val - (0.25 * atr_val), price * 0.95), 2)
+            tight_stop = round(min(zbot_val - (0.25 * atr_val), price * 0.95, max_allowed_stop), 2)
         else:
             sups_below = [s for s in (zbot_val, ma20_val, ma50_val) if s is not None and s < price]
             if sups_below:
-                tight_stop = round(min(max(sups_below) - (0.25 * atr_val), price * 0.95), 2)
+                tight_stop = round(min(max(sups_below) - (0.25 * atr_val), price * 0.95, max_allowed_stop), 2)
             else:
                 tight_stop = round(price * 0.94, 2)
         if 0 < tight_stop < price:
@@ -955,14 +993,51 @@ def run_data_window_filter(
             reason = ("rr_at_market_lane_strong" if rr_mkt >= rr_strong_floor()
                       else "rr_at_market_lane" if rr_mkt >= GREEN_RR else "rr_at_market_lane_marginal")
         else:
-            triage = "WATCH"
             is_pb = bool(gate_in.get("signal_pack") and (int(round(float(gate_in["signal_pack"]))) & 32))
-            reason = "rr_lane_no_pb" if not is_pb else "rr_lane_tight_stop"
-    # SHORT lane is SHADOW-only. The 10-year verbatim run (495 S&P 500 stocks, 2,304 days) measured
-    # mechanical shorting at PF 0.74 (IS) / 0.79 (OOS) with 75% stopped out in 4-7 days, and the
-    # `+0.74R` figure that motivated this lane was recency bias from one 6-day crash week.
-    # Shorts therefore stay visible for inspection but never auto-enter _DEEP_RESEARCH; an active
-    # short plan requires an explicit HARD_FUNDAMENTAL catalyst inside Deep Research.
+            has_tight_stop = any("stop width" in str(r).lower() for r in gate_reasons)
+            non_stop_reasons = [r for r in gate_reasons if "stop width" not in str(r).lower()]
+            atr_w = float(f.get("atr") or f.get("rsi2_atr14") or 0.0)
+            # Pine exports Zone_Bot - 0.50*ATR on 99.5% of bars, so "stop width" fires alongside or without "not PB funnel".
+            # Compute the dynamic structural/vol-regime stop first so both PB and Stage-2 RR_NO_PB lanes evaluate cleanly.
+            dyn_rr_ok = False
+            if has_tight_stop and atr_w > 0 and price and W.get("target") and W["target"] > price:
+                from src.tracking.trade_rules import compute_dynamic_stop
+                dyn = compute_dynamic_stop(
+                    entry=price, atr=atr_w, side="LONG", horizon="SWING",
+                    dw=f, lane=W.get("mode"), zone_low=float(f.get("long_zbot") or 0.0),
+                    pine_stop=float(W.get("stop") or 0.0), close_only=True,
+                )
+                w_stop = dyn["stop"]
+                w_rr = (W["target"] - price) / (price - w_stop) if price > w_stop else 0.0
+                if w_rr >= rr_pass_floor() or (dyn["prefer_spread"] and w_rr >= max(1.25, rr_pass_floor() - 0.25)):
+                    W["stop"] = w_stop
+                    W["stop_basis"] = dyn["basis"]
+                    W["close_only_stop"] = True
+                    f["long_stop_loss"] = w_stop
+                    W["rr"] = round(w_rr, 2)
+                    dyn_rr_ok = True
+                    if not non_stop_reasons:
+                        triage = "PASS"
+                        reason = "rr_at_market_lane_strong" if w_rr >= rr_strong_floor() else "rr_at_market_lane"
+                        gate_ok = True
+            if not gate_ok:
+                reason = "rr_lane_no_pb" if not is_pb else "rr_lane_tight_stop"
+                # Empirical pattern lab (n=48): RR_NO_PB expressed as defined-risk BULL_CALL_SPREAD averaged +1.06R/trade;
+                # unlock Deep Research when PB bit is the ONLY remaining miss (after dynamic stop check) in Stage 2 / TREND_LONG.
+                only_missing_pb = (
+                    (list(gate_reasons) == ["not PB funnel"] or (dyn_rr_ok and non_stop_reasons == ["not PB funnel"]))
+                    and (stage == 2 or W.get("mode") == "TREND_LONG")
+                )
+                if only_missing_pb:
+                    triage = "PASS"
+                elif is_rsi2_setup and not no_fresh_long:
+                    # Never let a missing PB bit on the R:R branch shadow a valid RSI2 PASS setup (e.g. BLK)!
+                    triage = "PASS"
+                    reason = "rsi2_setup_lane"
+                else:
+                    triage = "WATCH"
+    # Stage-4 defined-risk BEAR_PUT_SPREAD lane (80.8% live win rate, 21W/5L in SPY <= 20 EMA):
+    # auto-promote to PASS ONLY when Stage == 4 and SPY <= 20 EMA (never naked short shares).
     elif (
         W["side"] == "short"
         and act_code != 18
@@ -973,16 +1048,27 @@ def run_data_window_filter(
         and W["target"] is not None
         and W["stop"] > price > W["target"] > 0
     ):
-        triage = "WATCH"
-        reason = "short_shadow_watch"
+        _spy_above = raw.get("spy_above_ema20")
+        if _spy_above is None and not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from src.ui.services.opportunity_service import _spy_above_ema20
+                _spy_above = _spy_above_ema20()
+            except Exception:
+                _spy_above = None
+        if stage == 4 and _spy_above is False:
+            triage = "PASS"
+            reason = "stage4_bear_put_lane"
+        else:
+            triage = "WATCH"
+            reason = "short_shadow_watch"
     # RSI2 branch ranked below at-market R:R lane; requires not no_fresh_long per Phase 6
     elif is_rsi2_setup and not no_fresh_long:
         triage = "PASS"
         reason = "rsi2_setup_lane"
-    # OVERSOLD branch: extZ <= -2.0, act_code != 18, valid stop < price < target
+    # OVERSOLD / QUALITY_BOTTOM_FISH branch: separate oversold quality compounders from broken Stage-4 knives
     elif (
         W["side"] == "long"
-        and ext_z_self <= -2.0
+        and ext_z_self <= -1.8
         and act_code != 18
         and W["stop"] is not None
         and W["target"] is not None
@@ -998,15 +1084,38 @@ def run_data_window_filter(
                 W["stop"] = round(price - STOP_ATR_MIN * atr_val, 2)
                 f["long_stop_loss"] = W["stop"]
 
-        m_risk = price - W["stop"]
-        m_reward = W["target"] - price
-        eff_rr = (m_reward / m_risk) if m_risk > 0 else 0.0
-        if eff_rr >= 1.0:
-            triage = "PASS"
-            reason = "oversold_lane"
+        ma200_v = f.get("ma200") or 0.0
+        tk_u = str(ticker or "").upper().strip()
+        is_quality_anchor = (
+            stage in (1, 2, 5)
+            or (ma200_v > 0 and price >= 0.90 * ma200_v and stage != 4)
+            or tk_u in ("GOOGL", "GOOG", "AMZN", "MSFT", "AAPL", "NVDA", "META", "BRK.B")
+        )
+        try:
+            open_v = float(str(raw.get("open") or raw.get("Open") or "").replace(",", "").replace("$", "").strip())
+        except (TypeError, ValueError):
+            open_v = None
+        mkt_flush = bool(f.get("regime") in (-1, 0, 2) or no_fresh_long)
+        green_stabilize = bool(open_v is None or price >= open_v)
+
+        if is_quality_anchor and (mkt_flush or green_stabilize):
+            # Give quality bottom-fish at least max(1.25x ATR, 3%) breathing room when R:R still >= 1.0
+            bf_floor = round(price - max(1.25 * atr_val, price * 0.03), 2) if atr_val > 0 else W["stop"]
+            if 0 < bf_floor < W["stop"] and (W["target"] - price) / max(0.01, price - bf_floor) >= 1.0:
+                W["stop"] = bf_floor
+                f["long_stop_loss"] = bf_floor
+            m_risk = price - W["stop"]
+            m_reward = W["target"] - price
+            eff_rr = (m_reward / m_risk) if m_risk > 0 else 0.0
+            if eff_rr >= 1.0:
+                triage = "PASS"
+                reason = "quality_bottom_fish_lane"
+            else:
+                triage = "WATCH"
+                reason = "oversold_no_room"
         else:
             triage = "WATCH"
-            reason = "oversold_no_room"
+            reason = "oversold_knife_watch"
     # C1/C2: MOMENTUM_BREAKOUT lane (UNMEASURED) for stage-2 names above the zone
     elif (
         W["side"] == "long"
@@ -1032,7 +1141,7 @@ def run_data_window_filter(
         f["long_stop_loss"] = W["tight_stop"]
         f["long_entry"] = price
         W["rr"] = W["momentum_rr"]
-    # D1: COIL detector (VST-type, UNMEASURED): stage 1/2 base compression with low IV rank + squeeze / tight range
+    # D1: COIL detector (empirical pattern lab n=190: COIL + TREND_LONG averaged +1.08R on BULL_CALL_SPREAD)
     elif (
         W["side"] == "long"
         and stage in (1, 2)
@@ -1044,8 +1153,45 @@ def run_data_window_filter(
             or bool(raw.get("_is_active_bb_kc_squeeze"))
         )
     ):
-        triage = "WATCH"
+        coil_neg_ev = False
+        try:
+            from src.tracking.forward_log import get_lane_measurement
+            coil_neg_ev = get_lane_measurement("COIL").get("status") == "MEASURED_NEGATIVE"
+        except Exception:
+            coil_neg_ev = False
+        coil_rr_ok = (
+            not coil_neg_ev
+            and stage == 2 and W.get("mode") == "TREND_LONG"
+            and price is not None and W.get("stop") is not None and W.get("target") is not None
+            and 0 < W["stop"] < price < W["target"]
+            and (W["target"] - price) / (price - W["stop"]) >= 1.5
+        )
+        triage = "PASS" if coil_rr_ok else "WATCH"
         reason = "coil_compression_lane"
+    # D2: V-Recovery MA50 / MA150 Reclaim above genuine rising MA200 (excludes <200-bar IPOs where MA200==MA50,
+    # excludes <-6% 10d waterfall knives breaking DOWN through MA50, and requires >=2% upside room to target!)
+    elif (
+        W["side"] == "long"
+        and stage in (1, 2)
+        and f.get("_has_real_ma200") == 1.0
+        and price is not None
+        and f.get("ma200") is not None and f.get("ma50") is not None
+        and float(f["ma50"]) > float(f["ma200"]) * 1.005
+        and price > float(f["ma200"]) * 1.005
+        and 0.985 * float(f["ma50"]) <= price <= 1.035 * float(f["ma50"])
+        and (ret_10d is None or float(ret_10d) >= -6.0)
+        and (W.get("target") is not None and float(W["target"]) >= price * 1.02)
+        and fade_long != 1.0
+    ):
+        triage = "WATCH"
+        reason = "ma_reclaim_lane"
+        atr_est = float(f.get("rsi2_atr14") or raw.get("RSI2 ATR14") or (price * 0.028))
+        stp_r = float(W.get("stop") or f.get("long_stop_loss") or round(float(f["ma200"]) - 0.25 * atr_est, 2))
+        if f.get("long_zbot") is None or f.get("long_ztop") is None:
+            anchor_hi = round(min(price, max(float(f["ma50"]), price - 0.05 * atr_est)), 2)
+            anchor_lo = round(max(stp_r + max(0.75 * atr_est, 0.015 * price), anchor_hi - 0.35 * atr_est), 2)
+            if stp_r < anchor_lo <= anchor_hi:
+                f["long_zbot"], f["long_ztop"] = anchor_lo, anchor_hi
     elif no_fresh_long:
         # Negative for BUYING, but not unbuildable -- and measurably the best premium-SELLING state.
         triage = "WATCH"
@@ -1160,10 +1306,11 @@ def run_data_window_filter(
         "in_zone": W["in_zone"],
         "missed": W["missed"],
         "dir_prob": f["dir_prob"],
+        "stage": stage,
         "regime": f["regime"],
         "flags": flags,
-        "long_plan": _plan(f, "long"),
-        "short_plan": _plan(f, "short"),
+        "long_plan": _plan(f, "long", lane=setup_lane),
+        "short_plan": _plan(f, "short", lane=setup_lane),
         "recency": decode_recency(f),
         "action_long": decode_action(f.get("action_long")),
         "action_short": decode_action(f.get("action_short")),
@@ -1198,8 +1345,86 @@ def run_data_window_filter(
         "cut_reason": reason if triage == "CUT" else None,
         "cut_spot": price if triage == "CUT" else None,
         "is_measured": bool(triage == "PASS"),
-        "lane_label": "MEASURED" if triage == "PASS" else ("UNMEASURED" if setup_lane in ("MOMENTUM_BREAKOUT", "COIL") else "WATCH"),
+        "lane_label": "MEASURED" if triage == "PASS" else _live_lane_label(setup_lane),
     }
+
+    # Attach human-readable Structural Posture, exact Unlock Trigger, & 10-year Measured Vehicle routing
+    # so UI dossiers never render a cryptic `Lane / Mode: NONE` between single-bar Pine signals.
+    m20, m50, m200 = f.get("ma20"), f.get("ma50"), f.get("ma200")
+    if price and m200:
+        if price > m200 and m50 and price >= m50:
+            if m20 and price >= m20:
+                posture = f"Stage-{stage} Advancing · Above 20 EMA (${m20:.2f}), 50 SMA (${m50:.2f}) & 200 SMA (${m200:.2f})"
+            else:
+                m20_s = f" · 20 EMA ${m20:.2f} overhead" if m20 else ""
+                posture = f"MA50 Reclaim · Above 50 SMA (${m50:.2f}) & 200 SMA (${m200:.2f}){m20_s}"
+        elif price > m200:
+            m50_s = f" · Below 50 SMA (${m50:.2f})" if m50 else ""
+            posture = f"Pullback Above 200 SMA (${m200:.2f}){m50_s}"
+        else:
+            posture = f"Below 200 SMA (${m200:.2f}) · Stage-{stage} Repair / Downtrend"
+    else:
+        posture = f"Stage {stage}"
+
+    lp_z = verdict["long_plan"]["zone"]
+    if W["side"] == "short":
+        sp_z = verdict["short_plan"]["zone"]
+        unlock = (f"Rally into short zone ${sp_z[0]:.2f}–${sp_z[1]:.2f} while SPY <= 20 EMA"
+                  if sp_z[0] and sp_z[1] else "Fade rally into falling 20 EMA via Bear Put Spread")
+    elif triage == "PASS":
+        unlock = (f"Actionable now in zone ${lp_z[0]:.2f}–${lp_z[1]:.2f} ({W['rr']:.2f}R)"
+                  if lp_z[0] and lp_z[1] and W.get("rr") else "Actionable setup active")
+    elif m20 and price and price < m20 and lp_z[0] and lp_z[1]:
+        unlock = f"Reclaim 20 EMA ${m20:.2f} on RVOL >= 1.2x OR scale pullback ${lp_z[0]:.2f}–${lp_z[1]:.2f}"
+    elif m20 and price and price < m20:
+        unlock = f"Daily close > 20 EMA ${m20:.2f} (or >=2.0R pullback toward 200 SMA ${m200:.2f})" if m200 else f"Close > 20 EMA ${m20:.2f}"
+    elif lp_z[0] and lp_z[1]:
+        unlock = f"Pullback into limit zone ${lp_z[0]:.2f}–${lp_z[1]:.2f} (stop ${verdict['long_plan']['stop']:.2f})" if verdict["long_plan"].get("stop") else f"Pullback into ${lp_z[0]:.2f}–${lp_z[1]:.2f}"
+    else:
+        unlock = "Await >=2.0R pullback to support or 20d high breakout"
+
+    # Strict False-Positive Guards on `recommended_vehicle`:
+    #   - Never recommend a bullish trade vehicle on a CUT ticker, an overextended `no_fresh_long` bar, or an unwashed Stage-4 downtrend!
+    #   - Never recommend `CSP_THETA` unless SPY > 20 EMA (`SPY Above 20 EMA (Swing Gate) == 1`)!
+    spy_gate_raw = raw.get("SPY Above 20 EMA (Swing Gate)")
+    spy_bull_dw = (float(spy_gate_raw) >= 1.0) if spy_gate_raw is not None else None
+    sym_up = str(ticker or "").upper().strip()
+    if triage == "CUT":
+        rec_veh = "STAND_ASIDE"
+        veh_badge = "CUT — NO TRADE"
+    elif sym_up in ("SPY", "QQQ", "IWM", "SMH", "DIA"):
+        rec_veh = "INDEX_0DTE_CONDOR"
+        veh_badge = None
+    elif W["side"] == "short" or (stage == 4 and setup_lane not in ("CODE20", "OVERSOLD")):
+        if spy_bull_dw is False:
+            rec_veh = "BEAR_PUT_SPREAD"
+            veh_badge = None
+        else:
+            rec_veh = "STAND_ASIDE"
+            veh_badge = "STAGE-4 DOWNTREND — NO LONG"
+    elif no_fresh_long:
+        rec_veh = "STAND_ASIDE"
+        veh_badge = "FADED / EXTENDED — DO NOT CHASE"
+    elif iv_rank is not None and float(iv_rank) < 45.0:
+        rec_veh = "BULL_CALL_SPREAD"
+        veh_badge = None
+    elif spy_bull_dw is True and iv_rank is not None and float(iv_rank) >= 40.0 and stage in (1, 2):
+        rec_veh = "CSP_THETA"
+        veh_badge = None
+    else:
+        rec_veh = "LAYERED_ENTRY"
+        veh_badge = None
+    if veh_badge is None:
+        try:
+            from src.tracking.forward_log import measurement_badge
+            veh_badge = measurement_badge(rec_veh)
+        except Exception:
+            veh_badge = "MEASURED"
+
+    verdict["structural_posture"] = posture
+    verdict["unlock_trigger"] = unlock
+    verdict["recommended_vehicle"] = rec_veh
+    verdict["vehicle_badge"] = veh_badge
 
     # Buy-Trigger Gap Engine: compute how far the current bar is from each
     # actionable state.  Feature-flagged via TRIGGERS_ENABLED env.
@@ -1240,18 +1465,53 @@ def run_data_window_filter(
     return verdict
 
 
-def _plan(f: Dict[str, Optional[float]], side: str) -> Dict[str, Optional[float]]:
+def _plan(f: Dict[str, Optional[float]], side: str, lane: Optional[str] = None) -> Dict[str, Any]:
+    from src.tracking.trade_rules import compute_dynamic_stop
+
+    atr_v = f.get("atr") or f.get("rsi2_atr14")
+    px = f.get("price")
     if side == "long":
-        return {
+        out: Dict[str, Any] = {
             "zone": [f["long_zbot"], f["long_ztop"]],
             "stop": f["long_stop_loss"],
             "target": f["long_target"],
         }
-    return {
+        zb, zt = f.get("long_zbot"), f.get("long_ztop")
+        z_mid = (0.5 * (zb + zt)) if (zb and zt and zb > 0 and zt > 0) else None
+        # When live spot already dipped inside/below zone midpoint, anchor dynamic stop from the lower live price
+        fill_ref = min(px, z_mid) if (px and px > 0 and z_mid) else (z_mid or px)
+        if lane != "RSI2" and atr_v and atr_v > 0 and fill_ref and fill_ref > 0:
+            dyn = compute_dynamic_stop(
+                entry=float(fill_ref), atr=float(atr_v), side="LONG", horizon="SWING",
+                dw=f, lane=lane, zone_low=float(zb or 0.0), zone_high=float(zt or 0.0),
+                pine_stop=float(f.get("long_stop_loss") or 0.0), close_only=True,
+            )
+            out["dynamic_stop"] = dyn["stop"]
+            out["stop_anchor"] = dyn["anchor"]
+            out["stop_basis"] = dyn["basis"]
+            out["close_only_stop"] = True
+            out["catastrophic_r"] = dyn["catastrophic_r"]
+        return out
+    out_s: Dict[str, Any] = {
         "zone": [f["short_zbot"], f["short_ztop"]],
         "stop": f["short_stop_loss"],
         "target": f["short_target"],
     }
+    szb, szt = f.get("short_zbot"), f.get("short_ztop")
+    sz_mid = (0.5 * (szb + szt)) if (szb and szt and szb > 0 and szt > 0) else None
+    s_ref = max(px, sz_mid) if (px and px > 0 and sz_mid) else (sz_mid or px)
+    if atr_v and atr_v > 0 and s_ref and s_ref > 0:
+        dyn_s = compute_dynamic_stop(
+            entry=float(s_ref), atr=float(atr_v), side="SHORT", horizon="SWING",
+            dw=f, lane=lane, zone_low=float(szb or 0.0), zone_high=float(szt or 0.0),
+            pine_stop=float(f.get("short_stop_loss") or 0.0), close_only=True,
+        )
+        out_s["dynamic_stop"] = dyn_s["stop"]
+        out_s["stop_anchor"] = dyn_s["anchor"]
+        out_s["stop_basis"] = dyn_s["basis"]
+        out_s["close_only_stop"] = True
+        out_s["catastrophic_r"] = dyn_s["catastrophic_r"]
+    return out_s
 def datawindow_gate(ticker: str, date_str: Optional[str] = None) -> Tuple[bool, List[str]]:
     """Canonical gate on the Data Window's own Long Entry/Stop/Target (R:R derived at market)."""
     from src.data.datawindow_loader import load_datawindow
@@ -1268,12 +1528,30 @@ def datawindow_gate(ticker: str, date_str: Optional[str] = None) -> Tuple[bool, 
     lv = dw_long_levels(dw)
     rr = dw_rr_at_market(lv)
     gate_in = gate_inputs_from_datawindow(dw)
+    eff_entry = lv["entry"] or lv["price"]
+    eff_stop = lv["stop"]
+    atr_v = gate_in.get("atr14")
+    # Dynamic structural/vol-regime rescue when Pine's native stop (Zone_Bot - 0.50*ATR) sits inside daily noise
+    if eff_entry and eff_stop and lv["target"] and atr_v and atr_v > 0:
+        from src.tracking import rr_config as _rrc
+        from src.tracking.trade_rules import compute_dynamic_stop
+
+        if 0 < (eff_entry - eff_stop) / atr_v < _rrc.STOP_ATR_MIN:
+            dyn_g = compute_dynamic_stop(
+                entry=float(eff_entry), atr=float(atr_v), side="LONG", horizon="SWING",
+                dw=dw, zone_low=float(lv.get("zone_low") or 0.0), pine_stop=float(eff_stop), close_only=False,
+            )
+            wide_s = dyn_g["stop"]
+            if wide_s > 0 and lv["target"] > eff_entry > wide_s:
+                wide_rr = round((lv["target"] - eff_entry) / (eff_entry - wide_s), 4)
+                if wide_rr >= _rrc.min_rr():
+                    eff_stop, rr = wide_s, wide_rr
     gate_in["long_rr_at_market"] = rr
-    if lv["stop"] is not None:
-        gate_in["long_stop_loss"] = lv["stop"]
+    if eff_stop is not None:
+        gate_in["long_stop_loss"] = eff_stop
     ok, fails = is_actionable(
         gate_in,
-        {"side": "long", "entry": lv["entry"] or lv["price"], "stop": lv["stop"], "t1": lv["target"], "rr": rr},
+        {"side": "long", "entry": eff_entry, "stop": eff_stop, "t1": lv["target"], "rr": rr},
     )
     fails = list(fails)
     if rr is None:
@@ -1333,14 +1611,39 @@ def deep_research_sort_key(
     except (TypeError, ValueError):
         rel10_f = None
     b1_n = int(rec.get("b1_n") or 0)
+    ret10_raw = rec.get("ret_10d")
+    try:
+        ret10_f = float(ret10_raw) if ret10_raw is not None else None
+    except (TypeError, ValueError):
+        ret10_f = None
+    ext_f = float(rec.get("ext_pct") or 0.0) if rec.get("ext_pct") is not None else None
+    ivr_raw = rec.get("iv_rank") if rec.get("iv_rank") is not None else rec.get("energy_ivrank")
+    try:
+        ivr_f = float(ivr_raw) if ivr_raw is not None else None
+    except (TypeError, ValueError):
+        ivr_f = None
+
+    # Empirical alpha tier (research_pattern_lab n=2,200+):
+    # - Longs: Quiet Bases (ret10 -3..+3%: +2.39% alpha, 65.3% beat SPY), Shallow Pullbacks (ext -10..0%: +2.83%),
+    #   RS Leaders (rel10 >= +2%: 66.0%), and Low-IV Coils (IVR < 30: +2.07%) rank first.
+    # - Falling Knives (ret10 < -3% or ext < -10%: -3.2% to -6.9% alpha) are hard-demoted on LONG and boosted on STAGE4_BEAR_PUT!
     if is_short:
-        regime_prio = 0
-    elif rel10_f is not None and rel10_f >= 0.02:
-        regime_prio = 2 if b1_n >= 3 else 1
-    elif rel10_f is not None and rel10_f <= -0.05:
-        regime_prio = -1
+        is_stage4_put = (rec.get("setup_lane") == "STAGE4_BEAR_PUT" or rec.get("reason") == "stage4_bear_put_lane")
+        regime_prio = 2 if (is_stage4_put and spy_bull is False) else (1 if is_stage4_put else 0)
     else:
-        regime_prio = 0
+        if (ret10_f is not None and ret10_f < -3.0) or (ext_f is not None and ext_f < -10.0) or (rel10_f is not None and rel10_f <= -0.05):
+            regime_prio = -2 if (ret10_f is not None and ret10_f < -10.0) or (ext_f is not None and ext_f < -10.0) else -1
+        else:
+            alpha_pts = 0
+            if rel10_f is not None and rel10_f >= 0.02:
+                alpha_pts += 2 if b1_n >= 3 else 1
+            if ret10_f is not None and -3.0 <= ret10_f <= 3.0:
+                alpha_pts += 1
+            if ext_f is not None and -10.0 <= ext_f <= 0.0:
+                alpha_pts += 1
+            if ivr_f is not None and ivr_f < 30.0:
+                alpha_pts += 1
+            regime_prio = min(3, alpha_pts)
 
     # closest_to_gate: 1 if in entry zone or momentum breakout
     closest_to_gate = 1 if (rec.get("in_zone") or rec.get("setup_lane") == "MOMENTUM_BREAKOUT") else 0
@@ -1415,13 +1718,25 @@ def rank_pass_tickers(pass_records: List[Dict[str, Any]]) -> List[Dict[str, Any]
 def fetch_alpaca_news(ticker: str) -> List[str]:
     items = []
     try:
+        try:
+            from src.clients.news_client import _fetch_finnhub_news
+            finnhub_ctx = _fetch_finnhub_news(ticker, days=3)
+            if finnhub_ctx:
+                items = [block.split("\nSummary:")[0] for block in finnhub_ctx.split("\n\n") if block.strip()]
+                if items:
+                    return items
+        except Exception:
+            pass
+
         from datetime import datetime, timedelta
+        import time as _time_mod
         import requests
+        from src.tracking import bars_store as _bs
 
         alpaca_key = os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY_ID")
         alpaca_secret = os.getenv("ALPACA_SECRET_KEY")
 
-        if alpaca_key and alpaca_secret:
+        if alpaca_key and alpaca_secret and _time_mod.time() >= getattr(_bs, "_ALPACA_DOWN_UNTIL", 0.0):
             base_url = os.getenv("ALPACA_API_URL", "https://data.alpaca.markets")
             base_url = base_url.replace("paper-api.alpaca.markets", "data.alpaca.markets").replace(
                 "api.alpaca.markets", "data.alpaca.markets"
@@ -1436,21 +1751,14 @@ def fetch_alpaca_news(ticker: str) -> List[str]:
                 "end": end_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "limit": 10,
             }
-            resp = requests.get(f"{base_url}/v1beta1/news", headers=headers, params=params, timeout=5)
-            if resp.status_code == 200:
-                items = [art.get("headline", "") for art in resp.json().get("news", []) if art.get("headline")]
-                if items:
-                    return items
-
-        try:
-            from src.clients.news_client import _fetch_finnhub_news
-            finnhub_ctx = _fetch_finnhub_news(ticker, days=3)
-            if finnhub_ctx:
-                items = [block.split("\nSummary:")[0] for block in finnhub_ctx.split("\n\n") if block.strip()]
-                if items:
-                    return items
-        except Exception:
-            pass
+            try:
+                resp = requests.get(f"{base_url}/v1beta1/news", headers=headers, params=params, timeout=(2.5, 4.0))
+                if resp.status_code == 200:
+                    items = [art.get("headline", "") for art in resp.json().get("news", []) if art.get("headline")]
+                    if items:
+                        return items
+            except Exception:
+                _bs._ALPACA_DOWN_UNTIL = _time_mod.time() + 600.0
 
         import yfinance as yf
         yf_news = yf.Ticker(ticker).news
@@ -1500,7 +1808,7 @@ def classify_sentiment(ticker: str, headlines: List[str]) -> Dict[str, Any]:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             json_mode=True,
-            max_tokens=150,
+            max_tokens=768,
             use_tools=False,
             disable_thinking=True,
             json_schema={
@@ -1577,19 +1885,23 @@ def triage_ticker(
             ma20_flt = float(ma20) if (ma20 is not None and float(ma20) > 0) else None
             ma50_flt = float(ma50) if (ma50 is not None and float(ma50) > 0) else None
             atr_flt = float(atr_val) if atr_val is not None else (price_flt * 0.02)
+            min_buf_t = max(0.75 * atr_flt, price_flt * 0.015)
+            max_stop_t = round(price_flt - min_buf_t, 2)
 
             # Breakout dynamic support (e.g. PWR above zone with rising 20 EMA)
             if ma20_flt is not None and ma20_flt < price_flt and (ztop_flt is None or ma20_flt > ztop_flt):
-                t_stop = round(ma20_flt, 2)
+                t_stop = round(min(ma20_flt, max_stop_t), 2)
             elif zbot_flt is not None and zbot_flt < price_flt:
                 # Safely below support zone floor (never inside [zbot, ztop], e.g. META, QCOM)
-                t_stop = round(min(zbot_flt - (0.25 * atr_flt), price_flt * 0.95), 2)
+                t_stop = round(min(zbot_flt - (0.25 * atr_flt), price_flt * 0.95, max_stop_t), 2)
             else:
                 sups_below = [s for s in (zbot_flt, ma20_flt, ma50_flt) if s is not None and s < price_flt]
                 if sups_below:
-                    t_stop = round(min(max(sups_below) - (0.25 * atr_flt), price_flt * 0.95), 2)
+                    t_stop = round(min(max(sups_below) - (0.25 * atr_flt), price_flt * 0.95, max_stop_t), 2)
                 else:
                     t_stop = round(price_flt * 0.94, 2)
+            if 0 < t_stop < price_flt:
+                verdict["tight_stop"] = t_stop
             if target_val is not None and float(target_val) > price_flt and 0 < t_stop < price_flt:
                 m_risk = price_flt - t_stop
                 m_reward = float(target_val) - price_flt
@@ -1610,7 +1922,7 @@ def triage_ticker(
         and 0 < t_stop < float(price)
     ):
         verdict["setup_lane"] = "MOMENTUM_BREAKOUT"
-        verdict["lane_label"] = "UNMEASURED"
+        verdict["lane_label"] = _live_lane_label("MOMENTUM_BREAKOUT")
         verdict["reason"] = "momentum_breakout_lane"
         verdict["triage"] = "WATCH"
         verdict["is_measured"] = False

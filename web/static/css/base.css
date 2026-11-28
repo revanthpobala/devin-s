@@ -36,6 +36,8 @@
   --cyan-glow: #0369a1;
   --emerald: #059669;
   --emerald-light: #047857;
+  --green: var(--emerald);
+  --green-light: var(--emerald-light);
   --amber: #d97706;
   --amber-light: #b45309;
   --rose: #dc2626;
@@ -81,6 +83,8 @@
   --cyan-glow: #38bdf8;
   --emerald: #10b981;
   --emerald-light: #34d399;
+  --green: var(--emerald);
+  --green-light: var(--emerald-light);
   --amber: #f59e0b;
   --amber-light: #fbbf24;
   --rose: #f43f5e;
@@ -127,6 +131,22 @@ code, pre, .mono, .pill, .price-ladder-labels, .input-ticker, .console-box {
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
+}
+
+/* Shield Lightweight Charts' internal layout <table> from .markdown-body / .modal-body prose table styles */
+.tv-lightweight-charts table {
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  width: auto !important;
+  background: transparent !important;
+  overflow: visible !important;
+}
+.tv-lightweight-charts tr,
+.tv-lightweight-charts td,
+.tv-lightweight-charts th {
+  border: 0 !important;
+  background: transparent !important;
 }
 
 ::-webkit-scrollbar-track {

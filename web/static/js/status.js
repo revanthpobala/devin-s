@@ -829,6 +829,7 @@ window.AppStatus = {
                 <td style="padding:6px 8px; color:var(--amber); font-size:11px; white-space:nowrap;">⏳ ${timeStr}</td>
                 <td style="padding:6px 8px; text-align:right; white-space:nowrap;">
                   <button class="btn secondary" onclick="AppStatus.showJobLogModal('${escJsAttr(j.job_id)}', '${escJsAttr(j.ticker)}', null)" style="padding:1px 6px; font-size:10px;">📋 Log</button>
+                  <button class="btn" onclick="AppStatus.wrapUpJob('${escJsAttr(j.job_id)}', '${escJsAttr(j.ticker)}')" ${j.wrapping_up ? 'disabled' : ''} title="Tell agents to stop extra tool rounds and finish up the report + arbitration soon" style="padding:1px 6px; font-size:10px; background:rgba(245,158,11,0.18); color:var(--amber); border:1px solid rgba(245,158,11,0.45);">${j.wrapping_up ? '⚡ Wrapping…' : '⚡ Finish'}</button>
                   <button class="btn danger" onclick="AppStatus.killJob('${escJsAttr(j.job_id)}')" style="padding:1px 6px; font-size:10px;">🛑 Kill</button>
                 </td>
               </tr>
@@ -1162,6 +1163,16 @@ window.AppStatus = {
       await this.updateStatus();
     } catch (e) {
       alert(`Kill Job Error: ${e.message}`);
+    }
+  },
+
+  async wrapUpJob(jobId, ticker) {
+    try {
+      await window.AppApi.wrapUpJob(jobId);
+      await this.loadJobs();
+      await this.updateStatus();
+    } catch (e) {
+      alert(`Wrap-Up Error (${ticker || jobId}): ${e.message}`);
     }
   },
 

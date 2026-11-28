@@ -134,7 +134,7 @@ def test_tier_aware_slot_constants_and_counts(tmp_path, monkeypatch):
 
     assert MAX_CONCURRENT_FULL == 1
     assert MAX_CONCURRENT_MID == 1
-    assert MAX_CONCURRENT_LOCAL == 1
+    assert MAX_CONCURRENT_LOCAL == 3
     assert MAX_CONCURRENT_DEEP == 1
 
 
@@ -215,6 +215,55 @@ def test_dispatch_mid_job_success(tmp_path, monkeypatch):
 
     # Clean up active workers
     ACTIVE_RESEARCH_WORKERS.pop("job_mid_test_1", None)
+
+
+def test_idle_gpu_backfill_prioritizes_ready_pass_and_schwab_holdings(tmp_path, monkeypatch):
+    """Idle GPU feeder enqueues READY_FOR_RESEARCH PASS candidates first, then held Schwab equities,
+    never runs when a job is already QUEUED/RUNNING, and never duplicates a same-day ticker."""
+    import json
+    from datetime import datetime
+    from src import config
+    from src.ui.state import init_db
+    from src.ui.services.research_queue import backfill_idle_gpu_queue
+
+    db_file = tmp_path / "idle_test.db"
+    monkeypatch.setenv("STOCK_DB_PATH", str(db_file))
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    init_db()
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    # Seed 1 READY_FOR_RESEARCH PASS candidate (AAOI) and 1 Schwab core equity holding (NVDA)
+    aaoi_dir = tmp_path / "data" / "triage" / today_str / "_DEEP_RESEARCH" / "AAOI"
+    aaoi_dir.mkdir(parents=True)
+    (aaoi_dir / "AAOI_datawindow.json").write_text("{}", encoding="utf-8")
+
+    pos_path = tmp_path / "data" / "schwab_positions_last.json"
+    pos_path.write_text(json.dumps({
+        "total_liquidation_value": 100000.0,
+        "accounts": [{"account_number": "***6929", "positions": [
+            {"symbol": "NVDA", "asset_type": "EQUITY", "quantity": 10, "market_value": 1650.0},
+            {"symbol": "SWVXX", "asset_type": "EQUITY", "quantity": 1000, "market_value": 1000.0},
+        ]}],
+    }), encoding="utf-8")
+
+    # 1. GPU unhealthy -> enqueues nothing
+    assert backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=False) == []
+
+    # 2. GPU healthy & idle -> enqueues Priority 1 (AAOI deep_only MID) first
+    r1 = backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
+    assert len(r1) == 1 and r1[0]["ticker"] == "AAOI" and r1[0]["mode"] == "deep_only" and r1[0]["tier"] == "MID"
+
+    # 3. While AAOI is QUEUED -> enqueues nothing (never piles up a deep backlog)
+    assert backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True) == []
+
+    # 4. Mark AAOI COMPLETED -> next idle tick enqueues Priority 2 (NVDA Schwab holding, skipping SWVXX!)
+    from src.ui.state import get_db
+    with get_db() as conn:
+        conn.cursor().execute("UPDATE active_research_jobs SET status = 'COMPLETED'")
+        conn.commit()
+    r2 = backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
+    assert len(r2) == 1 and r2[0]["ticker"] == "NVDA" and r2[0]["tier"] == "MID"
+
 
 
 

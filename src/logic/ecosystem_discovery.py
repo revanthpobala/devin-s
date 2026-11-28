@@ -571,7 +571,7 @@ def score_ecosystem_candidates(tickers: Iterable[str]) -> List[Dict[str, Any]]:
                 "setup_tag": "WATCH", "dr_verdict": ver,
             })
 
-    _RANK = {"BASING_COIL": 0, "RS_CORE": 1, "DRAWDOWN_SALE": 2, "WATCH": 3, "EXTENDED": 4, "BROKEN_STAGE4": 5}
+    _RANK = {"DRAWDOWN_SALE": 0, "RS_CORE": 1, "BASING_COIL": 2, "WATCH": 3, "EXTENDED": 4, "BROKEN_STAGE4": 5}
     rows.sort(key=lambda x: (
         _RANK.get(x["setup_tag"], 9),
         0 if (x["ret_5d_pct"] is not None and x["ret_5d_pct"] <= 3.5) else 1,

@@ -15,7 +15,7 @@
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 
   <!-- Modular Stylesheets -->
-  <link rel="stylesheet" href="/static/css/base.css?v=88">
+  <link rel="stylesheet" href="/static/css/base.css?v=89">
   <link rel="stylesheet" href="/static/css/layout.css?v=88">
   <link rel="stylesheet" href="/static/css/components.css?v=89">
   <link rel="stylesheet" href="/static/css/modals.css?v=88">
@@ -388,7 +388,8 @@
             <button class="tab-pill-btn active" data-radar-filter="ALL" onclick="AppWatchlist.setRadarFilter('ALL')">All Targets (<span id="rf-count-all">0</span>)</button>
             <button class="tab-pill-btn" data-radar-filter="IN_ZONE" onclick="AppWatchlist.setRadarFilter('IN_ZONE')">🎯 In Entry Zone (<span id="rf-count-zone">0</span>)</button>
             <button class="tab-pill-btn" data-radar-filter="STALKING" onclick="AppWatchlist.setRadarFilter('STALKING')">⏳ Waiting (<span id="rf-count-stalk">0</span>)</button>
-            <button class="tab-pill-btn" data-radar-filter="IN_TRADE" onclick="AppWatchlist.setRadarFilter('IN_TRADE')">💼 In Trade / My Positions (<span id="rf-count-intrade">0</span>)</button>
+            <button class="tab-pill-btn" data-radar-filter="IN_TRADE" onclick="AppWatchlist.setRadarFilter('IN_TRADE')">📄 Paper In Trade (<span id="rf-count-intrade">0</span>)</button>
+            <button class="tab-pill-btn" data-radar-filter="MY_TRADES" onclick="AppWatchlist.setRadarFilter('MY_TRADES')">🏦 My Broker / Taken (<span id="rf-count-my-trades">0</span>)</button>
             <button class="tab-pill-btn" data-radar-filter="TARGET_HIT" onclick="AppWatchlist.setRadarFilter('TARGET_HIT')">🏁 Target Hit (<span id="rf-count-target">0</span>)</button>
             <button class="tab-pill-btn" data-radar-filter="MISSED_RUNAWAY" onclick="AppWatchlist.setRadarFilter('MISSED_RUNAWAY')">🚀 Missed Runaway (<span id="rf-count-runaway">0</span>)</button>
             <button class="tab-pill-btn" data-radar-filter="INVALIDATED" onclick="AppWatchlist.setRadarFilter('INVALIDATED')">🛑 Invalidated (<span id="rf-count-invalid">0</span>)</button>
@@ -971,8 +972,11 @@
               <button class="tab-pill-btn active" data-tab="ACTIONABLE" onclick="AppWatchlist.setFilterTab('ACTIONABLE')" style="background:rgba(16,185,129,0.08); border-color:rgba(16,185,129,0.45); color:var(--emerald-light); font-weight:800;" title="Immediately actionable setups: In Zone, In Trade, or near zone (|dist| <= 1.5%)">
                 ⚡ Actionable / Near Zone <span class="pill green" style="font-size:10px; padding:1px 5px; font-weight:800;" id="count-tab-actionable">0</span>
               </button>
-              <button class="tab-pill-btn" data-tab="MY_TRADES" onclick="AppWatchlist.setFilterTab('MY_TRADES')" style="color:var(--cyan); font-weight:800; border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1);" title="Positions you personally marked as taken in your portfolio">
-                💼 My Taken Trades <span class="pill cyan" style="font-size:10px; padding:1px 5px; font-weight:800;" id="count-tab-my-trades">0</span>
+              <button class="tab-pill-btn" data-tab="IN_TRADE" onclick="AppWatchlist.setFilterTab('IN_TRADE')" style="color:var(--emerald-light); font-weight:800; border-color:rgba(16,185,129,0.4); background:rgba(16,185,129,0.08);" title="Deterministic paper trades automatically entered when a setup's zone, breakout, or next-open trigger fires (plus Agent stance)">
+                📄 Paper Trades (Auto) <span class="pill green" style="font-size:10px; padding:1px 5px; font-weight:800;" id="count-tab-in-trade">0</span>
+              </button>
+              <button class="tab-pill-btn" data-tab="MY_TRADES" onclick="AppWatchlist.setFilterTab('MY_TRADES')" style="color:var(--cyan); font-weight:800; border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1);" title="Live Schwab equity holdings + trades you personally marked as taken">
+                🏦 My Broker / Taken <span class="pill cyan" style="font-size:10px; padding:1px 5px; font-weight:800;" id="count-tab-my-trades">0</span>
               </button>
               <button class="tab-pill-btn" data-tab="RESEARCHED" onclick="AppWatchlist.setFilterTab('RESEARCHED')" style="color:var(--cyan-glow); font-weight:800;" title="All tickers with completed deep research dossiers">
                 🔬 Researched Targets <span class="pill cyan" style="font-size:10px; padding:1px 5px;" id="count-tab-researched">0</span>
@@ -982,9 +986,6 @@
               </button>
               <button class="tab-pill-btn" data-tab="IN_ZONE" onclick="AppWatchlist.setFilterTab('IN_ZONE')">
                 🎯 In Zone <span class="pill green" style="font-size:10px; padding:1px 5px;" id="count-tab-in-zone">0</span>
-              </button>
-              <button class="tab-pill-btn" data-tab="IN_TRADE" onclick="AppWatchlist.setFilterTab('IN_TRADE')">
-                💼 In Trade / Positions <span class="pill cyan" style="font-size:10px; padding:1px 5px;" id="count-tab-in-trade">0</span>
               </button>
               <button class="tab-pill-btn" data-tab="STALKING" onclick="AppWatchlist.setFilterTab('STALKING')">
                 ⏳ Stalking <span class="pill amber" style="font-size:10px; padding:1px 5px;" id="count-tab-stalking">0</span>
@@ -1098,7 +1099,8 @@
             <!-- Status Filter Pills -->
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn secondary trades-filter-btn active" data-filter="ALL" onclick="AppTrades.setFilter('ALL')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">All Trades</button>
-              <button class="btn secondary trades-filter-btn" data-filter="MY_TRADES" onclick="AppTrades.setFilter('MY_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.12);" title="Show trades you personally marked as taken in your portfolio">💼 My Taken Trades (<span id="count-trades-taken">0</span>)</button>
+              <button class="btn secondary trades-filter-btn" data-filter="PAPER_TRADES" onclick="AppTrades.setFilter('PAPER_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--emerald-light); border-color:rgba(16,185,129,0.4); background:rgba(16,185,129,0.1);" title="Deterministic paper trades automatically entered when a setup's zone, breakout, or next-open trigger fires">📄 Paper Trades (<span id="count-trades-paper">0</span>)</button>
+              <button class="btn secondary trades-filter-btn" data-filter="MY_TRADES" onclick="AppTrades.setFilter('MY_TRADES')" style="padding:4px 11px; font-size:11.5px; font-weight:800; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.12);" title="Live Schwab equity holdings + trades you personally marked as taken">🏦 My Broker / Taken (<span id="count-trades-taken">0</span>)</button>
               <button class="btn secondary trades-filter-btn" data-filter="IN_ZONE" onclick="AppTrades.setFilter('IN_ZONE')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">🎯 In Zone (<span id="count-trades-in-zone">0</span>)</button>
               <button class="btn secondary trades-filter-btn" data-filter="STALKING" onclick="AppTrades.setFilter('STALKING')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">⏳ Waiting (<span id="count-trades-stalking">0</span>)</button>
               <button class="btn secondary trades-filter-btn" data-filter="TARGET_HIT" onclick="AppTrades.setFilter('TARGET_HIT')" style="padding:4px 10px; font-size:11.5px; font-weight:700;">🏁 Target Hit (<span id="count-trades-target-hit">0</span>)</button>
@@ -2941,14 +2943,14 @@
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
   <script src="/static/js/trade_level_graph.js?v=5"></script>
   <script src="/static/js/swing.js?v=92"></script>
-  <script src="/static/js/watchlist.js?v=110"></script>
-  <script src="/static/js/trades.js?v=89"></script>
+  <script src="/static/js/watchlist.js?v=111"></script>
+  <script src="/static/js/trades.js?v=93"></script>
   <script src="/static/js/intraday.js?v=89"></script>
   <script src="/static/js/portfolio.js?v=88"></script>
   <script src="/static/js/logs.js?v=88"></script>
   <script src="/static/js/alerts.js?v=90"></script>
   <script src="/static/js/chat.js?v=92"></script>
-  <script src="/static/js/desk.js?v=134"></script>
+  <script src="/static/js/desk.js?v=135"></script>
   <script src="/static/js/tv_hover.js?v=88"></script>
   <script src="/static/js/app.js?v=90"></script>
 <script src="/static/js/notifications.js?v=4"></script>

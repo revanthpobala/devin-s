@@ -268,9 +268,12 @@ def test_get_chat_llm_config_uses_chat_openrouter_api_key(monkeypatch):
     assert cfg["default_headers"]["X-Title"] == "Stock Cockpit Copilot"
 
 
-def test_chat_reserve_count_zero_when_cloud_chat_enabled(monkeypatch):
-    """When cloud chat is enabled, research_queue CHAT_RESERVE becomes 0, freeing all 3 slots."""
+def test_chat_reserve_count_only_while_chat_waits(monkeypatch, tmp_path):
+    """The spare slot is reserved only while a chat message is actually waiting for the GPU."""
     from src.ui.services import research_queue as rq
+    from src.utils import chat_priority
+
+    monkeypatch.setattr(chat_priority, "FLAG", tmp_path / "chat_waiting.flag")
 
     monkeypatch.setenv("CHAT_OPEN_ROUTER_API_KEY", "sk-or-test-key")
     assert rq.is_cloud_chat_enabled() is True
@@ -281,7 +284,9 @@ def test_chat_reserve_count_zero_when_cloud_chat_enabled(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_KEY", raising=False)
     assert rq.is_cloud_chat_enabled() is False
-    assert rq.chat_reserve_count() == 1
+    assert rq.chat_reserve_count() == 0  # 0 slots reserved for chat: all 3 slots serve 2 Deep + 1 Local (or 3 Local)
+    chat_priority.mark_waiting()
+    assert rq.chat_reserve_count() == 0
 
 
 def test_openrouter_stream_bypasses_socket_check(monkeypatch):

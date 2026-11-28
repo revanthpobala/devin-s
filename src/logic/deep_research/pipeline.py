@@ -139,6 +139,7 @@ def run_deep_research(
     )
     from src.logic.deep_research.output_writer import save_model_a_report, save_model_b_report
     from src.logic.deep_research.pass2 import run_pass2, _call_model, _detect_provider
+    from src.clients.llm_client import LocalLLMUnreachableError, assert_local_llm_ready
     from src.logic.deep_research.tv_strategies import load_tv_strategies
 
     triage_dir = config.BASE_DIR / "data" / "triage" / date_str
@@ -414,9 +415,10 @@ def run_deep_research(
 
     gem_text = original_gem_path.read_text(encoding="utf-8")
     response_text = response_path.read_text(encoding="utf-8")
-    from src.logic.deep_research.bible_slice import route_bible
+    from src.logic.deep_research.bible_slice import route_bible, slim_bible
 
     bible_raw = bible_path.read_text(encoding="utf-8")
+    bible_slim = slim_bible(bible_raw)
     ponytail_text = ponytail_path.read_text(encoding="utf-8") if ponytail_path.exists() else ""
     independent_gem_text = independent_gem_path.read_text(encoding="utf-8") if independent_gem_path.exists() else ""
     independent_response_text = independent_response_path.read_text(encoding="utf-8") if independent_response_path.exists() else ""
@@ -426,11 +428,22 @@ def run_deep_research(
     if example_path.exists():
         few_shot_example = example_path.read_text(encoding="utf-8")
 
+    # Fail fast: if this run resolves to the local GPU (no remote key, or --local),
+    # a dead llama-server must abort here instead of letting every ticker burn its
+    # prefetch/debate budget and then write a contract report with an empty Model A.
+    will_use_remote, provider_label = _detect_provider(not force_local)
+    if not will_use_remote:
+        logger.info(f"Deep research provider: {provider_label}")
+        assert_local_llm_ready()
+
     def _model_a_system_prompt(dw: dict) -> str:
+        # On local GPU, use fixed slim_bible() so the ~70k [TOOLS + SYSTEM] prefix stays byte-identical
+        # across tickers and hits llama-server's KV prefix cache (~12 min prefill -> ~2 min on ticker #2+).
+        b_txt = route_bible(bible_raw, dw) if will_use_remote else bible_slim
         return (
             f"--- PONYTAIL FINANCE (Occam's Razor & PM Discipline) ---\n{ponytail_text}\n\n"
             f"{gem_text}\n\n"
-            f"--- REVANTH BIBLE (Rules & Framework) ---\n{route_bible(bible_raw, dw)}\n\n"
+            f"--- REVANTH BIBLE (Rules & Framework) ---\n{b_txt}\n\n"
             f"--- STRICT EXAMPLE OF THE EXACT FORMAT, ASCII ART, AND DEPTH YOU MUST OUTPUT ---\n{few_shot_example}\n\n"
             f"{response_text}"
         )
@@ -695,7 +708,17 @@ def run_deep_research(
         stale = _dossier_stale_check(paths["dossier"], date_str)
 
         # 5. Fetch live context in parallel
-        ctx = fetch_live_context(ticker, tdir, raw_dir, date_str, paths["dossier"], paths, dw_dict)
+        planner_context = {
+            "kind": kind,
+            "triage": triage_record,
+            "verdict": verdict_record,
+            "scenarios": scenarios,
+            "news_dossier": news_dossier,
+        }
+        ctx = fetch_live_context(
+            ticker, tdir, raw_dir, date_str, paths["dossier"], paths, dw_dict,
+            planner_context=planner_context,
+        )
 
         # 6. TV strategies
         tv_strat_block = load_tv_strategies(ticker, tdir, raw_dir, dw_dict)
@@ -774,9 +797,11 @@ def run_deep_research(
         # judge prompts below; history, never levels to copy.
         prior_plan_outcome_block = ""
         try:
+            from src.logic.deep_research.deterministic import live_last as _live_last
             from src.tracking.plan_outcome import build_prior_plan_outcome, plan_outcome_markdown
 
-            prior_plan_outcome = build_prior_plan_outcome(ticker, plan_date=date_str)
+            _seed_live = _live_last([("Live quote", ctx.live_quote_block)])
+            prior_plan_outcome = build_prior_plan_outcome(ticker, plan_date=date_str, live_price=_seed_live)
             prior_plan_outcome_block = plan_outcome_markdown(prior_plan_outcome)
         except Exception as e_ppo:
             logger.debug(f"[{ticker}] prior plan outcome unavailable: {e_ppo}")
@@ -804,9 +829,10 @@ def run_deep_research(
             prior_plan_outcome_block=prior_plan_outcome_block,
             sec_block=sec_block, darkpool_block=ctx.darkpool_block,
         )
+        use_vision = (chosen_tier == "FULL") or (os.getenv("DEEP_RESEARCH_VISION", "0").strip().lower() in ("1", "true", "yes"))
         user_prompt = build_user_prompt(
             ticker=ticker, date_str=date_str, csv_path=paths["dw_csv"], dw_path=paths["dw_json"],
-            stale=stale, **prompt_blocks,
+            stale=stale, use_vision=use_vision, doc_side=doc_side, **prompt_blocks,
         )
         biggest = sorted(((len(str(v or "")), k) for k, v in prompt_blocks.items()), reverse=True)[:6]
         logger.info(f"[{ticker}] Model A user prompt: {len(user_prompt):,} chars; largest: "
@@ -850,15 +876,19 @@ def run_deep_research(
             sec_block=sec_block,
         )
 
-        # 11. Image paths
-        image_paths_model_a = [
-            p for p in (str(paths["chart_plain"]), str(paths["chart_zoom"]))
-            if Path(p).exists()
-        ] or ([str(paths["chart_wide"])] if paths["chart_wide"].exists() else [])
-        image_paths_model_b = (
-            [str(paths["chart_plain"])] if paths["chart_plain"].exists()
-            else ([str(paths["chart_wide"])] if paths["chart_wide"].exists() else [])
-        )
+        # 11. Image paths: FULL includes vision charts; MID/LITE run pure text off the 340-bar CSV + plugins
+        if use_vision:
+            image_paths_model_a = [
+                p for p in (str(paths["chart_plain"]), str(paths["chart_zoom"]))
+                if Path(p).exists()
+            ] or ([str(paths["chart_wide"])] if paths["chart_wide"].exists() else [])
+            image_paths_model_b = (
+                [str(paths["chart_plain"])] if paths["chart_plain"].exists()
+                else ([str(paths["chart_wide"])] if paths["chart_wide"].exists() else [])
+            )
+        else:
+            image_paths_model_a = []
+            image_paths_model_b = []
 
         # ------------------------------------------------------------------
         # Stage 3 & 4: MODEL_A and MODEL_B
@@ -866,11 +896,15 @@ def run_deep_research(
         try:
             # MID runs the EXACT SAME stages & vision charts as FULL — differing ONLY in tool-loop & token budgets:
             # MID: 2 + 2 (+ 1 Judge) = ~5 total tool loops, 6144 Pass-2 tokens; FULL: 5 + 5 (+ 3 Judge) = ~10-13 loops, 16384 tokens.
-            mid_tool_limit = int(os.getenv("MID_MAX_TOOL_ROUNDS", "2"))
+            from src.utils.research_wrap_up import is_wrap_up_requested
+            _wrap_p2 = is_wrap_up_requested(ticker=ticker)
+            if _wrap_p2:
+                logger.info(f"[{ticker}] ⚡ Wrap-up requested — running Pass 2 with 0 extra tool loops to finalize report fast.")
+            mid_tool_limit = int(os.getenv("MID_MAX_TOOL_ROUNDS", "1"))
             full_tool_limit = int(os.getenv("FULL_MAX_TOOL_ROUNDS", "5"))
-            max_tools_a = 1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit)
-            max_tools_b = 1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit)
-            pass2_max_toks = 4096 if chosen_tier == "LITE" else (int(os.getenv("MID_PASS2_MAX_TOKENS", "6144")) if chosen_tier == "MID" else int(os.getenv("FULL_PASS2_MAX_TOKENS", "16384")))
+            max_tools_a = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit))
+            max_tools_b = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit))
+            pass2_max_toks = 8192 if chosen_tier == "LITE" else (int(os.getenv("MID_PASS2_MAX_TOKENS", "8192")) if chosen_tier == "MID" else int(os.getenv("FULL_PASS2_MAX_TOKENS", "16384")))
 
             stats_a = {}
             stats_b = {}
@@ -941,15 +975,30 @@ def run_deep_research(
                         details=f"Skipped via SKIP_MODEL_B" if skip_b else "MODEL_B_FAILED (empty response)",
                     )
 
+                if not str(p2.response or "").strip():
+                    logger.error(
+                        f"[{ticker}] Model A returned an empty report — refusing to write a "
+                        f"contract thesis with no LLM output. Skipping ticker."
+                    )
+                    continue
+
                 clean_response, _ = save_model_a_report(
                     ticker, date_str, p2.response, tdir, out_path, reports_dir, _drift_checker, dw_dict=dw_dict
                 )
-
                 clean_ind_response = save_model_b_report(
                     ticker, date_str, p2.ind_response, tdir, reports_dir, dw_dict=dw_dict
                 )
+                if not clean_response:
+                    logger.error(
+                        f"[{ticker}] Model A output was rejected as empty/too short — refusing to publish an incomplete report without Model A."
+                    )
+                    continue
 
-            resolved_lane = (triage_record.get("setup_lane") if isinstance(triage_record, dict) else None) or "RR_SETUP"
+            resolved_lane = (
+                "SHADOW_SHORT"
+                if doc_side == "SHORT"
+                else ((triage_record.get("setup_lane") if isinstance(triage_record, dict) else None) or "RR_SETUP")
+            )
             triage_reason = str(
                 (triage_record.get("reason") if isinstance(triage_record, dict) else None)
                 or (verdict_record.get("reason") if isinstance(verdict_record, dict) else "")
@@ -970,6 +1019,15 @@ def run_deep_research(
             # Stage 5: ARBITRATION
             # ------------------------------------------------------------------
             t_arb_start = time.time()
+            try:
+                _rt_q = raw_dir / ticker.replace(":", "_") / f"{ticker.replace(':', '_')}_get_realtime_quote.json"
+                _pre_q = tdir / f"{ticker.replace(':', '_')}_quote.json"
+                if _rt_q.exists() and (not _pre_q.exists() or _rt_q.stat().st_mtime > _pre_q.stat().st_mtime):
+                    _rt_obj = json.loads(_rt_q.read_text(encoding="utf-8"))
+                    if _rt_obj.get("_date") == date_str and str(_rt_obj.get("data") or "").startswith("REAL-TIME QUOTE"):
+                        ctx.live_quote_block = _rt_obj["data"]
+            except Exception:
+                pass
             if contract_mode:
                 sources = [
                     ("Live quote", ctx.live_quote_block), ("Options / GEX", ctx.gex_block),
@@ -1029,5 +1087,7 @@ def run_deep_research(
                 seconds=total_ticker_sec, tier=chosen_tier, job_id=job_id, details=f"{chosen_tier} deep research completed",
             )
 
+        except LocalLLMUnreachableError:
+            raise
         except Exception as e:
             logger.error(f"[{ticker}] Deep Research failed: {e}", exc_info=True)

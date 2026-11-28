@@ -494,6 +494,48 @@ def test_short_prior_plan_outcome_uses_stored_side_and_short_geometry():
     assert "no usable stop" not in j["verdict"]
 
 
+def test_reevaluate_plan_short_and_short_retest_and_rescore():
+    """SHORT parity regressions: reevaluate_plan must not raise UnboundLocalError on
+    SHORT, _level_outcome must detect SHORT zone retests, and _rescore_at_market must
+    price SHORT R:R while keeping naked shares watch-only."""
+    import pandas as pd
+    from src.tracking.plan_outcome import OUT_RETEST_ENTRY, reevaluate_plan
+
+    idx = pd.to_datetime([f"2026-10-{d:02d}" for d in range(1, 26)])
+    # Downtrending 25-bar series: 125 -> 101
+    bars = pd.DataFrame(
+        {"Open": [125.0 - i for i in range(25)], "High": [126.0 - i for i in range(25)],
+         "Low": [124.0 - i for i in range(25)], "Close": [125.0 - i for i in range(25)],
+         "Volume": [1e6] * 25},
+        index=idx,
+    )
+    old = {"tactical_stop": 115.0, "target_1": 90.0}
+    rearmed = reevaluate_plan("AAOI", "SHORT", live_price=119.5, bars=bars, plan=old)
+    assert rearmed["status"] == "RE_ARMED"
+    assert rearmed["target_1"] < rearmed["entry"] < rearmed["stop"]
+    assert "above" in rearmed["why"] and "under" not in rearmed["why"]
+
+    wait = reevaluate_plan("AAOI", "SHORT", live_price=102.0, bars=bars, plan=old)
+    assert wait["status"] == "WAIT_FOR_LEVEL"
+    assert "rally toward" in wait["why"] and "pullback" not in wait["why"]
+
+    # SHORT zone retest: broke down through ZONE_LOW 48.22 then bounced back inside [48.22, 48.35]
+    daily = [{"date": "2026-11-26", "open": 48.5, "high": 48.6, "low": 47.8, "close": 48.30, "volume": 1}]
+    rt = _level_outcome("ZONE_LOW", 48.22, daily, [], zone_low=48.22, zone_high=48.35, direction="DOWN")
+    assert rt["outcome"] == OUT_RETEST_ENTRY
+
+    # _rescore_at_market on SHORT reports real positive R:R while holding naked shares watch-only
+    short_row = {
+        "ticker": "AAOI", "date": "2026-11-24", "side": "SHORT",
+        "shares_plan": {"side": "SHORT", "entry_zone_low": 49.0, "entry_zone_high": 50.0,
+                        "tactical_stop": 52.0, "target_1": 38.0, "target_2": 32.0},
+    }
+    rs = run_watch_alerts._rescore_at_market("AAOI", 48.0, short_row, "SHORT", _mock_et(), ["ZONE_TOP"])
+    assert rs["live_rr"] == 2.50
+    assert rs["outcome"] == "RUNNING_NO_ROOM"
+    assert any("defined-risk puts only" in r for r in rs["gate_reasons"])
+
+
 def test_prior_plan_outcome_absent_means_absent():
     with patch("src.tracking.execution_validator.get_bars_since_date", return_value=None), \
          patch("src.clients.schwab_client.get_intraday_candles", return_value=[]), \

@@ -108,7 +108,14 @@ def run_swing_pipeline(
     # gets "Can't open this chart layout" and its scrape fails — so a worker is
     # never handed a profile that is PROVABLY signed out. Signed-out profiles
     # stay on disk (never deleted), they are just never assigned.
-    from src.data.tv_scraper import rank_profiles_signed_in_first, usable_profiles
+    from src.data.tv_scraper import rank_profiles_signed_in_first, usable_profiles, sync_session_to_signed_out
+
+    # Spread the login session from a signed-in profile to any signed-out ones so
+    # every existing profile stays assignable. No-op when all are in sync; needs a
+    # manual TradingView login on one profile if ALL sessions have expired.
+    synced = sync_session_to_signed_out()
+    if synced:
+        logger.info(f"Spread TradingView session to signed-out profiles: {synced}")
 
     existing_profiles = [p.name for p in config.BASE_DIR.glob("tv_chrome_profile*") if p.is_dir()]
     usable = usable_profiles(existing_profiles)

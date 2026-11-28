@@ -49,4 +49,10 @@ assert.ok(html.includes('has_report_json'), 'default-tab flag unused');
 // 6. The empty state is honest — it must not render a fake report.
 assert.ok(rd.includes('No Decision Report'), 'honest empty state missing');
 
+// 7. SHORT-side rendering guards (AAOI regression): invalidation direction, worst-case stop width, and SVG profit zones.
+assert.ok(rd.includes("daily close ${invDir}"), 'riskPanel invalidation must honor SHORT vs LONG side');
+assert.ok(rd.includes("isShort ? 'entry high' : 'entry low'"), 'stop width label must use entry high on SHORT');
+assert.ok(tlg.includes('Math.min(yEntry, yT1)'), 'trade_level_graph profit zone 1 must use Math.min for SHORT');
+assert.ok(tlg.includes('Math.min(yT1, yT2)'), 'trade_level_graph profit zone 2 must use Math.min for SHORT');
+
 console.log('research_decision tests: all assertions passed');

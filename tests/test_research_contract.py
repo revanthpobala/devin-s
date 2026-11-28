@@ -73,8 +73,9 @@ def test_registry_effective_stop_and_floor_limit():
     reg = c.registry(DW, ATR)
     assert reg["ATR_FLOOR_STOP"]["price"] == 90.0 and reg["ATR_FLOOR_STOP"]["source"].startswith("PINE_STOP")
     assert reg["RR_FLOOR_LIMIT"]["price"] == round((115 + 2 * 90) / 3, 2)
+    from src.tracking.trade_rules import STOP_ATR_MIN
     tight = c.registry({**DW, "Long Stop Loss": 94.5}, ATR)
-    assert tight["ATR_FLOOR_STOP"]["price"] == 93.6
+    assert tight["ATR_FLOOR_STOP"]["price"] == round(95.0 - STOP_ATR_MIN * ATR, 2)
 
 
 def test_valid_armed_plan_resolves_with_provenance():
@@ -214,3 +215,225 @@ def test_render_leads_with_plain_decision_and_flags_spent_target():
     assert "Buy zone:** $459.04 – $464.16" in head and "[L:" not in md and "ATR_FLOOR_STOP" not in md
     assert md.index("## ⚖️ THE JUDGE'S FINAL RULING") < md.index("## 🔒 Audit trail")
     assert c.adversary_reason("FAIL: guidance cut [S3].") == "guidance cut [S3]."
+
+
+def test_qqq_capitulation_floor_stop_widening_and_lazy_cash_skip_rescue():
+    """1) Friday QQQ $608.45 flush below Pine zone ($615.72) widens ATR_FLOOR_STOP & keeps trade_state ARMED (4.1R).
+    2) Monday QQQ $649.83 lazy CASH_SKIP (veto=NONE) while STATE=ARMED restores the $617.95-$625.32 resting limit."""
+    from src.logic.trade_state import trade_state
+
+    # 1. Friday capitulation flush: close $608.45 < zone_low $615.72, raw Pine stop $606.78 (only 0.08 ATR away)
+    dw_fri = {
+        "close": 608.45,
+        "Long Entry Zone Bot": 615.72,
+        "Long Entry Zone Top": 620.19,
+        "Long Stop Loss": 606.78,
+        "Long Target": 668.57,
+    }
+    reg_fri = c.registry(dw_fri, 20.94)
+    # CAPITULATION_FLOOR_STOP widens 1.25 ATR below $608.45 ($582.28 -> 2.30R to $668.57) instead of 0.08-ATR noise ($606.78)
+    assert reg_fri["CAPITULATION_FLOOR_STOP"]["price"] == 582.28
+    ts_fri = trade_state(608.45, 615.72, 620.19, 606.78, 668.57, atr=20.94, fade=0.0)
+    assert ts_fri["state"] == "ARMED" and "FLOOR RECLAIM" in ts_fri["label"]
+
+    # 2. Monday QQQ $649.83: writer lazily emits CASH_SKIP with veto=NONE while Pine state is ARMED -> rescues to RR_FLOOR_LIMIT ($616.97, exact 2.0R)
+    dw_mon = {
+        "close": 649.83,
+        "Long Entry Zone Bot": 617.95,
+        "Long Entry Zone Top": 625.32,
+        "Long Stop Loss": 607.74,
+        "Long Target": 667.36,
+    }
+    reg_mon = c.registry(dw_mon, 20.94)
+    ts_mon = trade_state(649.83, 617.95, 625.32, 607.74, 667.36, atr=20.94, fade=0.0)
+    assert ts_mon["state"] == "ARMED"
+    res_lazy = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_lazy, reg_mon, ts_mon, {"close": 649.83, "live": 649.84}, e_days=None, block=3)
+    assert res_lazy["verdict"] == "ARMED" and res_lazy["entry_kind"] in ("ZONE", "LIMIT")
+    assert res_lazy["levels"]["entry_low"]["price"] == 616.97
+    assert res_lazy["levels"]["stop"]["price"] == 591.78
+    assert res_lazy["levels"]["target_1"]["price"] == 667.36
+
+    # Genuine HARD_FUNDAMENTAL CASH_SKIP is never overridden
+    res_veto = {"verdict": "CASH_SKIP", "veto": "HARD_FUNDAMENTAL", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_veto, reg_mon, ts_mon, {"close": 649.83, "live": 649.84}, e_days=None, block=3)
+    assert res_veto["verdict"] == "CASH_SKIP"
+
+
+def test_short_contract_rejects_stop_as_entry_and_fantasy_rally():
+    # Regression for AAOI (2026-11-24): close=$38.52, ATR=$7.07 — LLM picked PINE_SHORT_STOP ($49.91, +29.6%)
+    # as its short entry and MA150 ($60.57, +57.2% above spot) as stop. Must fail validation on all three counts.
+    dw = {
+        "close": 38.52,
+        "Short Stop Loss": 49.91,
+        "Short Target": 26.56,
+        "Weinstein MA 150": 60.57,
+        "RSI2 ATR14": 7.07,
+        "bar_date": "2026-11-24",
+    }
+    reg = c.registry(dw, 7.07)
+    obj = _obj(
+        side="SHORT",
+        verdict="ARMED",
+        entry={"kind": "LIMIT", "low": "PINE_SHORT_STOP", "high": "PINE_SHORT_STOP"},
+        stop="MA150",
+        target_1="PINE_SHORT_TARGET",
+        target_2=None,
+        wrong_if="Daily close above 60.57.",
+    )
+    _, fails = _check(obj, side=c.SIDE_SHORT, reg=reg, atr=7.07, dw=dw)
+    assert any("cannot use stop level PINE_SHORT_STOP" in f for f in fails), fails
+    assert any("too far above close" in f for f in fails), fails
+    assert any("too detached from short entry" in f for f in fails), fails
+
+
+def test_report_obj_uses_gated_verdict_and_rejects_scratchpad_model_a(tmp_path, monkeypatch):
+    import json
+    from src import config
+    from src.logic import morning_briefing as mb
+    from src.logic.deep_research.output_writer import save_model_a_report
+
+    # 1. build_report_obj must publish watch['verdict'] (post-gate), never raw pre-gate res['verdict']
+    watch = {"ticker": "HOOD", "verdict": "CASH_SKIP", "level_gate_rejected": True, "shares_plan": {}}
+    res = {"verdict": "ARMED", "veto": "NONE", "levels": {}}
+    rep = c.build_report_obj("HOOD", "2026-11-24", "LONG", watch, res, ["stop tighter than 1.25 ATR"], "FAIL",
+                             {"close": 65.65, "bar_date": "2026-11-24"}, {}, {}, [])
+    assert rep["verdict"] == "CASH_SKIP" and rep["judge_verdict"] == "ARMED" and rep["level_gate_rejected"] is True
+
+    # 2. save_model_a_report rejects headingless chain-of-thought scratchpad (MO regression)
+    class _NoopDrift:
+        def check_and_write(self, *a, **kw):
+            pass
+
+    scratchpad = (
+        "Need to produce the full report. Let me quickly check prior plan outcome tool? "
+        "Already provided in prompt. Maybe check candles for levels? Let's do a quick check on 75.66, 72.36, 79.70. "
+        * 2
+    )
+    txt, _ = save_model_a_report("MO", "2026-11-24", scratchpad, tmp_path, tmp_path / "mo.md", tmp_path, _NoopDrift())
+    assert txt == ""
+
+    # 3. morning_briefing blocks CASH_SKIP/zero-entry/gate-rejected, while evaluating held names on Lane 2 (standalone_plan)
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    rdir = tmp_path / "reports" / "2026-11-24"
+    rdir.mkdir(parents=True)
+    cases = {
+        "EHC": {"verdict": "ENTER (Limit @ Floor)", "conviction": 6, "setup_lane": "RR_SETUP_STRONG",
+                "shares_plan": {"side": "LONG", "entry_zone_low": 134.0, "entry_zone_high": 135.0,
+                                "tactical_stop": 131.0, "target_1": 144.0}},
+        "SKIP": {"verdict": "CASH_SKIP", "conviction": 7, "level_gate_rejected": True,
+                 "gate_reasons": ["stop tighter than 1.25 ATR"],
+                 "shares_plan": {"side": "LONG", "entry_zone_low": 60.0, "entry_zone_high": 62.0,
+                                 "tactical_stop": 59.0, "target_1": 86.0}},
+        "ZERO": {"verdict": "WATCH", "conviction": 7,
+                 "shares_plan": {"side": "LONG", "entry_zone_low": 0.0, "entry_zone_high": 0.0,
+                                 "tactical_stop": 10.8, "target_1": 15.0}},
+        "HELD_NOZONE": {"verdict": "HOLD", "status": "IN_TRADE", "kind": "MANAGE", "conviction": 8,
+                        "shares_plan": {"side": "LONG", "entry_zone_low": 0.0, "entry_zone_high": 0.0,
+                                        "tactical_stop": 47.0, "target_1": 57.0}},
+        "HELD_SA": {"verdict": "HOLD", "status": "IN_TRADE", "kind": "MANAGE", "conviction": 7, "setup_lane": "COIL",
+                    "shares_plan": {"side": "LONG", "entry_zone_low": 0.0, "entry_zone_high": 0.0,
+                                    "tactical_stop": 60.0, "target_1": 70.0},
+                    "standalone_plan": {"side": "LONG", "entry_zone_low": 63.0, "entry_zone_high": 64.0,
+                                        "tactical_stop": 60.0, "target_1": 73.0, "standalone_gate_passed": True}},
+        "HELD_BAD_SA": {"verdict": "HOLD", "status": "IN_TRADE", "kind": "MANAGE", "conviction": 7, "setup_lane": "COIL",
+                        "shares_plan": {"side": "LONG", "entry_zone_low": 0.0, "entry_zone_high": 0.0,
+                                        "tactical_stop": 60.4, "target_1": 67.48},
+                        "standalone_plan": {"side": "LONG", "entry_zone_low": 63.29, "entry_zone_high": 63.95,
+                                            "tactical_stop": 60.4, "target_1": 67.48, "standalone_gate_passed": False}},
+    }
+    for sym, payload in cases.items():
+        (rdir / f"{sym}_arbitration.md").write_text(f"# {sym}\n", encoding="utf-8")
+        (rdir / f"{sym}_watch_levels.json").write_text(json.dumps({"ticker": sym, "date": "2026-11-24", **payload}), encoding="utf-8")
+    monkeypatch.setattr(mb, "get_current_prices_batch",
+                        lambda syms, **kw: {"EHC": 134.5, "SKIP": 61.0, "ZERO": 11.2, "HELD_NOZONE": 50.0,
+                                            "HELD_SA": 63.5, "HELD_BAD_SA": 63.5})
+    out = mb.generate_morning_briefing(target_date="2026-11-24", force_live_quotes=True, lookback_days=7)
+    assert sorted(s["ticker"] for s in out["tier1_actionable"]) == ["EHC", "HELD_SA"]
+    assert out["tier2_stalking"] == []
+    by_tk = {s["ticker"]: s for s in out["all_setups"]}
+    assert by_tk["SKIP"]["level_gate_rejected"] is True and by_tk["SKIP"]["tier"] == "TIER_3_MONITOR"
+    assert by_tk["ZERO"]["live_rr"] == 0.0 and by_tk["ZERO"]["state"] == "NO_PLAN"
+    assert by_tk["HELD_NOZONE"]["state"] == "IN_TRADE" and by_tk["HELD_NOZONE"]["tier"] == "TIER_3_MONITOR"
+    assert by_tk["HELD_BAD_SA"]["level_gate_rejected"] is True and by_tk["HELD_BAD_SA"]["tier"] == "TIER_3_MONITOR"
+
+    # 5. _build_dual_lens_decision never recommends BUY ON PULLBACK on gate-rejected or sub-2.0R setups
+    from src.ui.routes.research import _build_dual_lens_decision
+
+    dl_hood = _build_dual_lens_decision("HOOD", 65.25, cases["SKIP"])
+    assert "AVOID" in dl_hood["without_position"]["verdict"] and dl_hood["without_position"]["tranches"] == []
+    dl_uber = _build_dual_lens_decision("UBER", 64.73, cases["HELD_BAD_SA"])
+    assert "AVOID" in dl_uber["without_position"]["verdict"] or "SUB-2.0R" in dl_uber["without_position"]["verdict"]
+
+    # 6. AMZN regression: never leave a resting buy limit above live spot ($252.29 > live $251.50);
+    # either clamp below live to the 2.0R ceiling ($249.76) when R:R@live < 2, or say EXECUTE NOW when R:R@live >= 2.
+    amzn_wl = {
+        "ticker": "AMZN", "verdict": "HOLD", "kind": "MANAGE", "status": "IN_TRADE", "atr14": 9.99,
+        "shares_plan": {"side": "LONG", "entry_type": "LIMIT", "entry_zone_low": 247.75, "entry_zone_high": 252.29,
+                        "tactical_stop": 242.81, "target_1": 263.65, "target_2": 265.44},
+    }
+    dl_amzn_sub = _build_dual_lens_decision("AMZN", 251.50, amzn_wl)
+    assert dl_amzn_sub["without_position"]["entry_zone_high"] == 249.76 < 251.50
+    dl_amzn_exec = _build_dual_lens_decision("AMZN", 249.00, amzn_wl)
+    assert "EXECUTE NOW" in dl_amzn_exec["without_position"]["verdict"]
+    _, f_above = _check(_obj(verdict="ARMED", entry={"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "CLOSE"}), live=99.0)
+    assert any("at or above live/close" in f for f in f_above)
+    from src.logic.deep_research.output_writer import _strip_tool_artifacts
+    assert len(_strip_tool_artifacts("SPOT $251.50 " + ("▓" * 5000))) < 100
+
+    # 4. MANAGE mode forbids CASH_SKIP & WATCH even when has_entry_plan=True, and schwab_plugin states 0 option legs + both lanes
+    from src.plugins.schwab_plugin import format_active_position_block
+
+    _, f_cs = _check(_obj(verdict="CASH_SKIP", entry={"kind": "NONE"}), manage=True, has_entry_plan=True)
+    assert any("not in" in f for f in f_cs)
+    pos_txt = format_active_position_block("GOOGL", {"has_position": True, "quantity": 194.8, "average_price": 163.0, "options": []})
+    assert "0 option contracts currently held" in pos_txt and "LANE 1" in pos_txt and "LANE 2" in pos_txt
+
+
+def test_short_dynamic_stop_floor_fantasy_rally_low_vol_guard_and_short_scenarios():
+    from datetime import date
+    from src.logic import scenario_plans as sp_mod
+
+    # 1. Hairline DYNAMIC_SHORT_STRUCTURAL_STOP (AAOI: entry 48.22-48.35, stop 49.91 = 0.24 ATR on ATR=6.75) fails stop width
+    aaoi_dw = {"close": 39.40, "RSI2 ATR14": 6.749, "Short Stop Loss": 49.91, "Short Target": 32.60}
+    reg = c.registry(aaoi_dw, 6.749)
+    reg["KEY_RESISTANCE_1"] = {"price": 48.22, "source": "key res"}
+    reg["VP_HVN_ABOVE"] = {"price": 48.35, "source": "hvn"}
+    reg["DYNAMIC_SHORT_STRUCTURAL_STOP"] = {"price": 49.91, "source": "dynamic"}
+    sh_obj = _obj(
+        side="SHORT", verdict="ARMED",
+        entry={"kind": "ZONE", "low": "KEY_RESISTANCE_1", "high": "VP_HVN_ABOVE"},
+        stop="DYNAMIC_SHORT_STRUCTURAL_STOP", target_1="PINE_SHORT_TARGET", target_2=None,
+    )
+    _, f_tight = c.check(sh_obj, side="SHORT", reg=reg, atr=6.749, em_pct=44.7, forming=True, state="NO_TRADE",
+                         rsi2_ready=False, earnings_days=60, earnings_date="2027-02-25", block_days=21,
+                         today=date(2026, 11, 27), sections=[("S0", "trend intact; sector distribution")], dw=aaoi_dw, live=39.67)
+    assert any("tighter than" in f for f in f_tight)
+
+    # 2. Low-volatility coil (close $200, ATR $1.50 = 0.75%): a +2.25% bounce ($204.50 = 3.0 ATR, <= 5%) is NOT a fantasy rally
+    lv_dw = {"close": 200.0, "RSI2 ATR14": 1.50, "Short Stop Loss": 207.0, "Short Target": 195.0}
+    lv_reg = c.registry(lv_dw, 1.50)
+    lv_reg["KEY_RESISTANCE_1"] = {"price": 204.40, "source": "key res"}
+    lv_reg["VP_HVN_ABOVE"] = {"price": 204.50, "source": "hvn"}
+    lv_reg["ATR_CEILING_STOP"] = {"price": 206.50, "source": "computed"}
+    lv_reg["PINE_SHORT_TARGET"] = {"price": 195.0, "source": "Short Target"}
+    lv_short = _obj(
+        side="SHORT", verdict="ARMED",
+        entry={"kind": "ZONE", "low": "KEY_RESISTANCE_1", "high": "VP_HVN_ABOVE"},
+        stop="ATR_CEILING_STOP", target_1="PINE_SHORT_TARGET", target_2=None,
+    )
+    _, f_lowvol = c.check(lv_short, side="SHORT", reg=lv_reg, atr=1.50, em_pct=6.0, forming=True, state="NO_TRADE",
+                          rsi2_ready=False, earnings_days=60, earnings_date="2027-02-25", block_days=21,
+                          today=date(2026, 11, 27), sections=[("S0", "trend intact; sector distribution")], dw=lv_dw, live=200.0)
+    assert f_lowvol == []
+
+    # 3. SHORT conditional scenarios normalize & attach as defined-risk puts only (never arming naked equity shares)
+    wd = {"side": "SHORT", "verdict": "WATCH", "veto": "NONE", "shares_plan": {"entry_type": "NO_ENTRY"},
+          "scenarios": [{"kind": "PULLBACK", "trigger": 250.0, "zone_low": 249.0, "stop": 257.0, "target": 232.0}]}
+    kept = sp_mod.attach_scenarios(wd, "PSX", spot=242.0, atr=4.0, em_pct=15.0, today=date(2026, 11, 27),
+                                   chain=([], lambda e: None, "empty"), persist=False)
+    assert len(kept) == 1 and kept[0]["side"] == "SHORT" and kept[0]["paper_only"] is True
+    assert wd["shares_plan"].get("entry_type") == "NO_ENTRY"  # naked shares never armed
+
+
+

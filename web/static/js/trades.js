@@ -74,7 +74,8 @@ window.AppTrades = {
     set('kpi-trades-winners', by((t) => G(t) === 'DONE'));
     set('kpi-trades-stopped', by((t) => G(t) === 'DEAD'));
     set('count-trades-live', by((t) => G(t) === 'LIVE'));
-    set('count-trades-taken', by((t) => t.is_taken));
+    set('count-trades-paper', by((t) => Boolean(t.is_paper_trade)));
+    set('count-trades-taken', by((t) => Boolean(t.is_taken)));
     set('count-trades-in-zone', by((t) => L(t) === 'ACT' || L(t) === 'CHECK' || (L(t) === 'SKIP' && (t.distance_to_entry_pct || 0) === 0)));
     set('count-trades-stalking', by((t) => L(t) === 'WAIT'));
     set('count-trades-target-hit', by((t) => G(t) === 'DONE'));
@@ -127,23 +128,23 @@ window.AppTrades = {
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:14px;">
           <!-- Card 1: Forward Expectancy -->
           <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:12px 14px;">
-            <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Legacy record (ungated)</div>
+            <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Adjudicated record (gated)</div>
             <div style="font-size:22px; font-weight:900; color:var(--text-main); font-family:var(--font-mono); margin-top:2px;">
               ${sgn(mainRec.mean_r)}R <span style="font-size:12px; color:var(--text-muted); font-weight:600;">/ trade, n=${totalTrades}</span>
             </div>
             <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">
-              Median ${sgn(mainRec.median_r)}R · sum ${sgn(mainRec.sum_r)}R. Mean is carried by a few winners; pre-gate trades, not the pipeline.
+              Median ${sgn(mainRec.median_r)}R · sum ${sgn(mainRec.sum_r)}R · win rate ${num(mainRec.win_rate, 1)}% (daily-close + 21b forward).
             </div>
           </div>
 
           <!-- Card 2: Pipeline record -->
           <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:12px 14px;">
-            <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Pipeline suggestions (gated)</div>
+            <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase; font-weight:700;">200-trade readiness (gated)</div>
             <div style="font-size:22px; font-weight:900; color:var(--text-main); font-family:var(--font-mono); margin-top:2px;">
-              ${scoredN} scored <span style="font-size:12px; color:var(--text-muted); font-weight:600;">/ ${(trust && trust.pending_gated) || 0} pending</span>
+              ${scoredN}/200 scored <span style="font-size:12px; color:var(--text-muted); font-weight:600;">· ${(trust && trust.pending_gated) || 0} pending</span>
             </div>
             <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">
-              Legacy win rate ${num(mainRec.win_rate, 1)}%. No edge claim until 200 scored and the interval clears zero.
+              Mean ${sgn((trust && trust.gated && trust.gated.mean_r))}R (95% CI ${(trust && trust.gated && trust.gated.mean_ci) ? `[${trust.gated.mean_ci[0]}, ${trust.gated.mean_ci[1]}]` : 'n/a'}). Need n≥200 &amp; CI&gt;0.
             </div>
           </div>
 
@@ -510,7 +511,8 @@ window.AppTrades = {
     if (this._activeFilter !== 'ALL') {
       list = list.filter(t => {
         const act = t.action || {};
-        if (this._activeFilter === 'MY_TRADES' || this._activeFilter === 'TAKEN') return Boolean(t.is_taken || t.user_taken || t.taken);
+        if (this._activeFilter === 'MY_TRADES' || this._activeFilter === 'TAKEN') return Boolean(t.is_taken || t.user_taken || t.taken || t.broker_held);
+        if (this._activeFilter === 'PAPER_TRADES') return Boolean(t.is_paper_trade);
         if (this._activeFilter === 'LIVE') return act.group === 'LIVE';
         if (this._activeFilter === 'IN_ZONE') return act.label === 'ACT' || act.label === 'CHECK' || (act.label === 'SKIP' && (t.distance_to_entry_pct || 0) === 0);
         if (this._activeFilter === 'STALKING') return act.label === 'WAIT';
@@ -754,10 +756,15 @@ window.AppTrades = {
 
           <!-- 7. STATUS & TAKE ACTION -->
           <td style="padding:10px 14px; text-align:center;">
-            ${t.is_taken ? `
+            ${t.user_taken ? `
               <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
                 <span class="pill green" style="font-size:9.5px; padding:2px 7px; font-weight:800; border:1px solid #10b981; background:rgba(16,185,129,0.18);">💼 TAKEN</span>
                 <button class="btn secondary" onclick="event.stopPropagation(); AppTrades.untakeTrade('${sym}', ${t.id || 0})" style="font-size:9px; padding:1px 5px; color:var(--text-muted); border-color:transparent; background:transparent; cursor:pointer;" title="Revert taken trade status">✕ Untake</button>
+              </div>
+            ` : (t.broker_held ? `
+              <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
+                <span class="pill cyan" style="font-size:9.5px; padding:2px 7px; font-weight:800;" title="Live Schwab holding (${t.user_qty || 0} sh @ $${Number(t.user_fill || 0).toFixed(2)})">🏦 BROKER HELD</span>
+                ${!isTerminated && (entryLow > 0 || entryHigh > 0) ? `<button class="btn secondary" onclick="event.stopPropagation(); AppTrades.promptTakeTrade('${sym}', ${entryMid || spot})" style="font-size:9px; padding:1px 6px; color:var(--cyan); cursor:pointer;" title="Log a tactical add">+ Log Add</button>` : ''}
               </div>
             ` : (isActionable ? `
               <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
@@ -766,10 +773,11 @@ window.AppTrades = {
               </div>
             ` : `
               <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
+                ${t.is_paper_trade ? `<span class="pill ${t.is_paper_open ? 'green' : ((t.paper_r_multiple || 0) >= 0 ? 'green' : 'red')}" style="font-size:9px; padding:1px 6px; font-weight:800;" title="Auto paper setup (${t.paper_status || 'IN_TRADE'}) @ $${Number(t.paper_fill || entryMid || spot).toFixed(2)}">📄 ${t.is_paper_open ? 'PAPER' : (t.paper_status || 'CLOSED')}${t.paper_r_multiple !== null && t.paper_r_multiple !== undefined ? ' ' + (t.paper_r_multiple >= 0 ? '+' : '') + Number(t.paper_r_multiple).toFixed(2) + 'R' : ''}</span>` : ''}
                 ${!isTerminated ? `<button class="btn secondary" onclick="event.stopPropagation(); AppTrades.promptTakeTrade('${sym}', ${entryMid || spot})" style="font-size:9px; padding:2px 6px; color:var(--cyan); border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.08); font-weight:700; cursor:pointer;" title="Mark this trade as taken in your personal portfolio">🎯 Take</button>
                 <button class="btn secondary" onclick="event.stopPropagation(); AppTrades.skipTrade(${t.id})" style="font-size:9px; padding:2px 6px; color:var(--text-muted); font-weight:700; cursor:pointer;" title="Skip it and say why, so the system can learn whether you or it was right">${t.my_decision === 'SKIP' ? '✓ Skipped' : 'Skip'}</button>` : ''}
               </div>
-            `)}
+            `))}
           </td>
 
           <!-- 8. ACTIONS -->

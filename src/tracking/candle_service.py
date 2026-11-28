@@ -27,6 +27,15 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+def _lane_label_for(lane: Any) -> str:
+    """Live measurement label for a lane, so a tool answer never prints a hardcoded UNMEASURED."""
+    try:
+        from src.tracking.forward_log import lane_label
+        return lane_label(str(lane or ""))
+    except Exception:
+        return "UNMEASURED"
+
+
 def _num(val: Any) -> float:
     if val is None or val == "" or val == "N/A":
         return 0.0
@@ -379,9 +388,7 @@ def rr_at_market_for(ticker: str, live_price: float) -> Optional[Dict[str, Any]]
             "target_1": loaded["plan"].get("target_1"),
             "target_2": loaded["plan"].get("target_2"),
             "lane": lane_val or None,
-            "lane_label": (
-                "MEASURED" if lane_val in ("CODE20", "RR_SETUP", "RSI2") else "UNMEASURED"
-            ),
+            "lane_label": _lane_label_for(lane_val),
         }
     except Exception as e:
         logger.debug(f"[candle_service] R:R at market for {ticker} unavailable: {e}")

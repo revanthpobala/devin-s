@@ -170,13 +170,19 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
             report_date_str = m.get("earnings", {}).get("expected-report-date")
             days_away = None
             b_days_away = None
+            past_days_ago = None
             if report_date_str:
                 try:
                     r_dt = datetime.strptime(str(report_date_str)[:10], "%Y-%m-%d").date()
-                    today_dt = datetime.now().date()
-                    days_away = (r_dt - today_dt).days
-                    from src.utils.market_calendar import trading_days_between
-                    b_days_away = trading_days_between(today_dt, r_dt)
+                    today_dt = get_eastern_now().date()
+                    raw_days = (r_dt - today_dt).days
+                    if raw_days < 0:
+                        # Stale past earnings date (e.g. -33d): NEVER treat as 0 trading days / imminent binary!
+                        past_days_ago = abs(raw_days)
+                    else:
+                        days_away = raw_days
+                        from src.utils.market_calendar import trading_days_between
+                        b_days_away = trading_days_between(today_dt, r_dt)
                 except Exception:
                     pass
 
@@ -184,22 +190,30 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
                 try:
                     from src.clients.earnings_client import get_next_earnings_days
                     b_days = get_next_earnings_days(symbol)
-                    if b_days is not None:
+                    if b_days is not None and b_days >= 0:
                         b_days_away = b_days
                         days_away = int(b_days * 7 / 5)
                 except Exception:
                     pass
 
-            gate = f"{days_away} calendar days / {b_days_away} trading days away; context for the earnings stance, not a veto" if days_away is not None else "UNKNOWN"
+            if days_away is not None:
+                gate = f"{days_away} calendar days / {b_days_away} trading days away; context for the earnings stance, not a veto"
+                eff_report_str = report_date_str or "UPCOMING"
+            elif past_days_ago is not None:
+                gate = f"ALREADY REPORTED {past_days_ago} calendar days ago ({report_date_str}) — NO upcoming binary earnings gate"
+                eff_report_str = f"{report_date_str} (reported {past_days_ago}d ago)"
+            else:
+                gate = "UNKNOWN"
+                eff_report_str = report_date_str or "N/A"
 
             context["earnings_proximity"] = {
-                "report_date": report_date_str or "N/A",
+                "report_date": eff_report_str,
                 "days_remaining": days_away,
                 "trading_days_remaining": b_days_away,
                 "earnings_gate": gate,
-                "is_imminent": bool(days_away is not None and days_away <= 7),
+                "is_imminent": bool(days_away is not None and 0 <= days_away <= 7),
             }
-            context["expected_earnings"] = report_date_str
+            context["expected_earnings"] = eff_report_str
     except Exception as e:
         logger.debug(f"Tastytrade metrics fetch bypassed for {symbol}: {e}")
 
@@ -272,6 +286,8 @@ def evaluate_risk_vetoes(
     grade: str = "A",
     align: str = "",
     rvol: Optional[float] = None,
+    entry_price: Optional[float] = None,
+    stop_price: Optional[float] = None,
 ) -> Optional[Tuple[str, str]]:
     """
     Evaluate institutional risk gates:
@@ -333,6 +349,20 @@ def evaluate_risk_vetoes(
                 f"Execution discipline requires aligning with the structural trend."
             )
             return hdr, pb
+    # 2b. Single-Stock Micro-Stop Chop Floor (< 0.45% stop width on non-index equities)
+    sym_u = str(symbol or "").upper().strip()
+    if side and entry_price and stop_price and float(entry_price) > 0 and float(stop_price) > 0:
+        if sym_u not in ("SPY", "QQQ", "IWM", "DIA", "SMH", "SPX", "NDX"):
+            stop_pct = abs(float(entry_price) - float(stop_price)) / float(entry_price)
+            if stop_pct < 0.0045:
+                hdr = f"[{symbol}] [{current_time_et}] — ⛔ STAND ASIDE (MICRO-STOP NOISE TRAP)"
+                pb = (
+                    f"{hdr}\n\n"
+                    f"⛔ RISK VETO: Stop distance {stop_pct * 100:.2f}% (${abs(float(entry_price) - float(stop_price)):.2f}) "
+                    f"is inside single-stock spread/tick noise (< 0.45% floor).\n"
+                )
+                return hdr, pb
+
     # 3. Optional Explicit Ticker Exclusion (Configurable via env, default none)
     excluded_env = os.getenv("INTRADAY_EXCLUDED_TICKERS", "")
     if excluded_env:
@@ -653,6 +683,11 @@ def evaluate_alert_payload(
                 _rvol = float(_rvol_raw)
             except (ValueError, TypeError):
                 _rvol = None
+        _stop_raw = payload.get("stop") or alert.get("stop") or payload.get("stop_loss")
+        try:
+            _stop_px = float(_stop_raw) if _stop_raw is not None else None
+        except (ValueError, TypeError):
+            _stop_px = None
         risk_veto = evaluate_risk_vetoes(
             symbol=symbol,
             action=action,
@@ -662,6 +697,8 @@ def evaluate_alert_payload(
             grade=grade_val,
             align=align_val,
             rvol=_rvol,
+            entry_price=current_price if current_price and current_price > 0 else None,
+            stop_price=_stop_px,
         ) if not is_exit else None
 
         if risk_veto:
@@ -820,10 +857,26 @@ Apply the revanth-0dte.md rules card to this alert and return your GO/NO-GO deci
     setup_name = alert.get("setup") or payload.get("setup") or "Market Alert"
     wrong_if = alert.get("wrong_if") or payload.get("wrong_if") or "--"
 
+    market_tape = {}
+    try:
+        from src.data.etf_flow_engine import _CACHED_MATRIX
+        etfs_c = (_CACHED_MATRIX or {}).get("etfs") or {}
+        if etfs_c.get("SPY") or etfs_c.get("QQQ"):
+            market_tape = {
+                "spy_spot": (etfs_c.get("SPY") or {}).get("spot"),
+                "spy_change_pct_today": (etfs_c.get("SPY") or {}).get("change_pct_1d"),
+                "qqq_spot": (etfs_c.get("QQQ") or {}).get("spot"),
+                "qqq_change_pct_today": (etfs_c.get("QQQ") or {}).get("change_pct_1d"),
+                "intraday_0dte_regime": (_CACHED_MATRIX or {}).get("intraday_regime"),
+            }
+    except Exception:
+        market_tape = {}
+
     triage_context = {
         "ticker": symbol,
         "price": current_price,
         "vix": vix,
+        "market_tape_today": market_tape or None,
         "strategy": strategy,
         "action": action,
         "setup": setup_name,
@@ -857,7 +910,7 @@ Apply the revanth-0dte.md rules card to this alert and return your GO/NO-GO deci
 {json.dumps(triage_context, indent=2)}
 
 Channel #ponytail ruthlessly:
-1. Measured risk/reward: Evaluate price action, broker volatility (Tastytrade IV/HV), and earnings proximity (STRICT RULE: always use earnings_proximity.days_remaining and earnings_gate; DO NOT guess or calculate days manually).
+1. Measured risk/reward: Evaluate price action, broker volatility (Tastytrade IV/HV), and earnings proximity (STRICT RULE: always use earnings_proximity.days_remaining and earnings_gate; if earnings_gate says ALREADY REPORTED or is_imminent is false, NEVER claim an upcoming binary earnings window! Anchor macro session direction strictly to market_tape_today — NEVER describe a green V-recovery day as a crash/gap-down tape based on prior-day news headlines).
 2. Hard defensive anchor stop level (exact dollar value).
 3. Recommended vehicle (SHARES, BULL_PUT_SPREAD, BULL_CALL_SPREAD, BEAR_PUT_SPREAD, BEAR_CALL_SPREAD, DEEP_ITM_LEAPS, or STALK_CASH).
 4. Triage verdict: PASS (Deep Research), WATCH, or CUT. PASS means the measured gate cleared (Long In Zone + Long RR At Market >= 2.0 + PB funnel + fade off + stop >= 0.7 ATR) OR action code is Code 20 (REVERSAL BUY). A break of a real level on RVOL >= 1.0 that fails the gate is WATCH with MOMENTUM_LONG (unmeasured — no measured edge, matching revanth-gem-local.md). On confirmed Stage 3/4 distribution, parabolic exhaustion, or negative catalyst breakdowns with R:R >= 2.0 to downside support, output WATCH with MOMENTUM_SHORT or MEAN_REVERSION_SHORT, populate tactical_stop (ceiling) and target_1 (downside target), and set recommended_vehicle to BEAR_PUT_SPREAD.

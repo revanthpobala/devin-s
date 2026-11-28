@@ -13,12 +13,16 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-import psutil
+try:
+    import psutil
+except ImportError:  # pragma: no cover
+    psutil = None  # type: ignore[assignment]
 
 from src import config
 from src.tracking.alert_db import update_research_status
@@ -72,7 +76,10 @@ def is_research_process_alive(pid: Optional[int], ticker: str = "", job_id: Opti
 
 def find_live_research_pid(ticker: str, job_id: Optional[str] = None) -> Optional[int]:
     """Fast scan of python processes only to see if a research or scrape process is actively running."""
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        return None
     t_upper = ticker.strip().upper()
     try:
         for proc in psutil.process_iter(['pid', 'name']):
@@ -210,10 +217,11 @@ def rehydrate_active_jobs():
         logger.warning(f"Error rehydrating jobs from DB: {e}")
 
 
-MAX_CONCURRENT_FULL = 1
-MAX_CONCURRENT_MID = 1
-MAX_CONCURRENT_LOCAL = 1
-LLM_SLOTS = 2
+MAX_CONCURRENT_FULL = int(os.getenv("MAX_CONCURRENT_FULL", "1"))
+MAX_CONCURRENT_MID = int(os.getenv("MAX_CONCURRENT_MID", "1"))
+MAX_CONCURRENT_LOCAL = int(os.getenv("MAX_CONCURRENT_LOCAL", "3"))
+LLM_SLOTS = int(os.getenv("LLM_LOCAL_CONCURRENCY", "3"))
+DEEP_SLOTS_PER_JOB = int(os.getenv("DEEP_SLOTS_PER_JOB", "2"))
 
 
 def is_cloud_chat_enabled() -> bool:
@@ -228,42 +236,35 @@ def is_cloud_chat_enabled() -> bool:
 
 
 def chat_reserve_count() -> int:
-    """Reserve a local GPU slot for chat only while a chat message is actually waiting.
-
-    Cloud chat needs no local slot. With local chat idle the spare slot is free for research/triage;
-    the moment a chat message queues, the copilot route sets the cross-process `chat_priority` flag,
-    which re-arms this reservation and makes `llm_client._wait_for_spare_slot` hold new research calls.
-    """
-    if is_cloud_chat_enabled():
-        return 0
-    from src.utils import chat_priority
-
-    return 1 if chat_priority.is_waiting() else 0
+    """Zero slots reserved for chat: all 3 GPU slots serve research (2 Deep + 1 Local, or 3 Local when Deep is empty)."""
+    return 0
 
 
-# Kept for backward compatibility
-CHAT_RESERVE = 0 if is_cloud_chat_enabled() else 1
+CHAT_RESERVE = 0
 
 
-def local_slot_cap(has_queued_deep: bool = False) -> int:
-    """Local triage may use llama slots deep research is not using, one per signed-in TV profile.
-    Deep research always has strict priority: if any deep research jobs are queued,
-    local triage yields completely to avoid hardware starvation and preserve chat/deep capacity.
-    """
-    if has_queued_deep:
-        return 0
+def local_slot_cap(has_queued_deep: bool = False, queued_deep_count: int = 0) -> int:
+    """1 Deep ticker uses 2 concurrent GPU slots (Model A || Model B, Bull || Bear) + 1 Local slot = 3 slots;
+    when no Deep ticker is running or queued, all 3 slots run Local Research."""
     from src.data.tv_scraper import signed_in_profiles
-    idle = LLM_SLOTS - chat_reserve_count() - get_active_deep_research_count()
-    profiles_count = len(signed_in_profiles()) if signed_in_profiles() else 1
-    return max(0, min(idle, profiles_count))
-# Serialize Deep Research to 1 job at a time (108k+ Vision context) so llama-server can keep
-# CUDA Graphs ON + large batch sizes (~35+ t/s decode, 5x faster prefill) with zero VRAM OOM.
-MAX_CONCURRENT_DEEP = 1
+    active_deep = get_active_deep_research_count()
+    will_have_deep = 1 if (active_deep >= 1 or has_queued_deep or int(queued_deep_count or 0) > 0) else 0
+    deep_gpu_used = min(LLM_SLOTS - 1, max(active_deep, will_have_deep) * DEEP_SLOTS_PER_JOB) if LLM_SLOTS >= 2 else active_deep
+    idle = LLM_SLOTS - chat_reserve_count() - deep_gpu_used
+    profiles_count = len(signed_in_profiles()) if signed_in_profiles() else LLM_SLOTS
+    return max(0, min(idle, profiles_count, MAX_CONCURRENT_LOCAL))
+
+
+# 1 Deep Research ticker at a time using 2 concurrent GPU slots (Model A || Model B) + 1 Local slot = 3 slots total.
+MAX_CONCURRENT_DEEP = int(os.getenv("MAX_CONCURRENT_DEEP", "1"))
 
 
 def get_active_full_research_count() -> int:
     """Accurately count active FULL deep research jobs."""
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
     count = 0
     with get_db() as conn:
         c = conn.cursor()
@@ -299,7 +300,10 @@ def get_active_full_research_count() -> int:
 
 def get_active_mid_research_count() -> int:
     """Accurately count active MID deep research jobs."""
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
     count = 0
     with get_db() as conn:
         c = conn.cursor()
@@ -481,14 +485,21 @@ def reconcile_stale_running_jobs():
                     continue
 
                 # 3. Process is NOT alive in memory and NOT alive in OS:
-                # Allow a brief 120s grace period for newly started jobs
+                # Allow a grace period for newly started jobs AND inter-phase transitions (Scrape -> Triage -> Deep)
+                log_fp = Path(r["log_file"]) if r["log_file"] else None
+                if log_fp and log_fp.exists():
+                    try:
+                        if (time.time() - log_fp.stat().st_mtime) < 90:
+                            continue
+                    except Exception:
+                        pass
                 started_str = r["started_at"]
                 if started_str:
                     try:
                         s_dt = datetime.fromisoformat(started_str)
                         if s_dt.tzinfo is None:
                             s_dt = s_dt.replace(tzinfo=timezone.utc)
-                        if (datetime.now(timezone.utc) - s_dt).total_seconds() < 120 and r["stage"] in ("STARTING", "SCRAPING"):
+                        if (datetime.now(timezone.utc) - s_dt).total_seconds() < 120 and r["stage"] in ("STARTING", "SCRAPING", "LOCAL_TRIAGE", "DEEP_RESEARCH"):
                             continue
                     except Exception:
                         pass
@@ -515,14 +526,185 @@ def reconcile_stale_running_jobs():
         logger.debug(f"Queue watchdog reconciliation error: {e}")
 
 
+_LAST_IDLE_BACKFILL_TS: float = 0.0
+_IDLE_BACKFILL_COOLDOWN_SEC: float = 30.0
+
+
+def _local_gpu_healthy() -> bool:
+    """Read-only check that local llama-cpp-server is online (boot is managed externally)."""
+    if os.getenv("AUTO_GPU_BACKFILL", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        from src.clients.llm_client import local_llm_status
+        return local_llm_status(timeout=1.5) == "online"
+    except Exception:
+        base_u = (os.getenv("LOCAL_LLM_API_URL") or os.getenv("LOCAL_LLM_URL") or "http://127.0.0.1:8000").rstrip("/")
+        if base_u.endswith("/v1"):
+            base_u = base_u[:-3]
+        try:
+            import urllib.request
+            with urllib.request.urlopen(f"{base_u}/health", timeout=1.5) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+
+def backfill_idle_gpu_queue(
+    max_enqueue: int = 1,
+    *,
+    _allow_test: bool = False,
+    _gpu_healthy: Optional[bool] = None,
+) -> list[dict]:
+    """When both Deep & Local queues are empty and the local GPU is idle, automatically enqueue
+    1-2 highest-value tickers (tier='MID' -> 100% local GPU, $0 API cost) in priority order:
+      1. Today's READY_FOR_RESEARCH PASS / force candidates in data/triage/<today>/_DEEP_RESEARCH or force
+      2. Held Schwab core equities lacking today's report (e.g. NVDA, AMZN, GOOGL)
+      3. Active watch_targets with stale (>3d) reports, ranked closest to entry zone first
+    """
+    if os.getenv("PYTEST_CURRENT_TEST") and not _allow_test:
+        return []
+    healthy = _local_gpu_healthy() if _gpu_healthy is None else bool(_gpu_healthy)
+    if not healthy:
+        return []
+
+    from datetime import timedelta
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    stale_cut = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+    rep_today = config.BASE_DIR / "reports" / today_str
+    raw_today = config.BASE_DIR / "data" / "raw" / today_str
+
+    with get_db() as conn:
+        c = conn.cursor()
+        # Never backfill if anything is already QUEUED or RUNNING
+        busy = c.execute(
+            "SELECT COUNT(*) FROM active_research_jobs WHERE status IN ('QUEUED', 'RUNNING')"
+        ).fetchone()[0]
+        if busy > 0:
+            return []
+        already_today = {
+            str(r[0] or "").upper()
+            for r in c.execute(
+                "SELECT ticker FROM active_research_jobs WHERE target_date = ? OR substr(started_at, 1, 10) = ?",
+                (today_str, today_str),
+            ).fetchall()
+        }
+
+    candidates: list[tuple[str, str, str]] = []  # (ticker, mode, reason)
+    seen = set(already_today)
+
+    def _has_report_today(sym: str) -> bool:
+        s = sym.replace(":", "_")
+        return rep_today.exists() and ((rep_today / f"{s}_arbitration.md").exists() or (rep_today / f"{s}_summary.md").exists())
+
+    def _mode_for(sym: str) -> str:
+        d = raw_today / sym
+        has_dw = d.exists() and ((d / f"{sym}_datawindow.json").exists() or (d / f"{sym}_datawindow.csv").exists())
+        return "deep_only" if has_dw else "full"
+
+    # Priority 1: Today's READY_FOR_RESEARCH PASS / force candidates already scraped on disk
+    triage_dir = config.BASE_DIR / "data" / "triage" / today_str
+    for sub in ("force", "_DEEP_RESEARCH"):
+        sub_p = triage_dir / sub
+        if sub_p.exists():
+            for item in sorted(sub_p.iterdir()):
+                if not item.is_dir():
+                    continue
+                sym = item.name.upper().strip()
+                if not sym or sym in seen or _has_report_today(sym):
+                    continue
+                has_dw = (item / f"{sym}_datawindow.json").exists() or (item / f"{sym}_datawindow.csv").exists() or _mode_for(sym) == "deep_only"
+                th_f = item / f"{sym}_thesis.json"
+                if th_f.exists():
+                    try:
+                        tv = ((json.loads(th_f.read_text(encoding="utf-8")).get("triage") or {}).get("triage") or "")
+                        if str(tv).upper() == "CUT":
+                            continue
+                    except Exception:
+                        pass
+                if has_dw:
+                    seen.add(sym)
+                    candidates.append((sym, "deep_only", f"Idle-GPU backfill: {sub} PASS candidate"))
+
+    # Priority 2: Held Schwab equity positions lacking today's report (skip mutual funds / money market / index ETFs)
+    pos_path = config.BASE_DIR / "data" / "schwab_positions_last.json"
+    skip_syms = {"SWVXX", "SNVXX", "SNOXX", "SPAXX", "SGOV", "BIL", "SWTSX", "SPY", "QQQ", "IWM", "DIA", "SMH", "VOO", "VTI"}
+    if pos_path.exists():
+        try:
+            pdata = json.loads(pos_path.read_text(encoding="utf-8")) or {}
+            held_map: dict[str, float] = {}
+            for a in (pdata.get("accounts") or []):
+                for p in (a.get("positions") or []):
+                    if str(p.get("asset_type") or "EQUITY").upper() != "EQUITY":
+                        continue
+                    s = str(p.get("symbol") or "").upper().strip()
+                    mv = float(p.get("market_value") or 0.0)
+                    if s and s not in skip_syms and float(p.get("quantity") or 0) > 0:
+                        held_map[s] = held_map.get(s, 0.0) + mv
+            for sym, _mv in sorted(held_map.items(), key=lambda kv: -kv[1]):
+                if sym in seen or _has_report_today(sym):
+                    continue
+                seen.add(sym)
+                candidates.append((sym, _mode_for(sym), "Idle-GPU backfill: Schwab core holding refresh"))
+        except Exception:
+            pass
+
+    # Priority 3: Active watch_targets with stale (< stale_cut) reports, closest to entry zone first
+    try:
+        from src.tracking.watch_manager import _get_connection as _wm_conn, _db_lock as _wm_lock
+        with _wm_lock:
+            with _wm_conn() as wconn:
+                wrows = wconn.cursor().execute(
+                    "SELECT ticker, date, ABS(COALESCE(distance_to_entry_pct, 999.0)) AS dist "
+                    "FROM watch_targets WHERE COALESCE(is_active, 1) = 1 "
+                    "AND COALESCE(status, '') NOT IN ('EXPIRED', 'TARGET_HIT', 'COMPLETED', 'SKIPPED_NO_PLAN') "
+                    "AND COALESCE(date, '') < ? ORDER BY dist ASC LIMIT 40",
+                    (stale_cut,),
+                ).fetchall()
+        for wr in wrows:
+            sym = str(wr[0] or "").upper().strip()
+            if not sym or sym in seen or sym in skip_syms or _has_report_today(sym):
+                continue
+            seen.add(sym)
+            candidates.append((sym, _mode_for(sym), f"Idle-GPU backfill: stale watch target ({wr[1]})"))
+    except Exception:
+        pass
+
+    if not candidates:
+        return []
+
+    added: list[dict] = []
+    with get_db() as conn:
+        c = conn.cursor()
+        try:
+            c.execute("ALTER TABLE active_research_jobs ADD COLUMN tier TEXT DEFAULT 'MID'")
+        except Exception:
+            pass
+        if c.execute("SELECT COUNT(*) FROM active_research_jobs WHERE status IN ('QUEUED', 'RUNNING')").fetchone()[0] > 0:
+            return []
+        for sym, mode, reason in candidates[:max_enqueue]:
+            jid = f"idle-{sym}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+            log_p = str(LOGS_DIR / f"{jid}.log")
+            c.execute(
+                "INSERT INTO active_research_jobs (job_id, ticker, mode, tier, stage, status, started_at, log_file, target_date, stage_detail) "
+                "VALUES (?, ?, ?, 'MID', 'QUEUED', 'QUEUED', ?, ?, ?, ?)",
+                (jid, sym, mode, datetime.now(timezone.utc).isoformat(), log_p, today_str, reason),
+            )
+            added.append({"job_id": jid, "ticker": sym, "mode": mode, "tier": "MID", "reason": reason})
+        conn.commit()
+    if added:
+        append_log(f"⚡ [Idle-GPU Backfill] Auto-queued {', '.join(x['ticker'] for x in added)} onto idle local GPU.")
+    return added
+
+
 def ensure_queue_watchdog():
-    """Ensure a background watchdog thread is running to periodically drain the queue."""
+    """Ensure a background watchdog thread is running to periodically drain the queue (and feed idle GPU)."""
     global _WATCHDOG_THREAD
     if _WATCHDOG_THREAD is not None and _WATCHDOG_THREAD.is_alive():
         return
 
     def _watchdog_loop():
-        logger.info("🛡️ [Queue Watchdog] Background research queue monitor active.")
+        global _LAST_IDLE_BACKFILL_TS
+        logger.info("🛡️ [Queue Watchdog] Background research queue monitor + idle-GPU feeder active.")
         while not _WATCHDOG_STOP.is_set():
             try:
                 reconcile_stale_running_jobs()
@@ -532,6 +714,12 @@ def ensure_queue_watchdog():
                     ).fetchone()[0]
                 if queued_count > 0:
                     dispatch_next_queued_job()
+                elif (time.time() - _LAST_IDLE_BACKFILL_TS) >= _IDLE_BACKFILL_COOLDOWN_SEC:
+                    _LAST_IDLE_BACKFILL_TS = time.time()
+                    if get_active_deep_research_count() == 0 and get_active_local_research_count() == 0:
+                        added = backfill_idle_gpu_queue(max_enqueue=1)
+                        if added:
+                            dispatch_next_queued_job()
             except Exception as e:
                 logger.debug(f"Queue watchdog error: {e}")
             _WATCHDOG_STOP.wait(timeout=10.0)
@@ -563,17 +751,28 @@ def dispatch_next_queued_job():
                     "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only'"
                 ).fetchall()
                 sorted_deep = _score_and_sort_queued_jobs(queued_deep)
-                for job in sorted_deep[:deep_slots_available]:
+                dispatched_deep = 0
+                for job in sorted_deep:
+                    if dispatched_deep >= deep_slots_available:
+                        break
                     jid = job["job_id"]
                     tkr = job["ticker"]
                     m = job["mode"]
                     dt = job["target_date"]
                     t_tier = job["tier"] or "MID"
+                    if c.execute(
+                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode != 'local_only'",
+                        (str(tkr or "").upper(),),
+                    ).fetchone():
+                        continue
                     c.execute(
-                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'STARTING', stage_detail = ?, started_at = ? WHERE job_id = ?",
+                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'STARTING', stage_detail = ?, started_at = ? WHERE job_id = ? AND status = 'QUEUED'",
                         (f"Starting Deep Research ({t_tier})", datetime.now(timezone.utc).isoformat(), jid)
                     )
                     conn.commit()
+                    if c.rowcount != 1:
+                        continue
+                    dispatched_deep += 1
 
                     worker_thread = threading.Thread(
                         target=run_research_worker,
@@ -589,30 +788,41 @@ def dispatch_next_queued_job():
                 "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only'"
             ).fetchone()[0]
 
-            # 2. Dispatch Local Research queue SECOND: ONLY if no deep research jobs are queued and slots are available
+            # 2. Dispatch Local Research queue SECOND: always gets unused slots (1 slot when 2 Deep are running, 3 slots when Deep is empty)
             active_deep = get_active_deep_research_count()
             active_local = get_active_local_research_count()
-            cap = local_slot_cap(has_queued_deep=(remaining_deep_queued > 0))
+            cap = local_slot_cap(has_queued_deep=(remaining_deep_queued > 0), queued_deep_count=remaining_deep_queued)
             local_slots_available = min(
                 MAX_CONCURRENT_LOCAL - active_local,
                 cap - active_local,
-                max(0, LLM_SLOTS - chat_reserve_count() - active_deep - active_local)
+                max(0, LLM_SLOTS - chat_reserve_count() - (active_deep * DEEP_SLOTS_PER_JOB) - active_local)
             )
             if local_slots_available > 0:
                 queued_local = c.execute(
                     "SELECT job_id, ticker, mode, target_date, stage_detail, tier FROM active_research_jobs WHERE status = 'QUEUED' AND mode = 'local_only'"
                 ).fetchall()
                 sorted_local = _score_and_sort_queued_jobs(queued_local)
-                for job in sorted_local[:local_slots_available]:
+                dispatched_local = 0
+                for job in sorted_local:
+                    if dispatched_local >= local_slots_available:
+                        break
                     jid = job["job_id"]
                     tkr = job["ticker"]
                     m = job["mode"]
                     dt = job["target_date"]
+                    if c.execute(
+                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode = 'local_only'",
+                        (str(tkr or "").upper(),),
+                    ).fetchone():
+                        continue
                     c.execute(
-                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'LOCAL_TRIAGE', stage_detail = 'Starting Local Triage', started_at = ? WHERE job_id = ?",
+                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'LOCAL_TRIAGE', stage_detail = 'Starting Local Triage', started_at = ? WHERE job_id = ? AND status = 'QUEUED'",
                         (datetime.now(timezone.utc).isoformat(), jid)
                     )
                     conn.commit()
+                    if c.rowcount != 1:
+                        continue
+                    dispatched_local += 1
 
                     worker_thread = threading.Thread(
                         target=run_research_worker,
@@ -626,8 +836,8 @@ def dispatch_next_queued_job():
 
 _STAGE_MARKERS = [
     (re.compile(r"\[Debate\]|\bdebate\b|Bull.*Bear", re.I), "Debate"),
+    (re.compile(r"\bPass 2-IND\b|\bindependent_gem\b|(?:launching|executing)\s+model\s+b\b", re.I), "Pass 2-IND — Independent"),
     (re.compile(r"Pass 2|pass2|Pine Gem|\bModel A\b", re.I), "Pass 2 — Pine Gem"),
-    (re.compile(r"\bIndependent\b|independent_gem|\bModel B\b|\bPass 2-IND\b", re.I), "Pass 2-IND — Independent"),
     (re.compile(r"\bArbitration\b|\barbitration\b|PM.*Judge|\bPonytail\b", re.I), "Arbitration — PM Judge"),
     (re.compile(r"Watch.*sync|watch_alerts|Tastytrade.*alert", re.I), "Watch Sync"),
 ]
@@ -709,6 +919,9 @@ def run_research_worker(
         # the same user-data-dir.
         env = os.environ.copy()
         env["RESEARCH_JOB_ID"] = job_id
+        env["RESEARCH_TICKER"] = ticker_u
+        if tier_u == "FULL":
+            env["DEEP_RESEARCH_VISION"] = "1"
         if force:
             env["FORCE_REDO_MODELS"] = "1"
         current_subproc = subprocess.Popen(
@@ -772,7 +985,7 @@ def run_research_worker(
             if not l_str:
                 continue
             _log_both(l_str)
-            detail = _detect_stage_detail(l_str)
+            detail = _detect_stage_detail(l_str) if phase_label.startswith("Deep") else None
             if detail and detail != last_detail:
                 last_detail = detail
                 _set_stage_detail(detail)
@@ -973,11 +1186,12 @@ def run_research_worker(
                     cmd.append("--skip-local")
             _run_subproc(cmd, f"Deep research phase [{tier_u}]")
 
-            # Verify reports exist before declaring success
+            # Verify reports exist before declaring success (unless pipeline intentionally skipped a CUT candidate)
             rep_chk_date = date_to_use or datetime.now().strftime("%Y-%m-%d")
             rep_file = config.BASE_DIR / "reports" / rep_chk_date / f"{ticker_u}_summary.md"
             arb_file = config.BASE_DIR / "reports" / rep_chk_date / f"{ticker_u}_arbitration.md"
-            if not rep_file.exists() and not arb_file.exists():
+            skipped_cut = any("resolved to CUT triage" in ln or "Skipping Models A/B (NO TRADE)" in ln for ln in recent_lines)
+            if not rep_file.exists() and not arb_file.exists() and not skipped_cut:
                 raise RuntimeError(f"Deep research completed but generated no report files in reports/{rep_chk_date}/")
 
         # Step 3: Sync Watch Alerts in Background (Targeted to ticker)
@@ -1024,7 +1238,7 @@ def run_research_worker(
         try:
             with get_db() as c_db:
                 row = c_db.cursor().execute(
-                    "SELECT gate_status FROM suggestions WHERE LOWER(ticker) = ? AND source = 'judge' AND date >= date('now', '-3 days') ORDER BY id DESC LIMIT 1",
+                    "SELECT gate_status FROM suggestions WHERE LOWER(ticker) = ? AND source IN ('contract', 'judge') AND date >= date('now', '-3 days') ORDER BY id DESC LIMIT 1",
                     (ticker_u.lower(),)
                 ).fetchone()
                 if row and row["gate_status"] == "PASS":
@@ -1063,6 +1277,11 @@ def run_research_worker(
                 )
                 conn.commit()
     finally:
+        try:
+            from src.utils.research_wrap_up import clear_wrap_up
+            clear_wrap_up(job_id, ticker_u)
+        except Exception:
+            pass
         ACTIVE_RESEARCH_WORKERS.pop(job_id, None)
         ACTIVE_RESEARCH_SUBPROCS.pop(job_id, None)
         dispatch_next_queued_job()

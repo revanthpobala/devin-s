@@ -17,7 +17,10 @@ from zoneinfo import ZoneInfo
 
 import sqlite3
 
-import psutil
+try:
+    import psutil
+except ImportError:  # pragma: no cover
+    psutil = None  # type: ignore[assignment]
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -863,11 +866,59 @@ def _build_local_research_dossier(target_date: str, ticker_u: str, fetch_live_pr
     if stale_data:
         spot_header += f" | ⚠️ **STALE DATA** (not scored)"
 
+    # Re-evaluate live structural posture / lane / measured vehicle from Data Window when stored thesis had `mode: NONE`
+    s_lane = str(triage_info.get("setup_lane") or "").strip().upper()
+    posture_txt = triage_info.get("structural_posture")
+    unlock_txt = triage_info.get("unlock_trigger")
+    rec_veh = triage_info.get("recommended_vehicle")
+    veh_badge = triage_info.get("vehicle_badge")
+    if (not posture_txt or mode in ("NONE", "N/A", "")) and dw:
+        try:
+            from src.logic.data_window_filter import run_data_window_filter
+            _dw_vals = dw.get("values") if isinstance(dw.get("values"), dict) else dw
+            _live_tr = run_data_window_filter(
+                ticker_u, _dw_vals,
+                realvol_10d=triage_info.get("realvol_10d") or dw.get("realvol_10d"),
+                ret_10d=triage_info.get("ret_10d") or dw.get("ret_10d"),
+            )
+            if _live_tr and not _live_tr.get("bad_data"):
+                s_lane = str(_live_tr.get("setup_lane") or s_lane or "WATCH_SHADOW").upper()
+                posture_txt = _live_tr.get("structural_posture") or posture_txt
+                unlock_txt = _live_tr.get("unlock_trigger") or unlock_txt
+                rec_veh = _live_tr.get("recommended_vehicle") or rec_veh
+                veh_badge = _live_tr.get("vehicle_badge") or veh_badge
+                if entry_low is None and (_live_tr.get("long_plan") or {}).get("zone", [None, None])[0]:
+                    _lz = _live_tr["long_plan"]["zone"]
+                    entry_low, entry_high = _lz[0], _lz[1]
+                    no_levels = False
+        except Exception:
+            pass
+    try:
+        from src.tracking.forward_log import measurement_badge as _mb_loc
+        lane_badge = _mb_loc(s_lane) if s_lane and s_lane not in ("NONE", "WATCH_SHADOW") else "WATCH"
+        if rec_veh and not veh_badge:
+            veh_badge = _mb_loc(rec_veh)
+    except Exception:
+        lane_badge = "WATCH"
+
+    eff_lane_display = s_lane if (s_lane and s_lane != "NONE") else (mode if mode not in ("NONE", "") else "STRUCTURAL_WATCH")
+    mode_sfx = f" · Pine Signal: `{mode}`" if mode and mode not in ("NONE", "N/A", eff_lane_display) else ""
+    lane_line = f"> **Setup Lane**: **`{eff_lane_display}`** (`{lane_badge}`){mode_sfx}"
+    if posture_txt:
+        lane_line += f" | **Structure**: {posture_txt}"
+    veh_line = ""
+    if unlock_txt or rec_veh:
+        u_part = f"**Unlock Trigger**: {unlock_txt}" if unlock_txt else ""
+        v_part = f"**Best Vehicle**: **`{rec_veh}`** (`{veh_badge}`)" if rec_veh else ""
+        veh_line = "> " + " | ".join(p for p in (u_part, v_part) if p) + "\n"
+
     lines = [
         f"# {ticker_u} | LOCAL RESEARCH DOSSIER ({target_date})\n",
         f"> **System Decision**: **{raw_dec}** | **Score / Conviction**: **{conv_str}** | **Setup**: **{setup}**\n",
-        f"> **Lane / Mode**: `{mode}`\n",
+        f"{lane_line}\n",
     ]
+    if veh_line:
+        lines.append(veh_line)
     if spot_header:
         lines.append(f"{spot_header}\n")
     lines.extend([
@@ -1015,18 +1066,25 @@ def get_report_bundle(date: str, ticker: str):
 
     cached = _REPORT_BUNDLE_CACHE.get(cache_key)
     if cached and (now_ts - cached[0] < _REPORT_CACHE_TTL):
-        res = dict(cached[1])
-        try:
-            with get_db() as conn:
-                r = conn.cursor().execute(
-                    "SELECT last_price FROM watch_targets WHERE ticker = ? ORDER BY date DESC LIMIT 1",
-                    (ticker_u,)
-                ).fetchone()
-                if r and r["last_price"]:
-                    res["live_price"] = float(r["last_price"])
-        except Exception:
-            pass
-        return res
+        c_date = cached[1].get("date") or date
+        rep_d = config.BASE_DIR / "reports" / str(c_date)
+        disk_mtime = max(
+            (f.stat().st_mtime for n in (f"{ticker_u}_arbitration.md", f"{ticker_u}_summary.md", f"{ticker_u}_independent.md", f"{ticker_u}_report.json") if (f := rep_d / n).exists()),
+            default=0.0,
+        )
+        if disk_mtime <= cached[0]:
+            res = dict(cached[1])
+            try:
+                with get_db() as conn:
+                    r = conn.cursor().execute(
+                        "SELECT last_price FROM watch_targets WHERE ticker = ? ORDER BY date DESC LIMIT 1",
+                        (ticker_u,)
+                    ).fetchone()
+                    if r and r["last_price"]:
+                        res["live_price"] = float(r["last_price"])
+            except Exception:
+                pass
+            return res
 
     raw_root = config.BASE_DIR / "data" / "raw"
     rep_root = config.BASE_DIR / "reports"
@@ -1091,15 +1149,27 @@ def get_report_bundle(date: str, ticker: str):
                     except Exception:
                         pass
 
-    # 3. Triage root
+    # 3. Triage root (check exact ticker folder/prefix `${ticker_u}_` instead of `**/${ticker_u}*`
+    #    which falsely matched single-letter tickers like `U` -> `UBER`/`UNH` or `A` -> `AAPL`/`AMZN`!)
     if triage_root.exists():
         for d in triage_root.iterdir():
             if d.is_dir() and d.name.startswith("202"):
-                if list(d.glob(f"**/{ticker_u}*.md")):
+                t_dirs = [d / ticker_u] + [d / sub / ticker_u for sub in ("_DEEP_RESEARCH", "force", "WATCH", "CUT")]
+                has_t_md = any(
+                    td.is_dir() and any(f.suffix == ".md" and f.name.upper().startswith(f"{ticker_u}_") for f in td.iterdir())
+                    for td in t_dirs
+                )
+                if has_t_md:
                     md_dates_set.add(d.name)
-                elif list(d.glob(f"**/{ticker_u}_thesis.json")) or list(d.glob(f"**/{ticker_u}_triage.json")):
+                elif (d / f"{ticker_u}_triage.json").exists() or any(
+                    (td / f"{ticker_u}_thesis.json").exists() or (td / f"{ticker_u}_triage.json").exists()
+                    for td in t_dirs if td.is_dir()
+                ):
                     other_dates_set.add(d.name)
-                if list(d.glob(f"**/{ticker_u}*datawindow*")):
+                if any(
+                    (td / f"{ticker_u}_datawindow.json").exists() or (td / f"{ticker_u}_datawindow.csv").exists()
+                    for td in t_dirs if td.is_dir()
+                ):
                     scrape_dates_set.add(d.name)
 
     # 4. Alert & suggestions DB
@@ -1222,6 +1292,9 @@ def get_report_bundle(date: str, ticker: str):
                 i_md = i_cand.read_text(encoding="utf-8")
             except Exception:
                 pass
+
+        if a_md and "GATE_ONLY PRE-FILTER" in a_md[:160] and s_md and "GATE_ONLY PRE-FILTER" not in s_md[:160]:
+            a_md = None
 
         # 4. Triage fallback if no reports in rep or raw
         if not s_md and not i_md and not a_md and triage_root.exists():
@@ -1615,23 +1688,29 @@ def get_report_bundle(date: str, ticker: str):
 
     user_position = None
     trade_ideas = []
+    index_setup_payload = None
     try:
         from src.logic.trade_ideas_generator import generate_trade_ideas_for_target
         if watch_levels:
             sp = watch_levels.get("shares_plan") or {}
             op = watch_levels.get("options_plan") or {}
             om = watch_levels.get("options_menu") or {}
+            lv_used = om.get("levels_used") or {}
+            t_sp = om.get("tactical_spread") or {}
             opt_summary = (
                 op.get("summary")
-                or (om.get("tactical_spread") or {}).get("summary")
-                or (om.get("income_or_csp") or {}).get("summary")
+                or t_sp.get("summary")
+                or (om.get("leaps") or {}).get("summary")
                 or op.get("structure")
             )
             opt_struct = (
                 op.get("structure")
-                or (om.get("tactical_spread") or {}).get("structure")
+                or t_sp.get("structure")
                 or "Bull Call Spread"
             )
+            opt_r = op.get("r_at_t1") if op.get("r_at_t1") is not None else t_sp.get("r_at_t1")
+            eff_stop = sp.get("tactical_stop") or lv_used.get("stop")
+            eff_t1 = sp.get("target_1") or lv_used.get("t1")
             target_dict = {
                 "ticker": ticker_u,
                 "last_price": live_price,
@@ -1641,15 +1720,44 @@ def get_report_bundle(date: str, ticker: str):
                 "breakout_stop": sp.get("breakout_stop"),
                 "entry_zone_low": sp.get("entry_zone_low"),
                 "entry_zone_high": sp.get("entry_zone_high"),
-                "tactical_stop": sp.get("tactical_stop"),
-                "target_1": sp.get("target_1"),
+                "tactical_stop": eff_stop,
+                "target_1": eff_t1,
                 "target_2": sp.get("target_2"),
                 "verdict": watch_levels.get("verdict"),
                 "judge_verdict": watch_levels.get("judge_verdict"),
                 "options_summary": opt_summary,
                 "options_structure": opt_struct,
+                "options_r_at_t1": opt_r,
             }
             trade_ideas = generate_trade_ideas_for_target(target_dict)
+
+        # For Big-4 Index ETFs (SPY/QQQ/IWM/SMH), prepend live 0DTE Condor + Intraday + Swing setups from Index Engine
+        if ticker_u in ("SPY", "QQQ", "IWM", "SMH"):
+            from src.logic.index_trade_engine import get_index_setup
+
+            index_setup_payload = get_index_setup(ticker_u, spot=float(live_price or spot_price or 0.0))
+            if index_setup_payload:
+                idx_cards = []
+                for idx_i, tr in enumerate(index_setup_payload.get("active_trades") or []):
+                    is_live = tr.get("state") in ("TRIGGERED", "RE_ARMED")
+                    legs_sfx = f" · {tr['legs_text']}" if tr.get("legs_text") else ""
+                    _meas = tr.get("measurement") or {}
+                    _m_badge = _meas.get("badge") or ("MEASURED" if tr.get("measured") else "FWD LOG")
+                    idx_cards.append({
+                        "id": f"idx_engine_{idx_i}",
+                        "category": f"{tr.get('horizon', '0DTE')} INDEX ENGINE · {_m_badge}",
+                        "badge": f"{tr.get('state')} {tr.get('side') or ''}".strip(),
+                        "color": "emerald" if (is_live and tr.get("side") == "LONG") else (
+                            "cyan" if tr.get("side") == "CONDOR" else ("rose" if tr.get("side") == "SHORT" else "blue")
+                        ),
+                        "title": f"{ticker_u} {tr.get('structure')}{legs_sfx}",
+                        "action": f"{tr.get('why') or ''} ({tr.get('time_box') or 'RTH'})".strip(),
+                        "metrics": f"E: {tr.get('entry_text') or '–'} | S: {tr.get('stop_text') or '–'} | T: {tr.get('target_text') or '–'}"
+                                   + (f" | {tr['pricing_text']}" if tr.get("pricing_text") else ""),
+                        "rationale": tr.get("why") or "Big-4 Index Trade Engine",
+                    })
+                if idx_cards:
+                    trade_ideas = idx_cards + trade_ideas
     except Exception as te:
         logger.debug(f"Could not generate trade ideas for {ticker_u}: {te}")
 
@@ -1727,13 +1835,17 @@ def get_report_bundle(date: str, ticker: str):
         or (arbitration_md and not arbitration_md.startswith(f"# {ticker_u} | LOCAL RESEARCH DOSSIER") and not arbitration_md.startswith(f"# {ticker_u} | TACTICAL RADAR"))
     )
 
+    dual_lens = _build_dual_lens_decision(ticker_u, live_price or spot_price, watch_levels)
+
     result_payload = {
         "ticker": ticker_u,
         "date": target_date,
         "live_price": live_price,
         "spot_price": spot_price,
         "user_position": user_position,
+        "dual_lens": dual_lens,
         "trade_ideas": trade_ideas,
+        "index_setup": index_setup_payload,
         "available_dates": available_dates,
         "historical_timeline": timeline,
         "summary_md": summary_md,
@@ -1757,6 +1869,296 @@ def get_report_bundle(date: str, ticker: str):
     return result_payload
 
 
+def _build_dual_lens_decision(
+    ticker: str,
+    live_price: Optional[float],
+    watch_levels: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build side-by-side Dual-Lens trade decisions:
+      1. without_position ('Standalone / Fresh Capital' — never suppressed by MANAGE mode!)
+      2. with_position ('With Your Schwab Position' — core hold rule, portfolio %, & 100-sh CC lot math)
+    """
+    import math
+    from src.logic.layered_entry import build_layers
+
+    sym = str(ticker or "").upper().strip()
+    wl = watch_levels or {}
+    if not wl:
+        try:
+            rep_root = config.BASE_DIR / "reports"
+            cands = sorted(rep_root.glob(f"202*/{sym.replace(':', '_')}_watch_levels.json"), reverse=True) if rep_root.exists() else []
+            if cands:
+                wl = json.loads(cands[0].read_text(encoding="utf-8")) or {}
+        except Exception:
+            wl = {}
+
+    sp = (wl.get("shares_plan") or {}) if isinstance(wl, dict) else {}
+    om_lv = ((wl.get("options_menu") or {}).get("levels_used") or {}) if isinstance(wl, dict) else {}
+    op = (wl.get("options_plan") or {}) if isinstance(wl, dict) else {}
+
+    px = float(live_price or wl.get("spot_price") or 0.0)
+    if px <= 0:
+        try:
+            from src.tracking.execution_validator import get_bars_since_date
+            from datetime import timedelta
+            dfb = get_bars_since_date(sym, (datetime.now() - timedelta(days=15)).strftime("%Y-%m-%d"), allow_network=False)
+            if dfb is not None and not dfb.empty:
+                px = float(dfb["Close"].iloc[-1])
+        except Exception:
+            px = 0.0
+
+    sa_p = (wl.get("standalone_plan") or {}) if isinstance(wl, dict) else {}
+    stop = float(sp.get("tactical_stop") or sa_p.get("tactical_stop") or om_lv.get("stop") or 0.0)
+    t1 = float(sp.get("target_1") or sa_p.get("target_1") or om_lv.get("t1") or 0.0)
+    t2 = float(sp.get("target_2") or sa_p.get("target_2") or 0.0)
+    atr = float(wl.get("atr14") or (px * 0.028 if px > 0 else 0.0))
+    ez_l = float(sp.get("entry_zone_low") or sa_p.get("entry_zone_low") or 0.0)
+    ez_h = float(sp.get("entry_zone_high") or sa_p.get("entry_zone_high") or 0.0)
+    is_short = str(wl.get("side") or sp.get("side") or "LONG").upper() == "SHORT" or (0 < t1 < stop)
+
+    verdict_wl = str(wl.get("verdict") or "").upper()
+    is_manage_wl = bool(
+        str(wl.get("kind") or "").upper() == "MANAGE"
+        or str(wl.get("status") or "").upper() == "IN_TRADE"
+        or verdict_wl in ("HOLD", "TRIM", "EXIT")
+    )
+    gate_reasons_wl = wl.get("gate_reasons") or wl.get("contract_failures") or []
+    standalone_gate_failed = bool(
+        (not is_manage_wl and (wl.get("level_gate_rejected") or "CASH_SKIP" in verdict_wl or "AVOID" in verdict_wl))
+        or sa_p.get("standalone_gate_passed") is False
+    )
+
+    # 1. Reconstruct Standalone Entry Zone only when MANAGE mode zeroed entry_zone_low/high (never on gate-rejected non-held runs!)
+    reconstructed = False
+    if is_manage_wl and not is_short and (ez_l <= 0 or ez_h <= 0) and px > 0 and stop > 0 and t1 > stop and px > stop:
+        reconstructed = True
+        rr2_ceil = round((t1 + 2.0 * stop) / 3.0, 2)
+        eff_hi = min(round(px - 0.15 * atr, 2), rr2_ceil) if rr2_ceil > stop + 0.5 * atr else round((px + stop) / 2.0, 2)
+        eff_lo = round(max(stop + max(0.75 * atr, 0.015 * px), eff_hi - 0.55 * atr), 2)
+        if stop < eff_lo <= eff_hi:
+            ez_l, ez_h = eff_lo, eff_hi
+
+    if is_short:
+        rr_mkt = round((px - t1) / (stop - px), 2) if (stop > px > t1 > 0) else None
+        rr_mkt_t2 = round((px - t2) / (stop - px), 2) if (stop > px > t2 > 0) else None
+        if px > 0 and ez_l > 0 and ez_l < px and (rr_mkt is None or rr_mkt < 2.0):
+            rr2_short_flr = round((t1 + 2.0 * stop) / 3.0, 2) if (stop > t1 > 0) else 0.0
+            clamped_lo = max(ez_l, rr2_short_flr, round(px + 0.05, 2))
+            if clamped_lo <= ez_h and clamped_lo < stop:
+                ez_l = clamped_lo
+            elif ez_h < px:
+                ez_l = ez_h = 0.0
+        rr_zone = round((ez_l - t1) / (stop - ez_l), 2) if (stop > ez_l > t1 > 0) else None
+        lay = None
+    else:
+        rr_mkt = round((t1 - px) / (px - stop), 2) if (px > stop > 0 and t1 > px) else None
+        rr_mkt_t2 = round((t2 - px) / (px - stop), 2) if (px > stop > 0 and t2 > px) else None
+        # Never place a resting buy limit above live spot:
+        # - If R:R at live >= 2.0 and spot <= ez_h, cap ez_h at spot -> EXECUTE NOW @ spot.
+        # - If R:R at live < 2.0 and ez_h >= spot (e.g. AMZN $252.29 > live $251.50), clamp ez_h to <= min(spot - 0.05, 2.0R ceiling).
+        if px > 0 and ez_h >= px:
+            if rr_mkt is not None and rr_mkt >= 2.0 and not standalone_gate_failed:
+                ez_h = round(px, 2)
+                ez_l = round(min(ez_l, ez_h), 2) if ez_l > 0 else ez_h
+            else:
+                rr2_ceil_c = round((t1 + 2.0 * stop) / 3.0, 2) if (t1 > stop > 0) else 0.0
+                clamped_hi = min(ez_h, rr2_ceil_c, round(px - 0.05, 2)) if rr2_ceil_c > 0 else round(px - 0.05, 2)
+                if ez_l > 0 and stop < ez_l <= clamped_hi:
+                    ez_h = clamped_hi
+                    if standalone_gate_failed and is_manage_wl and (t1 - ez_h) / (ez_h - stop) >= 2.0 - 1e-9:
+                        standalone_gate_failed = False
+                else:
+                    ez_l = ez_h = 0.0
+        rr_zone = round((t1 - ez_h) / (ez_h - stop), 2) if (ez_h > stop > 0 and t1 > ez_h) else None
+        lay = None
+        if px > 0 and stop > 0 and ez_l > 0 and ez_h > 0 and stop < ez_l <= ez_h < t1 and px < t1:
+            # Align rr_min=2.0 with sa_verdict so <2.0R setups emit LIMIT rungs only (never a contradictory MARKET rung!)
+            lay = build_layers(px, ez_l, ez_h, stop, t1, atr, 500.0, rr_min=2.0, pyramid=True)
+
+    if standalone_gate_failed and not reconstructed:
+        why_rej = str(gate_reasons_wl[0]) if gate_reasons_wl and not is_manage_wl else f"Zone R:R {rr_zone or 0:.2f}R / stop geometry below desk floor"
+        sa_verdict = "AVOID — GATE REJECTED"
+        sa_summary = f"Standalone fresh-capital gate rejected ({why_rej}); levels shown for reference only."
+        lay = None
+    elif is_short and stop > 0 and px >= stop:
+        sa_verdict = "INVALIDATED — STOP BREACHED"
+        sa_summary = f"Spot ${px:.2f} breached short invalidation ${stop:.2f}; stand aside until fresh levels form."
+    elif is_short and t1 > 0 and 0 < px <= t1:
+        sa_verdict = "TARGET 1 REACHED — DO NOT CHASE"
+        sa_summary = f"Spot ${px:.2f} already reached downside T1 ${t1:.2f}; do not initiate new shorts here."
+    elif is_short and rr_mkt is not None:
+        sa_verdict = "BEAR PUT SPREAD (R:R >= 2.0)" if rr_mkt >= 2.0 else "SHORT ON RALLY TO ZONE"
+        sa_summary = f"Short setup @ ${px:.2f}: {rr_mkt:.2f}R to downside T1 ${t1:.2f} against stop ${stop:.2f} (defined-risk puts only)."
+    elif not is_short and stop > 0 and 0 < px <= stop:
+        sa_verdict = "INVALIDATED — STOP BREACHED"
+        sa_summary = f"Spot ${px:.2f} is at/below stop ${stop:.2f}; stand aside until structure re-bases."
+    elif not is_short and t1 > 0 and px >= t1:
+        sa_verdict = "TARGET 1 REACHED — DO NOT CHASE"
+        sa_summary = f"Spot ${px:.2f} already reached T1 ${t1:.2f}" + (f" ({rr_mkt_t2:.2f}R left to T2 ${t2:.2f})." if rr_mkt_t2 else "; wait for pullback or re-arm.")
+    elif rr_mkt is not None and rr_mkt >= 2.0:
+        sa_verdict = "EXECUTE NOW (R:R >= 2.0)"
+        sa_summary = f"Execute now @ ${px:.2f} (market / marketable limit <= ${px:.2f}): clears {rr_mkt:.2f}R to T1 ${t1:.2f} against stop ${stop:.2f}."
+    elif rr_zone is not None and rr_zone < 2.0:
+        sa_verdict = "STAND ASIDE — SUB-2.0R ZONE"
+        sa_summary = f"Zone ${ez_l:.2f}–${ez_h:.2f} offers only {rr_zone:.2f}R to T1 ${t1:.2f} against stop ${stop:.2f} (< 2.0R floor); do not chase."
+        lay = None
+    elif ez_h > 0 and px > 0 and ez_l <= px <= ez_h:
+        sa_verdict = "IN BUY ZONE — SCALE TRANCHE L1"
+        sa_summary = f"Spot ${px:.2f} is inside entry zone ${ez_l:.2f}–${ez_h:.2f} ({rr_mkt or rr_zone or 0:.2f}R to T1 ${t1:.2f})."
+    elif not is_short and ez_h > 0 and stop > 0 and t1 > ez_h:
+        t2_note = f" ({rr_mkt_t2:.2f}R to T2 ${t2:.2f})" if rr_mkt_t2 else ""
+        sa_verdict = "BUY ON PULLBACK / PYRAMID LIMITS"
+        sa_summary = (
+            f"At ${px:.2f}, immediate R:R to T1 ${t1:.2f} is {rr_mkt or 0:.2f}R{t2_note}. "
+            f"Work resting pyramid limits at ${ez_l:.2f}–${ez_h:.2f} ({rr_zone or 0:.2f}R+ to T1, stop ${stop:.2f})."
+        )
+    else:
+        sa_verdict = "STAND ASIDE / AWAIT LEVELS"
+        sa_summary = "Run fresh Deep Research to anchor standalone entry, stop, and target levels."
+
+    without_pos = {
+        "verdict": sa_verdict,
+        "summary": sa_summary,
+        "reconstructed_from_manage": reconstructed,
+        "entry_zone_low": round(ez_l, 2) if ez_l > 0 else None,
+        "entry_zone_high": round(ez_h, 2) if ez_h > 0 else None,
+        "stop": round(stop, 2) if stop > 0 else None,
+        "target_1": round(t1, 2) if t1 > 0 else None,
+        "target_2": round(t2, 2) if t2 > 0 else None,
+        "rr_at_market": rr_mkt,
+        "rr_to_t2": rr_mkt_t2,
+        "rr_at_zone": rr_zone,
+        "tranches": (lay or {}).get("tranches") or [],
+        "options_alternative": op.get("summary") if op else None,
+    }
+
+    pos_path = config.BASE_DIR / "data" / "schwab_positions_last.json"
+    tot_port = 0.0
+    tot_sh = 0.0
+    cost_sum = 0.0
+    mkt_sum = 0.0
+    accts_out = []
+    if pos_path.exists():
+        try:
+            pdata = json.loads(pos_path.read_text(encoding="utf-8")) or {}
+            accts = pdata.get("accounts") or []
+            tot_port = float(pdata.get("total_liquidation_value") or sum(float(a.get("liquidation_value") or 0) for a in accts))
+            mm_syms = {"SWVXX", "SNVXX", "SNOXX", "SPAXX", "SGOV", "BIL"}
+            for a in accts:
+                cash = float(a.get("cash_balance") or 0.0)
+                mm_val = sum(float(p.get("market_value") or 0.0) for p in (a.get("positions") or []) if str(p.get("symbol") or "").upper() in mm_syms)
+                for p in (a.get("positions") or []):
+                    psym = str(p.get("symbol") or "").upper()
+                    if psym == sym or (sym in ("GOOGL", "GOOG") and psym in ("GOOGL", "GOOG")):
+                        q = float(p.get("quantity") or 0.0)
+                        avg_c = float(p.get("average_price") or 0.0)
+                        mv = float(p.get("market_value") or (q * px))
+                        if q > 0:
+                            tot_sh += q
+                            cost_sum += q * avg_c
+                            mkt_sum += mv
+                            nxt_100 = math.ceil(q / 100.0) * 100 if (q % 100) != 0 else int(q) + 100
+                            gap_100 = round(nxt_100 - q, 4)
+                            accts_out.append({
+                                "account": a.get("account_number"),
+                                "shares": round(q, 4),
+                                "avg_cost": round(avg_c, 2),
+                                "market_value": round(mv, 2),
+                                "dry_powder_usd": round(cash + mm_val, 2),
+                                "next_cc_lot_target": int(nxt_100),
+                                "shares_to_next_cc_lot": gap_100,
+                                "cost_to_next_cc_lot_usd": round(gap_100 * (px or avg_c), 2),
+                            })
+        except Exception:
+            pass
+
+    if tot_sh > 0:
+        w_avg = round(cost_sum / tot_sh, 2) if tot_sh > 0 else 0.0
+        eff_mv = round(tot_sh * px, 2) if px > 0 else round(mkt_sum, 2)
+        unrl_pnl = round(eff_mv - cost_sum, 2)
+        unrl_pct = round((eff_mv - cost_sum) / cost_sum * 100.0, 1) if cost_sum > 0 else 0.0
+        wt_pct = round(eff_mv / tot_port * 100.0, 1) if tot_port > 0 else 0.0
+        is_core = bool(wt_pct >= 10.0 or sym in ("GOOGL", "GOOG", "AMZN", "MSFT", "AAPL", "META", "NVDA"))
+        top_a = max(accts_out, key=lambda x: x["shares"]) if accts_out else None
+        lot_note = ""
+        if top_a and 0 < top_a["shares_to_next_cc_lot"] <= 40:
+            lot_note = (
+                f" Adding +{top_a['shares_to_next_cc_lot']:.2f} sh (~${top_a['cost_to_next_cc_lot_usd']:,.0f} vs "
+                f"${top_a['dry_powder_usd']:,.0f} dry powder) in {top_a['account']} rounds to "
+                f"{top_a['next_cc_lot_target']} sh ({top_a['next_cc_lot_target']//100} covered-call lots)."
+            )
+        has_zone = ez_l > 0 and ez_h > 0 and not standalone_gate_failed and (rr_zone is None or rr_zone >= 2.0 - 1e-9)
+        can_exec_now = bool(not is_short and rr_mkt is not None and rr_mkt >= 2.0 and not standalone_gate_failed and (not ez_h or px <= ez_h + 0.01))
+        rr2_hint = round((t1 + 2.0 * stop) / 3.0, 2) if (not is_short and t1 > stop > 0) else 0.0
+        wait_txt = (
+            f"await pullback <= ${rr2_hint:.2f} (2.0R ceiling, below live ${px:.2f}) before adding"
+            if (rr2_hint > stop > 0 and px > rr2_hint)
+            else "hold without adding at market until fresh 2.0R+ pullback levels form"
+        )
+        if wt_pct >= 25.0:
+            wp_verdict = "HOLD CORE · EXECUTE ADD NOW" if can_exec_now else "HOLD CORE · SELECTIVE PULLBACK ADD ONLY"
+            add_txt = (
+                f"live ${px:.2f} already clears {rr_mkt:.2f}R — execute selective add now (<= ${px:.2f})"
+                if can_exec_now else
+                (f"only add via pullback limits below spot (${ez_l:.2f}–${ez_h:.2f}, {rr_zone:.2f}R)" if has_zone else wait_txt)
+            )
+            wp_summary = (
+                f"You hold {tot_sh:.2f} sh @ ${w_avg:.2f} (${eff_mv:,.0f} = {wt_pct:.1f}% of portfolio, "
+                f"{'+' if unrl_pnl >= 0 else ''}${unrl_pnl:,.0f} / {unrl_pct:+.1f}%). "
+                f"Core compounder rule: DO NOT trim unless business fundamentals break; because weight is {wt_pct:.1f}%, "
+                f"{add_txt}.{lot_note}"
+            )
+        else:
+            if can_exec_now:
+                wp_verdict = "HOLD CORE · EXECUTE ADD NOW" if is_core else "MANAGE POSITION · EXECUTE ADD NOW"
+                acc_txt = f"execute add now @ ${px:.2f} ({rr_mkt:.2f}R to T1 ${t1:.2f}, stop ${stop:.2f})"
+            elif has_zone:
+                wp_verdict = "HOLD CORE · ACCUMULATE ON PULLBACK" if is_core else "MANAGE POSITION · LIMIT BELOW SPOT"
+                acc_txt = f"rest pullback limits below live spot in ${ez_l:.2f}–${ez_h:.2f} ({rr_zone:.2f}R to T1 ${t1:.2f})"
+            else:
+                wp_verdict = "HOLD CORE" if is_core else "MANAGE POSITION"
+                acc_txt = wait_txt
+            wp_summary = (
+                f"You hold {tot_sh:.2f} sh @ ${w_avg:.2f} (${eff_mv:,.0f} = {wt_pct:.1f}% of portfolio, "
+                f"{'+' if unrl_pnl >= 0 else ''}${unrl_pnl:,.0f} / {unrl_pct:+.1f}%). "
+                f"Hold core unless thesis breaks; {acc_txt}.{lot_note}"
+            )
+        with_pos = {
+            "held": True,
+            "is_core_compounder": is_core,
+            "verdict": wp_verdict,
+            "summary": wp_summary,
+            "total_shares": round(tot_sh, 4),
+            "avg_cost": w_avg,
+            "market_value": eff_mv,
+            "unrealized_pnl": unrl_pnl,
+            "unrealized_pct": unrl_pct,
+            "portfolio_weight_pct": wt_pct,
+            "accounts": accts_out,
+        }
+    else:
+        with_pos = {
+            "held": False,
+            "is_core_compounder": False,
+            "verdict": "NO SCHWAB POSITION HELD",
+            "summary": "You hold 0 shares in Schwab — execute directly from the Standalone Fresh-Capital plan.",
+            "total_shares": 0.0,
+            "accounts": [],
+        }
+
+    return {"without_position": without_pos, "with_position": with_pos}
+
+
+@router.post("/api/research/backfill-idle")
+def trigger_idle_gpu_backfill(max_enqueue: int = 2):
+    """Manually or programmatically enqueue top unresearched/stale tickers onto idle local GPU slots."""
+    from src.ui.services.research_queue import backfill_idle_gpu_queue, dispatch_next_queued_job
+    added = backfill_idle_gpu_queue(max_enqueue=max(1, min(int(max_enqueue), 10)), _allow_test=True)
+    if added:
+        dispatch_next_queued_job()
+    return {"success": True, "enqueued": added, "count": len(added)}
+
+
 @router.get("/api/research/{ticker}/report-json")
 def get_report_json(ticker: str, date: Optional[str] = None):
     """The structured contract report object that feeds the Decision tab ({T}_report.json)."""
@@ -1771,7 +2173,12 @@ def get_report_json(ticker: str, date: Optional[str] = None):
     if not path:
         raise HTTPException(status_code=404, detail="no structured report json for this ticker")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        rep = json.loads(path.read_text(encoding="utf-8"))
+        wl_path = path.parent / f"{safe}_watch_levels.json"
+        wl = json.loads(wl_path.read_text(encoding="utf-8")) if wl_path.exists() else {"shares_plan": rep.get("plan") or {}, "options_menu": rep.get("options_menu") or {}, "side": rep.get("side")}
+        live_px = float((rep.get("as_of") or {}).get("live") or (rep.get("as_of") or {}).get("close") or 0.0)
+        rep["dual_lens"] = _build_dual_lens_decision(ticker_u, live_px or None, wl)
+        return rep
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"report json unreadable: {e}")
 
@@ -2178,6 +2585,157 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
     if _INDEX_CACHE.get("data"):
         data["indexes"] = _INDEX_CACHE["data"].get("indexes", [])
 
+    # 8. Attach 5-Factor Mechanical Index Direction Compass for Big-4 ETFs (replaces synthetic P/C hype)
+    if sym in ("SPY", "QQQ", "IWM", "SMH"):
+        try:
+            from src.data.etf_flow_engine import get_etf_matrix_with_fallback
+            from src.clients.quote_router import get_quote_router
+
+            mat = get_etf_matrix_with_fallback() or {}
+            rec = (mat.get("etfs") or {}).get(sym) or {}
+            idx_setup = rec.get("index_setup") or {}
+            ip = idx_setup.get("intraday_plan") or {}
+            raw_ig = rec.get("intraday_gex") or {}
+            has_intra_gex = str(raw_ig.get("regime") or "UNKNOWN").upper() not in ("", "UNKNOWN", "UNAVAILABLE")
+            ig = raw_ig if has_intra_gex else (rec.get("gex") or {})
+            gex_scope_lbl = "0DTE Dealer GEX" if has_intra_gex else "45DTE Dealer GEX"
+            is_rth_sess = idx_setup.get("session") == "RTH"
+            spot_v = float(data.get("underlying_price") or rec.get("spot") or 0.0)
+            factors = []
+            score = 0
+
+            # Factor 1: VWAP + 15m OR + RVOL (validated intraday structure on index_setup)
+            vwap = idx_setup.get("vwap")
+            orh, orl, rvol_v = idx_setup.get("or_high"), idx_setup.get("or_low"), idx_setup.get("rvol")
+            if spot_v > 0 and vwap:
+                sess_sfx = "" if is_rth_sess else " · prior RTH"
+                if orh and spot_v > float(orh) and spot_v > float(vwap):
+                    f1_dir, f1_s = "UP", 2 if (rvol_v and float(rvol_v) >= 1.2) else 1
+                    f1_txt = f"Above ORH ${float(orh):.2f} & VWAP ${float(vwap):.2f}" + (f" ({float(rvol_v):.1f}x RVOL)" if rvol_v else "") + sess_sfx
+                elif orl and spot_v < float(orl) and spot_v < float(vwap):
+                    f1_dir, f1_s = "DOWN", -2 if (rvol_v and float(rvol_v) >= 1.2) else -1
+                    f1_txt = f"Below ORL ${float(orl):.2f} & VWAP ${float(vwap):.2f}" + (f" ({float(rvol_v):.1f}x RVOL)" if rvol_v else "") + sess_sfx
+                else:
+                    f1_dir, f1_s = "PINNED", 0
+                    f1_txt = f"Inside OR / near VWAP ${float(vwap):.2f}{sess_sfx}"
+                score += f1_s
+                factors.append({"name": "VWAP + OR + RVOL", "dir": f1_dir, "detail": f1_txt})
+
+            # Factor 2: 0-7 DTE 25-Delta IV Skew (pricing truth from shared 80-strike Schwab chain cache — zero extra HTTP)
+            sk = data.get("iv_skew_25d")
+            if not sk:
+                try:
+                    from src.clients.schwab_client import fetch_schwab_option_chain_raw
+                    raw_c = fetch_schwab_option_chain_raw(sym, strike_count=80, days_out=45, force_refresh=False) or {}
+                    best_c, best_p = {}, {}
+                    for m_k, is_c in (("callExpDateMap", True), ("putExpDateMap", False)):
+                        for e_k, s_map in (raw_c.get(m_k) or {}).items():
+                            try:
+                                d_v = int(str(e_k).split(":")[1]) if ":" in str(e_k) else 99
+                            except Exception:
+                                d_v = 99
+                            if not (0 <= d_v <= 7):
+                                continue
+                            for s_s, cl in (s_map or {}).items():
+                                if not cl:
+                                    continue
+                                dl, iv_v = cl[0].get("delta"), cl[0].get("volatility")
+                                if dl is None or iv_v is None:
+                                    continue
+                                iv_f = float(iv_v)
+                                if 0 < iv_f <= 500:
+                                    dist = abs(abs(float(dl)) - 0.25)
+                                    tgt = best_c if is_c else best_p
+                                    if d_v not in tgt or dist < tgt[d_v][0]:
+                                        tgt[d_v] = (dist, iv_f)
+                    cdtes = sorted(set(best_c.keys()) & set(best_p.keys()))
+                    if cdtes:
+                        d0 = cdtes[0]
+                        c_iv, p_iv = round(best_c[d0][1], 2), round(best_p[d0][1], 2)
+                        diff = round(p_iv - c_iv, 2)
+                        sk = {"dte": d0, "put_25d_iv": p_iv, "call_25d_iv": c_iv, "skew_pts": diff,
+                              "label": "Put-Bid Fear" if diff >= 4.0 else ("Call-Chasing Squeeze" if diff <= -1.5 else "Balanced Skew")}
+                        data["iv_skew_25d"] = sk
+                except Exception:
+                    sk = None
+            if sk:
+                spts = float(sk["skew_pts"])
+                f2_dir = "DOWN" if spts >= 4.0 else ("UP" if spts <= -1.5 else "NEUTRAL")
+                score += (-1 if f2_dir == "DOWN" else (1 if f2_dir == "UP" else 0))
+                factors.append({
+                    "name": f"{sk['dte']}DTE 25Δ IV Skew",
+                    "dir": f2_dir,
+                    "detail": f"{sk['label']} ({spts:+.1f} pts · P {sk['put_25d_iv']:.1f}% vs C {sk['call_25d_iv']:.1f}%)",
+                })
+
+            # Factor 3: VIX Slope + Semi/Breadth Leadership (weight IWM-SPY on IWM, SMH-QQQ + breadth on tech/broad)
+            semi_lead = float(mat.get("semi_lead_spread") or 0.0)
+            br_lead = float(mat.get("breadth_lead_spread") or 0.0)
+            vix_chg = None
+            for ix in (data.get("indexes") or []):
+                if str(ix.get("symbol") or "").upper() in ("^VIX", "VIX", "$VIX"):
+                    vix_chg = ix.get("change_pct")
+            if vix_chg is None:
+                try:
+                    vq = get_quote_router().get_index_quote("VIX")
+                    if vq and vq.last_price > 0:
+                        vix_chg = round(float(vq.net_percent_change or 0.0), 2)
+                except Exception:
+                    pass
+            lead_metric = br_lead if sym == "IWM" else semi_lead
+            lead_pts = 1 if lead_metric >= 0.4 else (-1 if lead_metric <= -0.4 else 0)
+            if sym == "SPY" and lead_pts == 0:
+                lead_pts = 1 if br_lead >= 0.5 else (-1 if br_lead <= -0.5 else 0)
+            vix_pts = 1 if (vix_chg is not None and float(vix_chg) <= -2.0) else (-1 if (vix_chg is not None and float(vix_chg) >= 3.0) else 0)
+            f3_pts = lead_pts + vix_pts
+            f3_dir = "UP" if f3_pts > 0 else ("DOWN" if f3_pts < 0 else "NEUTRAL")
+            score += (1 if f3_pts > 0 else (-1 if f3_pts < 0 else 0))
+            vix_txt = f" · VIX {float(vix_chg):+.1f}%" if vix_chg is not None else ""
+            factors.append({"name": "VIX + Leadership", "dir": f3_dir, "detail": f"SMH-QQQ {semi_lead:+.2f}% · IWM-SPY {br_lead:+.2f}%{vix_txt}"})
+
+            # Factor 4: Dealer GEX Pin vs Expansion (0-1DTE when present, 45DTE fallback on weekly-only ETFs)
+            greg = str(ig.get("regime") or "UNKNOWN").upper()
+            cw, pw = ig.get("call_wall"), ig.get("put_wall")
+            if greg == "LONG_GAMMA":
+                f4_dir = "PINNED"
+                f4_txt = f"+GEX Pin (walls {pw or '--'}/{cw or '--'} · Condor friendly)"
+            elif greg == "SHORT_GAMMA":
+                f4_dir = "EXPANSION"
+                f4_txt = f"-GEX Expansion (two-way convexity; walls {pw or '--'}/{cw or '--'})"
+            else:
+                f4_dir, f4_txt = "NEUTRAL", "GEX unavailable"
+            factors.append({"name": gex_scope_lbl, "dir": f4_dir, "detail": f4_txt})
+
+            # Factor 5: Kalshi Implied Close Median vs Live Index Spot (SPX for SPY, NDX for QQQ)
+            kal = ip.get("kalshi_odds") or idx_setup.get("kalshi_odds") or {}
+            p50 = kal.get("implied_median") or kal.get("p50") or kal.get("median")
+            if p50 and spot_v > 0:
+                p50_f = float(p50)
+                ref_px, ref_lbl = spot_v, "spot"
+                if p50_f > spot_v * 3.0:
+                    idx_sym = "NDX" if sym == "QQQ" else "SPX"
+                    iq = get_quote_router().get_index_quote(idx_sym)
+                    ref_px = float(iq.last_price) if (iq and iq.last_price > 0) else (spot_v * 10.0 if sym == "SPY" else 0.0)
+                    ref_lbl = idx_sym if (iq and iq.last_price > 0) else "~SPX"
+                if ref_px > 0:
+                    k_diff = round((p50_f - ref_px) / ref_px * 100, 2)
+                    f5_dir = "UP" if k_diff >= 0.15 else ("DOWN" if k_diff <= -0.15 else "PINNED")
+                    score += (1 if f5_dir == "UP" else (-1 if f5_dir == "DOWN" else 0))
+                    med_fmt = f"{p50_f:,.0f}" if p50_f >= 2000 else f"${p50_f:.2f}"
+                    factors.append({"name": "Kalshi Close Odds", "dir": f5_dir, "detail": f"Implied median {med_fmt} ({k_diff:+.2f}% vs {ref_lbl})"})
+
+            if greg == "LONG_GAMMA" and abs(score) <= 1:
+                verdict = "PINNED (CONDOR)"
+            elif score >= 2:
+                verdict = "UP"
+            elif score <= -2:
+                verdict = "DOWN"
+            else:
+                verdict = "MIXED"
+            data["direction_compass"] = {"verdict": verdict, "score": score, "factors": factors}
+        except Exception as e_dc:
+            logger.debug(f"[{sym}] direction_compass skipped: {e_dc}")
+
     return data
 
 
@@ -2256,9 +2814,10 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
             table_check = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='suggestions'").fetchone()
             if table_check:
                 rows = c.execute(
-                    "SELECT * FROM suggestions WHERE UPPER(ticker) = ? ORDER BY date DESC, id DESC",
+                    "SELECT * FROM suggestions WHERE UPPER(ticker) = ? ORDER BY taken DESC, CASE WHEN source IN ('contract','judge') THEN 0 ELSE 1 END, date DESC, id DESC",
                     (sym,)
                 ).fetchall()
+                seen_sugg_keys = set()
                 for r in rows:
                     f_price = _val(r, "your_fill") if _val(r, "your_fill") is not None else _val(r, "fill_price")
                     exit_d = _val(r, "exit_date")
@@ -2272,6 +2831,19 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
                     if not exit_d and not exit_p:
                         continue
 
+                    # Deduplicate consecutive daily scans (e.g. Nov 16/17/18 OVERSOLD) that filled & exited on the exact same trade
+                    is_real_taken = bool(_val(r, "taken"))
+                    dedup_key = (
+                        str(_val(r, "fill_date") or _val(r, "date") or "")[:10],
+                        str(exit_d or "")[:10],
+                        str(_val(r, "side") or "LONG").upper(),
+                        str(_val(r, "setup_lane") or "").upper(),
+                        bool(is_real_taken),
+                    )
+                    if dedup_key in seen_sugg_keys:
+                        continue
+                    seen_sugg_keys.add(dedup_key)
+
                     if r_net is not None and float(r_net) > 0:
                         status = "WIN"
                     elif r_net is not None and float(r_net) < 0:
@@ -2282,7 +2854,8 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
                     trades.append({
                         "id": f"sugg_{r['id']}",
                         "name": _val(r, "setup_lane") or _val(r, "kind") or "Swing Setup",
-                        "source": "Swing Suggestion",
+                        "source": "Swing Suggestion (Taken)" if is_real_taken else "Simulated Paper Suggestion",
+                        "is_simulated": not is_real_taken,
                         "side": _val(r, "side") or "LONG",
                         "date": _val(r, "date"),
                         "status": status,
@@ -2305,10 +2878,48 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
                         "gross_r": gross_r,
                         "r_net": r_net,
                         "mae_r": _val(r, "mae_r"),
-                        "taken": bool(_val(r, "taken")),
+                        "taken": is_real_taken,
                         "verdict": _val(r, "verdict"),
                         "notes": _val(r, "notes"),
                     })
+
+                # 1b. Resolved defined-risk Options spreads from suggested_trades_audit (so winning BEAR_PUT_SPREAD / BULL_CALL_SPREAD appear too)
+                try:
+                    opt_rows = c.execute(
+                        "SELECT id, date, side, trade_structure, trade_label, entry_price, tactical_stop, target_1, "
+                        "exit_date, last_price, status, r_multiple, dollar_pnl, outcome_notes "
+                        "FROM suggested_trades_audit WHERE UPPER(ticker) = ? AND trade_type IN ('OPTIONS', 'INCOME') "
+                        "AND status IN ('TARGET_HIT', 'COMPLETED', 'STOP_BREACHED', 'STOPPED', 'RECOVERY_EXIT', 'TIME_EXIT') "
+                        "AND r_multiple IS NOT NULL ORDER BY date DESC, id DESC",
+                        (sym,),
+                    ).fetchall()
+                    seen_opt = set()
+                    for o in opt_rows:
+                        ok = (str(o["date"] or "")[:10], str(o["side"] or "").upper(), str(o["trade_structure"] or "").upper())
+                        if ok in seen_opt:
+                            continue
+                        seen_opt.add(ok)
+                        rv = float(o["r_multiple"])
+                        trades.append({
+                            "id": f"audit_opt_{o['id']}",
+                            "name": o["trade_label"] or o["trade_structure"] or "Option Spread",
+                            "source": "Simulated Options Audit",
+                            "is_simulated": True,
+                            "asset_type": "OPTION",
+                            "side": o["side"] or "LONG",
+                            "date": o["date"],
+                            "status": "WIN" if rv >= 0.1 else ("LOSS" if rv <= -0.1 else "CLOSED"),
+                            "entry_type": o["trade_structure"],
+                            "fill_date": o["date"],
+                            "fill_price": o["entry_price"],
+                            "exit_date": o["exit_date"] or o["date"],
+                            "exit_price": o["last_price"],
+                            "r_net": round(rv, 2),
+                            "pnl_dollars": o["dollar_pnl"],
+                            "notes": o["outcome_notes"] or "",
+                        })
+                except Exception:
+                    pass
     except Exception as e:
         logger.warning(f"Error querying suggestions for ticker trades {sym}: {e}")
 
@@ -2384,12 +2995,15 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
     valid_r = [float(t["r_net"]) for t in trades if t.get("r_net") is not None]
     total_r = sum(valid_r)
     avg_r = (total_r / len(valid_r)) if valid_r else 0.0
-    win_rate = (wins / closed * 100.0) if closed > 0 else 0.0
+    # Win rate denominator must be scored outcomes (WIN + LOSS), NEVER diluted by raw Schwab buy fills lacking r_net!
+    scored_outcomes = wins + losses
+    win_rate = (wins / scored_outcomes * 100.0) if scored_outcomes > 0 else 0.0
 
     options_trades_count = sum(1 for t in trades if t.get("asset_type") == "OPTION" or " " in str(t.get("symbol") or ""))
     equity_trades_count = sum(1 for t in trades if (t.get("asset_type") == "EQUITY" or not t.get("asset_type")) and " " not in str(t.get("symbol") or ""))
     schwab_orders_count = sum(1 for t in trades if t.get("source") == "Schwab Broker")
-    suggestions_count = sum(1 for t in trades if t.get("source") in ["Swing Suggestion", "Swing Research"])
+    suggestions_count = sum(1 for t in trades if "Suggestion" in str(t.get("source") or "") or t.get("source") == "Swing Research")
+    simulated_count = sum(1 for t in trades if t.get("is_simulated"))
     alerts_count = sum(1 for t in trades if t.get("source") == "Alert Ingestor")
 
     summary = {
@@ -2411,11 +3025,18 @@ def get_ticker_trades_endpoint(ticker: str, refresh: bool = False):
         "avg_r_net": round(avg_r, 2),
     }
 
+    dual_lens_tr = None
+    try:
+        dual_lens_tr = _build_dual_lens_decision(sym, None, None)
+    except Exception:
+        dual_lens_tr = None
+
     return {
         "success": True,
         "ticker": sym,
         "total_trades": total,
         "summary": summary,
+        "dual_lens": dual_lens_tr,
         "trades": trades,
     }
 
@@ -2644,8 +3265,10 @@ def get_research_jobs(date: Optional[str] = None):
 
             item["is_alive"] = is_alive
             if job_id:
+                from src.utils.research_wrap_up import is_wrap_up_requested
                 item["log_url"] = f"/api/jobs/{job_id}/logs"
                 item["raw_log_url"] = f"/api/jobs/{job_id}/logs?raw=true"
+                item["wrapping_up"] = bool(item.get("status") == "RUNNING" and is_wrap_up_requested(job_id, item.get("ticker") or ""))
             raw_jobs_list.append(item)
 
         # Deduplicate strictly: each ticker appears exactly once (RUNNING > QUEUED > latest finished)
@@ -2843,10 +3466,14 @@ def trigger_research(req: ResearchRequest):
     job_id = existing_queued_jid or f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{ticker_u}"
     log_file = str(LOGS_DIR / f"{job_id}.log")
 
+    from src.ui.services.research_queue import DEEP_SLOTS_PER_JOB, local_slot_cap
     is_local_job = (req_mode == "local_only")
     active_local_count = get_active_local_research_count()
     active_deep_count = get_active_deep_research_count()
-    total_slots_available = max(0, LLM_SLOTS - chat_reserve_count() - active_deep_count - active_local_count)
+    total_slots_available = max(
+        0,
+        LLM_SLOTS - chat_reserve_count() - (active_deep_count * DEEP_SLOTS_PER_JOB if is_local_job else active_deep_count) - active_local_count,
+    )
 
     with get_db() as conn:
         remaining_deep_queued = conn.cursor().execute(
@@ -2854,10 +3481,10 @@ def trigger_research(req: ResearchRequest):
         ).fetchone()[0]
 
     if is_local_job:
+        eff_local_cap = local_slot_cap(has_queued_deep=(remaining_deep_queued > 0), queued_deep_count=remaining_deep_queued)
         can_run = (
-            active_local_count < MAX_CONCURRENT_LOCAL
+            active_local_count < eff_local_cap
             and total_slots_available > 0
-            and remaining_deep_queued == 0
         )
         max_slots = MAX_CONCURRENT_LOCAL
         q_label = "Local Queue"
@@ -3035,6 +3662,11 @@ def kill_research_job_endpoint(job_id: str):
     ACTIVE_RESEARCH_SUBPROCS.pop(job_id, None)
 
     ticker_name = job["ticker"] if job else job_id
+    try:
+        from src.utils.research_wrap_up import clear_wrap_up
+        clear_wrap_up(job_id, ticker_name)
+    except Exception:
+        pass
     kill_msg = f"🛑 Terminated Research Job {job_id} ({ticker_name}) to free VRAM slot."
     append_log(kill_msg)
 
@@ -3048,6 +3680,36 @@ def kill_research_job_endpoint(job_id: str):
 
     dispatch_next_queued_job()
     return {"status": "killed", "job_id": job_id}
+
+
+@router.post("/api/jobs/{job_id}/wrap-up")
+def wrap_up_research_job_endpoint(job_id: str):
+    """Signal a running Deep Research job to stop extra tool rounds/rebuttals and finalize its report + arbitration soon."""
+    from src.utils.research_wrap_up import request_wrap_up
+
+    ticker_name = ""
+    with get_db() as conn:
+        c = conn.cursor()
+        job = c.execute("SELECT job_id, ticker, status FROM active_research_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        ticker_name = str(job["ticker"] or "").upper()
+        c.execute(
+            "UPDATE active_research_jobs SET stage_detail = '⚡ Wrapping up (user requested)...' WHERE job_id = ? AND status = 'RUNNING'",
+            (job_id,),
+        )
+        conn.commit()
+
+    request_wrap_up(job_id, ticker_name)
+    msg = f"⚡ [Wrap Up] Signaled {ticker_name} ({job_id}) to skip remaining tool rounds & finalize report + arbitration."
+    append_log(msg)
+    try:
+        log_file = LOGS_DIR / f"{job_id}.log"
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+    return {"status": "wrapping_up", "job_id": job_id, "ticker": ticker_name}
 
 
 def _resolve_job_record_and_log(job_id: str) -> tuple[Optional[dict], Optional[Path]]:

@@ -14,7 +14,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <!-- Modular Stylesheets -->
-<link href="/static/css/base.css?v=88" rel="stylesheet"/>
+<link href="/static/css/base.css?v=89" rel="stylesheet"/>
 <link href="/static/css/layout.css?v=88" rel="stylesheet"/>
 <link href="/static/css/components.css?v=89" rel="stylesheet"/>
 <link href="/static/css/modals.css?v=88" rel="stylesheet"/>
@@ -218,8 +218,11 @@
 <button class="tab-pill-btn active" data-tab="ACTIONABLE" onclick="AppWatchlist.setFilterTab('ACTIONABLE')" style="background:rgba(16,185,129,0.08); border-color:rgba(16,185,129,0.45); color:var(--emerald-light); font-weight:800;" title="Immediately actionable setups: In Zone, In Trade, or near zone (|dist| &lt;= 1.5%)">
                 ⚡ Actionable / Near Zone <span class="pill green" id="count-tab-actionable" style="font-size:10px; padding:1px 5px; font-weight:800;">0</span>
 </button>
-<button class="tab-pill-btn" data-tab="MY_TRADES" onclick="AppWatchlist.setFilterTab('MY_TRADES')" style="color:var(--cyan); font-weight:800; border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1);" title="Positions you personally marked as taken in your portfolio">
-                💼 My Taken Trades <span class="pill cyan" id="count-tab-my-trades" style="font-size:10px; padding:1px 5px; font-weight:800;">0</span>
+<button class="tab-pill-btn" data-tab="IN_TRADE" onclick="AppWatchlist.setFilterTab('IN_TRADE')" style="color:var(--emerald-light); font-weight:800; border-color:rgba(16,185,129,0.4); background:rgba(16,185,129,0.08);" title="Deterministic paper trades automatically entered when a setup's zone, breakout, or next-open trigger fires (plus Agent stance)">
+                📄 Paper Trades (Auto) <span class="pill green" id="count-tab-in-trade" style="font-size:10px; padding:1px 5px; font-weight:800;">0</span>
+</button>
+<button class="tab-pill-btn" data-tab="MY_TRADES" onclick="AppWatchlist.setFilterTab('MY_TRADES')" style="color:var(--cyan); font-weight:800; border-color:rgba(6,182,212,0.4); background:rgba(6,182,212,0.1);" title="Live Schwab equity holdings + trades you personally marked as taken">
+                🏦 My Broker / Taken <span class="pill cyan" id="count-tab-my-trades" style="font-size:10px; padding:1px 5px; font-weight:800;">0</span>
 </button>
 <button class="tab-pill-btn" data-tab="RESEARCHED" onclick="AppWatchlist.setFilterTab('RESEARCHED')" style="color:var(--cyan-glow); font-weight:800;" title="All tickers with completed deep research dossiers">
                 🔬 Researched Targets <span class="pill cyan" id="count-tab-researched" style="font-size:10px; padding:1px 5px;">0</span>
@@ -229,9 +232,6 @@
 </button>
 <button class="tab-pill-btn" data-tab="IN_ZONE" onclick="AppWatchlist.setFilterTab('IN_ZONE')">
                 🎯 In Zone <span class="pill green" id="count-tab-in-zone" style="font-size:10px; padding:1px 5px;">0</span>
-</button>
-<button class="tab-pill-btn" data-tab="IN_TRADE" onclick="AppWatchlist.setFilterTab('IN_TRADE')">
-                💼 In Trade / Positions <span class="pill cyan" id="count-tab-in-trade" style="font-size:10px; padding:1px 5px;">0</span>
 </button>
 <button class="tab-pill-btn" data-tab="STALKING" onclick="AppWatchlist.setFilterTab('STALKING')">
                 ⏳ Stalking <span class="pill amber" id="count-tab-stalking" style="font-size:10px; padding:1px 5px;">0</span>
@@ -1508,14 +1508,14 @@
 <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
 <script src="/static/js/trade_level_graph.js?v=5"></script>
 <script src="/static/js/swing.js?v=92"></script>
-<script src="/static/js/watchlist.js?v=110"></script>
-<script src="/static/js/trades.js?v=89"></script>
+<script src="/static/js/watchlist.js?v=111"></script>
+<script src="/static/js/trades.js?v=93"></script>
 <script src="/static/js/intraday.js?v=89"></script>
 <script src="/static/js/portfolio.js?v=88"></script>
 <script src="/static/js/logs.js?v=88"></script>
 <script src="/static/js/alerts.js?v=90"></script>
 <script src="/static/js/chat.js?v=92"></script>
-<script src="/static/js/desk.js?v=134"></script>
+<script src="/static/js/desk.js?v=135"></script>
 <script src="/static/js/tv_hover.js?v=88"></script>
 <script src="/static/js/app.js?v=90"></script>
 <script src="/static/js/notifications.js?v=4"></script>

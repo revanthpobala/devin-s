@@ -168,6 +168,15 @@ def _probe_llm_online() -> bool:
         return False
 
 
+def _probe_llm_status() -> str:
+    """'online' | 'starting' (llama-server alive, still loading) | 'offline'."""
+    try:
+        from src.clients.llm_client import local_llm_status
+        return local_llm_status(timeout=1.5)
+    except Exception:
+        return "online" if _probe_llm_online() else "offline"
+
+
 def _probe_tastytrade():
     try:
         from src.clients.tastytrade_client import TastytradeClient
@@ -193,6 +202,7 @@ def collect_slow_probes() -> Dict[str, Any]:
     tasty_count, tasty_auth = _probe_tastytrade()
     return {
         "llm_online": _probe_llm_online(),
+        "llm_status": _probe_llm_status(),
         "tracker_pid": find_running_tracker_pid(),
         "gpu_stats": _get_gpu_stats(),
         "active_procs": _get_active_processes(),
@@ -214,6 +224,7 @@ def _slow_probes() -> Dict[str, Any]:
     tasty_count, tasty_auth = _cached_probe("tasty", 15.0, _probe_tastytrade)
     return {
         "llm_online": _cached_probe("llm", 10.0, _probe_llm_online),
+        "llm_status": _cached_probe("llm_status", 10.0, _probe_llm_status),
         "tracker_pid": _cached_probe("tracker_pid", 3.0, find_running_tracker_pid),
         "gpu_stats": _cached_probe("gpu", 5.0, _get_gpu_stats),
         "active_procs": _cached_probe("procs", 5.0, _get_active_processes),
@@ -260,6 +271,7 @@ def get_system_status():
 
     slow = _slow_probes()
     llm_online = slow["llm_online"]
+    llm_status = slow.get("llm_status") or ("online" if llm_online else "offline")
     tracker_pid = slow["tracker_pid"]
     gpu_stats = slow["gpu_stats"]
     active_procs = slow["active_procs"]
@@ -308,6 +320,7 @@ def get_system_status():
         "market_phase": market_phase,
         "market_status_text": market_status_text,
         "llm_online": llm_online,
+        "llm_status": llm_status,
         "tasty_auth": tasty_auth,
         "schwab_status": schwab_status,
         "screener_gate": screener_gate,

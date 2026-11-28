@@ -21,9 +21,16 @@ class ReportMetrics:
 
 
 def _strip_tool_artifacts(text: str) -> str:
-    """Remove leftover tool_call / function XML fragments from LLM output."""
-    text = re.sub(r'<tool_call>.*?</tool_call>', '', text, flags=re.DOTALL)
-    text = re.sub(r'<function=.*?</function>', '', text, flags=re.DOTALL)
+    """Remove leftover thinking / tool_call / function XML fragments and runaway char loops from LLM output."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<function=.*?</function>", "", text, flags=re.DOTALL)
+    for tag in ("<think>", "<thinking>", "<tool_call>"):
+        if tag in text:
+            text = text.split(tag)[0]
+    text = re.sub(r"(.)\1{60,}", lambda m: m.group(1) * 40, text)
+    text = re.sub(r"(?m)^(?:The user wants me to continue|I was in the middle of|Let me compute the math)[^\n]*\n?", "", text)
     return text.strip()
 
 
@@ -118,10 +125,13 @@ def save_model_a_report(
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     text = _strip_tool_artifacts(response)
+    has_heading = bool(re.search(r"(?m)^#{1,3}\s+\S", text))
     text = _trim_preamble(text)
 
-    if len(text) < 200:
-        logger.warning(f"[{ticker}] Model A response too short (len={len(text)}). Rejecting.")
+    if len(text) < 400 or not has_heading:
+        logger.warning(
+            f"[{ticker}] Model A response rejected as incomplete/scratchpad (len={len(text)}, has_heading={has_heading})."
+        )
         return "", ReportMetrics()
 
     text = _ensure_h1(text, ticker, "RESEARCH DOSSIER & THESIS")

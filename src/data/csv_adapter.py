@@ -360,6 +360,23 @@ def decode_and_enrich_datawindow(
             recent_lows = lows.tail(60)[(lows.tail(60) < lows.tail(60).shift(1)) & (lows.tail(60) < lows.tail(60).shift(-1))]
             under_lows = [round(float(p), 2) for p in recent_lows if p < curr_c]
             snapshot["_underlying_key_supports"] = under_lows[-3:] if under_lows else []
+
+            # Classic Weekly Pivot Points from the prior completed week's H/L/C (100% deterministic OHLC)
+            if "time" in df.columns and len(df) >= 10:
+                _piv_df = df[["time", "high", "low", "close"]].copy()
+                _piv_df["dt"] = pd.to_datetime(_piv_df["time"], errors="coerce")
+                _piv_df = _piv_df.dropna(subset=["dt"]).sort_values("dt")
+                _wk = _piv_df.resample("W-FRI", on="dt").agg({"high": "max", "low": "min", "close": "last"}).dropna()
+                if len(_wk) >= 2:
+                    pw = _wk.iloc[-2]
+                    wh, wl, wc = float(pw["high"]), float(pw["low"]), float(pw["close"])
+                    if wh > 0 and wl > 0 and wc > 0:
+                        pp = (wh + wl + wc) / 3.0
+                        snapshot["_pivot_pp"] = round(pp, 2)
+                        snapshot["_pivot_r1"] = round(2.0 * pp - wl, 2)
+                        snapshot["_pivot_s1"] = round(2.0 * pp - wh, 2)
+                        snapshot["_pivot_r2"] = round(pp + (wh - wl), 2)
+                        snapshot["_pivot_s2"] = round(pp - (wh - wl), 2)
     except Exception:
         pass
 
@@ -615,16 +632,7 @@ def csv_to_datawindow(
     # Enrich snapshot with decoded bitpacks, MTF, anchors, and plugins
     snapshot = decode_and_enrich_datawindow(snapshot, df, ticker=resolved_ticker)
 
-    # Write snapshot to JSON if path provided
-    if json_out_path:
-        out_dir = os.path.dirname(json_out_path)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        with open(json_out_path, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, indent=4)
-        logger.info(f"Saved snapshot Data Window JSON to {json_out_path}")
-
-    # Compute trailing metrics (ret_10d and realvol_10d)
+    # Compute trailing metrics (ret_10d and realvol_10d) before saving JSON so cached reads retain them
     realvol_10d: Optional[float] = None
     ret_10d: Optional[float] = None
 
@@ -664,5 +672,19 @@ def csv_to_datawindow(
                     calc_vol = float(std_daily * np.sqrt(252) * 100.0)
                     if not np.isnan(calc_vol):
                         realvol_10d = calc_vol
+
+    if realvol_10d is not None:
+        snapshot["_realvol_10d"] = realvol_10d
+    if ret_10d is not None:
+        snapshot["_ret_10d"] = ret_10d
+
+    # Write snapshot to JSON if path provided
+    if json_out_path:
+        out_dir = os.path.dirname(json_out_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(json_out_path, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, indent=4)
+        logger.info(f"Saved snapshot Data Window JSON to {json_out_path}")
 
     return snapshot, df, realvol_10d, ret_10d

@@ -130,11 +130,17 @@ def _load_or_fetch_gex(ticker: str, gex_path: Path, tdir: Path, date_str: str) -
         return ""
 
 
-def _grounded_pack(ticker: str, raw_dir: Path) -> list:
+def _grounded_pack(ticker: str, raw_dir: Path, date_str: str, dw_dict: dict, planner_context: dict | None) -> list:
     """Targeted grounded questions, disk-cached per (ticker, date)."""
     from src.logic.deep_research import grounded_pack
 
-    return grounded_pack.fetch_grounded_pack(ticker, Path(raw_dir) / ticker.replace(":", "_"))
+    return grounded_pack.fetch_grounded_pack(
+        ticker,
+        Path(raw_dir) / ticker.replace(":", "_"),
+        date_str=date_str,
+        dw_dict=dw_dict,
+        planner_context=planner_context,
+    )
 
 
 def _market_events(date_str: str, raw_dir: Path) -> dict:
@@ -156,7 +162,9 @@ def _market_tape(ticker: str, raw_dir: Path) -> dict:
 
 def _sec_sections(ticker: str) -> list:
     """Citable verified-feed sections: SEC XBRL actuals, the 8-K earnings release, and
-    broker fundamentals (Schwab quote + Tastytrade metrics)."""
+    broker fundamentals (Schwab quote + Tastytrade metrics). Heavy 8-K releases (>2.5k chars)
+    are distilled verbatim via the external fast summarizer to keep local GPU prefill tight."""
+    from src.clients.llm_client import summarize_heavy_tool_external
     from src.clients.sec_edgar_client import broker_fundamentals_section, sec_8k_section, sec_xbrl_section
 
     out = []
@@ -164,6 +172,14 @@ def _sec_sections(ticker: str) -> list:
         try:
             s = fn(ticker)
             if s:
+                if fn is sec_8k_section and isinstance(s, tuple) and len(s) == 2 and len(str(s[1])) > 2500:
+                    distilled = summarize_heavy_tool_external(
+                        "fetch_earnings_release",
+                        str(s[1]),
+                        focus="Extract verbatim GAAP/non-GAAP revenue, EPS, gross/operating margins, next-quarter/FY guidance ranges, YoY growth, cash/debt, share count/dilution, and SEC filing date/URL.",
+                        max_chars=2200,
+                    )
+                    s = (s[0], distilled)
                 out.append(s)
         except Exception as e:
             logger.debug(f"[{ticker}] {fn.__name__} failed: {e}")
@@ -182,6 +198,7 @@ def fetch_live_context(
     dossier_path: Path,
     paths: dict,
     dw_dict: dict,
+    planner_context: dict | None = None,
 ) -> LiveContext:
     """Fetch all live context for *ticker* in parallel and return a :class:`LiveContext`.
 
@@ -214,7 +231,7 @@ def fetch_live_context(
         fut_inst = executor.submit(_fetch_safe, finnhub_client.format_finnhub_institutional_block, ticker)
         fut_fund = executor.submit(_fetch_safe, finnhub_client.format_finnhub_fundamentals_block, ticker)
         fut_dp = executor.submit(_fetch_safe, darkpool.format_darkpool_block, ticker)
-        fut_ground = executor.submit(_fetch_safe, _grounded_pack, ticker, raw_dir)
+        fut_ground = executor.submit(_fetch_safe, _grounded_pack, ticker, raw_dir, date_str, dw_dict, planner_context)
         fut_events = executor.submit(_fetch_safe, _market_events, date_str, raw_dir)
         fut_tape = executor.submit(_fetch_safe, _market_tape, ticker, raw_dir)
         fut_sec = executor.submit(_fetch_safe, _sec_sections, ticker)

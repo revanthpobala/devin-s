@@ -8,9 +8,17 @@ Size is 100 shares, or an option at the chain mid; dollar risk is information, n
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
-from src.tracking.rr_config import GREEN_RR, STOP_ATR_MIN, min_rr  # noqa: F401  (single copy, re-exported)
+from src.tracking.rr_config import (  # noqa: F401  (single copy, re-exported)
+    GREEN_RR,
+    STOP_ATR_MAX_SWING,
+    STOP_ATR_MIN,
+    STOP_ATR_MIN_CLOSE,
+    STOP_ATR_MIN_HIGH_VOL,
+    STOP_ATR_MIN_SQUEEZE,
+    min_rr,
+)
 
 SHARES_PER_TRADE = 100
 T1_MAX_EXPECTED_MOVE_MULT = 1.5
@@ -64,11 +72,355 @@ def compute_position_shares(
     return max(min_shares, min(shares, max_shares))
 
 
-def max_allowed_stop(fill: float, atr: float, pine_stop: float = 0.0) -> float:
-    """Highest stop (tightest) the rulebook allows: never tighter than fill - STOP_ATR_MIN * ATR.
-    If Pine stop is provided and is at or below this floor, respect it. If Pine stop is tighter than 0.7 ATR,
-    clamp it down to the 0.7 ATR floor so the trade has statistical room to breathe.
+def _dw_get_num(dw: Optional[Dict[str, Any]], *keys: str) -> Optional[float]:
+    if not dw or not isinstance(dw, dict):
+        return None
+    lower = {str(k).lower(): v for k, v in dw.items()}
+    for k in keys:
+        v = dw.get(k)
+        if v is None:
+            v = lower.get(k.lower())
+        if v is not None:
+            try:
+                f = float(v)
+                if math.isfinite(f):
+                    return f
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _is_compressed_dw(dw: Optional[Dict[str, Any]]) -> bool:
+    if not dw:
+        return False
+    hv_lo = _dw_get_num(dw, "hv20_low", "HV20 Low Causal (Stagnation Flag)", "HV20 Low (Stagnation Flag)")
+    en_st = _dw_get_num(dw, "energy_state", "Energy State 3 Exp 2 Warm 1 Sqz 0 Dorm")
+    return bool((hv_lo is not None and hv_lo >= 1.0) or (en_st is not None and int(round(en_st)) == 1))
+
+
+def dynamic_swing_atr_floor(
+    atr_pct: Optional[float] = None,
+    hv20_low: bool = False,
+    close_only: bool = True,
+) -> float:
+    """Volatility-regime minimum stop distance (in Daily ATR14 units) from planned fill."""
+    if atr_pct is not None and atr_pct >= 0.04:
+        return STOP_ATR_MIN_HIGH_VOL if close_only else 1.50
+    if hv20_low or (atr_pct is not None and 0 < atr_pct < 0.022):
+        return STOP_ATR_MIN_SQUEEZE if close_only else 1.10
+    return STOP_ATR_MIN_CLOSE if close_only else STOP_ATR_MIN
+
+
+def compute_dynamic_stop(
+    entry: float,
+    atr: float,
+    side: str = "LONG",
+    horizon: str = "SWING",
+    dw: Optional[Dict[str, Any]] = None,
+    lane: Optional[str] = None,
+    zone_low: float = 0.0,
+    zone_high: float = 0.0,
+    pine_stop: float = 0.0,
+    swing_low_10d: float = 0.0,
+    close_only: bool = True,
+    # Intraday / 0DTE 5m structure inputs
+    or_low: Optional[float] = None,
+    or_high: Optional[float] = None,
+    vwap: Optional[float] = None,
+    session_lod: Optional[float] = None,
+    session_hod: Optional[float] = None,
+    em_dollar: Optional[float] = None,
+    wall: Optional[float] = None,
+    setup_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Unified multi-horizon dynamic stop engine (Timeframe x Structural Anchor x Trigger Basis)."""
+    side_u = str(side or "LONG").upper()
+    hor_u = str(horizon or "SWING").upper()
+    dir_s = 1.0 if side_u == "LONG" else -1.0
+    e_px = float(entry or 0.0)
+    a_val = float(atr or 0.0)
+
+    # ── Horizon A: 0DTE / INTRADAY (5-minute ATR + OR/VWAP/EM) ───────────────────
+    if hor_u in ("INTRADAY", "0DTE", "1DTE", "0-2 DTE"):
+        a5 = a_val if a_val > 0 else max(
+            ((float(or_high) - float(or_low)) / 2.5) if (or_high and or_low and float(or_high) > float(or_low)) else 0.0,
+            e_px * 0.0015,
+        )
+        em_d = float(em_dollar or 0.0)
+        max_dist = min(1.50 * a5, 0.35 * em_d) if em_d > 0 else (1.50 * a5)
+        min_dist = max(1.00 * a5, e_px * 0.0015)
+        if max_dist < min_dist:
+            max_dist = min_dist
+
+        st_type = str(setup_type or "").upper()
+        anchor_name = "5M_ATR_FLOOR"
+        raw_st = e_px - dir_s * 1.25 * a5
+        if side_u == "LONG":
+            if st_type == "OPENING_DRIVE":
+                refs = [x for x in (session_lod, vwap) if x and float(x) < e_px]
+                if refs:
+                    raw_st = min(float(x) for x in refs) - 0.15 * a5
+                    anchor_name = "OPEN_LOD_VWAP"
+            elif st_type in ("GEX_WALL_FADE", "V_RECLAIM_LONG"):
+                refs = [x for x in (wall, vwap, session_lod) if x and float(x) < e_px]
+                if refs:
+                    raw_st = max(float(x) for x in refs) - 0.15 * a5
+                    anchor_name = "VWAP_WALL"
+            elif or_low and or_high and float(or_high) > float(or_low):
+                orl_f, orh_f = float(or_low), float(or_high)
+                or_w = orh_f - orl_f
+                or_mid = 0.5 * (orl_f + orh_f)
+                if em_d > 0 and or_w > 0.60 * em_d:
+                    ref = min(float(vwap), or_mid) if (vwap and float(vwap) < e_px) else or_mid
+                    raw_st = ref - 0.20 * a5
+                    anchor_name = "VWAP_OR_MID"
+                else:
+                    raw_st = orl_f - 0.15 * a5
+                    anchor_name = "OR_LOW"
+            dist = max(min_dist, min(max_dist, e_px - raw_st))
+            stop_px = round(e_px - dist, 2)
+        else:
+            if st_type == "OPENING_DRIVE":
+                refs = [x for x in (session_hod, vwap) if x and float(x) > e_px]
+                if refs:
+                    raw_st = max(float(x) for x in refs) + 0.15 * a5
+                    anchor_name = "OPEN_HOD_VWAP"
+            elif st_type == "GEX_WALL_FADE":
+                refs = [x for x in (wall, vwap, session_hod) if x and float(x) > e_px]
+                if refs:
+                    raw_st = min(float(x) for x in refs) + 0.15 * a5
+                    anchor_name = "VWAP_WALL"
+            elif or_low and or_high and float(or_high) > float(or_low):
+                orl_f, orh_f = float(or_low), float(or_high)
+                or_w = orh_f - orl_f
+                or_mid = 0.5 * (orl_f + orh_f)
+                if em_d > 0 and or_w > 0.60 * em_d:
+                    ref = max(float(vwap), or_mid) if (vwap and float(vwap) > e_px) else or_mid
+                    raw_st = ref + 0.20 * a5
+                    anchor_name = "VWAP_OR_MID"
+                else:
+                    raw_st = orh_f + 0.15 * a5
+                    anchor_name = "OR_HIGH"
+            dist = max(min_dist, min(max_dist, raw_st - e_px))
+            stop_px = round(e_px + dist, 2)
+
+        return {
+            "stop": stop_px, "anchor": anchor_name,
+            "basis": f"{anchor_name} (5m close, cat 1.75R)",
+            "width_atr": round(abs(e_px - stop_px) / a5, 2) if a5 > 0 else None,
+            "k_min": round(min_dist / a5, 2) if a5 > 0 else 1.0,
+            "close_only": True, "stop_mode": "5M_CLOSE", "catastrophic_r": 1.75,
+            "prefer_spread": False,
+        }
+
+    # ── Horizon C: POSITION / RS-CORE / LEAPS (Weekly structural MA) ─────────────
+    if hor_u in ("POSITION", "CORE", "RS_CORE", "LEAPS"):
+        ma50 = _dw_get_num(dw, "ma50", "MA 50 Mid", "sma50")
+        w150 = _dw_get_num(dw, "weinstein", "Weinstein MA 150")
+        ma200 = _dw_get_num(dw, "ma200", "MA 200 Slow", "sma200")
+        buf = 0.50 * a_val if a_val > 0 else e_px * 0.02
+        if hor_u == "LEAPS" and ma200 and ma200 < e_px:
+            st_p, anc = round(ma200 - buf, 2), "SMA200_WEEKLY"
+        else:
+            refs = [x for x in (w150, ma200, ma50) if x and x < e_px]
+            st_p = round(min(refs) - buf, 2) if refs else round(e_px * 0.88, 2)
+            anc = "WEINSTEIN_CORE" if refs else "CORE_12PCT"
+        return {
+            "stop": st_p, "anchor": anc, "basis": f"{anc} (weekly close)",
+            "width_atr": round(abs(e_px - st_p) / a_val, 2) if a_val > 0 else None,
+            "k_min": 0.50, "close_only": True, "stop_mode": "WEEKLY_CLOSE",
+            "catastrophic_r": None, "prefer_spread": hor_u == "LEAPS",
+        }
+
+    # ── Horizon B: SWING (Daily ATR14 x Structural Support x Close-Confirmed) ────
+    if e_px <= 0 or a_val <= 0:
+        fb = round(pine_stop, 2) if pine_stop > 0 else round(e_px * (0.95 if side_u == "LONG" else 1.05), 2)
+        return {"stop": fb, "anchor": "FALLBACK", "basis": "fallback", "width_atr": None,
+                "k_min": STOP_ATR_MIN, "close_only": close_only,
+                "stop_mode": "DAILY_CLOSE" if close_only else "INTRABAR_WICK",
+                "catastrophic_r": 1.5 if close_only else None, "prefer_spread": False}
+
+    atr_pct = a_val / e_px
+    compressed = _is_compressed_dw(dw)
+    lane_u = str(lane or "").upper()
+    is_mean_rev = lane_u in ("RSI2", "OVERSOLD", "CODE20", "REVERSAL")
+    k_min = 1.25 if (is_mean_rev and close_only) else dynamic_swing_atr_floor(atr_pct, hv20_low=compressed, close_only=close_only)
+    k_max = 2.50 if atr_pct >= 0.04 else STOP_ATR_MAX_SWING
+
+    if side_u == "SHORT":
+        z_hi = float(zone_high or 0.0) or (_dw_get_num(dw, "short_ztop", "Short Entry Zone Top") or 0.0)
+        ceil_guard = max(e_px, z_hi) if z_hi > 0 else e_px
+        floor_s = e_px + k_min * a_val
+        if z_hi > 0:
+            floor_s = max(floor_s, z_hi + 0.35 * a_val)
+        # Honor Pine's cluster-based short stop directly when it already clears the dynamic noise floor
+        if pine_stop >= floor_s and pine_stop <= e_px + k_max * a_val:
+            st_px = round(pine_stop, 2)
+            return {
+                "stop": st_px, "anchor": "PINE_CLUSTER_STOP",
+                "basis": f"PINE_CLUSTER_STOP ({'daily close, cat 1.5R' if close_only else 'wick'})",
+                "width_atr": round((st_px - e_px) / a_val, 2), "k_min": k_min,
+                "close_only": close_only, "stop_mode": "DAILY_CLOSE" if close_only else "INTRABAR_WICK",
+                "catastrophic_r": 1.5 if close_only else None, "prefer_spread": True,
+            }
+        if pine_stop > ceil_guard and pine_stop <= e_px + k_max * a_val:
+            floor_s = max(floor_s, pine_stop)
+        cands_s = []
+        for nm, ks in (("MA20", ("ma20", "MA 20 Fast")), ("MA50", ("ma50", "MA 50 Mid")),
+                       ("WEINSTEIN150", ("weinstein", "Weinstein MA 150")),
+                       ("AVWAP_RES", ("avwap_resistance", "AVWAP Resistance")),
+                       ("HVN_ABOVE", ("vp_hvn_above", "VP HVN Above"))):
+            v = _dw_get_num(dw, *ks)
+            if v and ceil_guard < v <= e_px + k_max * a_val:
+                cands_s.append((nm, v + 0.25 * a_val))
+        for nm, ks in (("PIVOT_R1", ("_pivot_r1", "pivot_r1")), ("PIVOT_R2", ("_pivot_r2", "pivot_r2"))):
+            v = _dw_get_num(dw, *ks)
+            if v and ceil_guard < v <= e_px + k_max * a_val:
+                cands_s.append((nm, v + 0.20 * a_val))
+        for pv in ((dw or {}).get("_overhead_key_resistances") or []) if isinstance(dw, dict) else []:
+            try:
+                pvf = float(pv)
+                if ceil_guard < pvf <= e_px + k_max * a_val:
+                    cands_s.append(("PIVOT_HIGH", pvf + 0.25 * a_val))
+            except (TypeError, ValueError):
+                pass
+        valid_s = [(nm, px) for nm, px in cands_s if floor_s - 1e-6 <= px <= e_px + k_max * a_val]
+        if valid_s:
+            anc, st_px = min(valid_s, key=lambda x: x[1])
+        else:
+            anc, st_px = "VOL_FLOOR", floor_s
+        st_px = round(st_px, 2)
+        return {
+            "stop": st_px, "anchor": anc,
+            "basis": f"{anc} ({'daily close, cat 1.5R' if close_only else 'wick'})",
+            "width_atr": round((st_px - e_px) / a_val, 2), "k_min": k_min,
+            "close_only": close_only, "stop_mode": "DAILY_CLOSE" if close_only else "INTRABAR_WICK",
+            "catastrophic_r": 1.5 if close_only else None, "prefer_spread": True,
+        }
+
+    # LONG Swing: honor Pine's cluster stop first when it already clears the dynamic noise floor;
+    # otherwise snap to real structural MAs / AVWAP / HVN / Swing Pivot Lows / Weekly Pivot S1/S2.
+    z_lo = float(zone_low or 0.0) or (_dw_get_num(dw, "long_zbot", "Long Entry Zone Bot") or 0.0)
+    low_guard = min(e_px, z_lo) if (0 < z_lo < e_px * 1.05) else e_px
+    floor_px = e_px - k_min * a_val
+    if 0 < z_lo <= e_px:
+        floor_px = min(floor_px, z_lo - 0.35 * a_val)
+    if 0 < pine_stop <= floor_px and pine_stop >= max(e_px - k_max * a_val, e_px * 0.75):
+        st_px = round(max(0.01, pine_stop), 2)
+        return {
+            "stop": st_px, "anchor": "PINE_CLUSTER_STOP",
+            "basis": f"PINE_CLUSTER_STOP ({'daily close, cat 1.5R' if close_only else 'wick'})",
+            "width_atr": round((e_px - st_px) / a_val, 2), "k_min": k_min,
+            "close_only": close_only, "stop_mode": "DAILY_CLOSE" if close_only else "INTRABAR_WICK",
+            "catastrophic_r": 1.5 if close_only else None, "prefer_spread": bool(atr_pct >= 0.04),
+        }
+    # Never tighten a stop ABOVE Pine's valid cluster stop when widening for noise/structure
+    if 0 < pine_stop < low_guard and pine_stop >= max(e_px - k_max * a_val, e_px * 0.75):
+        floor_px = min(floor_px, pine_stop)
+
+    cands = []
+    pead_lo = _dw_get_num(dw, "pead_low", "PEAD Reaction Low")
+    if pead_lo and (e_px - k_max * a_val) <= pead_lo < low_guard:
+        cands.append(("PEAD_LOW", pead_lo - 0.20 * a_val))
+    if swing_low_10d and (e_px - k_max * a_val) <= swing_low_10d < low_guard:
+        cands.append(("SWING_LOW_10D", float(swing_low_10d) - 0.25 * a_val))
+    for nm, ks in (("PIVOT_S1", ("_pivot_s1", "pivot_s1")), ("PIVOT_S2", ("_pivot_s2", "pivot_s2"))):
+        v = _dw_get_num(dw, *ks)
+        if v and (e_px - k_max * a_val) <= v < low_guard:
+            cands.append((nm, v - 0.20 * a_val))
+    for pv in ((dw or {}).get("_underlying_key_supports") or []) if isinstance(dw, dict) else []:
+        try:
+            pvf = float(pv)
+            if (e_px - k_max * a_val) <= pvf < low_guard:
+                cands.append(("PIVOT_LOW", pvf - 0.25 * a_val))
+        except (TypeError, ValueError):
+            pass
+
+    struct_specs = (
+        (("HVN_BELOW", ("vp_hvn_below", "VP HVN Below")),
+         ("AVWAP_SUP", ("avwap_support", "AVWAP Support")),
+         ("MA50", ("ma50", "MA 50 Mid")),
+         ("WEINSTEIN150", ("weinstein", "Weinstein MA 150")),
+         ("MA20", ("ma20", "MA 20 Fast")),
+         ("SPRINT_EMA", ("sprint_ema", "Sprint Line EMA")))
+        if not is_mean_rev else
+        (("AVWAP_SUP", ("avwap_support", "AVWAP Support")),
+         ("HVN_BELOW", ("vp_hvn_below", "VP HVN Below")),
+         ("MA200", ("ma200", "MA 200 Slow")))
+    )
+    for nm, ks in struct_specs:
+        v = _dw_get_num(dw, *ks)
+        if v and (e_px - k_max * a_val) <= v < low_guard:
+            cands.append((nm, v - 0.25 * a_val))
+
+    valid = [(nm, px) for nm, px in cands if (e_px - k_max * a_val) <= px <= floor_px + 1e-6 and px > 0]
+    if valid:
+        anc, st_px = max(valid, key=lambda x: x[1])
+    else:
+        anc, st_px = "VOL_FLOOR", floor_px
+
+    st_px = round(max(0.01, st_px), 2)
+    return {
+        "stop": st_px,
+        "anchor": anc,
+        "basis": f"{anc} ({'daily close, cat 1.5R' if close_only else 'wick'})",
+        "width_atr": round((e_px - st_px) / a_val, 2),
+        "k_min": k_min,
+        "close_only": close_only,
+        "stop_mode": "DAILY_CLOSE" if close_only else "INTRABAR_WICK",
+        "catastrophic_r": 1.5 if close_only else None,
+        "prefer_spread": bool(atr_pct >= 0.04),
+    }
+
+
+def dynamic_max_allowed_stop(
+    fill: float,
+    atr: float,
+    pine_stop: float = 0.0,
+    dw: Optional[Dict[str, Any]] = None,
+    close_only: bool = False,
+    lane: Optional[str] = None,
+    zone_low: float = 0.0,
+    horizon: str = "SWING",
+) -> Tuple[float, str]:
+    """Return (max_allowed_stop_price, basis_description) for level validation gates."""
+    hor_u = str(horizon or "SWING").upper()
+    if hor_u in ("POSITION", "CORE", "RS_CORE", "LEAPS"):
+        cap = round(float(fill) - 0.50 * float(atr), 2) if atr > 0 else round(float(fill) * 0.95, 2)
+        return cap, "weekly/core structural floor (0.50 ATR)"
+    if dw is None and not close_only:
+        cap = max_allowed_stop(fill, atr, pine_stop)
+        basis = "Pine stop" if (pine_stop > 0 and pine_stop <= cap + 0.01) else f"fill - {STOP_ATR_MIN:.2f}*ATR ({STOP_ATR_MIN:g} ATR noise floor)"
+        return cap, basis
+
+    fill_f, atr_f, pine_f = float(fill or 0.0), float(atr or 0.0), float(pine_stop or 0.0)
+    if atr_f <= 0 or fill_f <= 0:
+        return max_allowed_stop(fill_f, atr_f, pine_f), "fallback floor"
+    atr_pct = atr_f / fill_f
+    compressed = _is_compressed_dw(dw)
+    k_min = dynamic_swing_atr_floor(atr_pct, hv20_low=compressed, close_only=close_only)
+    atr_cap = round(fill_f - k_min * atr_f, 2)
+    if zone_low > 0 and zone_low <= fill_f:
+        atr_cap = min(atr_cap, round(float(zone_low) - 0.35 * atr_f, 2))
+    if not close_only and pine_f > 0 and pine_f <= atr_cap:
+        return round(pine_f, 2), f"Pine stop (<= {k_min:g} ATR dynamic floor)"
+    mode_lbl = "close-confirmed" if close_only else "wick"
+    reg_lbl = "squeeze" if compressed or atr_pct < 0.022 else ("high-vol" if atr_pct >= 0.04 else "normal-vol")
+    return round(atr_cap, 2), f"fill - {k_min:.2f}*ATR ({reg_lbl} {mode_lbl} floor)"
+
+
+def max_allowed_stop(
+    fill: float,
+    atr: float,
+    pine_stop: float = 0.0,
+    dw: Optional[Dict[str, Any]] = None,
+    close_only: bool = False,
+) -> float:
+    """Highest stop (tightest) the rulebook allows.
+    Preserves legacy 1.25 ATR wick floor when called without dw/close_only; uses dynamic regime floor otherwise.
     """
+    if dw is not None or close_only:
+        return dynamic_max_allowed_stop(fill, atr, pine_stop=pine_stop, dw=dw, close_only=close_only)[0]
     try:
         fill_f = float(fill or 0.0)
         atr_f = float(atr or 0.0)
