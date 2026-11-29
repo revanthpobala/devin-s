@@ -102,105 +102,6 @@ def stop_orchestrator():
     return {"status": "stopped"}
 
 
-def _is_port_live(port: int) -> bool:
-    import socket
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-            return True
-    except OSError:
-        return False
-
-
-def start_edge_scanner_process():
-    """Launch the edge-scanner subprocess (port 7777) from edge_scanner_tmp/.
-
-    No-ops if a scanner is already listening on port 7777. Returns a status dict."""
-    from src.ui import state
-    if _is_port_live(7777):
-        return {"status": "already_running"}
-
-    edge_dir = config.BASE_DIR / "edge_scanner_tmp"
-    run_live = edge_dir / "scripts" / "run_live.py"
-    if not run_live.exists():
-        append_log(f"⚠️ [Startup] Edge Scanner not started: {run_live} not found.")
-        return {"status": "missing", "path": str(run_live)}
-
-    universe = edge_dir / "data" / "universe.csv"
-
-    def _launch_scanner():
-        cmd = [sys.executable, "scripts/run_live.py", "--log-level", "WARNING"]
-        state.EDGE_SCANNER_PROCESS = subprocess.Popen(
-            cmd,
-            cwd=str(edge_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-
-        def _pipe_logs(proc):
-            try:
-                for line in proc.stdout:
-                    l_str = line.strip()
-                    if l_str:
-                        append_log(f"[EdgeScanner] {l_str}")
-            finally:
-                proc.wait()
-                append_log(f"⚠️ Edge Scanner stopped (code {proc.returncode}).")
-
-        threading.Thread(target=_pipe_logs, args=(state.EDGE_SCANNER_PROCESS,), daemon=True).start()
-
-    if universe.exists():
-        # Universe exists: launch Edge Scanner immediately with zero startup delay
-        _launch_scanner()
-        # If universe is older than 4 hours, refresh silently in the background
-        try:
-            if (time.time() - os.path.getmtime(universe)) > 14400:
-                def _bg_refresh():
-                    try:
-                        subprocess.run(
-                            [sys.executable, "scripts/generate_edge_universe.py", "--limit", "150"],
-                            cwd=str(config.BASE_DIR), capture_output=True, text=True, timeout=120,
-                        )
-                    except Exception as e_bg:
-                        logger.debug(f"Background universe refresh skipped: {e_bg}")
-                threading.Thread(target=_bg_refresh, daemon=True, name="EdgeUniverseBackgroundRefresh").start()
-        except Exception:
-            pass
-        return {"status": "started", "pid": state.EDGE_SCANNER_PROCESS.pid if state.EDGE_SCANNER_PROCESS else None}
-    else:
-        # First-time initial generation: run in background thread and launch when done
-        def _bg_init_and_launch():
-            append_log("⏳ [Startup] Edge Scanner universe missing; generating in background...")
-            try:
-                subprocess.run(
-                    [sys.executable, "scripts/generate_edge_universe.py", "--limit", "150"],
-                    cwd=str(config.BASE_DIR), capture_output=True, text=True, timeout=120,
-                )
-            except Exception as e_uni:
-                append_log(f"⚠️ [Startup] Universe pre-gen failed ({e_uni}).")
-            if universe.exists():
-                _launch_scanner()
-                append_log("⚡ [Startup] Edge Scanner started on port 7777.")
-
-        threading.Thread(target=_bg_init_and_launch, daemon=True, name="EdgeScannerInitLaunch").start()
-        return {"status": "initializing_in_background"}
-
-
-def stop_edge_scanner_process():
-    """Terminate the edge-scanner subprocess if it is still running."""
-    from src.ui import state
-    if state.EDGE_SCANNER_PROCESS is not None and state.EDGE_SCANNER_PROCESS.poll() is None:
-        try:
-            logger.info("Stopping Edge Scanner on UI shutdown...")
-            state.EDGE_SCANNER_PROCESS.terminate()
-            state.EDGE_SCANNER_PROCESS.wait(timeout=5)
-        except Exception:
-            state.EDGE_SCANNER_PROCESS.kill()
-        state.EDGE_SCANNER_PROCESS = None
-
-
 def _start_backend_watchdog():
     """Relaunch the detached backend when it dies without a user stop. The 2026-11-05 incident:
     stop_process left it down all day (stopped_by_user set, pid null) and nothing relaunched it."""
@@ -324,24 +225,14 @@ def start_all_daemons():
             logger.debug(f"Initial Schwab portfolio sync skipped/deferred: {e_pfsync}")
     threading.Thread(target=_bg_portfolio_sync, daemon=True, name="StartupPortfolioSync").start()
 
-    # 7. Edge Scanner (port 7777) + Bridge Daemon
-    try:
-        start_edge_scanner_process()       # launches edge_scanner_tmp as subprocess
-        from src.streaming.edge_scanner_bridge import start_bridge_daemon
-        start_bridge_daemon(min_score=75, auto_deep=True)
-        append_log("⚡ [Startup] Edge Scanner starting on port 7777 (warms up in ~90s).")
-    except Exception as e_edge:
-        logger.warning(f"Edge Scanner failed to start: {e_edge}")
-        append_log(f"⚠️ [Startup] Edge Scanner not started: {e_edge}")
-
-    # 8. Notifier: child of this server, stops with it
+    # 7. Notifier: child of this server, stops with it
     try:
         start_notifier_process()
         append_log("🔔 [Startup] Notifier started (stops with the server).")
     except Exception as e_notif:
         logger.warning(f"Notifier failed to start: {e_notif}")
 
-    # 9. Big 4 ETF Flow & GEX Scanner (SPY, QQQ, IWM, SMH)
+    # 8. Big 4 ETF Flow & GEX Scanner (SPY, QQQ, IWM, SMH)
     try:
         start_etf_flow_process()
         append_log("🌊 [Startup] Big 4 ETF Flow & GEX Scanner started in background (logs/etf_flow.log).")
@@ -464,12 +355,3 @@ def stop_all_daemons():
         stop_continuous_screener_daemon()
     except Exception:
         pass
-
-    # 7. Edge Scanner subprocess + bridge daemon
-    try:
-        from src.streaming.edge_scanner_bridge import _BRIDGE_THREAD
-        if _BRIDGE_THREAD is not None and _BRIDGE_THREAD.is_alive():
-            _BRIDGE_THREAD.join(timeout=3)
-    except Exception:
-        pass
-    stop_edge_scanner_process()

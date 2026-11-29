@@ -144,7 +144,6 @@ def test_lock_telemetry_endpoint(client: TestClient):
     "/api/trades/suggested",
     "/api/status",
     "/api/reports",
-    "/api/edge-scanner/status",
 ])
 def test_desk_endpoints_smoke_warm(client: TestClient, path: str):
     """Every home-page feed answers 200 and, once warm, fast. A repeat of the Today 500 (a broken module) fails here."""

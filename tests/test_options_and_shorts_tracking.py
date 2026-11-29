@@ -471,20 +471,6 @@ def test_sync_suggested_trades_scoped_to_single_ticker(audit_db):
     assert tickers == {"AAA"}, "scoped sync must not touch other tickers"
 
 
-def test_edge_scanner_bridge_allows_shadow_short_when_enabled(monkeypatch):
-    from src.streaming import edge_scanner_bridge as bridge
-
-    monkeypatch.setenv("SHADOW_SHORT_RESEARCH", "1")
-    b = bridge.EdgeScannerBridge(auto_deep=True, dry_run=True)
-    monkeypatch.setattr(b, "_fits_budget", lambda: True)
-    assert b.dispatch_to_deep_research({"symbol": "XYZ", "direction": "SHORT", "score": 85.0}) is True
-
-    monkeypatch.setenv("SHADOW_SHORT_RESEARCH", "0")
-    b2 = bridge.EdgeScannerBridge(auto_deep=True, dry_run=True)
-    monkeypatch.setattr(b2, "_fits_budget", lambda: True)
-    assert b2.dispatch_to_deep_research({"symbol": "XYZ", "direction": "SHORT", "score": 85.0}) is False
-
-
 def test_audit_gap_fixes_decision_label_cash_skip_and_shifted_zone():
     from src.logic.deep_research.deterministic import decision_label
     from src.logic.options_menu import build_options_menu, evaluate_option_actionability

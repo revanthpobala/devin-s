@@ -16,7 +16,6 @@ from src import config
 from src.ui.routes import (
     alerts,
     copilot,
-    edge_scanner,
     intraday,
     notifications,
     portfolio,
@@ -115,7 +114,6 @@ def create_app() -> FastAPI:
     app.include_router(alerts.router)
     app.include_router(research.router)
     app.include_router(copilot.router)
-    app.include_router(edge_scanner.router)
     app.include_router(desk.router)
     app.include_router(notifications.router)
 

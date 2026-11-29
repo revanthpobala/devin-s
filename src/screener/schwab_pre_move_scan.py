@@ -1306,11 +1306,8 @@ def _dispatch_eligible(cand: Dict[str, Any], require_pb: bool = False) -> Tuple[
     Short candidates are not PB-funneled (PB was measured on long basing setups only).
     Short setups qualify on short screener conviction: HIGH_PRIORITY tier or priority_score >= SCREENER_MIN_CONVICTION.
 
-    Any OTHER intake keeps its own gate. The audit above never saw an EdgeScanner intraday alert,
-    so scoring one on it would transfer a threshold across populations and call the result
-    measured. Those candidates arrive here already filtered by their own scanner (EdgeScanner
-    applies min_score at ingest and again at dispatch), so their basis is that ingest score and
-    nothing here invents a number for them.
+    Any OTHER intake keeps its own gate: those candidates arrive here already filtered by their
+    own scanner, so their basis is that ingest score and nothing here invents a number for them.
 
     pb_funnel is never fabricated to reach the PB lane: absent means absent, and it fails closed.
     """

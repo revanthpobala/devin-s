@@ -56,7 +56,6 @@ ACTIVE_SERVICE_LOGS = {
     "notifier.log",
     "tracker.log",
     "continuous_screener.log",
-    "edge_scanner_bridge.log",
     "orchestrator.log",
     "llama_server.log",
 }

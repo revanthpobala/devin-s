@@ -266,31 +266,6 @@ def test_warm_start_ignores_stale_or_other_session(tmp_path, monkeypatch):
     assert _cache_val("today")[0] is None
 
 
-def test_edge_scanner_regime_never_blocks_the_request(monkeypatch):
-    from src.ui.routes import edge_scanner as es
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def _slow_fetch():
-        started.set()
-        release.wait(5.0)
-        es._REGIME_STATE["val"] = "RISK_ON"
-        es._REGIME_STATE["ts"] = time.time()
-        es._REGIME_STATE["busy"] = False
-
-    monkeypatch.setattr(es, "_fetch_regime", _slow_fetch)
-    monkeypatch.setitem(es._REGIME_STATE, "ts", 0.0)
-    monkeypatch.setitem(es._REGIME_STATE, "busy", False)
-    monkeypatch.setitem(es._REGIME_STATE, "val", None)
-
-    t0 = time.perf_counter()
-    assert es._cached_regime() is None, "the first call returns the last known value, not the fetch"
-    assert time.perf_counter() - t0 < 0.5
-    assert started.wait(2.0)
-    release.set()
-
-
 def test_event_radar_looks_up_causes_together(monkeypatch):
     from src.ui.services import action_engine as ae
 

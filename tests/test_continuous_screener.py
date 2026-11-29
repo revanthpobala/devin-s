@@ -414,9 +414,8 @@ def test_dispatch_candidate_research_passes_tier_to_research_request():
 def test_dispatch_gate_is_scoped_to_the_screener_intake():
     """PB was measured on Schwab daily bars. It must gate the screener intake ONLY.
 
-    EdgeScanner alerts are a different population the audit never saw. They keep their own
-    scanner's score gate -- transferring PB to them would present an unmeasured threshold as a
-    measurement. Screener candidates must still fail closed on a missing pb_funnel.
+    Any other intake keeps its own gate -- transferring PB to it would present an unmeasured
+    threshold as a measurement. Screener candidates must still fail closed on a missing pb_funnel.
     """
     from src.screener.schwab_pre_move_scan import _dispatch_eligible
 
@@ -430,10 +429,10 @@ def test_dispatch_gate_is_scoped_to_the_screener_intake():
     assert _dispatch_eligible({"side": "SHORT", "priority_score": 75.0}) == (True, "SCREENER_SHORT_MONITOR")
     assert _dispatch_eligible({"side": "SHORT", "priority_tier": "MONITOR", "priority_score": 40.0})[0] is False
 
-    # EdgeScanner intake: never scored on PB, regardless of what pb_funnel says.
-    ok, basis = _dispatch_eligible({"intake": "EDGESCANNER", "pb_funnel": None})
-    assert ok is True and basis == "EDGESCANNER_INGEST_SCORE"
-    assert _dispatch_eligible({"intake": "EDGESCANNER", "pb_funnel": False})[0] is True
+    # Other intakes: never scored on PB, regardless of what pb_funnel says.
+    ok, basis = _dispatch_eligible({"intake": "OTHER_SCANNER", "pb_funnel": None})
+    assert ok is True and basis == "OTHER_SCANNER_INGEST_SCORE"
+    assert _dispatch_eligible({"intake": "OTHER_SCANNER", "pb_funnel": False})[0] is True
 
 
 def test_autonomous_pipeline_gate_refuses_without_pb():
@@ -462,54 +461,6 @@ def test_autonomous_pipeline_dispatches_qualifying_short():
 
     refused, r_basis = _dispatch_eligible({"side": "SHORT", "priority_tier": "MONITOR", "priority_score": 45.0})
     assert refused is False and r_basis == "SCREENER_SHORT_MONITOR"
-
-
-def test_edge_scanner_worker_is_not_gated_on_pb():
-    """EdgeScanner dispatches must reach the pipeline, tagged as their own intake.
-
-    Regression: the payload carried pb_funnel=None with no intake tag, so the screener's PB gate
-    refused every EdgeScanner dispatch, and the worker still reported COMPLETED on count=0.
-    """
-    from src.streaming import edge_scanner_bridge as bridge
-
-    seen = {}
-    statuses = []
-
-    def _fake_pipeline(payload, **kwargs):
-        seen.update(payload[0])
-        seen["_count"] = 1
-        return {"count": 1, "researched": []}
-
-    bridge_obj = bridge.EdgeScannerBridge(auto_deep=True)
-    with patch("src.screener.schwab_pre_move_scan.run_autonomous_screener_pipeline", _fake_pipeline), \
-         patch.object(bridge, "_set_candidate_status", lambda s, st, error=None: statuses.append(st)), \
-         patch.object(bridge_obj, "_post_research_sync"):
-        bridge_obj._spawn_research_worker(
-            "ZZZZ", {"direction": "LONG", "score": 88.0, "trigger": "VolSpike"}, "2029-01-01"
-        )
-
-    assert seen["intake"] == "EDGESCANNER"
-    assert seen["pb_funnel"] is None, "must never fabricate pb_funnel to reach the PB lane"
-    assert statuses == ["COMPLETED"]
-
-
-def test_edge_scanner_worker_reports_a_refusal_instead_of_completing():
-    """count=0 means the gate refused it. Reporting COMPLETED there is a silent no-op."""
-    from src.streaming import edge_scanner_bridge as bridge
-
-    statuses = []
-    bridge_obj = bridge.EdgeScannerBridge(auto_deep=True)
-    with patch("src.screener.schwab_pre_move_scan.run_autonomous_screener_pipeline",
-               return_value={"count": 0, "researched": []}), \
-         patch.object(bridge, "_set_candidate_status",
-                      lambda s, st, error=None: statuses.append(st)), \
-         patch.object(bridge_obj, "_post_research_sync") as sync:
-        bridge_obj._spawn_research_worker(
-            "ZZZZ", {"direction": "LONG", "score": 88.0, "trigger": "VolSpike"}, "2029-01-01"
-        )
-
-    assert statuses == ["SKIPPED_NO_DISPATCH"]
-    assert not sync.called
 
 
 def test_survivors_manifest_preserves_pb_funnel_and_proxy_rr(tmp_path):
