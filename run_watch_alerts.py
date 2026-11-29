@@ -74,6 +74,41 @@ class SyncResult(int):
         return obj
 
 
+def _reconcile_watch_status(ticker: str, verdict: str, stop_val: Optional[float] = None) -> None:
+    """The freshest dossier verdict owns the row status.
+
+    A non-actionable verdict (CASH_SKIP / WATCH (EVENT RISK)) demotes an armed row so it can never sit in
+    the live Stalking tab, and a now-valid actionable plan revives an INVALIDATED row whose stop sits below
+    the live price. Terminal rows (IN_TRADE / TARGET_HIT / STOP_BREACHED / COMPLETED) are never touched.
+    """
+    v = str(verdict or "").upper()
+    new = ("IN_ZONE" if v.startswith("ENTER") else
+           "STALKING" if v in ("STALK", "ARMED", "PASS") else
+           "WATCH" if v.startswith("WATCH") else
+           "SKIPPED_NO_PLAN")
+    try:
+        from src.tracking.watch_manager import _db_lock, _get_connection, _now_iso
+
+        with _db_lock, _get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, last_price FROM watch_targets WHERE UPPER(ticker) = ?", (ticker.upper(),)).fetchone()
+            if not row:
+                return
+            cur = str(row[0] or "").upper()
+            if cur in ("IN_TRADE", "TARGET_HIT", "STOP_BREACHED", "COMPLETED"):
+                return
+            last = row[1]
+            if new in ("SKIPPED_NO_PLAN", "WATCH") and cur in ("STALKING", "IN_ZONE", "WATCH"):
+                conn.execute("UPDATE watch_targets SET status = ?, updated_at = ? WHERE UPPER(ticker) = ?",
+                             (new, _now_iso(), ticker.upper()))
+            elif new == "STALKING" and cur == "INVALIDATED" and (last is None or (stop_val and last > stop_val)):
+                conn.execute("UPDATE watch_targets SET status = 'STALKING', is_active = 1, updated_at = ?"
+                             " WHERE UPPER(ticker) = ?", (_now_iso(), ticker.upper()))
+            conn.commit()
+    except Exception as e_rs:
+        logger.debug(f"[{ticker}] watch status reconcile skipped: {e_rs}")
+
+
 def sync_reports_to_watchlist(
     target_date: Optional[str] = None,
     target_ticker: Optional[str] = None,
@@ -134,6 +169,8 @@ def sync_reports_to_watchlist(
         if data and data.get("level_gate_rejected"):
             # Arbitration already gated and logged this plan (display-only file); re-validating it here would
             # double-log the rejection and, after a gate change, could resurrect a stale plan as a watch target.
+            # The fresh non-actionable verdict still owns the row status, so demote any armed row.
+            _reconcile_watch_status(t, str(data.get("verdict") or ""))
             continue
         if data:
             # Load ticker's same-date data window: data/raw/<report date>/<T>/<T>_datawindow.json
@@ -245,8 +282,8 @@ def sync_reports_to_watchlist(
                 from src.tracking.suggestions_ledger import log_rejected_plan
                 log_rejected_plan(t, date_str, plan, fail_reasons)
                 rejected_list.append({"ticker": t, "reasons": fail_reasons})
+                _reconcile_watch_status(t, str(data.get("verdict") or ""))
                 continue
-
             # STALK is only a label for armed levels: a plan that arms nothing has no
             # cross to alert on, so it is rejected here rather than stored as a watch
             # target that can never fire.
@@ -267,6 +304,7 @@ def sync_reports_to_watchlist(
                 from src.tracking.suggestions_ledger import log_rejected_plan
                 log_rejected_plan(t, date_str, plan, fail_reasons)
                 rejected_list.append({"ticker": t, "reasons": fail_reasons})
+                _reconcile_watch_status(t, str(data.get("verdict") or ""))
                 continue
 
             if not data.get("suggestion_id"):

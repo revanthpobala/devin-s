@@ -498,6 +498,16 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
             log_rejected_plan(ticker, date_str, data, geometry_reasons)
         except Exception as e_log:
             logger.debug(f"[WATCH_GATE] Failed to log rejected plan for {ticker}: {e_log}")
+        # A plan that fails geometry must never leave a previously armed row in the live Stalking tab.
+        try:
+            with _db_lock, _get_connection() as conn:
+                conn.execute(
+                    "UPDATE watch_targets SET status = 'SKIPPED_NO_PLAN', updated_at = ?"
+                    " WHERE UPPER(ticker) = ? AND status IN ('STALKING', 'IN_ZONE')",
+                    (_now_iso(), ticker.upper()))
+                conn.commit()
+        except Exception as e_dem:
+            logger.debug(f"[WATCH_GATE] status demote skipped for {ticker}: {e_dem}")
         return
 
     date_str = data.get("date", datetime.now().strftime("%Y-%m-%d"))
@@ -1038,8 +1048,12 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
             )
             suggestions = [dict(r) for r in cursor.fetchall()]
             newer = "excluded.date > COALESCE(watch_targets.date, '')"
+            # A same-date re-arbitration that FIXES the geometry (e.g. INVALIDATED -> valid RR_FLOOR_STOP
+            # below the live price) must be able to revive the row; the last_price > stop guard below
+            # still refuses to revive a genuinely breached plan.
+            same_or_newer = "excluded.date >= COALESCE(watch_targets.date, '')"
             revived = (
-                f"(watch_targets.status = 'EXPIRED' AND {newer}) OR (watch_targets.status = 'INVALIDATED' AND {newer} "
+                f"(watch_targets.status = 'EXPIRED' AND {newer}) OR (watch_targets.status = 'INVALIDATED' AND {same_or_newer} "
                 "AND (watch_targets.last_price IS NULL OR watch_targets.last_price > excluded.tactical_stop))"
             )
 
@@ -1069,13 +1083,22 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                     else:
                         e_low = round(_st_f + _buf, 2)
 
+                # Only an actionable verdict arms levels; a CASH_SKIP / WATCH (EVENT RISK) dossier is
+                # explicitly NOT an order and must never be stored (or left) as an armed STALKING plan.
+                # 'PASS' is the actionable gate marker on `suggestions.verdict`, so it arms like STALK.
+                _v_up = str(verdict).upper()
+                _st_new = ("IN_ZONE" if _v_up.startswith("ENTER") else
+                           "STALKING" if _v_up in ("STALK", "ARMED", "PASS", "OK", "") else
+                           "WATCH" if _v_up.startswith("WATCH") else
+                           "SKIPPED_NO_PLAN")
+
                 cursor.execute(
                     f"""
                     INSERT INTO watch_targets (
                         ticker, date, verdict, side, entry_zone_low, entry_zone_high, tactical_stop,
                         target_1, target_2, status, updated_at,
                         signal_pack, fade, action_long, ext_z, atr_at_signal, rr_at_market_at_signal
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'STALKING', ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(ticker) DO UPDATE SET
                         verdict = CASE WHEN watch_targets.verdict IS NULL OR watch_targets.verdict IN ('UNRESEARCHED', 'EXPIRED') THEN excluded.verdict ELSE watch_targets.verdict END,
                         entry_zone_low = CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.entry_zone_low ELSE COALESCE(excluded.entry_zone_low, watch_targets.entry_zone_low) END,
@@ -1084,9 +1107,11 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                         target_1 = CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.target_1 ELSE COALESCE(excluded.target_1, watch_targets.target_1) END,
                         target_2 = CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.target_2 ELSE COALESCE(excluded.target_2, watch_targets.target_2) END,
                         status = CASE 
-                            WHEN watch_targets.status = 'EXPIRED' THEN CASE WHEN excluded.date > COALESCE(watch_targets.date, '') THEN 'STALKING' ELSE 'EXPIRED' END
-                            WHEN watch_targets.status IN ('UNRESEARCHED', 'WATCH') OR watch_targets.status IS NULL THEN 'STALKING'
-                            WHEN watch_targets.status = 'INVALIDATED' AND excluded.date > COALESCE(watch_targets.date, '') AND (watch_targets.last_price IS NULL OR watch_targets.last_price > excluded.tactical_stop) THEN 'STALKING'
+                            WHEN watch_targets.status = 'IN_TRADE' THEN 'IN_TRADE'
+                            WHEN watch_targets.status = 'EXPIRED' THEN CASE WHEN excluded.date > COALESCE(watch_targets.date, '') THEN excluded.status ELSE 'EXPIRED' END
+                            WHEN watch_targets.status IN ('UNRESEARCHED', 'WATCH') OR watch_targets.status IS NULL THEN excluded.status
+                            WHEN watch_targets.status = 'INVALIDATED' AND {same_or_newer} AND (watch_targets.last_price IS NULL OR watch_targets.last_price > excluded.tactical_stop) THEN excluded.status
+                            WHEN watch_targets.status IN ('STALKING', 'IN_ZONE') AND excluded.status IN ('SKIPPED_NO_PLAN', 'WATCH') THEN excluded.status
                             ELSE watch_targets.status 
                         END,
                         created_date = CASE WHEN {revived} THEN excluded.date ELSE watch_targets.created_date END,
@@ -1103,7 +1128,7 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                     """,
                     (
                         t, s.get("date"), verdict, side, e_low, e_high, stop_val,
-                        t1, t2, now,
+                        t1, t2, _st_new, now,
                         s.get("signal_pack"), s.get("fade"), s.get("action_long"), s.get("ext_z"), s.get("atr_at_signal"), s.get("rr_at_market_at_signal")
                     ),
                 )
@@ -1709,7 +1734,13 @@ def ensure_universe_prepopulated() -> int:
                 t2 = card.get("target_2")
                 opt = card.get("options_summary") or ""
                 res_time = card.get("researched_at") or f"{date_str}T12:00:00"
-                status = "IN_ZONE" if verdict == "ENTER" else "STALKING"
+                # Only an actionable verdict arms levels: a CASH_SKIP / WATCH (EVENT RISK) dossier is
+                # explicitly NOT an order and must never appear as an armed STALKING plan.
+                _v_up = str(verdict).upper()
+                status = ("IN_ZONE" if _v_up.startswith("ENTER") else
+                          "STALKING" if _v_up in ("STALK", "ARMED") else
+                          "WATCH" if _v_up.startswith("WATCH") else
+                          "SKIPPED_NO_PLAN")
 
                 if sym in existing_rows:
                     old_st = existing_rows[sym].get("status")
