@@ -438,6 +438,266 @@ def test_build_report_obj_shape_and_escaping():
     json.dumps(rep)  # serialisable
 
 
+def test_spy_regime_from_closes_and_report_flags(tmp_path, monkeypatch):
+    from src.screener.rs_core_engine import spy_regime_from_closes
+    import src.ui.routes.research as rr
+
+    # 1. Pure 4-phase SPY regime helper works on cold workers without memo
+    assert spy_regime_from_closes([100.0] * 100) is None
+    # Rising 200 SMA, pullback below 20 EMA, bounced >2% off 10d low above 5 EMA -> REBOUND_RECOVERY (open)
+    closes = [500.0 + i * 1.0 for i in range(210)] + [705.0, 690.0, 675.0, 665.0, 660.0, 662.0, 666.0, 670.0, 674.0, 678.0]
+    reg_reb = spy_regime_from_closes(closes, as_of="2026-11-27")
+    assert reg_reb is not None and reg_reb["phase"] == "REBOUND_RECOVERY" and reg_reb["swing_gate_open"] is True
+    # Active waterfall: rising 200 SMA, below 20 EMA, at 10d low -> ACTIVE_WATERFALL (paused)
+    closes_wf = [500.0 + i * 1.0 for i in range(210)] + [708.0 - i * 2.5 for i in range(10)]
+    reg_wf = spy_regime_from_closes(closes_wf, as_of="2026-11-17")
+    assert reg_wf is not None and reg_wf["phase"] == "ACTIVE_WATERFALL" and reg_wf["swing_gate_open"] is False
+    txt = qf.format_quant_facts({"ticker": "AMZN", "n_bars": 250, "source": "test", "as_of": "2026-11-27",
+                                 "horizon_base": {}, "touch": {},
+                                 "spy_regime": {"spy": reg_reb["spy"], "sma200": reg_reb["sma200"],
+                                                "above_200sma": reg_reb["spy"] > reg_reb["sma200"],
+                                                "r5": 1.2, "r21": -2.0, **reg_reb}})
+    assert "phase REBOUND_RECOVERY (swing gate OPEN)" in txt
+
+    # 2. build_report_obj carries horizon_1m_conflict + adversary_revised + escaped adversary_first_fail
+    watch = {"verdict": "STALK", "horizon_1m_conflict": True, "adversary_revised": True,
+             "adversary_first_fail": "stop < 1.25 ATR & tight"}
+    rep = c.build_report_obj("VICR", "2026-11-27", "LONG", watch, _res(), [], "PASS",
+                             {"close": 96.0, "bar_date": "2026-11-27"}, {"thesis": ["ok"]}, {}, [])
+    assert rep["horizon_1m_conflict"] is True
+    assert rep["audit"]["adversary_revised"] is True
+    assert rep["audit"]["adversary_first_fail"] == "stop &lt; 1.25 ATR &amp; tight"
+
+    # 3. get_report_json backfills flags from watch_levels.json (HTML-escaped) for older dossiers
+    monkeypatch.setattr(rr.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(rr, "_build_dual_lens_decision", lambda tk, px, wl: {"live_used": px})
+    d_dir = tmp_path / "reports" / "2026-11-20"
+    d_dir.mkdir(parents=True)
+    (d_dir / "VICR_report.json").write_text(json.dumps({"ticker": "VICR", "kind": "computed", "as_of": {"close": 50.0}}))
+    (d_dir / "VICR_watch_levels.json").write_text(json.dumps({
+        "ticker": "VICR", "horizon_1m_conflict": True, "adversary_revised": True,
+        "adversary_first_fail": "R:R < 2.0 & stale",
+    }))
+    out = rr.get_report_json("VICR", date="2026-11-20")
+    assert out["horizon_1m_conflict"] is True
+    assert out["audit"]["adversary_revised"] is True
+    assert out["audit"]["adversary_first_fail"] == "R:R &lt; 2.0 &amp; stale"
+    assert out["dual_lens"] == {"live_used": 50.0}
+
+
+def test_pipeline_integrity_iv_priority_macro_dates_rr_quarantine_and_model_b_audit():
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+    import pandas as pd
+    from src.clients.macro_client import get_upcoming_macro_events
+    from src.logic.deep_research.context_builder import (
+        build_independent_mc_block,
+        build_independent_user_prompt,
+        sanitize_dw_for_independent,
+    )
+    from src.logic.prefetch_facts import format_earnings_packet
+
+    # 1. MonteCarloPlugin prioritizes tastytrade_iv_30d over synthetic Energy IV30 Ann Pct and tags proxy fallback
+    if "src.plugins.monte_carlo_plugin" not in sys.modules:
+        pkg = sys.modules.setdefault("src.plugins", types.ModuleType("src.plugins"))
+        pkg.__path__ = [str(Path("src/plugins").resolve())]
+        for mn, mf in (("src.plugins.base_plugin", "src/plugins/base_plugin.py"),
+                       ("src.plugins.monte_carlo_plugin", "src/plugins/monte_carlo_plugin.py")):
+            sp = importlib.util.spec_from_file_location(mn, mf)
+            mod = importlib.util.module_from_spec(sp)
+            sys.modules[mn] = mod
+            sp.loader.exec_module(mod)
+    from src.plugins.monte_carlo_plugin import MonteCarloPlugin
+
+    closes, highs, lows, vols = _bars(n=80, start=350.0, drift=0.001)
+    df = pd.DataFrame({"close": closes, "high": highs, "low": lows, "volume": vols})
+    dw_both = {"close": closes[-1], "Energy IV30 Ann Pct": 17.8, "tastytrade_iv_30d": 24.7,
+               "tastytrade_volatility_regime": "NEUTRAL_VOLATILITY"}
+    mc_tt = MonteCarloPlugin().run("AAPL", df, dw_both)
+    assert mc_tt["iv30"] == 24.7 and mc_tt["vol_regime_source"] == "tastytrade"
+    assert "SYNTHETIC PROXY" not in mc_tt["vrp_regime"]
+    mc_px = MonteCarloPlugin().run("AAPL", df, {"close": closes[-1], "Energy IV30 Ann Pct": 17.8})
+    assert mc_px["iv30"] == 17.8 and mc_px["vol_regime_source"] == "energy_proxy"
+    assert "SYNTHETIC PROXY" in mc_px["vrp_regime"]
+
+    # 2. Macro ISO dates & month-name date matching across trace(), _check_catalysts(), _check_transmission()
+    mt = get_upcoming_macro_events("2026-11-28")
+    assert "2026-12-04" in mt and "2026-12-10" in mt
+    secs_month_name = [
+        ("Code facts", "ATR14 2.00"),
+        ("Macro", "[MACRO TIMELINE] Next CPI: Dec 10 (12 days) | Next NFP: Dec 04 (6 days)"),
+    ]
+    rows_dt, fails_dt = c.trace("risks[0]", "CPI and FOMC hit on 2026-12-10 [S1]", secs_month_name, DW, c.registry(DW, ATR))
+    assert fails_dt == [] and rows_dt[0]["number"] == "2026-12-10"
+    _, fails_yr = c.trace("risks[0]", "CPI hit on 2026-12-10 [S0]", [("Old", "Dec 10, 2025")], DW, c.registry(DW, ATR))
+    assert fails_yr  # wrong explicit year must never match
+    _, fails_unqual = c.trace("risks[0]", "CPI hit on 2028-12-10 [S1]", secs_month_name, DW, c.registry(DW, ATR),
+                              ref_date=date(2026, 11, 28))
+    assert fails_unqual  # unqualified 'Dec 10' in a 2026 run must never match 2028-12-10
+    rows_dm, fails_dm = c.trace("risks[0]", "Meeting on 2026-12-10 [S0]", [("News", "ECB meets 10 December")],
+                                DW, c.registry(DW, ATR), ref_date=date(2026, 11, 28))
+    assert fails_dm == [] and rows_dm[0]["number"] == "2026-12-10"
+    wh_cat = []
+    cats = c._check_catalysts({"catalysts": [{"date": "2026-12-04", "event": "NFP print [S1]", "if_good": "up", "if_bad": "dn"}]},
+                              wh_cat, secs_month_name)
+    assert len(cats) == 1 and wh_cat == []
+    tx_drops = []
+    tx = c._check_transmission({"transmission": [{
+        "event": "FOMC decision on 2026-12-10 [S1]", "status": "VERIFIED", "channel": "RATES",
+        "direction": "MIXED", "horizon": "1M", "exposure": "beta [S0]", "invalidate": "dovish",
+        "chain": [{"step": "rates [S1]", "kind": "FACT"}], "confirm": [{"symbol": "TLT", "move": "down"}],
+    }]}, tx_drops, secs_month_name, DW, c.registry(DW, ATR), {})
+    assert len(tx) == 1 and tx_drops == []
+
+    # 3. Independent sanitization & Section 2f block exclude proprietary Pine levels + reconcile stale proxy iv30
+    dw_ind_src = {**DW, **mc_tt, "target_1": 115.0, "stop_loss": 90.0}
+    san = sanitize_dw_for_independent(dw_ind_src)
+    assert "_monte_carlo_markdown" not in san and '"target_1"' not in san and "p_target_first_pct" not in san
+    san_stale = json.loads(sanitize_dw_for_independent({
+        "close": 358.5, "hv20": 28.22, "iv30": 17.82, "vrp_regime": "CHEAP_VOLATILITY",
+        "tastytrade_iv_30d": 24.72, "tastytrade_volatility_regime": "NEUTRAL_VOLATILITY",
+    }))
+    assert san_stale["iv30"] == 24.72 and san_stale["vrp_regime"] == "NEUTRAL_VOLATILITY"
+    q_txt = qf.format_quant_facts({
+        "ticker": "AAPL", "n_bars": 300, "source": "test", "as_of": "2026-11-28",
+        "horizon_base": {"21": {"p10": -5.0, "p50": 1.2, "p90": 7.0, "n": 279}},
+        "touch": {"PINE_TARGET": {"21": {"pct": 40.0, "n": 279}}, "MA200": {"21": {"pct": 12.0, "n": 279}}},
+        "touch_race": {"21": {"first": {"PINE_TARGET": 30.0}, "none_pct": 70.0, "n": 279}},
+        "model_touch": {"PINE_TARGET": {"p_touch_21b": 35.0}},
+    }, include_pine_levels=False)
+    assert "PINE_" not in q_txt and "MA200" in q_txt
+    ind_p = build_independent_user_prompt(
+        "AAPL", "2026-11-28", san, "Last: $358", "", "", "", "", "", "", "", "",
+        Path("a.csv"), Path("a.json"), quant_facts_block=q_txt, mc_baseline_block=build_independent_mc_block(dw_ind_src),
+    )
+    assert "Section 2f" in ind_p and "Section 2g" not in ind_p and "PINE_" not in ind_p
+
+    # 4. Post-snap quarantine of DW:Long RR At Market when binding stop != PINE_STOP + manage_v rr_at_market
+    dw_rr = {**DW, "Long Stop Loss": 94.0, "Long RR At Market": 3.50,
+             "_underlying_key_supports": [88.0]}
+    reg_rr = c.registry(dw_rr, ATR)  # PINE_STOP=94.0, KEY_SUPPORT_1=88.0
+    o_rr = _obj(stop="KEY_SUPPORT_1", thesis=["Market R:R is 3.50 [DW:Long RR At Market]"],
+                case_against=["sector risk"])
+    res_rr, fails_rr = c.check(o_rr, side="LONG", reg=reg_rr, atr=ATR, em_pct=20.0, forming=False, state="ARMED",
+                               rsi2_ready=False, earnings_days=None, earnings_date=None, block_days=7, today=TODAY,
+                               sections=SECTIONS, dw=dw_rr)
+    assert fails_rr == []
+    assert o_rr["thesis"] == []  # scrubbed because binding stop KEY_SUPPORT_1 (88) != PINE_STOP (94)
+    assert any("cites engine R:R at market" in w for w in res_rr["withheld"])
+
+    # Manage mode computes rr_at_market
+    o_m = {"side": "LONG", "verdict": "HOLD", "trim": "NONE", "veto": "NONE", "veto_fact": "",
+           "entry": {"kind": "NONE"}, "stop": "PINE_STOP", "target_1": "PINE_TARGET",
+           "earnings_stance": "NONE", "earnings_rationale": "", "thesis": ["ok"], "case_against": ["risk"]}
+    res_m, fails_m = c.check(o_m, side="LONG", reg=c.registry(DW, ATR), atr=ATR, em_pct=20.0, forming=False,
+                             state="ARMED", rsi2_ready=False, earnings_days=None, earnings_date=None,
+                             block_days=7, today=TODAY, sections=SECTIONS, dw=DW, manage=True)
+    assert fails_m == [] and res_m["rr_at_market"] == 1.5
+
+    # 5. Earnings packet labels vendor feeds ESTIMATED, keeps SEC/official plain
+    assert "ESTIMATED" in format_earnings_packet({"report_date": "2027-01-28", "trading_days": 41, "source": "yfinance", "in_window": False})
+    assert "ESTIMATED" not in format_earnings_packet({"report_date": "2027-01-28", "trading_days": 41, "source": "SEC 8-K official", "in_window": False})
+
+    # 6. Model B non-destructive audit catches vol contradiction, LEAPS <180 DTE, unverified expiry & bid-priced debit, idempotently
+    chain_md = ("| Expiry | DTE | Strike | Call Bid/Ask | Call Mid | Call Delta | Put Bid/Ask | Put Mid | Put Delta | Vol |\n"
+                "| 2026-12-24 | 26 | 340.0 | 21.25/23.50 | 22.38 | 0.79 | 2.9/3.3 | 3.10 | -0.21 | 10/10 |\n"
+                "| 2026-12-24 | 26 | 380.0 | 1.10/1.40 | 1.25 | 0.12 | 22.0/24.0 | 23.0 | -0.88 | 10/10 |\n")
+    ind_md = (
+        "# AAPL | INDEPENDENT\n\nRegime is CHEAP_VOLATILITY.\n\n```json:watch_levels\n"
+        + json.dumps({
+            "ticker": "AAPL", "side": "LONG",
+            "options_menu": {
+                "tactical_spread": {"structure": "BULL_CALL_SPREAD", "expiration": "2026-12-24",
+                                    "long_strike": 340.0, "short_strike": 380.0, "target_debit": 20.00},
+                "leaps": {"structure": "LONG_CALL", "expiration": "2027-01-15", "long_strike": 340.0},
+                "income_or_csp": {"structure": "CASH_SECURED_PUT", "expiration": "2026-12-24",
+                                  "short_strike": 340.0, "long_strike": 0.0, "target_credit": 3.10},
+            },
+        })
+        + "\n```"
+    )
+    warns = c.audit_independent_narrative(
+        ind_md, date_str="2026-11-28",
+        dw={"close": 358.5, "Exp Move Pct 21b": 7.9, "tastytrade_iv_30d": 24.7, "tastytrade_volatility_regime": "NEUTRAL_VOLATILITY"},
+        chains=[("AAPL_options_chain_BOTH_25_60.json", chain_md)],
+    )
+    assert any("CHEAP_VOLATILITY" in w for w in warns)
+    assert any("bid-minus-bid" in w for w in warns)
+    assert any("LEAPS" in w and "48 calendar days" in w for w in warns)
+    assert any("2027-01-15" in w and "not present" in w for w in warns)
+    assert not any("$0" in w for w in warns), "0.0 strike sentinel must not be flagged as a missing $0 strike"
+    # Explicitly DEFERRED unpriced LEAPS must not trigger a missing-chain warning
+    def_md = "# SOXQ\n```json:watch_levels\n" + json.dumps({
+        "ticker": "SOXQ", "side": "LONG",
+        "options_menu": {"leaps": {"structure": "LONG_CALL", "expiration": "2027-11-18",
+                                   "long_strike": 70.0, "target_debit": 0.0, "summary": "DEFERRED — IV Rank too rich"}},
+    }) + "\n```"
+    assert c.audit_independent_narrative(def_md, date_str="2026-11-28", dw={"close": 72.41}, chains=[("SOXQ_options_chain_BOTH_20_45.json", chain_md)]) == []
+    wrapped1 = c.compose_narrative_md(ind_md, "Model B independent thesis", "## 🔒 RESEARCH CONTRACT\nok", [358.5],
+                                      dec_label="HOLD", verdict="HOLD", side="LONG", fails=[], audit_warnings=warns)
+    wrapped2 = c.compose_narrative_md(wrapped1, "Model B independent thesis", "## 🔒 RESEARCH CONTRACT\nok", [358.5],
+                                      dec_label="HOLD", verdict="HOLD", side="LONG", fails=[], audit_warnings=warns)
+    assert wrapped1 == wrapped2 and wrapped1.count("⚠️ Post-hoc audit") == 1
+
+    # 6. 15-decimal DW string floats ('0.5905759994956623', '-12.956317054515464') must not lose decimals via _MASK
+    dw_str = {"RVOL Vs Avg": "0.5905759994956623", "DMI DI Minus": "40.05644621426182", "Ext Pct vs MA200": "-12.956317054515464"}
+    _, f_rvol = c.trace("technicals[0]", "RVOL 0.59 [DW:RVOL Vs Avg] and DI- 40.06 [DW:DMI DI Minus], ext -12.96% [DW:Ext Pct vs MA200]",
+                        [], dw_str, {})
+    assert f_rvol == [], f"15-decimal DW strings must match rounded prose citations: {f_rvol}"
+    # Real 10+ digit CIK integers stay masked
+    assert "0000320193" not in c.numbers("CIK 0000320193 reported 0.5905759994956623")
+    assert "0.5905759994956623" in c.numbers("CIK 0000320193 reported 0.5905759994956623")
+
+    # 7. PINE_TARGET is exempt from 1.5x 21b EM cap in level_validation.py (HAS 2026-11-28 regression)
+    from src.logic.level_validation import validate_levels
+
+    ok_has, why_has = validate_levels({
+        "ticker": "HAS", "date": "2026-11-28", "side": "LONG", "kind": "NEW", "setup_lane": "WATCH_SHADOW",
+        "source": "contract", "is_judge": True, "spot": 109.09, "entry_type": "LIMIT",
+        "entry_zone_low": 107.85, "entry_zone_high": 108.63, "tactical_stop": 103.90, "target_1": 123.88,
+    }, {"close": 109.09, "RSI2 ATR14": 3.1313, "Exp Move Pct 21b": 7.12,
+        "Long Entry Zone Bot": 107.85, "Long Entry Zone Top": 108.63, "Long Stop Loss": 106.28, "Long Target": 123.88}, "LONG")
+    assert ok_has, f"Pine's own Long Target must be exempt from 1.5x EM ceiling: {why_has}"
+
+    # 8. LEAPS r_at_t1 retains Black-Scholes remaining time value instead of expiring intrinsic (-0.24R CPAY bug)
+    import pandas as pd
+    from src.logic import options_menu as om
+
+    calls_df = pd.DataFrame([{"strike": 380.0, "bid": 110.0, "ask": 116.6, "delta": 0.80}])
+    leaps_t = om._tier2(calls_df, "2027-11-19", spot=458.30, today=date(2026, 11, 29), earnings=None, t1=466.01)
+    assert leaps_t["r_at_t1"] is not None and leaps_t["r_at_t1"] > 0, f"355-DTE LEAPS at higher T1 must not be -0.24R: {leaps_t}"
+
+    # 9. Post-snap stop prose sync + single-leg CSP carrying two strikes + STALK dual-lens alignment
+    sample_obj = {"thesis": ["Limit at RR_FLOOR_LIMIT with stop at DYNAMIC_STRUCTURAL_STOP clears the floor."],
+                  "technicals": ["DYNAMIC_STRUCTURAL_STOP at $425.57 is 1 ATR wide."]}
+    c._sync_snapped_stop_prose(sample_obj, "DYNAMIC_STRUCTURAL_STOP", 425.57, "RR_FLOOR_STOP")
+    assert "RR_FLOOR_STOP" in sample_obj["thesis"][0]
+    assert "DYNAMIC_STRUCTURAL_STOP" in sample_obj["technicals"][0], "must not rewrite line citing old dollar price"
+
+    csp_two = "# CPAY\n```json:watch_levels\n" + json.dumps({
+        "ticker": "CPAY", "side": "LONG",
+        "options_menu": {"income_or_csp": {"structure": "CASH_SECURED_PUT", "expiration": "2027-01-15",
+                                           "short_strike": 440.0, "long_strike": 420.0, "target_credit": 9.85}},
+    }) + "\n```"
+    assert any("single-leg structure CASH_SECURED_PUT carries two strikes" in w
+               for w in c.audit_independent_narrative(csp_two, date_str="2026-11-29", dw={"close": 458.3}))
+
+    from src.ui.routes.research import _build_dual_lens_decision
+
+    dl_has = _build_dual_lens_decision("HAS", 109.09, {
+        "ticker": "HAS", "verdict": "STALK", "kind": "NEW", "atr14": 3.13,
+        "shares_plan": {
+            "side": "LONG", "entry_type": "LIMIT", "entry_zone_low": 107.85, "entry_zone_high": 108.63,
+            "tactical_stop": 104.72, "target_1": 123.88,
+            "layers": {"mode": "LIMITS_ONLY", "tranches": [{"n": 1, "type": "LIMIT", "price": 108.63, "shares": 31, "rr_at_fill": 3.9}]},
+        },
+    })
+    assert "BUY ON PULLBACK" in dl_has["without_position"]["verdict"]
+    assert all(t["type"] == "LIMIT" for t in dl_has["without_position"]["tranches"])
+
+
 # --- endpoints -----------------------------------------------------------------
 
 import pytest

@@ -743,8 +743,10 @@ def validate_levels(
                 f"for lane {setup_lane or 'DEFAULT'}"
             )
 
-    # ── 5. Target 1 ceiling vs 21b Expected Move (skip for all measured lanes & RSI2) ──
-    if has_shares_entry and not is_measured_lane:
+    # ── 5. Target 1 ceiling vs 21b Expected Move (skip for measured lanes, RSI2, & Pine's own Long Target) ──
+    pine_t1_dw = _dw_num(dw, "Long Target", "long_target", "RSI2 Fixed Target", "rsi2_fixed_target")
+    is_pine_target = bool(pine_t1_dw > 0 and target_1 > 0 and abs(target_1 - pine_t1_dw) <= 0.05)
+    if has_shares_entry and not is_measured_lane and not is_pine_target:
         close_px = spot if spot > 0 else _dw_num(dw, "close", "Close")
         exp_move_pct = _dw_num(dw, "Exp Move % (21b)", "Exp Move Pct 21b", "exp_move_pct", "exp_move")
         if exp_move_pct > 1.0:

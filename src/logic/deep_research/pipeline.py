@@ -635,7 +635,7 @@ def run_deep_research(
         from src.logic.deep_research.deterministic import choose_side, run_contract
 
         doc_side = choose_side(dw_dict, resolved_lane, held=(kind == "MANAGE"),
-                               allow_shadow_short=short_candidate)
+                               allow_shadow_short=short_candidate, force=bool(force_t))
         if doc_side == "SHORT":
             resolved_lane = "SHADOW_SHORT"
             logger.info(f"[{ticker}] SHADOW_SHORT: defined-risk put research (no live equity ticket)")
@@ -873,6 +873,26 @@ def run_deep_research(
         except Exception as e_ind_art:
             logger.debug(f"[{ticker}] Failed creating sanitized Model B artifacts: {e_ind_art}")
 
+        ind_quant_block = ""
+        ind_mc_block = ""
+        _qf_ind = None
+        if os.getenv("SKIP_MODEL_B", "0").lower() not in ("1", "true", "yes"):
+            try:
+                from src.logic.deep_research import quant_facts as _ind_qf_mod
+                from src.logic.deep_research.context_builder import build_independent_mc_block
+                from src.logic.deep_research.deterministic import _f as _df, atr_from_bars as _afb, load_bars as _lb, registry as _reg_fn
+
+                _bars_ind = _lb(paths["dw_csv"])
+                _atr_ind = _df(dw_dict.get("RSI2 ATR14")) or _df(dw_dict.get("atr14")) or _afb(_bars_ind)
+                _reg_ind = _reg_fn(dw_dict, _atr_ind, _bars_ind)
+                _qf_ind = _ind_qf_mod.build_quant_facts(
+                    ticker, dw_dict, _bars_ind, raw_dir=raw_dir, reg=_reg_ind, atr=_atr_ind, date_str=date_str
+                )
+                ind_quant_block = _ind_qf_mod.format_quant_facts(_qf_ind, include_pine_levels=False)
+                ind_mc_block = build_independent_mc_block(dw_dict)
+            except Exception as e_iqf:
+                logger.debug(f"[{ticker}] independent quant facts skipped: {e_iqf}")
+
         independent_user_prompt = build_independent_user_prompt(
             ticker=ticker, date_str=date_str, independent_dw_str=independent_dw_str,
             live_quote_block=ctx.live_quote_block, news_dossier=news_dossier,
@@ -882,6 +902,8 @@ def run_deep_research(
             earnings_fact_block=ctx.earnings_fact_block,
             csv_path=ind_csv_path, dw_path=ind_json_path,
             sec_block=sec_block,
+            quant_facts_block=ind_quant_block,
+            mc_baseline_block=ind_mc_block,
         )
 
         # 11. Image paths: FULL includes vision charts; MID/LITE run pure text off the 340-bar CSV + plugins
@@ -1063,7 +1085,8 @@ def run_deep_research(
                              debate_md=debate_md,
                              market_tape=ctx.market_tape,
                              position=active_pos,
-                             tier=chosen_tier)
+                             tier=chosen_tier,
+                             precomputed_quant=_qf_ind)
             else:
                 run_arbitration(
                     ticker=ticker, date_str=date_str,

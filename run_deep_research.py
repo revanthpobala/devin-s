@@ -123,11 +123,11 @@ def run_deep_research_pipeline(
             tier=tier, job_id=final_job_id, force_local=force_local,
         )
         
-        # Automatically sync watch levels to SQLite, Tastytrade mobile push alerts, and audit ledgers
+        # Automatically sync watch levels to SQLite and audit ledgers (Tastytrade cloud alerts stay gated on ENABLE_TASTYTRADE_ALERTS)
         try:
             from run_watch_alerts import sync_reports_to_watchlist
-            sync_res = sync_reports_to_watchlist(date_str=date_str, target_ticker=target_ticker, sync_tastytrade=True)
-            logger.info(f"Post-research sync complete: {sync_res.count} target(s) indexed, {sync_res.tt_alerts_count} Tastytrade cloud alert(s) registered.")
+            sync_res = sync_reports_to_watchlist(target_date=date_str, target_ticker=target_ticker, sync_tastytrade=None)
+            logger.info(f"Post-research sync complete: {int(sync_res)} target(s) indexed, {getattr(sync_res, 'tt_alerts_count', 0)} Tastytrade cloud alert(s) registered.")
         except Exception as e_sync:
             logger.debug(f"Post-research watchlist sync note: {e_sync}")
 

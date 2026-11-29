@@ -53,6 +53,57 @@ _CORE_CACHE_TTL = 120.0
 _REGIME_MEMO: Dict[str, Any] = {"ts": 0.0, "date": None, "out": None}
 
 
+def spy_regime_from_closes(closes: List[float], as_of: str = "") -> Optional[Dict[str, Any]]:
+    """Pure 4-phase computation over a daily close series (oldest -> newest).
+
+    Single source of truth shared by spy_regime() (merged live bars) and the Deep Research
+    dossier builder (quant_facts.py) — the phase printed in a report is exactly the phase the
+    prompts and gates used. No memo dependency and no I/O, so cold worker subprocesses get the
+    same answer. Returns None when fewer than 220 closes are available.
+    """
+    if not closes or len(closes) < 220:
+        return None
+    vals = [float(x) for x in closes]
+
+    def _ema(span: int) -> float:
+        a = 2.0 / (span + 1.0)
+        v = vals[0]
+        for x in vals[1:]:
+            v = a * x + (1.0 - a) * v
+        return v
+
+    px = vals[-1]
+    ema5, ema10, ema20 = _ema(5), _ema(10), _ema(20)
+    sma200 = sum(vals[-200:]) / 200.0
+    sma200_prev = sum(vals[-220:-20]) / 200.0
+    sma200_rising = sma200 >= sma200_prev * 0.998
+    lo10 = min(vals[-10:])
+    bounce_10d_pct = (px / lo10 - 1.0) * 100.0 if lo10 > 0 else 0.0
+    bounced = px > ema5 and bounce_10d_pct >= 2.0
+
+    if px > ema20:
+        phase = "BULL_UPTREND"
+    elif not sma200_rising:
+        phase = "SECULAR_BEAR"
+    elif bounced:
+        phase = "REBOUND_RECOVERY"
+    else:
+        phase = "ACTIVE_WATERFALL"
+
+    return {
+        "phase": phase,
+        "swing_gate_open": phase in ("BULL_UPTREND", "REBOUND_RECOVERY"),
+        "spy": round(px, 2),
+        "ema5": round(ema5, 2),
+        "ema10": round(ema10, 2),
+        "ema20": round(ema20, 2),
+        "sma200": round(sma200, 2),
+        "sma200_rising": bool(sma200_rising),
+        "bounce_10d_pct": round(bounce_10d_pct, 2),
+        "as_of": str(as_of or "")[:10],
+    }
+
+
 def spy_regime(cache_only: bool = False) -> Optional[Dict[str, Any]]:
     """4-phase SPY regime from merged daily bars. None when history is unavailable.
 
@@ -82,39 +133,9 @@ def spy_regime(cache_only: bool = False) -> Optional[Dict[str, Any]]:
     if memo["date"] == key and memo["out"] is not None:
         memo["ts"] = now
         return memo["out"]
-    px = float(spy_c.iloc[-1])
-    ema5 = float(spy_c.ewm(span=5, adjust=False).mean().iloc[-1])
-    ema10 = float(spy_c.ewm(span=10, adjust=False).mean().iloc[-1])
-    ema20 = float(spy_c.ewm(span=20, adjust=False).mean().iloc[-1])
-    sma200_s = spy_c.rolling(200).mean()
-    sma200 = float(sma200_s.iloc[-1])
-    sma200_prev = float(sma200_s.iloc[-21]) if len(sma200_s) >= 220 and pd.notna(sma200_s.iloc[-21]) else sma200
-    sma200_rising = sma200 >= sma200_prev * 0.998
-    lo10 = float(spy_c.tail(10).min())
-    bounce_10d_pct = (px / lo10 - 1.0) * 100.0 if lo10 > 0 else 0.0
-    bounced = px > ema5 and bounce_10d_pct >= 2.0
-
-    if px > ema20:
-        phase = "BULL_UPTREND"
-    elif not sma200_rising:
-        phase = "SECULAR_BEAR"
-    elif bounced:
-        phase = "REBOUND_RECOVERY"
-    else:
-        phase = "ACTIVE_WATERFALL"
-
-    out = {
-        "phase": phase,
-        "swing_gate_open": phase in ("BULL_UPTREND", "REBOUND_RECOVERY"),
-        "spy": round(px, 2),
-        "ema5": round(ema5, 2),
-        "ema10": round(ema10, 2),
-        "ema20": round(ema20, 2),
-        "sma200": round(sma200, 2),
-        "sma200_rising": bool(sma200_rising),
-        "bounce_10d_pct": round(bounce_10d_pct, 2),
-        "as_of": key,
-    }
+    out = spy_regime_from_closes([float(x) for x in spy_c.to_list()], as_of=key)
+    if out is None:
+        return None
     memo["ts"], memo["date"], memo["out"] = now, key, out
     return out
 

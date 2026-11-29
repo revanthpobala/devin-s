@@ -1,6 +1,6 @@
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -174,6 +174,106 @@ def _fetch_finnhub_news(symbol: str, days: int = 2) -> str:
     except Exception as e:
         logger.warning(f"Finnhub news fetch failed for {symbol}: {e}")
         return ""
+
+
+def get_alpaca_news_window(symbol: str, start_date: str, end_date: str, limit: int = 15) -> list:
+    """Historical Alpaca news for an explicit [start_date, end_date] window (YYYY-MM-DD).
+
+    Alpaca's /v1beta1/news accepts RFC3339 start/end, so an evaluation can request exactly
+    the headlines from the session the stock moved — never a look-ahead 'today' window.
+    """
+    from datetime import datetime as _dt
+
+    if not ALPACA_KEY or not ALPACA_SECRET:
+        return []
+    try:
+        s = _dt.strptime(str(start_date)[:10], "%Y-%m-%d")
+        e = _dt.strptime(str(end_date)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return []
+    if e < s:
+        s, e = e, s
+    e = e.replace(hour=23, minute=59, second=59)
+    headers = {"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
+    params = {
+        "symbols": symbol.upper().strip(),
+        "start": s.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end": e.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit": max(1, min(int(limit), 50)),
+        "sort": "asc",
+    }
+    try:
+        r = requests.get(f"{DATA_HOST}/v1beta1/news", headers=headers, params=params, timeout=(4, 10))
+        if r.status_code != 200:
+            logger.warning(f"Alpaca news window returned {r.status_code} for {symbol}")
+            return []
+        data = r.json() if r.content else {}
+        return list(data.get("news") or [])
+    except Exception as e:
+        logger.warning(f"Alpaca news window failed for {symbol}: {e}")
+        return []
+
+
+def fetch_window_headlines(symbol: str, center_date: str, pad_days: int = 1, max_items: int = 15) -> Dict[str, Any]:
+    """Date-bounded historical headlines around a single session: Finnhub window -> Alpaca window fallback.
+
+    Returns {"source": str|None, "start": str, "end": str, "headlines": [{"date", "headline", "summary"}],
+    "text": str}. Zero look-ahead: the window is [center_date - pad_days, center_date + pad_days].
+    """
+    from datetime import datetime as _dt, timedelta as _td
+
+    try:
+        c = _dt.strptime(str(center_date)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return {"source": None, "start": None, "end": None, "headlines": [], "text": ""}
+    start = (c - _td(days=pad_days)).strftime("%Y-%m-%d")
+    end = (c + _td(days=pad_days)).strftime("%Y-%m-%d")
+    out: List[Dict[str, str]] = []
+    source = None
+    try:
+        from src.clients.finnhub_client import get_company_news_window
+
+        for art in get_company_news_window(symbol, start, end):
+            headline = str(art.get("headline") or "").strip()
+            if not headline:
+                continue
+            try:
+                d_str = _dt.fromtimestamp(float(art.get("datetime") or 0)).strftime("%Y-%m-%d")
+            except (TypeError, ValueError, OSError):
+                d_str = start
+            out.append({"date": d_str, "headline": headline, "summary": str(art.get("summary") or "").strip()})
+        if out:
+            source = "finnhub"
+    except Exception as e:
+        logger.debug(f"Finnhub window failed for {symbol}: {e}")
+    if not out:
+        try:
+            for art in get_alpaca_news_window(symbol, start, end, limit=max_items):
+                headline = str(art.get("headline") or "").strip()
+                if not headline:
+                    continue
+                out.append({
+                    "date": str(art.get("created_at") or "")[:10] or start,
+                    "headline": headline,
+                    "summary": str(art.get("summary") or "").strip(),
+                })
+            if out:
+                source = "alpaca"
+        except Exception as e:
+            logger.debug(f"Alpaca window failed for {symbol}: {e}")
+    seen = set()
+    deduped = []
+    for h in out:
+        key = h["headline"].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(h)
+        if len(deduped) >= max_items:
+            break
+    text = "\n".join(f"[{h['date']}] {h['headline']}" + (f"\nSummary: {h['summary']}" if h["summary"] else "")
+                     for h in deduped)
+    return {"source": source, "start": start, "end": end, "headlines": deduped, "text": text}
 
 
 def get_ticker_news(symbol: str, days: int = 2) -> Dict[str, Any]:

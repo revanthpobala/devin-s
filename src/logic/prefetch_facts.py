@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
+from src import config
 from src.tracking import trade_rules
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,59 @@ def _run21(ticker: str) -> Optional[float]:
         return None
 
 
+def _catalyst_ledger_events(ticker: str, ref_iso: str) -> list:
+    import sqlite3
+
+    db_p = config.BASE_DIR / "data" / "catalyst_ledger.db"
+    if not db_p.is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=3) as conn:
+            return [{"kind": str(k), "date": str(d)[:10]}
+                    for k, d in conn.execute(
+                        "SELECT kind, date FROM catalyst WHERE ticker = ? AND date >= ? ORDER BY date LIMIT 6",
+                        (ticker.upper(), ref_iso[:10])).fetchall()]
+    except Exception:
+        return []
+
+
+def _recent_sec_material_events(ticker: str, days: int = 14) -> list:
+    import json
+    import os
+
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return []
+    cik_p = config.BASE_DIR / "data" / "sec_cik_map.json"
+    if not cik_p.is_file():
+        return []
+    try:
+        cik = json.loads(cik_p.read_text(encoding="utf-8")).get(ticker.upper())
+        if not cik:
+            return []
+        from src.logic.postmortem import MATERIAL_8K_ITEMS, MATERIAL_OTHER_FORMS, _sec_get
+
+        subs = json.loads(_sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", host_json=True))
+        rec = (subs.get("filings") or {}).get("recent") or {}
+        lo = (date.today() - timedelta(days=days)).isoformat()
+        out = []
+        for form, fd, items in zip(rec.get("form", []), rec.get("filingDate", []), rec.get("items", [])):
+            fd_s, fm_s, it_s = str(fd or "")[:10], str(form or "").strip(), str(items or "").strip()
+            if fd_s < lo:
+                continue
+            if fm_s == "8-K":
+                m = [i for i in MATERIAL_8K_ITEMS if i in [x.strip() for x in it_s.split(",")]]
+                if m:
+                    out.append(f"{fd_s}: SEC 8-K items {','.join(m)}")
+            elif fm_s.upper() in MATERIAL_OTHER_FORMS:
+                out.append(f"{fd_s}: SEC {fm_s}")
+            if len(out) >= 4:
+                break
+        return out
+    except Exception as e:
+        logger.debug(f"[{ticker}] recent SEC events skipped: {e}")
+        return []
+
+
 def build_earnings_packet(ticker: str, spot: Optional[float] = None, dw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from src.clients.earnings_client import get_next_earnings_days, resolve_next_earnings_date
     from src.logic import earnings_move
@@ -199,13 +253,28 @@ def build_earnings_packet(ticker: str, spot: Optional[float] = None, dw: Optiona
 
     ticker = ticker.upper()
     report, source = resolve_next_earnings_date(ticker)
+    today_iso = date.today().isoformat()
+    cat_events = _catalyst_ledger_events(ticker, today_iso)
+    if not report:
+        for ev in cat_events:
+            if ev["kind"] == "EARNINGS":
+                report, source = ev["date"], "catalyst_ledger"
+                break
     days = get_next_earnings_days(ticker) if report else None
+    if report and days is None:
+        try:
+            cal_d = (date.fromisoformat(str(report)[:10]) - date.today()).days
+            days = max(0, round(cal_d * 5 / 7))
+        except ValueError:
+            days = None
     pkt: Dict[str, Any] = {
         "ticker": ticker,
         "report_date": str(report) if report else None,
         "source": source,
         "trading_days": days,
         "in_window": trade_rules.earnings_in_window(days),
+        "upcoming_catalysts": [e for e in cat_events if e["kind"] != "EARNINGS" or str(e["date"]) != str(report)],
+        "recent_sec_events": _recent_sec_material_events(ticker),
     }
     if report and days is not None and days <= 60:
         pkt["reaction"] = _historical_reaction(ticker)
@@ -232,11 +301,21 @@ def build_earnings_packet(ticker: str, spot: Optional[float] = None, dw: Optiona
 
 
 def format_earnings_packet(pkt: Dict[str, Any]) -> str:
+    extra_tail = []
+    for ev in pkt.get("upcoming_catalysts") or []:
+        extra_tail.append(f"- Scheduled {ev['kind']} date (catalyst_ledger): {ev['date']}")
+    for sec_ev in pkt.get("recent_sec_events") or []:
+        extra_tail.append(f"- Recent filing (14d): {sec_ev}")
     if not pkt.get("report_date"):
-        return f"EARNINGS PACKET: next report date unknown ({pkt.get('source') or 'no source'})."
+        base = f"EARNINGS PACKET: next report date unknown ({pkt.get('source') or 'no source'})."
+        return "\n".join([base, *extra_tail]) if extra_tail else base
+    src_raw = str(pkt.get("source") or "unknown")
+    is_official = any(tag in src_raw.lower() for tag in ("sec", "8-k", "10-q", "10-k", "official", "confirmed"))
+    src_note = f"source {src_raw}" if is_official else f"ESTIMATED — unconfirmed calendar vendor ({src_raw})"
     lines = [
         "EARNINGS PACKET (context, not a veto; the plan declares HOLD_THROUGH / EXIT_BEFORE / EARNINGS_PLAY):",
-        f"- Report {pkt['report_date']} ({pkt['trading_days']} trading days, source {pkt['source']}); inside 21-bar window: {pkt['in_window']}",
+        f"- Report {pkt['report_date']} ({pkt['trading_days']} trading days, {src_note}); inside 21-bar window: {pkt['in_window']}",
+        *extra_tail,
     ]
     r = pkt.get("reaction") or {}
     if r:

@@ -1813,19 +1813,33 @@ def get_report_bundle(date: str, ticker: str):
             if local_wl:
                 watch_levels = local_wl
 
-    # Extract spot_price at time of report for the Suggested Position header
+    # Extract spot_price (report bar close — NEVER substitute resting limit entry_zone as spot_price,
+    # which corrupted header % change and cold-quote dual-lens R:R).
     spot_price = None
     if watch_levels:
         spot_price = watch_levels.get("spot_price")
-        if not spot_price:
-            sp_plan = watch_levels.get("shares_plan") or {}
-            # Use entry_zone midpoint as proxy if spot not recorded
-            ez_l = sp_plan.get("entry_zone_low")
-            ez_h = sp_plan.get("entry_zone_high")
-            if ez_l and ez_h:
+    if not spot_price:
+        rep_json_file = rep_root / target_date / f"{ticker_u}_report.json"
+        if rep_json_file.exists():
+            try:
+                _rj = json.loads(rep_json_file.read_text(encoding="utf-8"))
+                spot_price = float((_rj.get("as_of") or {}).get("close") or 0) or None
+            except Exception:
+                pass
+    if not spot_price:
+        for _dwp in (
+            raw_root / target_date / ticker_u / f"{ticker_u}_datawindow.json",
+            raw_root / target_date / f"{ticker_u}_datawindow.json",
+            config.BASE_DIR / "data" / "triage" / target_date / "force" / ticker_u / f"{ticker_u}_datawindow.json",
+            config.BASE_DIR / "data" / "triage" / target_date / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_datawindow.json",
+        ):
+            if _dwp.exists():
                 try:
-                    spot_price = (float(ez_l) + float(ez_h)) / 2.0
-                except (ValueError, TypeError):
+                    _dwd = json.loads(_dwp.read_text(encoding="utf-8"))
+                    spot_price = float(_dwd.get("close") or _dwd.get("Close") or 0) or None
+                    if spot_price:
+                        break
+                except Exception:
                     pass
 
     # Check if real multi-model deep research exists for target_date
@@ -1971,7 +1985,16 @@ def _build_dual_lens_decision(
                     ez_l = ez_h = 0.0
         rr_zone = round((t1 - ez_h) / (ez_h - stop), 2) if (ez_h > stop > 0 and t1 > ez_h) else None
         lay = None
-        if px > 0 and stop > 0 and ez_l > 0 and ez_h > 0 and stop < ez_l <= ez_h < t1 and px < t1:
+        orig_lay = sp.get("layers") if isinstance(sp.get("layers"), dict) else None
+        if (
+            orig_lay
+            and not is_manage_wl
+            and not reconstructed
+            and abs(ez_l - float(sp.get("entry_zone_low") or 0.0)) < 0.01
+            and abs(ez_h - float(sp.get("entry_zone_high") or 0.0)) < 0.01
+        ):
+            lay = orig_lay
+        elif px > 0 and stop > 0 and ez_l > 0 and ez_h > 0 and stop < ez_l <= ez_h < t1 and px < t1:
             # Align rr_min=2.0 with sa_verdict so <2.0R setups emit LIMIT rungs only (never a contradictory MARKET rung!)
             lay = build_layers(px, ez_l, ez_h, stop, t1, atr, 500.0, rr_min=2.0, pyramid=True)
 
@@ -1995,7 +2018,12 @@ def _build_dual_lens_decision(
     elif not is_short and t1 > 0 and px >= t1:
         sa_verdict = "TARGET 1 REACHED — DO NOT CHASE"
         sa_summary = f"Spot ${px:.2f} already reached T1 ${t1:.2f}" + (f" ({rr_mkt_t2:.2f}R left to T2 ${t2:.2f})." if rr_mkt_t2 else "; wait for pullback or re-arm.")
-    elif rr_mkt is not None and rr_mkt >= 2.0:
+    elif (
+        rr_mkt is not None
+        and rr_mkt >= 2.0
+        and (is_manage_wl or verdict_wl.startswith("ENTER") or (ez_h > 0 and px <= ez_h + 0.01))
+        and str((lay or {}).get("mode") or "") != "LIMITS_ONLY"
+    ):
         sa_verdict = "EXECUTE NOW (R:R >= 2.0)"
         sa_summary = f"Execute now @ ${px:.2f} (market / marketable limit <= ${px:.2f}): clears {rr_mkt:.2f}R to T1 ${t1:.2f} against stop ${stop:.2f}."
     elif rr_zone is not None and rr_zone < 2.0:
@@ -2176,7 +2204,29 @@ def get_report_json(ticker: str, date: Optional[str] = None):
         rep = json.loads(path.read_text(encoding="utf-8"))
         wl_path = path.parent / f"{safe}_watch_levels.json"
         wl = json.loads(wl_path.read_text(encoding="utf-8")) if wl_path.exists() else {"shares_plan": rep.get("plan") or {}, "options_menu": rep.get("options_menu") or {}, "side": rep.get("side")}
-        live_px = float((rep.get("as_of") or {}).get("live") or (rep.get("as_of") or {}).get("close") or 0.0)
+        # Dossiers built before these flags moved into report.json: backfill from the watch
+        # record so the dossier page can badge them without rewriting history.
+        if wl.get("horizon_1m_conflict"):
+            rep["horizon_1m_conflict"] = True
+        audit = rep.setdefault("audit", {})
+        if wl.get("adversary_revised"):
+            audit["adversary_revised"] = True
+        if wl.get("adversary_first_fail") and not audit.get("adversary_first_fail"):
+            import html as _html
+            audit["adversary_first_fail"] = _html.escape(str(wl["adversary_first_fail"]), quote=False)
+        # Live quote from the in-memory router cache (never a blocking WAN call); fall back to the frozen as_of.
+        live_px = None
+        try:
+            from src.clients.quote_router import quote_router
+
+            with quote_router._cache_lock:
+                cached_q = quote_router._cache_surveillance.get(ticker_u) or quote_router._cache_execution.get(ticker_u)
+                if cached_q and cached_q[1] and cached_q[1].last_price > 0:
+                    live_px = float(cached_q[1].last_price)
+        except Exception:
+            pass
+        if not live_px:
+            live_px = float((rep.get("as_of") or {}).get("live") or (rep.get("as_of") or {}).get("close") or 0.0)
         rep["dual_lens"] = _build_dual_lens_decision(ticker_u, live_px or None, wl)
         return rep
     except Exception as e:

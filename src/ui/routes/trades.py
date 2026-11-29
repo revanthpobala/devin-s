@@ -138,7 +138,13 @@ def get_pattern_lab_endpoint(sweep: bool = Query(False)):
         reanalysis = research_scorecard.reanalyze(include_sweep=bool(sweep))
         with redirect_stdout(io.StringIO()):
             patterns = pattern_miner.report(limit=25)
-        payload = {"success": True, "reanalyze": reanalysis, "patterns": patterns}
+        try:
+            from src.tracking import outcome_attribution
+
+            attribution = outcome_attribution.summary(limit=400)
+        except Exception as e_att:
+            attribution = {"error": str(e_att)}
+        payload = {"success": True, "reanalyze": reanalysis, "patterns": patterns, "attribution": attribution}
         _SUGGESTED_CACHE[_ck] = (_now, payload)
         return payload
     except Exception as e:

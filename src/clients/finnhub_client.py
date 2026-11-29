@@ -103,6 +103,44 @@ def get_company_news(symbol: str, days: int = 2) -> list:
     return data
 
 
+def get_company_news_window(symbol: str, start_date: str, end_date: str) -> list:
+    """Historical company news for an explicit [start_date, end_date] window (YYYY-MM-DD).
+
+    Used by the postmortem/attribution engine so an evaluation at Day 12 pulls the headlines
+    from the day the stock actually moved — never today's news (zero look-ahead).
+    """
+    key = _fh_key()
+    if not key:
+        return []
+    try:
+        s = datetime.strptime(str(start_date)[:10], "%Y-%m-%d")
+        e = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return []
+    if e < s:
+        s, e = e, s
+    url = (
+        f"https://finnhub.io/api/v1/company-news"
+        f"?symbol={symbol.upper()}&from={s.strftime('%Y-%m-%d')}"
+        f"&to={e.strftime('%Y-%m-%d')}&token={key}"
+    )
+    data = _cached_get(url, ttl=86400)
+    if not isinstance(data, list):
+        return []
+    lo, hi = s.timestamp(), (e + timedelta(days=1)).timestamp()
+    out = []
+    for art in data:
+        try:
+            ts = float(art.get("datetime") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ts and not (lo <= ts < hi):
+            continue
+        out.append(art)
+    out.sort(key=lambda a: float(a.get("datetime") or 0))
+    return out
+
+
 def get_general_news(days: int = 2, max_items: int = 8) -> list:
     """General market news from Finnhub as a list of article dicts."""
     key = _fh_key()

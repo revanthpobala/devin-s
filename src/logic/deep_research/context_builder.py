@@ -473,6 +473,8 @@ def sanitize_dw_for_independent(dw: dict) -> str:
         "zone 0 long", "zone 0 short", "_premove", "_long_zone",
         "_consecutive_bars_in_long_zone", "_long_anchor_name",
         "buy score", "sell score", "dir prob", "directional probability", "direction prob",
+        "target_1", "target_2", "stop_loss", "tactical_stop", "_monte_carlo_markdown",
+        "energy iv30", "energy iv rank", "energy iv hv",
     ]
 
     def is_proprietary(key: str) -> bool:
@@ -485,7 +487,76 @@ def sanitize_dw_for_independent(dw: dict) -> str:
             return True
         return False
 
-    return json.dumps({k: v for k, v in dw.items() if not is_proprietary(k)}, separators=(",", ":"))
+    cleaned = {}
+    _pine_mc_keys = {"p_target_first_pct", "p_stop_first_pct", "p_neither_pct", "p_reach_target_pct", "p_reach_stop_pct"}
+    for k, v in dw.items():
+        if is_proprietary(k):
+            continue
+        if k == "monte_carlo_horizons" and isinstance(v, dict):
+            cleaned[k] = {
+                hk: {ik: iv for ik, iv in hv.items() if ik not in _pine_mc_keys} if isinstance(hv, dict) else hv
+                for hk, hv in v.items()
+            }
+        else:
+            cleaned[k] = v
+    # Reconcile legacy pre-fix snapshots where Energy IV30 overwrote iv30/vrp_regime alongside live tastytrade_iv_30d
+    try:
+        tt_iv = float(dw.get("tastytrade_iv_30d") or 0)
+        hv_20 = float(dw.get("hv20") or dw.get("HV20 Ann Pct") or 0)
+        if tt_iv > 0 and hv_20 > 0 and dw.get("vol_regime_source") != "tastytrade":
+            diff = round(tt_iv - hv_20, 2)
+            cleaned["iv30"] = round(tt_iv, 2)
+            cleaned["iv_hv_diff"] = diff
+            cleaned["vol_regime_source"] = "tastytrade"
+            if dw.get("tastytrade_volatility_regime"):
+                cleaned["vrp_regime"] = dw["tastytrade_volatility_regime"]
+            elif diff > 25:
+                cleaned["vrp_regime"] = "EXTREME_VOLATILITY_INFLATION (Favor Defined-Risk Credit Spreads / High Premium Selling)"
+            elif diff > 8:
+                cleaned["vrp_regime"] = "MODERATE_VOLATILITY_INFLATION (Credit Spreads favored over outright Long calls/puts)"
+            elif diff < -8:
+                cleaned["vrp_regime"] = "CHEAP_VOLATILITY (Options underpriced vs realized movement — Favor Debit Spreads / LEAPS)"
+            else:
+                cleaned["vrp_regime"] = "FAIRLY_PRICED_VOLATILITY (Balanced Debit / Credit Regime)"
+    except (TypeError, ValueError):
+        pass
+    return json.dumps(cleaned, separators=(",", ":"))
+
+
+def build_independent_mc_block(dw: dict) -> str:
+    """Render objective, Pine-free 20,000-path HV20 price cones & volatility regime for Model B (Section 2f)."""
+    if not isinstance(dw, dict) or not dw:
+        return ""
+    mc = dw.get("monte_carlo_horizons")
+    parts = []
+    spot = dw.get("spot_price") or dw.get("close") or dw.get("Close")
+    hv20 = dw.get("hv20") or dw.get("HV20 Ann Pct")
+    iv30 = dw.get("tastytrade_iv_30d") or dw.get("iv30")
+    vrp = dw.get("tastytrade_volatility_regime") or dw.get("vrp_regime")
+    if spot is not None or hv20 is not None or iv30 is not None:
+        try:
+            s_str = f"Spot ${float(spot):.2f}" if spot is not None else ""
+            hv_str = f"HV20 {float(hv20):.1f}%" if hv20 is not None else ""
+            iv_str = f"Broker IV30 {float(iv30):.1f}%" if iv30 is not None else ""
+            vrp_str = f"VRP Regime: {vrp}" if vrp else ""
+            parts.append("- " + " | ".join(x for x in (s_str, hv_str, iv_str, vrp_str) if x))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(mc, dict) and mc:
+        parts.append("20,000-Path Zero-Drift HV20 Price Cones (pre-computed on host CPU — do NOT re-simulate GBM in Python):")
+        parts.append("| Horizon | 5th Pct | 25th Pct | Median | 75th Pct | 95th Pct | Objective Barrier Touches |")
+        parts.append("|---|---|---|---|---|---|---|")
+        for hk in sorted(mc.keys(), key=lambda x: int(str(x)) if str(x).isdigit() else 999):
+            r = mc[hk]
+            if not isinstance(r, dict) or r.get("median") is None:
+                continue
+            bt = r.get("barrier_touches") or {}
+            bt_s = ", ".join(f"{bk}: {bv}%" for bk, bv in bt.items()) if isinstance(bt, dict) and bt else "None"
+            parts.append(
+                f"| {hk}d | ${float(r['p05']):.2f} | ${float(r['p25']):.2f} | ${float(r['median']):.2f} "
+                f"| ${float(r['p75']):.2f} | ${float(r['p95']):.2f} | {bt_s} |"
+            )
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +684,14 @@ Data Window below; never conclude a level was untriggered from the spot price al
         if prior_plan_outcome_block
         else ""
     )
+    vision_section = (
+        f"## 2B. MULTIMODAL CHART STATE (Vision Chart Images Attached)\n"
+        f"- Image 1 (`{ticker}_chart_plain.png`): Clean naked candlesticks & volume sub-pane for swing pivots, pin bars, and gaps.\n"
+        f"- Image 2 (`{ticker}_chart_zoom.png`): 90-day indicator overlay with Darvas boxes, VP POC/VAH/VAL, and AVWAPs."
+        if use_vision else
+        "## 2B. PRICE ACTION & STRUCTURE SOURCE (Deterministic 340-Bar OHLCV CSV + Plugins)\n"
+        "- All swing pivots, rejection tails (pin bars), Darvas compression boxes, zone dwell/touch counts, Volume Profile POC/VAH/VAL/HVN, and Anchored VWAPs are provided deterministically in the Data Window, Analytics Plugins, and `df` CSV (`get_candles` / `execute_python_code`) — use those exact numeric series directly."
+    )
     return f"""
         RESEARCH DATE: {date_str}   (SYSTEM/TODAY: {datetime.now().strftime("%Y-%m-%d")})
         VERIFY every macro, CPI, Fed, and earnings reference against this date. Do NOT assume
@@ -689,12 +768,7 @@ Data Window below; never conclude a level was untriggered from the spot price al
 
         {daily_alerts_block}
 
-        {(f"## 2B. MULTIMODAL CHART STATE (Vision Chart Images Attached)\n"
-          f"- Image 1 (`{ticker}_chart_plain.png`): Clean naked candlesticks & volume sub-pane for swing pivots, pin bars, and gaps.\n"
-          f"- Image 2 (`{ticker}_chart_zoom.png`): 90-day indicator overlay with Darvas boxes, VP POC/VAH/VAL, and AVWAPs.")
-         if use_vision else
-         ("## 2B. PRICE ACTION & STRUCTURE SOURCE (Deterministic 340-Bar OHLCV CSV + Plugins)\n"
-          "- All swing pivots, rejection tails (pin bars), Darvas compression boxes, zone dwell/touch counts, Volume Profile POC/VAH/VAL/HVN, and Anchored VWAPs are provided deterministically in the Data Window, Analytics Plugins, and `df` CSV (`get_candles` / `execute_python_code`) — use those exact numeric series directly.")}
+        {vision_section}
 
         --- 2g. QUANTITATIVE SANDBOX & 1-YEAR HISTORICAL DATA DICTIONARY (`df` & `dw`) ---
         The quantitative sandbox (`execute_python_code`) automatically pre-loads:
@@ -746,7 +820,15 @@ def build_independent_user_prompt(
     csv_path: Path,
     dw_path: Path,
     sec_block: str = "",
+    quant_facts_block: str = "",
+    mc_baseline_block: str = "",
 ) -> str:
+    sec_2f_body = "\n\n".join(x for x in (mc_baseline_block.strip(), quant_facts_block.strip()) if x)
+    sec_2f = (
+        f"\n        --- 2f. DETERMINISTIC QUANTITATIVE BASELINE, PRICE CONES & EMPIRICAL BASE RATES (CPU) ---\n{sec_2f_body}\n"
+        if sec_2f_body
+        else ""
+    )
     return f"""
         RESEARCH DATE: {date_str}   (SYSTEM/TODAY: {datetime.now().strftime("%Y-%m-%d")})
         VERIFY every macro, CPI, Fed, and earnings reference against this date.
@@ -780,7 +862,7 @@ def build_independent_user_prompt(
 
         --- 2e. EARNINGS DATE ---
         {earnings_fact_block}
-
+{sec_2f}
         ## MULTIMODAL CHART STATE (Vision Image Provided)
         - Image 1: Naked Japanese candlesticks & raw volume (pure price action, support/resistance structure).
 
@@ -794,7 +876,7 @@ def build_independent_user_prompt(
         MANDATORY QUANTITATIVE WORKFLOW (EXECUTE BEFORE WRITING REPORT):
         1. Act as Lead Quantitative Trader & Macro Strategist operating independently.
         2. MANDATORY TOOL EXECUTION: You MUST emit any needed tools (`fetch_options_chain`, `detect_candlestick_patterns`, and any specialized plugins or bespoke `execute_python_code`) SIMULTANEOUSLY in PARALLEL in your first response batch before writing narrative text.
-           - NOTE: 20,000-path Monte Carlo simulations, 52W High/Low, and moving average extensions are ALREADY pre-computed on the host CPU in Section 2g. Use those exact mathematical baselines directly.
+           - NOTE: 20,000-path Monte Carlo price cones, empirical forward-return base rates, macro event ISO dates, 52W High/Low, and moving average extensions are ALREADY pre-computed on the host CPU in Section 2f above. Cite those exact baselines directly and do NOT re-simulate GBM Monte Carlo in `execute_python_code`.
            - In `fetch_options_chain`, retrieve the live options chain to price actionable calls, puts, and spreads.
         3. FINAL REPORT: Only after receiving and verifying the quantitative tool calculations, synthesize the macro backdrop vs micro company catalysts and output your final structured Markdown thesis following the independent format.
         """

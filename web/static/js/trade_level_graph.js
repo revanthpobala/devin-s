@@ -61,7 +61,14 @@
       // Extract Entry
       let entryLow = sp.entry_zone_low ? Number(sp.entry_zone_low) : null;
       let entryHigh = sp.entry_zone_high ? Number(sp.entry_zone_high) : null;
-      if (!entryLow && !entryHigh) {
+      if (!entryLow || entryLow <= 0) entryLow = null;
+      if (!entryHigh || entryHigh <= 0) entryHigh = null;
+      // MANAGE / NO_ENTRY dossiers carry no new entry: never regex-scrape prose or fall back to
+      // spot, which used to draw a fake GTC buy limit at the live price on a HOLD position.
+      const wlKind = String(wl.kind || '').toUpperCase();
+      const noEntry = String(sp.entry_type || '').toUpperCase() === 'NO_ENTRY'
+        || (entryLow == null && entryHigh == null && (wlKind === 'MANAGE' || wlKind === 'NONE'));
+      if (!noEntry && !entryLow && !entryHigh) {
         if (sp.entry_max && Number(sp.entry_max) > 0) {
           entryLow = Number(sp.entry_max);
           entryHigh = Number(sp.entry_max);
@@ -78,8 +85,10 @@
           }
         }
       }
-      if (!entryLow && entryHigh) entryLow = entryHigh;
-      if (!entryHigh && entryLow) entryHigh = entryLow;
+      if (!noEntry) {
+        if (!entryLow && entryHigh) entryLow = entryHigh;
+        if (!entryHigh && entryLow) entryHigh = entryLow;
+      }
 
       // Extract Tactical Stop
       let stop = sp.tactical_stop ? Number(sp.tactical_stop) : (inv.price_level ? Number(inv.price_level) : null);
@@ -124,19 +133,19 @@
       const side = (sp.side || wl.side || 'LONG').toUpperCase();
       const entryType = (sp.entry_type || '').toUpperCase();
       const isLong = side !== 'SHORT';
-      const entryPrice = (isLong ? (entryHigh || entryLow) : (entryLow || entryHigh)) || spotPrice;
+      const entryPrice = noEntry ? null : ((isLong ? (entryHigh || entryLow) : (entryLow || entryHigh)) || spotPrice);
 
       // Mathematical Risk & Reward Calculations
-      const riskPerShare = isLong ? (entryPrice - (stop || (entryPrice * 0.95))) : ((stop || (entryPrice * 1.05)) - entryPrice);
+      const riskPerShare = entryPrice ? (isLong ? (entryPrice - (stop || (entryPrice * 0.95))) : ((stop || (entryPrice * 1.05)) - entryPrice)) : 0;
       const riskValid = riskPerShare > 0;
       const riskPct = riskValid ? (riskPerShare / entryPrice) * 100 : 0;
 
-      const reward1PerShare = t1 ? (isLong ? (t1 - entryPrice) : (entryPrice - t1)) : 0;
-      const reward1Pct = t1 ? (reward1PerShare / entryPrice) * 100 : 0;
+      const reward1PerShare = (t1 && entryPrice) ? (isLong ? (t1 - entryPrice) : (entryPrice - t1)) : 0;
+      const reward1Pct = (t1 && entryPrice) ? (reward1PerShare / entryPrice) * 100 : 0;
       const rr1 = (riskValid && reward1PerShare > 0) ? (reward1PerShare / riskPerShare) : null;
 
-      const reward2PerShare = t2 ? (isLong ? (t2 - entryPrice) : (entryPrice - t2)) : 0;
-      const reward2Pct = t2 ? (reward2PerShare / entryPrice) * 100 : 0;
+      const reward2PerShare = (t2 && entryPrice) ? (isLong ? (t2 - entryPrice) : (entryPrice - t2)) : 0;
+      const reward2Pct = (t2 && entryPrice) ? (reward2PerShare / entryPrice) * 100 : 0;
       const rr2 = (riskValid && reward2PerShare > 0) ? (reward2PerShare / riskPerShare) : null;
 
       // Extract Level Gate Rejection
@@ -150,10 +159,14 @@
       }
 
       // Extract Allocation
-      let allocation = matchStr([
-        /Allocation\s*:\s*([≤<]?\s*\d+%[^\n\.]*)/i,
-        /Position\s*Sizing\s*:\s*([^\n\.]+)/i
-      ]) || '≤25% (Standard defined-risk)';
+      let allocation = levelGateRejected
+        ? '0% — Level Gate Rejected (Reference Only)'
+        : (noEntry
+          ? 'Manage Existing Position Only (0% Fresh Capital)'
+          : (matchStr([
+            /Allocation\s*:\s*([≤<]?\s*\d+%[^\n\.]*)/i,
+            /Position\s*Sizing\s*:\s*([^\n\.]+)/i
+          ]) || '≤25% (Standard defined-risk)'));
 
       // Extract Options Directive
       let optionsDirective = op.summary || matchStr([
@@ -162,7 +175,7 @@
       ]) || 'NONE across all tiers. Shares provide superior R:R at the floor limit.';
 
       // Extract Invalidation Rule
-      let invalidationRule = inv.condition ? `${inv.condition} ($${stop ? stop.toFixed(2) : '--'})` : matchStr([
+      let invalidationRule = inv.condition ? `${inv.condition} (${stop ? '$' + stop.toFixed(2) : '--'})` : matchStr([
         /The\s*ONE\s*Thing\s*Invalidation\s*:\s*([^\n]+)/i,
         /Invalidation\s*Rule\s*:\s*([^\n]+)/i
       ]) || (stop ? `Daily close beyond tactical stop $${stop.toFixed(2)}` : 'Structural breakdown beyond invalidation level');
@@ -174,9 +187,14 @@
       let liveStatusColor = '#f59e0b';
       let liveStatusBadge = '⏳ STALKING';
 
-      if (livePrice && entryPrice) {
+      if (noEntry) {
+        liveStatus = 'NO_ENTRY';
+        liveStatusBadge = '⛔ NO NEW ENTRY AT SPOT';
+        liveStatusColor = '#94a3b8';
+      } else if (livePrice && entryPrice) {
         liveDiff = livePrice - entryPrice;
         liveDiffPct = (liveDiff / entryPrice) * 100;
+        const moveToEntryPct = ((entryPrice - livePrice) / livePrice) * 100;
 
         if (isLong) {
           if (stop && livePrice <= stop) {
@@ -185,11 +203,11 @@
             liveStatusColor = '#f43f5e';
           } else if (t2 && livePrice >= t2) {
             liveStatus = 'TARGET_2_HIT';
-            liveStatusBadge = '🏁 TARGET 2 HIT (+18.2%)';
+            liveStatusBadge = `🏁 TARGET 2 HIT (+${reward2Pct.toFixed(1)}%)`;
             liveStatusColor = '#10b981';
           } else if (t1 && livePrice >= t1) {
             liveStatus = 'TARGET_1_HIT';
-            liveStatusBadge = '🏁 TARGET 1 HIT (+7.2%)';
+            liveStatusBadge = `🏁 TARGET 1 HIT (+${reward1Pct.toFixed(1)}%)`;
             liveStatusColor = '#10b981';
           } else if (entryLow && livePrice >= (entryLow * 0.998) && livePrice <= (entryHigh * 1.002)) {
             liveStatus = 'IN_ZONE';
@@ -197,12 +215,39 @@
             liveStatusColor = '#06b6d4';
           } else if (livePrice > entryHigh) {
             liveStatus = 'ABOVE_ENTRY';
-            liveStatusBadge = `⏳ STALKING (Pullback: -$${Math.abs(liveDiff).toFixed(2)} / -${Math.abs(liveDiffPct).toFixed(1)}%)`;
+            liveStatusBadge = `⏳ STALKING (Pullback: -$${Math.abs(liveDiff).toFixed(2)} / -${Math.abs(moveToEntryPct).toFixed(1)}%)`;
             liveStatusColor = '#f59e0b';
           } else {
             liveStatus = 'UNDER_ENTRY';
             liveStatusBadge = '🎯 IN ENTRY ZONE (DEEP PULLBACK)';
             liveStatusColor = '#06b6d4';
+          }
+        } else {
+          // SHORT: stop is ABOVE the entry, targets BELOW; a rally into the zone is the fill.
+          if (stop && livePrice >= stop) {
+            liveStatus = 'STOPPED';
+            liveStatusBadge = '🛑 STOPPED OUT';
+            liveStatusColor = '#f43f5e';
+          } else if (t2 && livePrice <= t2) {
+            liveStatus = 'TARGET_2_HIT';
+            liveStatusBadge = `🏁 TARGET 2 HIT (+${reward2Pct.toFixed(1)}%)`;
+            liveStatusColor = '#10b981';
+          } else if (t1 && livePrice <= t1) {
+            liveStatus = 'TARGET_1_HIT';
+            liveStatusBadge = `🏁 TARGET 1 HIT (+${reward1Pct.toFixed(1)}%)`;
+            liveStatusColor = '#10b981';
+          } else if (entryLow && livePrice >= (entryLow * 0.998) && livePrice <= (entryHigh * 1.002)) {
+            liveStatus = 'IN_ZONE';
+            liveStatusBadge = '🎯 IN SHORT ZONE (FILLABLE)';
+            liveStatusColor = '#06b6d4';
+          } else if (livePrice < entryLow) {
+            liveStatus = 'BELOW_ENTRY';
+            liveStatusBadge = `⏳ STALKING (Rally: +$${Math.abs(liveDiff).toFixed(2)} / +${Math.abs(moveToEntryPct).toFixed(1)}%)`;
+            liveStatusColor = '#f59e0b';
+          } else {
+            liveStatus = 'ABOVE_ENTRY';
+            liveStatusBadge = '⚠️ PRICE ABOVE SHORT ZONE (CHASE RISK)';
+            liveStatusColor = '#f43f5e';
           }
         }
       }
@@ -211,6 +256,7 @@
         ticker,
         side,
         entryType,
+        noEntry,
         isLong,
         livePrice,
         spotPrice,
@@ -270,11 +316,46 @@
         return padding.top + chartH * (1 - Math.max(0, Math.min(1, normalized)));
       };
 
-      const yEntry = getY(plan.entryPrice);
+      const yEntry = plan.entryPrice ? getY(plan.entryPrice) : null;
       const yStop = plan.stop ? getY(plan.stop) : null;
       const yT1 = plan.t1 ? getY(plan.t1) : null;
       const yT2 = plan.t2 ? getY(plan.t2) : null;
       const yLive = plan.livePrice ? getY(plan.livePrice) : null;
+
+      // Prevent vertical collisions on right-side 28px callout badges & left-axis dollar labels
+      // (e.g. SPCX T1 $144.92 vs T2 $147.60 sitting 14px apart).
+      const resolveVerticalSpacing = (items, minGap, minY, maxY) => {
+        const sorted = items.filter(it => it.y != null).map(it => ({ ...it, ry: it.y })).sort((a, b) => a.y - b.y);
+        for (let i = 1; i < sorted.length; i++) {
+          if (sorted[i].ry - sorted[i - 1].ry < minGap) sorted[i].ry = sorted[i - 1].ry + minGap;
+        }
+        if (sorted.length && sorted[sorted.length - 1].ry > maxY) {
+          sorted[sorted.length - 1].ry = maxY;
+          for (let i = sorted.length - 2; i >= 0; i--) {
+            if (sorted[i + 1].ry - sorted[i].ry < minGap) sorted[i].ry = sorted[i + 1].ry - minGap;
+          }
+        }
+        if (sorted.length && sorted[0].ry < minY) {
+          sorted[0].ry = minY;
+          for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i].ry - sorted[i - 1].ry < minGap) sorted[i].ry = sorted[i - 1].ry + minGap;
+          }
+        }
+        const out = {};
+        sorted.forEach(it => { out[it.k] = it.ry; });
+        return out;
+      };
+      const bY = resolveVerticalSpacing(
+        [{ k: 't2', y: yT2 }, { k: 't1', y: yT1 }, { k: 'entry', y: yEntry }, { k: 'stop', y: yStop }],
+        32, 18, H - 18
+      );
+      const lY = resolveVerticalSpacing(
+        [{ k: 't2', y: yT2 }, { k: 't1', y: yT1 }, { k: 'entry', y: yEntry }, { k: 'stop', y: yStop }],
+        15, 14, H - 10
+      );
+      const leaderLine = (yTrue, yBadge, color) => (yTrue != null && yBadge != null && Math.abs(yBadge - yTrue) > 2)
+        ? `<polyline points="${W - padding.right + 12},${yTrue} ${W - padding.right + 16},${yBadge}" fill="none" stroke="${color}" stroke-width="1.2" stroke-dasharray="2,2" opacity="0.8" />`
+        : '';
 
       // Color Tokens
       const greenFill = 'rgba(16, 185, 129, 0.14)';
@@ -318,7 +399,7 @@
           <line x1="${padding.left}" y1="${padding.top}" x2="${padding.left}" y2="${H - padding.bottom}" stroke="var(--border, #334866)" stroke-width="1.5" />
 
           <!-- ================= SHADED ZONES ================= -->
-          ${yT1 ? `
+          ${yT1 && yEntry ? `
             <!-- Primary Profit Zone (Entry to T1) -->
             <rect x="${padding.left}" y="${Math.min(yEntry, yT1)}" width="${chartW}" height="${Math.abs(yEntry - yT1)}" fill="url(#profitGrad1)" />
             <line x1="${padding.left}" y1="${yT1}" x2="${padding.left + chartW}" y2="${yT1}" stroke="#10b981" stroke-width="2" stroke-dasharray="4,3" opacity="0.8" />
@@ -327,17 +408,17 @@
             </text>
           ` : ''}
 
-          ${yT2 && yT1 ? `
+          ${yT2 && yT1 && yEntry ? `
             <!-- Extended Runner Zone (T1 to T2) -->
             <rect x="${padding.left}" y="${Math.min(yT1, yT2)}" width="${chartW}" height="${Math.abs(yT1 - yT2)}" fill="url(#profitGrad2)" />
             <line x1="${padding.left}" y1="${yT2}" x2="${padding.left + chartW}" y2="${yT2}" stroke="#059669" stroke-width="2" stroke-dasharray="2,2" opacity="0.9" />
-            <text x="${padding.left + 14}" y="${Math.min(yT1, yT2) + Math.abs(yT1 - yT2) / 2 + 4}" fill="#34d399" font-size="10.5" font-weight="800" opacity="0.9" letter-spacing="0.5">
+            ${Math.abs(yT1 - yT2) >= 20 ? `<text x="${padding.left + 14}" y="${Math.min(yT1, yT2) + Math.abs(yT1 - yT2) / 2 + 4}" fill="#34d399" font-size="10.5" font-weight="800" opacity="0.9" letter-spacing="0.5">
               EXTENDED RUNNER ZONE (T2: +${plan.reward2Pct.toFixed(1)}% · ${plan.rr2 ? plan.rr2.toFixed(2) + 'R' : '--'})
-            </text>
+            </text>` : ''}
           ` : ''}
 
           <!-- Risk / Loss Zone (Entry down to Stop) -->
-          ${yStop ? `
+          ${yStop && yEntry ? `
           <rect x="${padding.left}" y="${Math.min(yEntry, yStop)}" width="${chartW}" height="${Math.abs(yStop - yEntry)}" fill="url(#lossGrad)" />
           <text x="${padding.left + 14}" y="${Math.min(yEntry, yStop) + Math.abs(yStop - yEntry) / 2 + 4}" fill="#f43f5e" font-size="11" font-weight="800" opacity="0.85" letter-spacing="0.5">
             DEFINED RISK ZONE (-${plan.riskPct.toFixed(1)}% · -1.00R MAX LOSS)
@@ -350,7 +431,7 @@
           ${yStop ? `<line x1="${padding.left - 8}" y1="${yStop}" x2="${W - padding.right + 12}" y2="${yStop}" stroke="#f43f5e" stroke-width="2.5" />` : ''}
 
           <!-- Entry Zone / Limit Line -->
-          <line x1="${padding.left - 8}" y1="${yEntry}" x2="${W - padding.right + 12}" y2="${yEntry}" stroke="#06b6d4" stroke-width="2.5" filter="url(#glow-cyan)" />
+          ${yEntry ? `<line x1="${padding.left - 8}" y1="${yEntry}" x2="${W - padding.right + 12}" y2="${yEntry}" stroke="#06b6d4" stroke-width="2.5" filter="url(#glow-cyan)" />` : ''}
 
           <!-- Target 1 Line -->
           ${yT1 ? `<line x1="${padding.left - 8}" y1="${yT1}" x2="${W - padding.right + 12}" y2="${yT1}" stroke="#10b981" stroke-width="2.5" />` : ''}
@@ -360,23 +441,25 @@
 
           <!-- ================= PRICE AXIS LABELS (LEFT) ================= -->
           ${yT2 ? `
-            <text x="${padding.left - 12}" y="${yT2 + 4}" fill="#10b981" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
+            <text x="${padding.left - 12}" y="${lY.t2 + 4}" fill="#10b981" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
               $${plan.t2.toFixed(2)}
             </text>
           ` : ''}
 
           ${yT1 ? `
-            <text x="${padding.left - 12}" y="${yT1 + 4}" fill="#10b981" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
+            <text x="${padding.left - 12}" y="${lY.t1 + 4}" fill="#10b981" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
               $${plan.t1.toFixed(2)}
             </text>
           ` : ''}
 
-          <text x="${padding.left - 12}" y="${yEntry + 4}" fill="#06b6d4" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
+          ${yEntry ? `
+          <text x="${padding.left - 12}" y="${lY.entry + 4}" fill="#06b6d4" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
             $${plan.entryPrice.toFixed(2)}
           </text>
+          ` : ''}
 
           ${yStop ? `
-          <text x="${padding.left - 12}" y="${yStop + 4}" fill="#f43f5e" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
+          <text x="${padding.left - 12}" y="${lY.stop + 4}" fill="#f43f5e" font-size="12" font-family="'JetBrains Mono',monospace" font-weight="800" text-anchor="end">
             $${plan.stop.toFixed(2)}
           </text>
           ` : ''}
@@ -385,32 +468,36 @@
 
           <!-- Target 2 Badge -->
           ${yT2 ? `
-            <g transform="translate(${W - padding.right + 16}, ${yT2 - 14})">
+            ${leaderLine(yT2, bY.t2, '#10b981')}
+            <g transform="translate(${W - padding.right + 16}, ${bY.t2 - 14})">
               <rect width="254" height="28" rx="5" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2" />
               <text x="8" y="18" fill="#10b981" font-size="11.5" font-weight="800">
                 🚀 TARGET 2: $${plan.t2.toFixed(2)}
               </text>
               <text x="246" y="18" fill="#34d399" font-size="11" font-family="'JetBrains Mono',monospace" font-weight="700" text-anchor="end">
-                +${plan.reward2Pct.toFixed(1)}% · ${plan.rr2 ? '+' + plan.rr2.toFixed(1) + 'R' : ''}
+                ${plan.noEntry ? '—' : `+${plan.reward2Pct.toFixed(1)}% · ${plan.rr2 ? '+' + plan.rr2.toFixed(1) + 'R' : ''}`}
               </text>
             </g>
           ` : ''}
 
           <!-- Target 1 Badge -->
           ${yT1 ? `
-            <g transform="translate(${W - padding.right + 16}, ${yT1 - 14})">
+            ${leaderLine(yT1, bY.t1, '#10b981')}
+            <g transform="translate(${W - padding.right + 16}, ${bY.t1 - 14})">
               <rect width="254" height="28" rx="5" fill="rgba(16, 185, 129, 0.20)" stroke="#10b981" stroke-width="1.5" />
               <text x="8" y="18" fill="#10b981" font-size="11.5" font-weight="800">
                 🏁 TARGET 1: $${plan.t1.toFixed(2)}
               </text>
               <text x="246" y="18" fill="#10b981" font-size="11" font-family="'JetBrains Mono',monospace" font-weight="700" text-anchor="end">
-                +${plan.reward1Pct.toFixed(1)}% · ${plan.rr1 ? '+' + plan.rr1.toFixed(2) + 'R' : ''}
+                ${plan.noEntry ? '—' : `+${plan.reward1Pct.toFixed(1)}% · ${plan.rr1 ? '+' + plan.rr1.toFixed(2) + 'R' : ''}`}
               </text>
             </g>
           ` : ''}
 
           <!-- Entry Badge -->
-          <g transform="translate(${W - padding.right + 16}, ${yEntry - 14})">
+          ${yEntry ? `
+            ${leaderLine(yEntry, bY.entry, '#06b6d4')}
+            <g transform="translate(${W - padding.right + 16}, ${bY.entry - 14})">
             <rect width="254" height="28" rx="5" fill="rgba(6, 182, 212, 0.18)" stroke="#06b6d4" stroke-width="1.5" />
             <text x="8" y="18" fill="#06b6d4" font-size="11.5" font-weight="800">
               🎯 GTC LIMIT: $${plan.entryPrice.toFixed(2)}
@@ -418,17 +505,18 @@
             <text x="246" y="18" fill="#38bdf8" font-size="11" font-family="'JetBrains Mono',monospace" font-weight="700" text-anchor="end">
               0.00R Basis
             </text>
-          </g>
+          </g>` : ''}
 
           <!-- Tactical Stop Badge -->
           ${yStop ? `
-          <g transform="translate(${W - padding.right + 16}, ${yStop - 14})">
+          ${leaderLine(yStop, bY.stop, '#f43f5e')}
+          <g transform="translate(${W - padding.right + 16}, ${bY.stop - 14})">
             <rect width="254" height="28" rx="5" fill="rgba(244, 63, 94, 0.18)" stroke="#f43f5e" stroke-width="1.5" />
             <text x="8" y="18" fill="#f43f5e" font-size="11.5" font-weight="800">
-              🛑 TACTICAL STOP: $${plan.stop.toFixed(2)}
+              🛑 STOP: $${plan.stop.toFixed(2)}
             </text>
             <text x="246" y="18" fill="#fb7185" font-size="11" font-family="'JetBrains Mono',monospace" font-weight="700" text-anchor="end">
-              -${plan.riskPct.toFixed(1)}% · -1.00R
+              ${plan.noEntry ? 'protective exit' : `-${plan.riskPct.toFixed(1)}% · -1.00R`}
             </text>
           </g>
           ` : ''}
@@ -446,20 +534,20 @@
               </text>
 
               <!-- Live Pulse Dot -->
-              <circle cx="${padding.left + 30}" cy="${yLive}" r="5" fill="#f59e0b" />
-              <circle cx="${padding.left + 30}" cy="${yLive}" r="9" fill="none" stroke="#f59e0b" stroke-width="1.5" opacity="0.6">
+              <circle cx="${padding.left + chartW - 210}" cy="${yLive}" r="5" fill="#f59e0b" />
+              <circle cx="${padding.left + chartW - 210}" cy="${yLive}" r="9" fill="none" stroke="#f59e0b" stroke-width="1.5" opacity="0.6">
                 <animate attributeName="r" values="6;12;6" dur="2s" repeatCount="indefinite"/>
                 <animate attributeName="opacity" values="0.8;0;0.8" dur="2s" repeatCount="indefinite"/>
               </circle>
 
-              <!-- Live Badge (Floating) -->
-              <g transform="translate(${padding.left + 46}, ${yLive - 11})">
+              <!-- Live Badge (Floating right-side of chart canvas, away from left zone labels) -->
+              <g transform="translate(${padding.left + chartW - 196}, ${yLive - 11})">
                 <rect width="186" height="22" rx="4" fill="rgba(15, 23, 42, 0.90)" stroke="#f59e0b" stroke-width="1.2" />
                 <text x="8" y="15" fill="#f59e0b" font-size="10.5" font-weight="800">
                   ⚡ LIVE SPOT: $${plan.livePrice.toFixed(2)}
                 </text>
                 <text x="178" y="15" fill="${plan.liveDiff >= 0 ? '#10b981' : '#f43f5e'}" font-size="10" font-family="'JetBrains Mono',monospace" font-weight="700" text-anchor="end">
-                  ${plan.liveDiff >= 0 ? '+' : ''}${plan.liveDiffPct.toFixed(1)}%
+                  ${plan.noEntry ? '' : `${plan.liveDiff >= 0 ? '+' : ''}${plan.liveDiffPct.toFixed(1)}%`}
                 </text>
               </g>
             </g>
@@ -495,7 +583,7 @@
       const svgChartHtml = this.generateSvgChart(plan, defaultShares);
 
       return `
-        <div class="trade-level-visualizer-card" id="${uid}" data-ticker="${plan.ticker}" data-entry="${plan.entryPrice}" data-stop="${plan.stop}" data-t1="${plan.t1 || 0}" data-t2="${plan.t2 || 0}" data-live="${plan.livePrice || plan.spotPrice || plan.entryPrice}" style="background:var(--bg-card, #10192b); border:1px solid var(--border, #334866); border-radius:10px; padding:18px; margin-bottom:20px; box-shadow:0 4px 20px rgba(0,0,0,0.25);">
+        <div class="trade-level-visualizer-card" id="${uid}" data-ticker="${plan.ticker}" data-side="${plan.side}" data-no-entry="${plan.noEntry ? '1' : '0'}" data-entry="${plan.entryPrice || 0}" data-stop="${plan.stop || 0}" data-t1="${plan.t1 || 0}" data-t2="${plan.t2 || 0}" data-live="${plan.livePrice || plan.spotPrice || plan.entryPrice || 0}" style="background:var(--bg-card, #10192b); border:1px solid var(--border, #334866); border-radius:10px; padding:18px; margin-bottom:20px; box-shadow:0 4px 20px rgba(0,0,0,0.25);">
           
           <!-- Header Bar -->
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border, #334866);">
@@ -504,7 +592,7 @@
                 📊 $${plan.ticker} SUGGESTED TRADE LEVELS &amp; P&amp;L MAP
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(6, 182, 212, 0.15); color:var(--cyan, #06b6d4); border:1px solid rgba(6, 182, 212, 0.35); padding:2px 8px;">
-                ${plan.entryType === 'NO_ENTRY' ? 'PULLBACK ONLY (NO CHASE)' : (plan.side + ' ' + (plan.entryType || 'LIMIT'))}
+                ${plan.noEntry ? 'MANAGE — NO NEW ENTRY' : (plan.entryType === 'NO_ENTRY' ? 'PULLBACK ONLY (NO CHASE)' : (plan.side + ' ' + (plan.entryType || 'LIMIT')))}
               </span>
               <span class="pill" style="font-size:11px; font-weight:800; background:rgba(245, 158, 11, 0.15); color:${plan.liveStatusColor}; border:1px solid ${plan.liveStatusColor}55; padding:2px 8px;">
                 ${plan.liveStatusBadge}
@@ -534,7 +622,7 @@
               </div>
 
               <!-- Share Sizing -->
-              <div style="display:flex; align-items:center; gap:6px;">
+              <div style="display:${plan.noEntry ? 'none' : 'flex'}; align-items:center; gap:6px;">
                 <span style="font-size:11px; font-weight:700; color:var(--text-muted, #94a3b8); text-transform:uppercase;">Shares:</span>
                 <div class="tlg-shares-selector" style="display:inline-flex; background:var(--bg-subtle, #131d31); border:1px solid var(--border, #334866); border-radius:6px; padding:2px;">
                   <button type="button" class="tlg-size-btn" data-shares="50" style="padding:2px 8px; font-size:10.5px; font-weight:700; border:none; background:transparent; color:var(--text-main); cursor:pointer;">50</button>
@@ -580,10 +668,10 @@
             <div style="background:rgba(244, 63, 94, 0.08); border:1px solid rgba(244, 63, 94, 0.3); border-radius:6px; padding:10px 12px;">
               <div style="font-size:10px; font-weight:800; color:var(--rose, #f43f5e); text-transform:uppercase;">MAX RISK (AT STOP)</div>
               <div class="tlg-loss-val" style="font-family:'JetBrains Mono',monospace; font-size:16px; font-weight:900; color:var(--rose, #f43f5e); margin-top:2px;">
-                -$${maxLossDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                ${plan.noEntry ? '—' : `-$${maxLossDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
               </div>
               <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">
-                -${plan.riskPct.toFixed(1)}% at ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'} (-1.00R)
+                ${plan.noEntry ? 'no new entry — levels for reference' : `-${plan.riskPct.toFixed(1)}% at ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'} (-1.00R)`}
               </div>
             </div>
 
@@ -591,10 +679,10 @@
             <div style="background:rgba(16, 185, 129, 0.08); border:1px solid rgba(16, 185, 129, 0.3); border-radius:6px; padding:10px 12px;">
               <div style="font-size:10px; font-weight:800; color:var(--emerald, #10b981); text-transform:uppercase;">PROFIT AT TARGET 1</div>
               <div class="tlg-t1-val" style="font-family:'JetBrains Mono',monospace; font-size:16px; font-weight:900; color:var(--emerald, #10b981); margin-top:2px;">
-                +$${t1GainDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                ${(plan.noEntry || !plan.t1) ? '—' : `+$${t1GainDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
               </div>
               <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">
-                +${plan.reward1Pct.toFixed(1)}% at $${plan.t1 ? plan.t1.toFixed(2) : '--'} (${plan.rr1 ? '+' + plan.rr1.toFixed(2) + 'R' : '--'})
+                ${!plan.t1 ? 'not set' : (plan.noEntry ? `level $${plan.t1.toFixed(2)}` : `+${plan.reward1Pct.toFixed(1)}% at $${plan.t1.toFixed(2)} (${plan.rr1 ? '+' + plan.rr1.toFixed(2) + 'R' : '--'})`)}
               </div>
             </div>
 
@@ -602,10 +690,10 @@
             <div style="background:rgba(16, 185, 129, 0.12); border:1px solid rgba(16, 185, 129, 0.4); border-radius:6px; padding:10px 12px;">
               <div style="font-size:10px; font-weight:800; color:#34d399; text-transform:uppercase;">PROFIT AT TARGET 2</div>
               <div class="tlg-t2-val" style="font-family:'JetBrains Mono',monospace; font-size:16px; font-weight:900; color:#34d399; margin-top:2px;">
-                +$${t2GainDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                ${(plan.noEntry || !plan.t2) ? '—' : `+$${t2GainDollars.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
               </div>
               <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">
-                +${plan.reward2Pct.toFixed(1)}% at $${plan.t2 ? plan.t2.toFixed(2) : '--'} (${plan.rr2 ? '+' + plan.rr2.toFixed(1) + 'R' : '--'})
+                ${!plan.t2 ? 'not set' : (plan.noEntry ? `level $${plan.t2.toFixed(2)}` : `+${plan.reward2Pct.toFixed(1)}% at $${plan.t2.toFixed(2)} (${plan.rr2 ? '+' + plan.rr2.toFixed(1) + 'R' : '--'})`)}
               </div>
             </div>
 
@@ -613,10 +701,10 @@
             <div style="background:var(--bg-subtle, #131d31); border:1px solid var(--border, #334866); border-radius:6px; padding:10px 12px;">
               <div style="font-size:10px; font-weight:800; color:var(--cyan, #06b6d4); text-transform:uppercase;">REWARD-TO-RISK</div>
               <div style="font-family:'JetBrains Mono',monospace; font-size:16px; font-weight:900; color:var(--text-main); margin-top:2px;">
-                1 : ${plan.rr1 ? plan.rr1.toFixed(2) : '--'}
+                ${plan.noEntry ? '—' : `1 : ${plan.rr1 ? plan.rr1.toFixed(2) : '--'}`}
               </div>
-              <div style="font-size:10.5px; color:${(plan.rr1 && plan.rr1 >= 2.0) ? 'var(--emerald)' : 'var(--amber)'}; font-weight:700; margin-top:2px;">
-                ${(plan.rr1 && plan.rr1 >= 2.0) ? '✅ Institutional Pass (≥ 2.0R)' : '⚠️ Sub-2.0R Geometry'}
+              <div style="font-size:10.5px; color:${plan.noEntry ? 'var(--text-muted)' : ((plan.rr1 && plan.rr1 >= 2.0 - 1e-6) ? 'var(--emerald)' : 'var(--amber)')}; font-weight:700; margin-top:2px;">
+                ${plan.noEntry ? '🛡️ Manage Position (No New Entry)' : ((plan.rr1 && plan.rr1 >= 2.0 - 1e-6) ? '✅ Institutional Pass (≥ 2.0R)' : '⚠️ Sub-2.0R Geometry')}
               </div>
             </div>
 
@@ -627,7 +715,7 @@
             <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px;">
               <div>
                 <span style="font-weight:800; color:var(--cyan, #06b6d4);">🎯 Equity (Shares):</span>
-                <span style="color:var(--text-main);">Resting GTC Limit @ $${plan.entryPrice.toFixed(2)}. Tactical Stop: Daily close below ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'}. Target 1: $${plan.t1 ? plan.t1.toFixed(2) : '--'}. Target 2: $${plan.t2 ? plan.t2.toFixed(2) : '--'}.</span>
+                <span style="color:var(--text-main);">${plan.noEntry ? 'No new entry — manage the existing position.' : (plan.levelGateRejected ? `Gate rejected — do NOT place order ($${plan.entryPrice.toFixed(2)} reference only).` : `Resting GTC Limit @ $${plan.entryPrice.toFixed(2)}.`)} Tactical Stop: Daily close ${plan.isLong ? 'below' : 'above'} ${plan.stop ? '$' + plan.stop.toFixed(2) : '--'}. Target 1: ${plan.t1 ? '$' + plan.t1.toFixed(2) : '--'}. Target 2: ${plan.t2 ? '$' + plan.t2.toFixed(2) : '--'}.</span>
               </div>
               <div>
                 <span style="font-weight:800; color:var(--amber, #f59e0b);">⚖️ Allocation:</span>
@@ -724,14 +812,16 @@
       }
 
       // Limit Entry Price Line
-      candleSeries.createPriceLine({
-        price: plan.entryPrice,
-        color: '#06b6d4',
-        lineWidth: 2,
-        lineStyle: window.LightweightCharts.LineStyle ? window.LightweightCharts.LineStyle.Solid : 0,
-        axisLabelVisible: true,
-        title: `LIMIT $${plan.entryPrice.toFixed(2)}`,
-      });
+      if (plan.entryPrice) {
+        candleSeries.createPriceLine({
+          price: plan.entryPrice,
+          color: '#06b6d4',
+          lineWidth: 2,
+          lineStyle: window.LightweightCharts.LineStyle ? window.LightweightCharts.LineStyle.Solid : 0,
+          axisLabelVisible: true,
+          title: `LIMIT $${plan.entryPrice.toFixed(2)}`,
+        });
+      }
 
       // Tactical Stop Price Line
       if (plan.stop) {
@@ -1038,7 +1128,7 @@
               title: `LIMIT $${plan.entryPrice.toFixed(2)}`,
             }));
           }
-          if (plan.breakout && Math.abs(plan.breakout - plan.entryPrice) > 0.05) {
+          if (plan.breakout && Math.abs(plan.breakout - (plan.entryPrice || 0)) > 0.05) {
             priceLines.push(candleSeries.createPriceLine({
               price: plan.breakout,
               color: '#fbbf24',
@@ -1187,48 +1277,49 @@
       const stop = parseFloat(card.dataset.stop);
       const t1 = parseFloat(card.dataset.t1);
       const t2 = parseFloat(card.dataset.t2);
+      const side = card.dataset.side || 'LONG';
+      const noEntry = card.dataset.noEntry === '1';
 
-      if (!entry || !stop) return;
+      // Sizing Buttons (only active when an entry & stop exist)
+      if (entry > 0 && stop > 0 && !noEntry) {
+        const riskPerShare = Math.abs(entry - stop);
+        const reward1PerShare = t1 ? Math.abs(t1 - entry) : 0;
+        const reward2PerShare = t2 ? Math.abs(t2 - entry) : 0;
+        const sizeBtns = card.querySelectorAll('.tlg-size-btn');
+        const lossValEl = card.querySelector('.tlg-loss-val');
+        const t1ValEl = card.querySelector('.tlg-t1-val');
+        const t2ValEl = card.querySelector('.tlg-t2-val');
 
-      const riskPerShare = Math.abs(entry - stop);
-      const reward1PerShare = t1 ? Math.abs(t1 - entry) : 0;
-      const reward2PerShare = t2 ? Math.abs(t2 - entry) : 0;
+        sizeBtns.forEach(btn => {
+          btn.addEventListener('click', () => {
+            sizeBtns.forEach(b => {
+              b.style.background = 'transparent';
+              b.style.color = 'var(--text-main)';
+              b.style.fontWeight = '700';
+            });
+            btn.style.background = 'var(--cyan, #06b6d4)';
+            btn.style.color = '#fff';
+            btn.style.fontWeight = '800';
 
-      // Sizing Buttons
-      const sizeBtns = card.querySelectorAll('.tlg-size-btn');
-      const lossValEl = card.querySelector('.tlg-loss-val');
-      const t1ValEl = card.querySelector('.tlg-t1-val');
-      const t2ValEl = card.querySelector('.tlg-t2-val');
+            const shares = parseInt(btn.dataset.shares, 10) || 100;
 
-      sizeBtns.forEach(btn => {
-        btn.addEventListener('click', () => {
-          sizeBtns.forEach(b => {
-            b.style.background = 'transparent';
-            b.style.color = 'var(--text-main)';
-            b.style.fontWeight = '700';
+            if (lossValEl) {
+              const loss = riskPerShare * shares;
+              lossValEl.innerText = `-$${loss.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            }
+            if (t1ValEl && t1 > 0) {
+              const gain1 = reward1PerShare * shares;
+              t1ValEl.innerText = `+$${gain1.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            }
+            if (t2ValEl && t2 > 0) {
+              const gain2 = reward2PerShare * shares;
+              t2ValEl.innerText = `+$${gain2.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            }
           });
-          btn.style.background = 'var(--cyan, #06b6d4)';
-          btn.style.color = '#fff';
-          btn.style.fontWeight = '800';
-
-          const shares = parseInt(btn.dataset.shares, 10) || 100;
-
-          if (lossValEl) {
-            const loss = riskPerShare * shares;
-            lossValEl.innerText = `-$${loss.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-          }
-          if (t1ValEl && t1 > 0) {
-            const gain1 = reward1PerShare * shares;
-            t1ValEl.innerText = `+$${gain1.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-          }
-          if (t2ValEl && t2 > 0) {
-            const gain2 = reward2PerShare * shares;
-            t2ValEl.innerText = `+$${gain2.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-          }
         });
-      });
+      }
 
-      // View Mode Toggle (Ladder vs Lightweight Chart vs Dark Pool)
+      // View Mode Toggle (Ladder vs Lightweight Chart vs Dark Pool) — always wired, including MANAGE / NO_ENTRY
       const modeBtns = card.querySelectorAll('.tlg-mode-btn');
       const ladderView = card.querySelector('.tlg-ladder-container');
       const chartView = card.querySelector('.tlg-chart-container');
@@ -1254,11 +1345,15 @@
               if (!chartView._lwChart) {
                 const plan = TradeLevelGraph.parsePlan({
                   ticker: card.dataset.ticker,
-                  live_price: parseFloat(card.dataset.live || entry),
+                  live_price: parseFloat(card.dataset.live || entry || 0),
                   watch_levels: {
+                    side,
+                    kind: noEntry ? 'MANAGE' : 'NEW',
                     shares_plan: {
-                      entry_zone_low: entry,
-                      entry_zone_high: entry,
+                      side,
+                      entry_type: noEntry ? 'NO_ENTRY' : 'LIMIT',
+                      entry_zone_low: noEntry ? 0 : entry,
+                      entry_zone_high: noEntry ? 0 : entry,
                       tactical_stop: stop,
                       target_1: t1,
                       target_2: t2,

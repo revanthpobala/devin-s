@@ -292,6 +292,54 @@ window.AppTrades = {
         `;
       }
 
+      const att = (patLab && patLab.attribution && patLab.attribution.voices) ? patLab.attribution : null;
+      if (att) {
+        const escH = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const vRow = (lbl, v) => v && v.n ? `<span style="margin-right:14px;"><b>${lbl}</b>: <span style="font-family:var(--font-mono); color:${(v.mean_r || 0) >= 0 ? '#10b981' : '#f43f5e'};">${sgn(v.mean_r)}R</span> (${num(v.win_rate, 1)}%W, n=${v.n}${v.mean_alpha10_pct != null ? `, α ${sgn(v.mean_alpha10_pct)}%` : ''})</span>` : '';
+        const regRows = (att.by_spy_regime || []).map((rg) => `
+          <tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
+            <td style="padding:4px 8px; font-weight:700;">${escH(rg.spy_phase)}</td>
+            <td style="padding:4px 8px; text-align:right;">${rg.dossiers}</td>
+            <td style="padding:4px 8px; text-align:right; color:${(rg.spy_10d_mean_pct || 0) >= 0 ? '#10b981' : '#f43f5e'};">${rg.spy_10d_mean_pct != null ? sgn(rg.spy_10d_mean_pct) + '%' : '—'}</td>
+            <td style="padding:4px 8px; text-align:right; color:${(rg.active_alpha10_pct || 0) >= 0 ? '#10b981' : '#f43f5e'};">${rg.active_alpha10_pct != null ? sgn(rg.active_alpha10_pct) + '%' : '—'}</td>
+            <td style="padding:4px 8px; text-align:right;">${rg.model_a && rg.model_a.n ? `${sgn(rg.model_a.mean_r)}R (${rg.model_a.win_rate}%W, n=${rg.model_a.n})` : '—'}</td>
+            <td style="padding:4px 8px; text-align:right;">${rg.model_b && rg.model_b.n ? `${sgn(rg.model_b.mean_r)}R (${rg.model_b.win_rate}%W, n=${rg.model_b.n})` : '—'}</td>
+            <td style="padding:4px 8px; text-align:right;">${rg.judge && rg.judge.n ? `${sgn(rg.judge.mean_r)}R (${rg.judge.win_rate}%W, n=${rg.judge.n})` : '—'}</td>
+          </tr>`).join('');
+        const modePills = (att.failure_modes || []).slice(0, 8).map((m) =>
+          `<span class="pill" style="font-size:10px; margin:2px 4px 2px 0;">${escH(m.mode)}: <b>${m.n}</b>${m.avg_alpha10_pct != null ? ` (${m.avg_alpha10_pct >= 0 ? '+' : ''}${m.avg_alpha10_pct}% α)` : ''}</span>`
+        ).join('');
+        const newsCards = (att.recent_news_cards || []).slice(0, 6).map((nc) => `
+          <div style="background:var(--bg-surface, rgba(255,255,255,0.02)); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-size:11px;">
+            <div style="display:flex; justify-content:space-between; gap:8px; font-weight:700;">
+              <span><a href="/research/${encodeURIComponent(nc.ticker)}/${encodeURIComponent(nc.date)}" style="color:var(--cyan); text-decoration:none;">$${escH(nc.ticker)}</a> · ${escH(nc.date)} · ${escH(nc.verdict)}</span>
+              <span style="font-family:var(--font-mono); color:${(nc.inflection_alpha_pct || 0) >= 0 ? '#10b981' : '#f43f5e'};">${nc.inflection_date || ''} ${nc.inflection_alpha_pct != null ? sgn(nc.inflection_alpha_pct) + '% vs SPY' : ''} · ${escH(nc.news_class)}</span>
+            </div>
+            ${nc.summary ? `<div style="color:var(--text-muted); margin-top:3px; line-height:1.35;">${escH(nc.summary.replace(/\s+/g, ' ').slice(0, 190))}</div>` : ''}
+          </div>`).join('');
+        html += `
+          <details style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-bottom:10px;">
+            <summary style="cursor:pointer; font-size:11.5px; font-weight:800; color:var(--text-main); letter-spacing:0.4px; text-transform:uppercase;">
+              🧭 Self-Audit · Market-Relative Voice Leaderboard (vs SPY) &amp; Inflection News (${att.total_5b || att.mature || 0} dossiers)
+            </summary>
+            <div style="margin-top:10px; font-size:11.5px; color:var(--text-muted);">
+              <div style="margin-bottom:8px;">${vRow('Model A (Pine)', att.voices.model_a)}${vRow('Model B (Independent)', att.voices.model_b)}${vRow('Contract Judge', att.voices.judge)}</div>
+              ${regRows ? `<div style="overflow-x:auto; margin-bottom:8px;">
+                <table style="width:100%; border-collapse:collapse; font-size:11px; font-family:var(--font-mono);">
+                  <thead><tr style="border-bottom:1px solid var(--border); color:var(--text-muted); text-align:left;">
+                    <th style="padding:4px 8px;">SPY Regime</th><th style="padding:4px 8px; text-align:right;">N</th>
+                    <th style="padding:4px 8px; text-align:right;">SPY 10d</th><th style="padding:4px 8px; text-align:right;">Alpha vs SPY</th>
+                    <th style="padding:4px 8px; text-align:right;">Model A</th><th style="padding:4px 8px; text-align:right;">Model B</th><th style="padding:4px 8px; text-align:right;">Judge</th>
+                  </tr></thead><tbody>${regRows}</tbody>
+                </table>
+              </div>` : ''}
+              <div style="margin-bottom:8px;">${modePills}</div>
+              ${newsCards ? `<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:8px;">${newsCards}</div>` : ''}
+            </div>
+          </details>
+        `;
+      }
+
       html += `<div id="trades-bench-chart-host" style="margin-top:8px;"></div>`;
       panel.innerHTML = html;
       if (window.AppWatchlist && typeof window.AppWatchlist.loadBenchmarkChart === 'function') {

@@ -284,6 +284,11 @@ def due_jobs(now_et: datetime, ctl: Dict[str, Any], session: Optional[str] = Non
     if (not sweeping and "score" not in jobs and "counterfactual" not in jobs
             and ctl.get("last_scorecard_date") != session and retry("last_scorecard_attempt_ts")):
         jobs.append("scorecard")
+    # Self-evaluation loops that used to be orphaned: pattern mining, forward-lane replay and
+    # the superforecasting Brier calibration run after the day's scoring has written its rows.
+    if (not sweeping and not {"score", "counterfactual", "scorecard"} & set(jobs)
+            and ctl.get("last_learn_date") != session and retry("last_learn_attempt_ts")):
+        jobs.append("learn")
     # Multi-vehicle audit runs dead last: it evaluates what the day's scoring
     # and scorecard passes just wrote, so it waits for all of them.
     if (not sweeping and "score" not in jobs and "counterfactual" not in jobs
@@ -334,6 +339,31 @@ def run_job(job: str, day: str, session: str) -> Any:
         bc.update(last_scorecard_attempt_ts=time.time())
         res = research_scorecard.run()
         bc.update(last_scorecard_date=session, last_scorecard=res)
+    elif job == "learn":
+        bc.update(last_learn_attempt_ts=time.time())
+        res = {}
+        try:
+            from src.tracking import pattern_miner
+
+            res["pattern_miner"] = pattern_miner.mine()
+        except Exception as e_pm:
+            logger.warning("pattern miner failed: %s", e_pm)
+            res["pattern_miner"] = {"error": str(e_pm)}
+        try:
+            from src.tracking.forward_log import score_forward_lanes
+
+            res["forward_lanes"] = score_forward_lanes(write_output=False)
+        except Exception as e_fl:
+            logger.warning("forward lane replay failed: %s", e_fl)
+            res["forward_lanes"] = {"error": str(e_fl)}
+        try:
+            from src.tracking.superforecasting_auditor import run_superforecasting_audit
+
+            res["superforecasting"] = run_superforecasting_audit()
+        except Exception as e_sf:
+            logger.warning("superforecasting audit failed: %s", e_sf)
+            res["superforecasting"] = {"error": str(e_sf)}
+        bc.update(last_learn_date=session, last_learn=res)
     elif job == "audit":
         bc.update(last_audit_attempt_ts=time.time())
         res = run_suggested_audit()

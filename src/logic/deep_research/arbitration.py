@@ -352,8 +352,25 @@ def run_arbitration(
     dw_close = dw_dict.get("Close") or dw_dict.get("close") or "N/A"
     dw_bar_date = dw_dict.get("bar_date") or date_str
 
-    iv30_val = dw_dict.get("energy_iv30") or dw_dict.get("iv30") or f_parsed.get("energy_iv30") or f_parsed.get("iv30") or "N/A"
-    iv_rank_val = dw_dict.get("energy_ivrank") or dw_dict.get("iv_rank") or f_parsed.get("energy_ivrank") or f_parsed.get("iv_rank") or "N/A"
+    iv30_val = (
+        dw_dict.get("tastytrade_iv_30d")
+        or dw_dict.get("IV30")
+        or dw_dict.get("iv30")
+        or f_parsed.get("iv30")
+        or dw_dict.get("energy_iv30")
+        or dw_dict.get("Energy IV30 Ann Pct")
+        or f_parsed.get("energy_iv30")
+        or "N/A"
+    )
+    iv_rank_val = (
+        dw_dict.get("tastytrade_iv_rank")
+        or dw_dict.get("iv_rank")
+        or f_parsed.get("iv_rank")
+        or dw_dict.get("energy_ivrank")
+        or dw_dict.get("Energy IV Rank Pct")
+        or f_parsed.get("energy_ivrank")
+        or "N/A"
+    )
 
     lane_prior_str = f"win={lane_prior_win:.0f}%, ev={lane_prior_ev:.2f}R" if lane_prior_win is not None and lane_prior_ev is not None else "N/A"
 

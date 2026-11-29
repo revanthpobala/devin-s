@@ -99,52 +99,84 @@ def _net_short(fill: float, exit_px: float, stop: float) -> float:
     return (fill * (1 - FEE) - exit_px * (1 + FEE)) / (stop - fill)
 
 
-def _walk(after, i0: int, fill: float, stop: float, t1: float, short: bool = False) -> float:
-    """Net R of one entry from bar i0 (the fill bar) to the end of the 21-bar window; stop first on a shared bar."""
+def _walk(after, i0: int, fill: float, stop: float, t1: float, short: bool = False,
+          close_only: bool = False, catastrophic_r: float = 1.5) -> float:
+    """Net R of one entry from bar i0 (the fill bar) to the end of the 21-bar window; stop first on a shared bar.
+
+    `close_only` mirrors the live `close_only_stop` rule (DYNAMIC_STRUCTURAL_STOP): the plan exits on a
+    daily CLOSE through the stop, or intraday at `-catastrophic_r` risk. Scoring a close-only plan on
+    intraday wicks marked wick-only winners as -1R losers.
+    """
     end = min(len(after), HORIZON)
+    risk = abs(fill - stop)
+    cat_long = fill - catastrophic_r * risk if risk > 0 else stop
+    cat_short = fill + catastrophic_r * risk if risk > 0 else stop
     for i, x in enumerate(after[i0:end]):
         if short:
-            if x["high"] >= stop:
+            if (x["close"] >= stop) if close_only else (x["high"] >= stop):
                 return _net_short(fill, stop if i == 0 else max(x["open"], stop), stop)
+            if close_only and x["high"] >= cat_short:
+                return _net_short(fill, cat_short, stop)
             if x["low"] <= t1:
                 return _net_short(fill, t1, stop)
         else:
-            if x["low"] <= stop:
+            if (x["close"] <= stop) if close_only else (x["low"] <= stop):
                 return _net(fill, stop if i == 0 else min(x["open"], stop), stop)
+            if close_only and x["low"] <= cat_long:
+                return _net(fill, cat_long, stop)
             if x["high"] >= t1:
                 return _net(fill, t1, stop)
     last = after[end - 1]["close"]
     return _net_short(fill, last, stop) if short else _net(fill, last, stop)
 
 
-def score_market(after, stop: float, t1: float, short: bool = False) -> Optional[float]:
+def score_market(after, stop: float, t1: float, short: bool = False, close_only: bool = False) -> Optional[float]:
     if not after:
         return None
     o = after[0]["open"]
     if short:
-        return _walk(after, 0, o, stop, t1, short=True) if t1 < o < stop else None
-    return _walk(after, 0, o, stop, t1) if stop < o < t1 else None
+        return _walk(after, 0, o, stop, t1, short=True, close_only=close_only) if t1 < o < stop else None
+    return _walk(after, 0, o, stop, t1, close_only=close_only) if stop < o < t1 else None
 
 
-def score_limit(after, zone_hi: float, stop: float, t1: float, short: bool = False) -> Optional[float]:
+def score_limit(after, zone_hi: float, stop: float, t1: float, short: bool = False,
+                close_only: bool = False) -> Optional[float]:
     """None = never filled within LIMIT_GOOD_BARS (or the stop/T1 printed first)."""
     for i, x in enumerate(after[:min(LIMIT_GOOD_BARS, HORIZON)]):
         if short:
             if x["high"] >= zone_hi:
                 fill = max(zone_hi, x["open"])
-                return _walk(after, i, fill, stop, t1, short=True) if fill < stop else None
+                return _walk(after, i, fill, stop, t1, short=True, close_only=close_only) if fill < stop else None
             if x["low"] <= t1:
                 return None
             continue
         if x["low"] <= zone_hi:
             fill = min(zone_hi, x["open"])
-            return _walk(after, i, fill, stop, t1) if fill > stop else None
+            return _walk(after, i, fill, stop, t1, close_only=close_only) if fill > stop else None
         if x["high"] >= t1:
             return None
     return None
 
 
-def score_layers(after, lay: Dict[str, Any]) -> Dict[str, Any]:
+def _saved_plan_meta(ticker: str, date_str: str) -> Dict[str, Any]:
+    """`shares_plan` extras the suggestions row does not carry: close_only_stop + the dossier's own layers."""
+    from src import config
+
+    p = config.BASE_DIR / "reports" / str(date_str)[:10] / f"{str(ticker).upper().replace(':', '_')}_watch_levels.json"
+    if not p.is_file():
+        return {}
+    try:
+        wl = json.loads(p.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    sp = wl.get("shares_plan") or {}
+    return {"close_only_stop": bool(sp.get("close_only_stop")),
+            "catastrophic_r": float(sp.get("catastrophic_r") or 1.5),
+            "layers": sp.get("layers") if isinstance(sp.get("layers"), dict) else None}
+
+
+def score_layers(after, lay: Dict[str, Any], close_only: bool = False,
+                 catastrophic_r: float = 1.5) -> Dict[str, Any]:
     """Equal-share tranches; R = total P&L / risk if every tranche filled."""
     stop, t1 = float(lay["stop"]), float(lay["target_1"])
     tr = lay["tranches"]
@@ -167,13 +199,18 @@ def score_layers(after, lay: Dict[str, Any]) -> Dict[str, Any]:
                         filled.append((k, cap, t["shares"]))
             elif i < LIMIT_GOOD_BARS and x["low"] <= t["price"] and min(t["price"], x["open"]) > stop:
                 filled.append((k, min(t["price"], x["open"]), t["shares"]))
-        if filled and x["low"] <= stop:
-            exit_px = min(x["open"], stop) if i > 0 else stop
-            break
+        if filled:
+            risk = abs(filled[0][1] - stop)
+            if (x["close"] <= stop) if close_only else (x["low"] <= stop):
+                exit_px = min(x["open"], stop) if i > 0 else stop
+                break
+            if close_only and risk > 0 and x["low"] <= filled[0][1] - catastrophic_r * risk:
+                exit_px = filled[0][1] - catastrophic_r * risk
+                break
         if filled and x["high"] >= t1:
             exit_px = t1
             break
-        if not filled and (x["close"] < stop or x["high"] >= t1):
+        if not filled and ((x["close"] < stop) if close_only else (x["close"] < stop or x["high"] >= t1)):
             break  # cancel rule: nothing filled and the plan is over
     if not filled:
         return {"r": None, "fills": 0}
@@ -194,6 +231,9 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
     d = str(r["date"])[:10]
     before = [b for b in bars if b["date"] <= d]
     after = [b for b in bars if b["date"] > d]
+    meta = _saved_plan_meta(str(r.get("ticker") or ""), d)
+    close_only = bool(meta.get("close_only_stop"))
+    catastrophic_r = float(meta.get("catastrophic_r") or 1.5)
     close0 = before[-1]["close"] if before else 0.0
     spot = float(r.get("spot_at_signal") or 0) or close0
     if close0 and spot and abs(spot / close0 - 1) > 0.15:
@@ -241,20 +281,21 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
         # Short geometry mirrors the long: target below the zone, stop above it.
         if not (0 < t1 < zl <= zh < stop) or not after:
             return out
-        out["r_market"] = score_market(after, stop, t1, short=True)
-        lim = score_limit(after, zh, stop, t1, short=True)
+        out["r_market"] = score_market(after, stop, t1, short=True, close_only=close_only)
+        lim = score_limit(after, zh, stop, t1, short=True, close_only=close_only)
         out["r_limit"], out["limit_filled"] = lim, int(lim is not None)
         return out
     if not (0 < stop < zl <= zh < t1) or not after:
         return out
-    out["r_market"] = score_market(after, stop, t1)
-    lim = score_limit(after, zh, stop, t1)
+    out["r_market"] = score_market(after, stop, t1, close_only=close_only)
+    lim = score_limit(after, zh, stop, t1, close_only=close_only)
     out["r_limit"], out["limit_filled"] = lim, int(lim is not None)
     atr = float(r.get("atr_at_signal") or 0) or _atr14(before)
-    lay = build_layers(spot, zl, zh, stop, t1, atr, risk_budget_usd=500.0) if spot else None
+    saved_lay = meta.get("layers") if isinstance(meta.get("layers"), dict) else None
+    lay = saved_lay or (build_layers(spot, zl, zh, stop, t1, atr, risk_budget_usd=500.0) if spot else None)
     if lay:
-        res = score_layers(after, lay)
-        out.update(r_layer=res["r"], layer_fills=res["fills"], layer_mode=lay["mode"])
+        res = score_layers(after, lay, close_only=close_only, catastrophic_r=catastrophic_r)
+        out.update(r_layer=res["r"], layer_fills=res["fills"], layer_mode=lay.get("mode"))
     return out
 
 
@@ -371,6 +412,12 @@ def run() -> Dict[str, int]:
         out["b1_labeled"] = label_b1()
     except Exception as e:
         logger.warning(f"[scorecard] B1 labeling failed: {e}")
+    try:
+        from src.tracking import outcome_attribution
+
+        out["attribution"] = outcome_attribution.run()
+    except Exception as e:
+        logger.warning(f"[scorecard] outcome attribution failed: {e}")
     return out
 
 

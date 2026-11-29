@@ -20,6 +20,7 @@ from src import config
 logger = logging.getLogger(__name__)
 
 DROP = -0.10
+RALLY = 0.10
 WIDE = -0.03
 MARKET = "SPY"
 EXHIBIT_CHARS = 12000
@@ -30,13 +31,29 @@ CIK_MAP = config.BASE_DIR / "data" / "sec_cik_map.json"
 EPS_CACHE = config.BASE_DIR / "data" / "research" / "eps_surprise.json"
 REPORTS = config.BASE_DIR / "reports"
 
+# Material 8-K items: 1.01 material agreement, 1.02 termination, 2.01 asset disposition,
+# 2.02 results, 2.05 exit costs, 2.06 impairments, 3.01 delisting, 4.02 non-reliance,
+# 5.02 officer departure, 7.01 Reg FD, 8.01 other (probes, offerings, buybacks).
+MATERIAL_8K_ITEMS = ("1.01", "1.02", "2.01", "2.02", "2.05", "2.06", "3.01", "4.02", "5.02", "7.01", "8.01")
+MATERIAL_OTHER_FORMS = ("S-3", "S-3ASR", "424B5", "424B3", "SC 13D", "SC 13G")
+
+
+def _safe_float(v: Any) -> Optional[float]:
+    """NaN/Inf -> None so JSON never carries an invalid number."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and abs(f) != float("inf") else None
+
 
 def label_move(ticker_ret: float, spy_ret: Optional[float], peer_mean: Optional[float], on_earnings: bool) -> str:
     if on_earnings:
         return "EARNINGS"
-    if spy_ret is not None and spy_ret <= WIDE:
+    up = ticker_ret > 0
+    if spy_ret is not None and ((up and spy_ret >= abs(WIDE)) or (not up and spy_ret <= WIDE)):
         return "MARKET"
-    if peer_mean is not None and peer_mean <= WIDE:
+    if peer_mean is not None and ((up and peer_mean >= abs(WIDE)) or (not up and peer_mean <= WIDE)):
         return "INDUSTRY"
     return "IDIOSYNCRATIC"
 
@@ -46,15 +63,39 @@ def surprise_bucket(pct: float) -> str:
 
 
 def select_8k(submissions: Dict[str, Any], day: date) -> Optional[Dict[str, str]]:
-    """Most recent 8-K with Item 2.02 filed on day or the session before (after-close releases)."""
+    """Back-compat wrapper: most material filing in [day - 1d, day + 1d] (see select_material_filings)."""
+    hits = select_material_filings(submissions, day)
+    return hits[0] if hits else None
+
+
+def select_material_filings(submissions: Dict[str, Any], day: date) -> List[Dict[str, str]]:
+    """Every material filing filed on the move session or the one before (after-close releases).
+
+    Covers all material 8-K items (earnings 2.02, M&A 1.01/2.01, officer 5.02, guidance 7.01,
+    probes/offerings/buybacks 8.01, non-reliance 4.02), S-3/424B5 offering prospectuses, and
+    13D/13G activist stakes. Form 4 insider dumps are surfaced separately by _form4_cluster.
+    """
     rec = (submissions.get("filings") or {}).get("recent") or {}
-    lo, hi = (day - timedelta(days=1)).isoformat(), day.isoformat()
-    hits = []
+    lo, hi = (day - timedelta(days=1)).isoformat(), (day + timedelta(days=1)).isoformat()
+    hits: List[Dict[str, str]] = []
     for form, fd, items, acc, doc in zip(rec.get("form", []), rec.get("filingDate", []), rec.get("items", []),
                                          rec.get("accessionNumber", []), rec.get("primaryDocument", [])):
-        if form == "8-K" and "2.02" in (items or "").split(",") and lo <= fd <= hi:
-            hits.append({"accession": acc, "primaryDocument": doc, "filingDate": fd})
-    return max(hits, key=lambda h: h["filingDate"]) if hits else None
+        if not (lo <= str(fd or "") <= hi):
+            continue
+        form_s = str(form or "").strip()
+        item_s = str(items or "").strip()
+        matched = []
+        if form_s == "8-K":
+            matched = [i for i in MATERIAL_8K_ITEMS if i in [x.strip() for x in item_s.split(",")]]
+        elif form_s.upper() in MATERIAL_OTHER_FORMS:
+            matched = [form_s]
+        if not matched:
+            continue
+        hits.append({"accession": acc, "primaryDocument": doc, "filingDate": str(fd), "form": form_s,
+                     "items": item_s, "matched": ",".join(matched),
+                     "kind": "earnings" if "2.02" in matched else "filing"})
+    hits.sort(key=lambda h: (h["kind"] == "earnings", h["filingDate"]), reverse=True)
+    return hits
 
 
 def find_exhibit_url(index_html: str, base: str) -> Optional[str]:
@@ -86,20 +127,38 @@ def _sec_get(url: str, host_json: bool = False) -> str:
     return r.text
 
 
+def _form4_cluster(submissions: Dict[str, Any], day: date) -> Optional[str]:
+    rec = (submissions.get("filings") or {}).get("recent") or {}
+    lo, hi = (day - timedelta(days=2)).isoformat(), (day + timedelta(days=1)).isoformat()
+    dates = [str(fd) for form, fd in zip(rec.get("form", []), rec.get("filingDate", []))
+             if str(form or "").strip() in ("4", "4/A", "144") and lo <= str(fd or "") <= hi]
+    return f"[Form 4/144 insider cluster: {len(dates)} filing(s) across {sorted(set(dates))}]" if len(dates) >= 2 else None
+
+
 def fetch_filing_text(ticker: str, day: date) -> Optional[str]:
     cik = json.loads(CIK_MAP.read_text()).get(ticker) if CIK_MAP.is_file() else None
     if not cik:
         return None
     subs = json.loads(_sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", host_json=True))
-    hit = select_8k(subs, day)
-    if not hit:
-        return None
+    f4_note = _form4_cluster(subs, day)
+    hits = select_material_filings(subs, day)
+    if not hits:
+        return f4_note
+    hit = hits[0]
     acc_nodash = hit["accession"].replace("-", "")
     base = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_nodash}/{hit['accession']}-index.htm"
-    url = find_exhibit_url(_sec_get(base), base)
+    index_html = _sec_get(base)
+    url = find_exhibit_url(index_html, base) if hit["form"] == "8-K" else None
     if not url:
-        return None
-    return strip_html(_sec_get(url))[:EXHIBIT_CHARS]
+        doc = str(hit.get("primaryDocument") or "")
+        url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_nodash}/{doc}" if doc else base
+    try:
+        text = strip_html(_sec_get(url))[:EXHIBIT_CHARS]
+    except Exception as e:
+        logger.debug("[%s] filing doc fetch failed: %s", ticker, e)
+        return f4_note
+    prefix = f"[{hit['form']} filed {hit['filingDate']} · items {hit['items'] or 'n/a'}]" + (f" {f4_note}" if f4_note else "")
+    return f"{prefix}\n{text}" if text else f4_note
 
 
 def _ledger_rows(day: date) -> List[Dict[str, Any]]:
@@ -141,14 +200,50 @@ def _load_profiles() -> Dict[str, Any]:
 
 
 def download_closes(tickers: Iterable[str], period: str = "2y"):
-    import pandas as pd
-    import yfinance as yf
+    """Daily closes from the local bars store first (Schwab/Alpaca), yfinance only as a last resort.
 
-    tk = sorted(set(tickers))
-    px = yf.download(tk, period=period, auto_adjust=True, progress=False, group_by="column")["Close"]
-    if isinstance(px, pd.Series):
-        px = px.to_frame(tk[0])
-    return px.dropna(how="all")
+    The old live `yf.download()` path silently failed ('no bar on this date', NaN moves) for most
+    names; the local store is the same bar source the scorecard already trusts.
+    """
+    import pandas as pd
+
+    tk = sorted({str(t).upper() for t in tickers if t})
+    if not tk:
+        return pd.DataFrame()
+    days = 730 if str(period).endswith("y") else 400
+    frames = {}
+    try:
+        from src.tracking.bars_store import fetch_daily
+
+        data = fetch_daily(tk, days=days) or {}
+        for sym, bars in data.items():
+            if not bars:
+                continue
+            frames[sym] = pd.Series(
+                [b["close"] for b in bars],
+                index=pd.to_datetime([str(b["date"])[:10] for b in bars]),
+                dtype="float64",
+            )
+    except Exception as e:
+        logger.debug(f"[postmortem] local bars store failed: {e}")
+    missing = [t for t in tk if t not in frames]
+    if missing:
+        try:
+            import yfinance as yf
+
+            yf_l = logging.getLogger("yfinance")
+            yf_l.setLevel(logging.CRITICAL)
+            yf_l.propagate = False
+            px = yf.download(missing, period=period, auto_adjust=True, progress=False, group_by="column")["Close"]
+            if isinstance(px, pd.Series):
+                px = px.to_frame(missing[0])
+            for sym in px.columns:
+                frames[sym] = px[sym].dropna()
+        except Exception as e:
+            logger.debug(f"[postmortem] yfinance fallback failed: {e}")
+    if not frames:
+        return pd.DataFrame()
+    return pd.DataFrame(frames).dropna(how="all").sort_index()
 
 
 def build_card(ticker: str, day: date, closes=None, profiles: Optional[Dict[str, Any]] = None,
@@ -182,9 +277,11 @@ def build_card(ticker: str, day: date, closes=None, profiles: Optional[Dict[str,
     fc = earnings_move.forecast(ticker) or {}
     run21 = float(closes[ticker].iat[i - 1] / closes[ticker].iat[i - 22] - 1) if i >= 22 else None
     card = {
-        "ticker": ticker, "date": day.isoformat(), "label": label, "move_pct": round(move * 100, 2),
-        "market_spy_pct": None if spy is None else round(spy * 100, 2),
-        "industry_ex_self_pct": None if peer_mean is None else round(peer_mean * 100, 2),
+        "ticker": ticker, "date": day.isoformat(), "label": label,
+        "direction": "RALLY" if move > 0 else "DROP",
+        "move_pct": None if _safe_float(move) is None else round(move * 100, 2),
+        "market_spy_pct": None if _safe_float(spy) is None else round(spy * 100, 2),
+        "industry_ex_self_pct": None if _safe_float(peer_mean) is None else round(peer_mean * 100, 2),
         "peers_worst": [[t, round(v * 100, 2)] for t, v in ranked[:5]],
         "peers_best": [[t, round(v * 100, 2)] for t, v in ranked[-3:]],
         "prior_close": {"run21_pct": None if run21 is None else round(run21 * 100, 2),
@@ -196,36 +293,57 @@ def build_card(ticker: str, day: date, closes=None, profiles: Optional[Dict[str,
                    if react else None),
         "surprise": _eps_match(ticker, day, eps),
     }
-    if label in ("EARNINGS", "IDIOSYNCRATIC") and llm:
-        card["why"] = explain(ticker, day, label, filing_fetch or fetch_filing_text)
+    if llm and (label in ("EARNINGS", "IDIOSYNCRATIC") or abs(move) >= 0.05):
+        card["why"] = explain(ticker, day, label, filing_fetch or fetch_filing_text,
+                              direction=card["direction"])
     return card
 
 
-def explain(ticker: str, day: date, label: str, filing_fetch) -> Dict[str, Any]:
+def explain(ticker: str, day: date, label: str, filing_fetch, direction: str = "DROP") -> Dict[str, Any]:
+    """Why did it move? Date-bounded SEC filing text, then date-bounded headlines, then a local-GPU digest.
+
+    Works symmetrically for rallies (direction='RALLY') and dumps (direction='DROP'); the headline
+    window is [day - 1d, day + 1d] so an evaluation at Day 12 never reads today's news.
+    """
     source, text = None, None
     try:
         text = filing_fetch(ticker, day)
-        source = "8-K exhibit 99.1" if text else None
+        source = "SEC filing (8-K / S-3 / 424B / 13D)" if text else None
     except Exception as e:
         logger.debug("[%s] filing fetch failed: %s", ticker, e)
-    if not text and label == "IDIOSYNCRATIC":
+    headlines_meta: Dict[str, Any] = {}
+    if not text:
         try:
-            from src.clients.finnhub_client import get_company_news
+            from src.clients.news_client import fetch_window_headlines
 
-            heads = [a.get("headline", "") for a in get_company_news(ticker, days=2)[:10] if a.get("headline")]
-            text = "\n".join(f"- {h}" for h in heads) or None
-            source = "Finnhub headlines (2d)" if text else None
+            win = fetch_window_headlines(ticker, day.isoformat(), pad_days=1)
+            headlines_meta = {"source": win.get("source"), "start": win.get("start"), "end": win.get("end"),
+                              "headlines": win.get("headlines") or []}
+            if win.get("text"):
+                text = win["text"]
+                source = f"{win['source']} headlines {win['start']}..{win['end']}" if win.get("source") else None
         except Exception as e:
             logger.debug("[%s] headlines failed: %s", ticker, e)
     if not text:
-        return {"source": None, "bullets": None, "note": "no filing or headline text"}
+        return {"source": None, "bullets": None, "note": "no filing or headline text", **headlines_meta}
     from src.clients.llm_client import query_local_llm
 
-    system = ("You explain a large stock drop for a trader. Use only the text given. Output exactly 3 bullets: "
-              "(1) results vs guidance or consensus, (2) guidance change: raised, cut, in-line or none, "
-              "(3) the stated reason. Say 'not stated' where the text does not say.")
-    out = query_local_llm(system_prompt=system, user_prompt=text, max_tokens=600, disable_thinking=True)
-    return {"source": source, "bullets": (out or "").strip() or None}
+    verb = "rallied" if str(direction).upper() == "RALLY" else "dropped"
+    system = (f"You explain why a stock {verb} on one session for a trader. Use only the text given. "
+              "Output exactly 3 bullets: (1) results vs guidance or consensus, (2) guidance/event change: "
+              "raised, cut, in-line or none, (3) the stated reason. Say 'not stated' where the text does not say.")
+    out = None
+    try:
+        out = query_local_llm(system_prompt=system, user_prompt=text, max_tokens=600,
+                              disable_thinking=True, use_openrouter=False)
+    except Exception as e:
+        logger.debug("[%s] local-GPU explain failed, deterministic fallback: %s", ticker, e)
+    bullets = (out or "").strip() or None
+    if not bullets:
+        lines = [h for h in (headlines_meta.get("headlines") or [])][:3]
+        bullets = "\n".join(f"- {h['headline']}" for h in lines) if lines else None
+        source = (source or "") + " · deterministic headline list" if bullets else source
+    return {"source": source, "bullets": bullets, **headlines_meta}
 
 
 def render_markdown(card: Dict[str, Any]) -> str:
@@ -252,7 +370,6 @@ def render_markdown(card: Dict[str, Any]) -> str:
         lines += ["", f"## Why ({why.get('source') or 'no source'})", why.get("bullets") or why.get("note") or ""]
     return "\n".join(lines) + "\n"
 
-
 def write_card(card: Dict[str, Any]) -> Path:
     d = REPORTS / card["date"]
     d.mkdir(parents=True, exist_ok=True)
@@ -271,7 +388,8 @@ def notify_card(card: Dict[str, Any], notifier=None) -> bool:
 
 
 def scan(day: Optional[date] = None, notifier=None, closes=None) -> Dict[str, Any]:
-    """Nightly: held + watch names + profile universe; cards for drops of -10% or worse, or 2x own median on an earnings day."""
+    """Nightly: held + watch names + profile universe; cards for -10% dumps OR +10% rallies,
+    or 2x own median on an earnings day (symmetric, so winners are explained too)."""
     from src.logic import earnings_move
 
     profiles = _load_profiles()
@@ -279,6 +397,8 @@ def scan(day: Optional[date] = None, notifier=None, closes=None) -> Dict[str, An
     watch = _names("research_watch.db", "select ticker from watch_targets")
     universe = sorted(set(profiles) | set(held) | set(watch))
     closes = download_closes(universe, period="10d") if closes is None else closes
+    if closes is None or closes.empty:
+        return {"date": (day or date.today()).isoformat(), "hits": 0, "note": "no bars available"}
     last = closes.index[-1]
     day = day or (last.date() if hasattr(last, "date") else last)
     if day.isoformat() not in closes.index.strftime("%Y-%m-%d"):
@@ -292,7 +412,7 @@ def scan(day: Optional[date] = None, notifier=None, closes=None) -> Dict[str, An
         if v is None or v != v:
             continue
         med = (earnings_move.forecast(t) or {}).get("median_abs")
-        if v <= DROP or (t in recent_report and med and v <= -2 * med):
+        if v <= DROP or v >= RALLY or (t in recent_report and med and abs(v) >= 2 * med):
             hits.append(t)
     out = {"date": day.isoformat(), "hits": len(hits), "cards": []}
     mine = set(held) | set(watch)
@@ -306,7 +426,8 @@ def scan(day: Optional[date] = None, notifier=None, closes=None) -> Dict[str, An
         # Notify only held/watch names: a market-wide selloff would otherwise send one message per universe name.
         if t in mine:
             notify_card(card, notifier)
-        out["cards"].append({"ticker": t, "label": card.get("label"), "move_pct": card.get("move_pct")})
+        out["cards"].append({"ticker": t, "label": card.get("label"), "move_pct": card.get("move_pct"),
+                             "direction": card.get("direction")})
     return out
 
 

@@ -126,11 +126,16 @@ def get_historical_price_history(ticker: str, start_date: str, end_date: str) ->
                         time_col = col_map.get("time") or col_map.get("date")
                         if time_col:
                             time_s = df[time_col].astype(str).str.slice(0, 10)
-                            mask = (time_s >= start_date) & (time_s <= end_date)
+                            # Strictly AFTER start_date: report_date's intraday High/Low occurred BEFORE the
+                            # post-close dossier was written and must never count as a predicted future touch.
+                            mask = (time_s > start_date) & (time_s <= end_date)
                             filtered = df[mask]
+                            # An empty mask on this snapshot means the requested window is not in
+                            # this file: fall through to the next snapshot / yfinance instead of
+                            # returning an empty frame (the old code returned early and graded
+                            # every prediction as "no data").
                             if not filtered.empty:
                                 return filtered
-                        return pd.DataFrame()
                 except Exception:
                     pass
 
@@ -141,7 +146,8 @@ def get_historical_price_history(ticker: str, start_date: str, end_date: str) ->
         yf_l.propagate = False
         import yfinance as yf
         t = yf.Ticker(ticker)
-        hist = t.history(start=start_date, end=end_date)
+        next_day = (datetime.strptime(start_date[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        hist = t.history(start=next_day, end=end_date)
         if not hist.empty:
             return hist
     except Exception as e:

@@ -202,6 +202,11 @@ def sync_reports_to_watchlist(
                 logger.warning(f"[{t}] Gate validation crashed: {e_gate} — SKIPPING upsert.")
                 rejected_list.append({"ticker": t, "reasons": [f"Gate validation error: {e_gate}"]})
                 continue
+            # SHADOW_SHORT / STAGE4_BEAR_PUT dossiers are defined-risk put research, not live equity
+            # shorts: the equity "short side is long-only" rejection does not apply to them.
+            if str(plan.get("setup_lane") or "").upper() in ("SHADOW_SHORT", "STAGE4_BEAR_PUT"):
+                _reasons = [r for r in (_reasons or []) if "SHORT side rejected" not in str(r)]
+                _ok = not _reasons
 
             # C1's keep-and-rebuild must reach the stored plan: `plan` is a copy of
             # shares_plan, and upsert_watch_target persists data["shares_plan"]. The

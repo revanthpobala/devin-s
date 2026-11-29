@@ -5,14 +5,27 @@
 window.ResearchDecision = (() => {
 
   const esc = (t) => String(t == null ? '' : t); // already entity-escaped server-side
+  const hesc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const atq = (t) => esc(t).replace(/"/g, '&quot;'); // safe inside title="..."
-  // Format bracketed provenance markers ([S8], [L:LOW_52W], [DW:MA 20 Fast]) & leading ISO dates into crisp color-coded micro-chips
+  // Single-pass provenance & bare-level formatter so injected <span> tags (e.g. [L:MA200]) are
+  // never re-scanned and ordinary uppercase prose words (CLOSE, AWS, FOMC, CPI, HOLD) stay untouched.
+  const TOK_RE = /\[S(\d+)\]|\[L:([^\]]+)\]|\[DW:([^\]]+)\]|\b((?:DYNAMIC|PIVOT|GAP|KEY|SWING|HTF|VP|OPT|CONF|RSI2|PINE|ATR|RR|AVWAP|DARVAS|PREV|HIGH_52W|LOW_52W)_[A-Z0-9_]+)\b/g;
+  // Plain-text tooltips (SVG <title>): strip provenance tags, humanize bare underscored levels.
+  const stripTokens = (t) => esc(t)
+    .replace(/\b([A-Z][A-Z0-9_]{2,})\s+\[L:\1\]/g, '$1')
+    .replace(TOK_RE, (_, s, l, dw, bare) => bare ? bare.toLowerCase().replace(/_/g, ' ') : (l ? l.replace(/_/g, ' ') : ''))
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // Format bracketed provenance markers ([S8], [L:LOW_52W], [DW:MA 20 Fast]), bare level constants & leading ISO dates
   const fmtTokens = (t) => esc(t)
     .replace(/^(\d{4}-\d{2}-\d{2}):\s*/, '<span class="rd-tok rd-tok-date">$1</span>')
     .replace(/\b([A-Z][A-Z0-9_]{2,})\s+\[L:\1\]/g, '[L:$1]')
-    .replace(/\[S(\d+)\]/g, '<a href="#rd-sources-card" class="rd-tok rd-tok-src" onclick="const d=document.getElementById(\'rd-sources-card\');if(d)d.open=true;">S$1</a>')
-    .replace(/\[L:([^\]]+)\]/g, (_, m) => `<span class="rd-tok rd-tok-lvl">${m.replace(/_/g, ' ')}</span>`)
-    .replace(/\[DW:([^\]]+)\]/g, (_, m) => `<span class="rd-tok rd-tok-dw">${m.replace(/_/g, ' ')}</span>`);
+    .replace(TOK_RE, (_, sNum, lTok, dwTok, bare) => {
+      if (sNum) return `<a href="#rd-sources-card" class="rd-tok rd-tok-src" onclick="const d=document.getElementById('rd-sources-card');if(d)d.open=true;">S${sNum}</a>`;
+      if (lTok) return `<span class="rd-tok rd-tok-lvl">${lTok.replace(/_/g, ' ')}</span>`;
+      if (dwTok) return `<span class="rd-tok rd-tok-dw">${dwTok.replace(/_/g, ' ')}</span>`;
+      return `<span class="rd-tok rd-tok-lvl">${bare.replace(/_/g, ' ')}</span>`;
+    });
   const money = (v) => (v == null || isNaN(+v)) ? '—' : '$' + (+v).toFixed(2);
   const pct = (v, sign = true) => (v == null || isNaN(+v)) ? '—' : `${sign && +v > 0 ? '+' : ''}${(+v).toFixed(1)}%`;
   const num = (v, nd = 2) => (v == null || isNaN(+v)) ? '—' : (+v).toFixed(nd);
@@ -103,7 +116,7 @@ window.ResearchDecision = (() => {
     }
     if (rs != null || q.vix != null) {
       tiles.push(`<div class="rd-kpi"><div class="k">1M Relative Strength</div>
-        <div class="v" style="color:${(rs || 0) >= 0 ? '#34d399' : '#fb7185'}">${rs != null ? pct(rs) + 'pp' : '—'}${kbadge('computed')}</div>
+        <div class="v" style="color:${(rs || 0) >= 0 ? '#34d399' : '#fb7185'}">${rs != null ? String(pct(rs)).replace('%','') + 'pp' : '—'}${kbadge('computed')}</div>
         <div class="s">vs SPY${q.vix != null ? ` · VIX ${q.vix}` : ''}</div></div>`);
     }
     return tiles.join('');
@@ -125,17 +138,33 @@ window.ResearchDecision = (() => {
       <div class="rd-cmp-box ${wp.held ? 'rd-cmp-bull' : ''}">
         <div class="rd-cmp-head"><span>💼 Lane 1 · Based on Shares You Hold${wp.is_core_compounder ? ' (Core Compounder)' : ''}</span>
           <span class="rd-pill ${wp.held ? 'ok' : ''}">${h(wp.verdict || 'NO POSITION')}</span></div>
-        <div class="rd-note">${h(wp.summary || '')}</div>
+        <div class="rd-note">${fmtTokens(h(wp.summary || ''))}</div>
         ${acctChips ? `<div class="rd-pills" style="margin-top:6px;">${acctChips}</div>` : ''}
       </div>
       <div class="rd-cmp-box rd-cmp-cyan">
         <div class="rd-cmp-head"><span>🎯 Lane 2 · Standalone (Ignores Existing Position)</span>
           <span class="rd-pill">${h(sa.verdict || '—')}</span></div>
-        <div class="rd-note">${h(sa.summary || '')}</div>
+        <div class="rd-note">${fmtTokens(h(sa.summary || ''))}</div>
         ${(sa.entry_zone_low && sa.stop && sa.target_1) ? `<div class="rd-note" style="margin-top:6px;font-family:var(--font-mono);">Zone <b>${money(sa.entry_zone_low)}–${money(sa.entry_zone_high)}</b> · Stop <b style="color:var(--rose-light);">${money(sa.stop)}</b> · T1 <b style="color:var(--green);">${money(sa.target_1)}</b>${sa.target_2 ? ` · T2 <b style="color:var(--green);">${money(sa.target_2)}</b>` : ''}</div>` : ''}
         ${trChips ? `<div class="rd-pills" style="margin-top:6px;">${trChips}</div>` : ''}
       </div>
     </div>`;
+  }
+
+  function thesisCard(rep) {
+    const items = rep.thesis || [];
+    const em = rep.earnings || {};
+    const rawStance = String(em.stance || '').trim().toUpperCase();
+    const hasStance = Boolean(rawStance && rawStance !== 'NONE');
+    const hasEarnNote = Boolean(hasStance || em.rationale);
+    if (!items.length && !hasEarnNote) return '';
+    const stanceLbl = hasStance ? rawStance.replace(/_/g, ' ').toLowerCase() : '';
+    const earnBody = hasStance
+      ? `<b>${esc(stanceLbl)}</b>${em.rationale ? ` — ${fmtTokens(em.rationale)}` : ''}`
+      : fmtTokens(em.rationale || '');
+    return card('Core thesis & earnings stance', `
+      ${items.length ? `<ul class="rd-list">${items.map(t => `<li>${fmtTokens(t)}</li>`).join('')}</ul>` : ''}
+      ${hasEarnNote ? `<div class="rd-callout" style="margin-top:8px;border-left:3px solid var(--amber, #f59e0b);"><b style="color:var(--amber, #f59e0b)">Earnings${em.date ? ' ' + esc(em.date) : ''}${em.days != null ? ` (${esc(String(em.days))} trading days)` : ''}:</b> ${earnBody}</div>` : ''}`, true);
   }
 
   function hero(rep) {
@@ -150,6 +179,7 @@ window.ResearchDecision = (() => {
       d.code ? `<span class="rd-pill">${esc(d.code)}</span>` : '',
       rep.veto && rep.veto !== 'NONE' ? `<span class="rd-pill bad">veto ${esc(rep.veto)}</span>` : '',
       st.best_fit ? `<span class="rd-pill ok">style ${esc(String(st.best_fit).replace(/_/g, ' '))}</span>` : '',
+      rep.horizon_1m_conflict ? `<span class="rd-pill hot" title="The writer's own 1M horizon reads UNFAVORABLE on this long swing entry. Non-blocking warning — measured cohort (VICR, ORCL, SWKS, ALNY) stopped out at -1R.">1M UNFAV</span>` : '',
       rep.position ? `<span class="rd-pill hot">position open</span>` : '',
       asof.bar_forming ? `<span class="rd-pill hot">bar forming</span>` : '',
     ].filter(Boolean).join('');
@@ -406,7 +436,7 @@ window.ResearchDecision = (() => {
     const nodes = pts.sort((a, b) => a.p - b.p).map(x => {
       const xp = X(x.p);
       const odds = x.s && x.s.odds && x.s.odds.pct != null ? `touch ${x.s.odds.pct}% (n=${x.s.odds.n})` : (x.s ? esc(x.s.odds || '—') : '');
-      const title = x.s ? `${x.s.case} ${money(x.s.price)} ${pct(x.s.pct_from_ref)} by ${x.s.by || ''} · odds ${x.s.odds && x.s.odds.pct != null ? x.s.odds.pct + '%' : 'n/a'}\nDrivers: ${(x.s.drivers || []).join('; ')}\nAssumptions: ${(x.s.assumptions || []).join('; ')}` : `live price ${money(x.p)}`;
+      const title = x.s ? `${x.s.case} ${money(x.s.price)} ${pct(x.s.pct_from_ref)} by ${x.s.by || ''} · odds ${x.s.odds && x.s.odds.pct != null ? x.s.odds.pct + '%' : 'n/a'}\nDrivers: ${stripTokens((x.s.drivers || []).join('; '))}\nAssumptions: ${stripTokens((x.s.assumptions || []).join('; '))}` : `live price ${money(x.p)}`;
       if (x.c === 'PRICE') {
         return `<g><title>${atq(title)}</title>
           <line x1="${xp}" y1="102" x2="${xp}" y2="124" stroke="${COL.PRICE}" stroke-width="2"/>
@@ -493,11 +523,11 @@ window.ResearchDecision = (() => {
       const xp = X(c.date);
       const ln = pickLane(xp);
       return `
-      <g><title>${atq(`${c.event}\nif good: ${c.if_good || ''}\nif bad: ${c.if_bad || ''}`)}</title>
+      <g><title>${atq(`${stripTokens(c.event)}\nif good: ${stripTokens(c.if_good || '')}\nif bad: ${stripTokens(c.if_bad || '')}`)}</title>
         <line x1="${xp}" y1="80" x2="${xp}" y2="${ln.y2}" stroke="#22d3ee" stroke-width="1.4" stroke-opacity="0.7"/>
         <circle cx="${xp}" cy="80" r="4.5" fill="#22d3ee"/>
         <text x="${xp}" y="${ln.ty}" text-anchor="middle" fill="#22d3ee" font-size="10.5" font-family="JetBrains Mono,monospace">${esc(c.date).slice(5)}</text>
-        <text x="${xp}" y="${ln.ey}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${atq(String(c.event || '').slice(0, 18))}</text>
+        <text x="${xp}" y="${ln.ey}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${atq(stripTokens(String(c.event || '')).slice(0, 18))}</text>
       </g>`;
     }).join('');
     let earn = '';
@@ -590,7 +620,7 @@ window.ResearchDecision = (() => {
     const vCls = pos ? 'rd-pos-num' : 'rd-neg-num';
     return `<div class="rd-rs-row"><span class="rd-rs-k">${label}</span>
       <div class="rd-rs-track"><div class="rd-rs-bar ${pos ? 'pos' : 'neg'}" style="${pos ? 'left:50%' : `left:${50 - w}%`};width:${Math.max(1.5, w)}%"></div></div>
-      <span class="num"><span class="${vCls}">${pct(v)}pp</span>${ref ? ` <span class="rd-scen-meta">vs ${ref}</span>` : ''}</span></div>`;
+      <span class="num"><span class="${vCls}">${String(pct(v)).replace("%","")}pp</span>${ref ? ` <span class="rd-scen-meta">vs ${ref}</span>` : ''}</span></div>`;
   }
 
   function marketContext(rep) {
@@ -598,8 +628,19 @@ window.ResearchDecision = (() => {
     const rs = q.rs_spy || {}, rs2 = q.rs_sector || {};
     const reg = q.spy_regime || {};
     const rows = ['1M', '3M', '6M', '12M'].map(k => rsBar(rs[k], `RS ${k}`, 'SPY') + rsBar(rs2[k], '', q.sector_etf)).join('');
+    const PHASE_LABEL = { BULL_UPTREND: 'Bull uptrend', REBOUND_RECOVERY: 'Rebound recovery', ACTIVE_WATERFALL: 'Active waterfall', SECULAR_BEAR: 'Secular bear' };
+    const phase = String(reg.phase || '').toUpperCase();
+    const gateTxt = reg.swing_gate_open
+      ? `${PHASE_LABEL[phase] || phase}: swing gate OPEN — long swings permitted.`
+      : (phase === 'ACTIVE_WATERFALL'
+        ? 'ACTIVE_WATERFALL pauses tight-stop market chasing only; resting ARMED limits, RSI2, PEAD, defined-risk options and QUALITY_BOTTOM_FISH remain permitted.'
+        : 'SECULAR_BEAR (falling 200 SMA) gates long tight-stop swings — bear-defense posture.');
+    const regimeTitle = `4-phase SPY tape model (10y replay)${reg.as_of ? ` as of ${reg.as_of}` : ''}: SPY ${reg.spy != null ? '$' + num(reg.spy) : 'n/a'} ${reg.above_200sma ? 'above' : 'below'} 200SMA ${reg.sma200 != null ? '$' + num(reg.sma200) : ''}. ${gateTxt}`;
+    const regimeChip = phase
+      ? `<span class="rd-pill ${reg.swing_gate_open ? 'ok' : 'bad'}" title="${atq(regimeTitle)}">SPY ${esc(PHASE_LABEL[phase] || phase)} · swing gate ${reg.swing_gate_open ? 'OPEN' : 'PAUSED'}${kbadge('computed')}</span>`
+      : (reg.spy != null ? `<span class="rd-pill ${reg.above_200sma ? 'ok' : 'bad'}">SPY ${reg.above_200sma ? 'above' : 'below'} 200SMA${kbadge('computed')}</span>` : '');
     const chips = [
-      reg.spy != null ? `<span class="rd-pill ${reg.above_200sma ? 'ok' : 'bad'}">SPY ${reg.above_200sma ? 'above' : 'below'} 200SMA${kbadge('computed')}</span>` : '',
+      regimeChip,
       reg.r21 != null ? `<span class="rd-pill ${(reg.r21 || 0) >= 0 ? 'ok' : 'bad'}">SPY 21d ${pct(reg.r21)}</span>` : '',
       q.vix != null ? `<span class="rd-pill ${q.vix > 25 ? 'hot' : 'ok'}">VIX ${q.vix}${q.vix_21d_avg ? ` (avg ${q.vix_21d_avg})` : ''}</span>` : '',
     ].filter(Boolean).join('');
@@ -735,7 +776,7 @@ window.ResearchDecision = (() => {
     if ((menu.existing_legs || []).length) parts.push(`<div class="rd-note" style="margin-top:8px;"><b>Your option legs (untouched):</b> ${esc(menu.existing_legs.join('; '))}</div>`);
     (rep.scenarios || []).forEach(s => parts.push(
       `<div class="rd-tier"><div class="rd-tier-t">${esc(s.kind)} scenario — window to ${esc(s.window_end || '')}</div>
-       <div class="rd-note">trigger ${money(s.trigger)} · stop ${money(s.stop)} · target ${money(s.target)}${s.thesis ? ` — ${esc(s.thesis)}` : ''}</div></div>`));
+       <div class="rd-note">trigger ${money(s.trigger)} · stop ${money(s.stop)} · target ${money(s.target)}${s.thesis ? ` — ${fmtTokens(s.thesis)}` : ''}</div></div>`));
     if (!parts.length) return '';
     return card('Trade plan — levels, sizing & options', parts.join(''));
   }
@@ -804,15 +845,37 @@ window.ResearchDecision = (() => {
 
   function audit(rep) {
     const a = rep.audit || {};
-    const fails = (a.fails || []).map(f => `<div class="fail">✗ ${esc(f)}</div>`).join('');
-    const wh = (a.withheld || []).length;
+    const fails = (a.fails || []).map(f => `<div class="fail">✗ ${fmtTokens(f)}</div>`).join('');
+    const all = a.withheld || [];
+    const isRescue = (w) => w.startsWith('stop snapped ') || w.startsWith('ENTER downgraded to ARMED')
+      || (w.startsWith('scenarios[') && w.includes(': normalized ('));
+    const isDrop = (w) => !isRescue(w) && (w.startsWith('scenario dropped (') || w.startsWith('scenarios_bbb')
+      || w.startsWith('vs_alternatives withheld') || /^(?:catalysts|scenarios)\[/.test(w) || w.includes('target_2 dropped')
+      || w.includes('repeats figures') || /cites engine r:r/i.test(w));
+    const rescues = all.filter(isRescue);
+    const drops = all.filter(isDrop);
+    const withheld = all.filter(w => !isRescue(w) && !isDrop(w));
+    const unver = a.unverified_fields || [];
     const traces = (a.traces || []).length;
+    const det = (label, rows, raw = false) => rows.length
+      ? `<details><summary>${label}</summary>${rows.map(w => `<div>– ${raw ? hesc(w) : esc(w)}</div>`).join('')}</details>` : '';
+    const advLow = String(a.adversary || 'n/a').toLowerCase();
+    const revised = a.adversary_revised
+      ? ` <span class="rd-pill ${advLow === 'pass' ? 'ok' : 'bad'}" title="${atq(a.adversary_first_fail || '')}">adversary fail → writer revised → ${esc(advLow)}</span>` : '';
     return `<div class="rd-audit rd-card rd-span">
       checks ${a.checks_passed ? '<b style="color:#34d399">PASSED</b>' : '<b class="fail">FAILED</b>'}
-      · independent review ${esc(String(a.adversary || 'n/a').toLowerCase())}
-      · ${traces} traced numbers · ${wh} withheld lines
+      · independent review ${esc(advLow)}${revised}
+      · ${traces} traced numbers · ${withheld.length} withheld lines
+      · ${rescues.length} contract rescues · ${drops.length} scenarios dropped
       ${fails}
-      ${wh ? `<details><summary>${wh} withheld lines (numbers in no source)</summary>${(a.withheld || []).map(w => `<div>– ${esc(w)}</div>`).join('')}</details>` : ''}
+      ${det(`${withheld.length} withheld lines (numbers in no source)`, withheld)}
+      ${det(`${rescues.length} contract rescues (deliberate code repairs — not writer errors)`, rescues)}
+      ${det(`${drops.length} scenarios dropped / stop-reference fixes`, drops)}
+      ${det(`${unver.length} unverified fields (citing search/news summaries rather than primary SEC/broker feeds)`, unver, true)}
+      ${((a.narrative_audit && (a.narrative_audit.summary || []).length + (a.narrative_audit.independent || []).length) > 0)
+        ? det(`${(a.narrative_audit.summary || []).length + (a.narrative_audit.independent || []).length} narrative audit findings on Model A / Model B (arithmetics, options chains, vol regime — prose NOT corrected)`,
+          [...(a.narrative_audit.summary || []).map(w => `Model A: ${w}`), ...(a.narrative_audit.independent || []).map(w => `Model B: ${w}`)], true)
+        : ''}
     </div>`;
   }
 
@@ -907,6 +970,7 @@ window.ResearchDecision = (() => {
     el.innerHTML = `<div class="rd-wrap">
       ${hero(rep)}
       ${dualLensCard(rep)}
+      ${thesisCard(rep)}
       <div class="${hasRail ? 'rd-workspace' : ''}">
         <div class="rd-ws-main">
           ${chartCard(rep, activeState.showCtx)}
@@ -961,7 +1025,11 @@ window.ResearchDecision = (() => {
     fetch(`/api/quote/${encodeURIComponent(ticker)}`)
       .then(r => (r.ok ? r.json() : null))
       .then(q => {
-        if (el.dataset.rdRenderId === currentRenderId && q && q.price) setLiveQuote(q);
+        if (el.dataset.rdRenderId === currentRenderId && q && q.price) {
+          q.ticker = q.ticker || ticker;
+          if (window.syncHeaderLiveQuote) window.syncHeaderLiveQuote(q);
+          setLiveQuote(q);
+        }
       })
       .catch(() => {});
 

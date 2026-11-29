@@ -59,13 +59,15 @@ class PluginManager:
     ) -> Dict[str, Any]:
         """Runs registered plugins (Deep Research/Chat tool runs all; CSV/Local Research passes include_options_chains=False)."""
         combined: Dict[str, Any] = {}
+        live_dw: Dict[str, Any] = dict(dw)
         for name, plugin in self._plugins.items():
             if not include_options_chains and name in self._CHAIN_PLUGINS:
                 continue
             try:
-                res = plugin.run(ticker, df, dw)
+                res = plugin.run(ticker, df, live_dw)
                 if isinstance(res, dict):
                     combined.update(res)
+                    live_dw.update(res)
             except Exception as e:
                 logger.warning(f"Plugin '{name}' execution failed for {ticker}: {e}")
         return combined

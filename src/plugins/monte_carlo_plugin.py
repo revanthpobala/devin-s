@@ -131,12 +131,17 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
         hv60 = float(np.std(log_rets[-60:], ddof=1) * math.sqrt(252) * 100) if len(log_rets) >= 60 else hv30
         hv90 = float(np.std(log_rets[-90:], ddof=1) * math.sqrt(252) * 100) if len(log_rets) >= 90 else hv60
 
-        iv30_raw = (
-            _safe_float(dw.get("Energy IV30 Ann Pct"))
-            or _safe_float(dw.get("tastytrade_iv_30d"))
-            or _safe_float(dw.get("IV30"))
-            or _safe_float(dw.get("iv30"))
-        )
+        tt_iv = _safe_float(dw.get("tastytrade_iv_30d"))
+        chain_iv = _safe_float(dw.get("IV30")) or _safe_float(dw.get("iv30"))
+        proxy_iv = _safe_float(dw.get("Energy IV30 Ann Pct"))
+        if tt_iv is not None and tt_iv > 0:
+            iv30_raw, vol_regime_source = tt_iv, "tastytrade"
+        elif chain_iv is not None and chain_iv > 0:
+            iv30_raw, vol_regime_source = chain_iv, "chain"
+        elif proxy_iv is not None and proxy_iv > 0:
+            iv30_raw, vol_regime_source = proxy_iv, "energy_proxy"
+        else:
+            iv30_raw, vol_regime_source = None, "none"
         iv30 = float(iv30_raw) if iv30_raw is not None else None
 
         if iv30 is not None and iv30 > 0:
@@ -149,6 +154,8 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
                 vrp_regime = "CHEAP_VOLATILITY (Options underpriced vs realized movement — Favor Debit Spreads / LEAPS)"
             else:
                 vrp_regime = "FAIRLY_PRICED_VOLATILITY (Balanced Debit / Credit Regime)"
+            if vol_regime_source == "energy_proxy":
+                vrp_regime += " (SYNTHETIC PROXY — historical, not implied IV)"
         else:
             iv_hv_diff = None
             vrp_regime = "HISTORICAL_ONLY (No Live IV Available)"
@@ -309,7 +316,9 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
             "hv90": round(hv90, 2),
             "iv30": round(iv30, 2) if iv30 else None,
             "iv_hv_diff": iv_hv_diff,
+            "iv30_hv30_diff": round(iv30 - hv30, 2) if iv30 else None,
             "vrp_regime": vrp_regime,
+            "vol_regime_source": vol_regime_source,
             "target_1": pine_target1,
             "stop_loss": pine_stop,
             "monte_carlo_horizons": mc_results,

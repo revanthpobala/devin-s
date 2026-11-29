@@ -392,10 +392,23 @@ def build_quant_facts(ticker: str, dw: Dict[str, Any], bars: List[Dict[str, Any]
     # SPY regime + VIX (same bars the cache already holds — the regime_strip inputs)
     if len(spy_cl) >= 200:
         sma200 = sum(spy_cl[-200:]) / 200
-        out["spy_regime"] = {"spy": round(spy_cl[-1], 2), "sma200": round(sma200, 2),
-                             "above_200sma": bool(spy_cl[-1] > sma200),
-                             "r5": round(100 * (spy_cl[-1] / spy_cl[-6] - 1), 1) if len(spy_cl) > 5 else None,
-                             "r21": round(100 * (spy_cl[-1] / spy_cl[-22] - 1), 1) if len(spy_cl) > 21 else None}
+        regime = {"spy": round(spy_cl[-1], 2), "sma200": round(sma200, 2),
+                  "above_200sma": bool(spy_cl[-1] > sma200),
+                  "r5": round(100 * (spy_cl[-1] / spy_cl[-6] - 1), 1) if len(spy_cl) > 5 else None,
+                  "r21": round(100 * (spy_cl[-1] / spy_cl[-22] - 1), 1) if len(spy_cl) > 21 else None}
+        # 4-phase tape model on the same close series the prompts and gates read — a cold
+        # worker subprocess must print the phase the plan was written under, never a second source.
+        try:
+            from src.screener.rs_core_engine import spy_regime_from_closes
+
+            _last = (spy_bars[-1] or {}) if spy_bars else {}
+            _phase = spy_regime_from_closes(spy_cl, as_of=str(_last.get("time") or "")[:10])
+            if _phase:
+                regime.update({k: _phase[k] for k in
+                               ("phase", "swing_gate_open", "ema20", "sma200_rising", "bounce_10d_pct", "as_of")})
+        except Exception as e:
+            logger.debug(f"[{ticker}] 4-phase SPY regime skipped: {e}")
+        out["spy_regime"] = regime
     else:
         out["spy_regime"] = {}
     try:
@@ -469,15 +482,22 @@ def _rate(d: Optional[Dict[str, Any]]) -> str:
     return f"p10 {d['p10']:+.1f}% · p50 {d['p50']:+.1f}% · p90 {d['p90']:+.1f}% (n={d['n']})"
 
 
-def format_quant_facts(qf: Dict[str, Any]) -> str:
-    """The citable 'Quant facts (code)' SOURCES section."""
+_PROPRIETARY_LEVEL_PREFIXES = (
+    "PINE_", "RSI2_", "RR_", "ATR_FLOOR", "ATR_CEILING", "DYNAMIC_", "CAPITULATION_",
+)
+
+
+def format_quant_facts(qf: Dict[str, Any], include_pine_levels: bool = True) -> str:
+    """The citable 'Quant facts (code)' SOURCES section. Set include_pine_levels=False for Independent Model B."""
     if not qf or not qf.get("n_bars"):
         return ""
     lines = [f"QUANT FACTS (code) — {qf['ticker']}, {qf['n_bars']} daily bars, {qf['source']}, as of {qf.get('as_of')}",
              "Forward returns (all historical starts):"]
     for h in HORIZONS:
         lines.append(f"- {h} bars: {_rate(qf['horizon_base'].get(str(h)))}")
-    tk = qf.get("touch") or {}
+    tk_raw = qf.get("touch") or {}
+    tk = (tk_raw if include_pine_levels else
+          {k: v for k, v in tk_raw.items() if not str(k).upper().startswith(_PROPRIETARY_LEVEL_PREFIXES)})
     if tk:
         lines.append("Empirical touch odds (share of starts where price touched the level within h bars; n = starts):")
         for name in sorted(tk):
@@ -485,11 +505,12 @@ def format_quant_facts(qf: Dict[str, Any]) -> str:
             cells = [f"{h}b {per_h[str(h)]['pct']}% (n={per_h[str(h)]['n']})" for h in HORIZONS if str(h) in per_h]
             if cells:
                 lines.append(f"- {name}: " + " · ".join(cells))
-    for h in HORIZONS:
-        race = (qf.get("touch_race") or {}).get(str(h)) or {}
-        if race.get("first"):
-            first = ", ".join(f"{k} {v}%" for k, v in race["first"].items())
-            lines.append(f"First touched within {h} bars: {first}; none {race.get('none_pct')}% (n={race['n']})")
+    if include_pine_levels:
+        for h in HORIZONS:
+            race = (qf.get("touch_race") or {}).get(str(h)) or {}
+            if race.get("first"):
+                first = ", ".join(f"{k} {v}%" for k, v in race["first"].items())
+                lines.append(f"First touched within {h} bars: {first}; none {race.get('none_pct')}% (n={race['n']})")
     stats = [
         f"HV20 {qf['hv20']}%" + (f" · HV60 {qf['hv60']}%" if qf.get("hv60") else "") if qf.get("hv20") else None,
         f"ATR14 {qf['atr14']}" + (f" ({qf['atr_pct']}% of price)" if qf.get("atr_pct") else "") if qf.get("atr14") else None,
@@ -507,15 +528,16 @@ def format_quant_facts(qf: Dict[str, Any]) -> str:
                      + " · ".join(f"{k} {v:+.1f}pp" for k, v in rs_sec.items()))
     reg = qf.get("spy_regime") or {}
     if reg.get("spy") is not None:
+        _ph = f" · phase {reg['phase']} (swing gate {'OPEN' if reg.get('swing_gate_open') else 'PAUSED'})" if reg.get("phase") else ""
         lines.append(f"SPY regime: {reg['spy']} {'above' if reg.get('above_200sma') else 'below'} 200SMA {reg.get('sma200')}"
-                     + (f" · 5d {reg['r5']:+.1f}% · 21d {reg['r21']:+.1f}%" if reg.get("r5") is not None else ""))
+                     + (f" · 5d {reg['r5']:+.1f}% · 21d {reg['r21']:+.1f}%" if reg.get("r5") is not None else "") + _ph)
     if qf.get("vix") is not None:
         lines.append(f"VIX {qf['vix']}" + (f" (21d avg {qf['vix_21d_avg']})" if qf.get("vix_21d_avg") else ""))
     if qf.get("dollar_vol_20d"):
         lines.append(f"Average dollar volume 20d: ${qf['dollar_vol_20d']:,.0f}")
     if qf.get("earnings_move_median") is not None:
         lines.append(f"Earnings 1-day reaction, median |move|: {qf['earnings_move_median']}%")
-    mt = qf.get("model_touch") or {}
+    mt = (qf.get("model_touch") or {}) if include_pine_levels else {}
     if mt:
         lines.append("Sigma-model touch estimates (model estimate, not an empirical rate): "
                      + ", ".join(f"{k} {v['p_touch_21b']}% within 21b" for k, v in mt.items()))

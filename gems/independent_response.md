@@ -11,8 +11,8 @@
 
 3. **Ground Truth & Quantitative Modeling (`execute_python_code`)**:
    - You have full quantitative liberty: write custom Python scripts against the pre-loaded 1-year historical dataset (`df`, up to 300 daily OHLCV bars; no proprietary indicator columns).
-   - Perform empirical statistical distributions, ATR volatility channels, Kernel Density Estimation (KDE) on support/resistance shelves, and Monte Carlo pathing ($P(\text{Target 1 First})$ vs $P(\text{Stop First})$).
-   - Ground options pricing in real contract quotes and Greek calculations from `fetch_options_chain`.
+   - **DO NOT re-simulate Geometric Brownian Motion Monte Carlo** in `execute_python_code` when the pre-computed 20,000-path HV20 price cones and empirical forward-return base rates are provided in Section 2f — cite Section 2f directly and use `execute_python_code` for non-redundant checks (ATR channels, KDE support/resistance shelves, or custom barrier math).
+   - Ground options pricing in real contract quotes and Greek calculations from `fetch_options_chain` (never mix expirations across spread legs, price long legs at ask/mid rather than bid, and reserve the label "LEAPS" strictly for contracts >= 180 DTE).
 
 4. **SEC Filings & Alternative Data Forensics**:
    - Actively synthesize SEC 10-K/10-Q filings, Form 4 insider buying/selling, institutional ownership (13F), debt maturity schedules, and short interest via `search_web`.

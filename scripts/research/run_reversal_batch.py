@@ -59,8 +59,8 @@ def run_batch(target_date: str = "2026-11-17", tier: str = "MID", tickers: list[
             
             # Sync to watchlist after each ticker so UI updates immediately
             try:
-                sync_res = sync_reports_to_watchlist(date_str=target_date, target_ticker=sym, sync_tastytrade=True)
-                logger.info(f"[{sym}] Watchlist synced: {sync_res.count} target(s) indexed, {sync_res.tt_alerts_count} TT alert(s).")
+                sync_res = sync_reports_to_watchlist(target_date=target_date, target_ticker=sym, sync_tastytrade=None)
+                logger.info(f"[{sym}] Watchlist synced: {int(sync_res)} target(s) indexed, {getattr(sync_res, 'tt_alerts_count', 0)} TT alert(s).")
             except Exception as e_sync:
                 logger.warning(f"[{sym}] Watchlist sync warning: {e_sync}")
 

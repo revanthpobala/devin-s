@@ -15,8 +15,8 @@
 
   <!-- Base Cockpit Stylesheet -->
   <link rel="stylesheet" href="/static/css/base.css?v=89">
-  <link rel="stylesheet" href="/static/css/components.css?v=55">
-  <link rel="stylesheet" href="/static/css/layout.css?v=55">
+  <link rel="stylesheet" href="/static/css/components.css?v=89">
+  <link rel="stylesheet" href="/static/css/layout.css?v=88">
   <link rel="stylesheet" href="/static/css/research_report.css?v=8">
   
   <style>
@@ -1806,6 +1806,7 @@
       <!-- Verdict & Conviction -->
       <span class="verdict-badge verdict-stalk" id="hdr-verdict-pill">ANALYZING</span>
       <span class="pill" id="hdr-conviction-pill" style="display:none; font-family:var(--font-mono); font-size:11px; font-weight:800;"></span>
+      <span class="pill" id="hdr-unfav-pill" style="display:none; font-size:9px; padding:1px 6px; font-weight:900; color:#f59e0b; border:1px solid #f59e0b;" title="The writer's own 1M horizon reads UNFAVORABLE on this long swing entry. Non-blocking warning — measured cohort (VICR, ORCL, SWKS, ALNY) stopped out at -1R.">1M UNFAV</span>
 
       <!-- Active Ideas / Setups Badge (click jumps to Trade Plan) -->
       <div class="hdr-levels-chip" id="hdr-levels-chip" onclick="switchTab('plan')" title="Jump to Trade Plan &amp; Executable Setups"></div>
@@ -2184,9 +2185,11 @@
       date: 'latest',
       reportData: null,
       activeTab: 'arb',
+      loadSeq: 0,
       copilotHistory: [],
       copilotSessionId: 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7)
     };
+    window.State = State;
 
     // Parse URL params (/research/TICKER, /research/TICKER/trades, /research/TICKER/DATE, or query params)
     function parseUrlParams() {
@@ -2204,7 +2207,7 @@
             dt = 'latest';
           } else if (/^\d{4}-\d{2}-\d{2}$/.test(sub)) {
             dt = sub;
-          } else if (['arb', 'sum', 'ind', 'local', 'plan', 'chart', 'tv', 'flow', 'dp', 'pnl', 'history'].includes(sub)) {
+          } else if (['dec', 'debate', 'arb', 'sum', 'ind', 'local', 'plan', 'chart', 'tv', 'flow', 'dp', 'pnl', 'history'].includes(sub)) {
             State.activeTab = sub;
             State.explicitTab = true;
             dt = 'latest';
@@ -2262,18 +2265,23 @@
     }
 
     // Load Company Name
-    async function loadCompanyName(ticker) {
+    async function loadCompanyName(ticker, expectedSeq) {
+      const nameEl = document.getElementById('hdr-company-name');
       try {
         const res = await fetch('/api/company-names');
+        if (expectedSeq && State.loadSeq !== expectedSeq) return;
         if (res.ok) {
           const map = await res.json();
+          if (expectedSeq && State.loadSeq !== expectedSeq) return;
           const name = map[ticker] || map[ticker.toUpperCase()] || '';
-          if (name) {
-            document.getElementById('hdr-company-name').innerText = name;
-            document.getElementById('hdr-company-name').title = `${name} (${ticker})`;
+          if (nameEl) {
+            nameEl.innerText = name;
+            nameEl.title = name ? `${name} (${ticker})` : ticker;
           }
+          return;
         }
       } catch (e) {}
+      if ((!expectedSeq || State.loadSeq === expectedSeq) && nameEl && nameEl.innerText === 'Loading...') nameEl.innerText = '';
     }
 
     function esc(s) {
@@ -2308,12 +2316,15 @@
       document.getElementById('quick-ticker-input').value = ticker;
       document.getElementById('btn-open-cockpit').href = `/?ticker=${encodeURIComponent(ticker)}&modal=research`;
 
-      loadCompanyName(ticker);
+      const seq = ++State.loadSeq;
+      loadCompanyName(ticker, seq);
 
       try {
         const res = await fetch(`/api/report/${encodeURIComponent(date || 'latest')}/${encodeURIComponent(ticker)}`);
+        if (seq !== State.loadSeq) return;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (seq !== State.loadSeq) return;
         State.reportData = data;
         State.ticker = data.ticker || ticker;
         State.date = data.date || date;
@@ -2383,9 +2394,8 @@
 
       // Verdict & Conviction (suppress empty --/10 noise)
       const wl = data.watch_levels || {};
-      const rj = data.report_json || {};
-      const verdict = (wl.verdict || rj.verdict || (data.has_deep_research ? 'STALK' : 'UNRESEARCHED')).toUpperCase();
-      const rawConv = wl.conviction ?? rj.conviction;
+      const verdict = (wl.verdict || (data.has_deep_research ? 'STALK' : 'UNRESEARCHED')).toUpperCase();
+      const rawConv = wl.conviction;
       const convNum = Number(rawConv);
 
       const vPill = document.getElementById('hdr-verdict-pill');
@@ -2404,6 +2414,10 @@
       } else {
         cPill.style.display = 'none';
       }
+
+      // 1M-UNFAV conflict flag (writer's own 1M horizon UNFAVORABLE on a surviving long swing entry)
+      const unfavPill = document.getElementById('hdr-unfav-pill');
+      if (unfavPill) unfavPill.style.display = wl.horizon_1m_conflict ? 'inline-flex' : 'none';
 
       const ideas = data.trade_ideas || [];
       const hdrChip = document.getElementById('hdr-levels-chip');
@@ -2461,11 +2475,17 @@
       else if (t1) tgText = `T1: $${Number(t1).toFixed(2)}`;
 
       const isShortWl = String(wl.side || sp.side || '').toUpperCase() === 'SHORT';
-      const optText = op.summary || op.structure || (
-        (wl.level_gate_rejected || String(wl.verdict || '').toUpperCase().includes('CASH_SKIP'))
-          ? 'Stand Aside / No Order'
-          : (isShortWl ? 'Defined-Risk Puts Only' : 'Cash/Shares Accumulation')
-      );
+      const isManageNoEntry = String(wl.kind || '').toUpperCase() === 'MANAGE'
+        || String((wl.shares_plan || {}).entry_type || sp.entry_type || '').toUpperCase() === 'NO_ENTRY';
+      const isGateRejected = Boolean(wl.level_gate_rejected) || String(wl.verdict || '').toUpperCase().includes('CASH_SKIP');
+      const hasActionableOpt = Boolean(op.summary || op.structure) && (wl.options_actionable !== 0 || !isGateRejected);
+      const optText = hasActionableOpt
+        ? (op.summary || op.structure)
+        : (isManageNoEntry
+          ? 'Manage Existing Position — No New Entry'
+          : (isGateRejected
+            ? (op.summary ? `Stand Aside / No Equity Order · LT Watch: ${op.summary}` : 'Stand Aside / No Order')
+            : (isShortWl ? 'Defined-Risk Puts Only' : 'Cash/Shares Accumulation')));
 
       // On-page cards
       document.getElementById('tactical-entry').innerText = entryText;
@@ -2478,7 +2498,10 @@
       // Update Collapsed Mini Bar Preview
       const summaryEl = document.getElementById('tactical-collapsed-summary');
       if (summaryEl) {
-        summaryEl.innerHTML = `Entry <span style="color:var(--cyan); font-weight:700;">${entryText}</span> · Stop <span style="color:var(--rose); font-weight:700;">${stopText}</span> · Targets <span style="color:var(--emerald); font-weight:700;">${tgText}</span> · <span style="color:var(--text-muted);">${escapeHtml(optText)}</span>`;
+        const rejPrefix = wl.level_gate_rejected
+          ? `<span style="color:var(--rose); font-weight:800;">🛑 GATE REJECTED (Context Only)</span> · `
+          : '';
+        summaryEl.innerHTML = `${rejPrefix}Entry <span style="color:var(--cyan); font-weight:700;">${entryText}</span> · Stop <span style="color:var(--rose); font-weight:700;">${stopText}</span> · Targets <span style="color:var(--emerald); font-weight:700;">${tgText}</span> · <span style="color:var(--text-muted);">${escapeHtml(optText)}</span>`;
       }
 
       // Populate Modal values
@@ -2570,9 +2593,9 @@
       const options = (document.getElementById('modal-options-val') || {}).innerText || '';
       const text = `${ticker} Tactical Levels:\n• Entry Zone: ${entry}\n• Tactical Stop: ${stop}\n• Targets: ${targets}\n• Options: ${options}`;
       navigator.clipboard.writeText(text).then(() => {
-        showToast('Tactical levels copied to clipboard', 'info');
+        showNotification('Tactical levels copied to clipboard', 'info');
       }).catch(() => {
-        showToast('Failed to copy to clipboard', 'error');
+        showNotification('Failed to copy to clipboard', 'error');
       });
     }
 
@@ -3142,16 +3165,13 @@
       document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.classList.toggle('active', btn.id === `tab-${tab}-btn`);
       });
-      if (tab === 'trades') {
-        window.history.pushState({}, '', `/research/${State.ticker}/trades`);
-      } else if (tab === 'flow') {
-        window.history.pushState({}, '', `/research/${State.ticker}/flow`);
-      } else if (tab === 'dp') {
-        window.history.pushState({}, '', `/research/${State.ticker}/dp`);
-      } else if (tab === 'eco') {
-        window.history.pushState({}, '', `/research/${State.ticker}/eco`);
+      // Sub-pages with dedicated routes keep the single-segment URL; every other tab preserves
+      // the pinned archive date (/research/{ticker}/{date}) so a refresh never jumps to latest.
+      if (['trades', 'flow', 'dp', 'eco'].includes(tab)) {
+        window.history.pushState({}, '', `/research/${State.ticker}/${tab}`);
       } else {
-        window.history.pushState({}, '', `/research/${State.ticker}`);
+        const dateSeg = (State.date && /^\d{4}-\d{2}-\d{2}$/.test(State.date)) ? `/${State.date}` : '';
+        window.history.pushState({}, '', `/research/${State.ticker}${dateSeg}`);
       }
       renderActiveTab();
     }
@@ -3327,7 +3347,8 @@
               if (d && d.arbitration_md && !d.arbitration_md.includes('LOCAL RESEARCH DOSSIER') && !d.arbitration_md.includes('TACTICAL RADAR')) {
                 clearInterval(pollTimer);
                 showNotification(`✅ Senior PM Arbitration complete for ${sym}!`, 'success');
-                loadReport(sym);
+                State.explicitTab = false;
+                loadReportBundle(sym, 'latest');
               }
             } catch (e) {}
           }, 3500);
@@ -3410,22 +3431,22 @@
       ).join(' ');
       return `
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-bottom:6px;">
+          <div style="background:var(--bg-subtle); border:1px solid ${wp.held ? 'rgba(16,185,129,0.4)' : 'var(--border)'}; border-left:4px solid ${wp.held ? '#10b981' : 'var(--text-muted)'}; border-radius:var(--radius-md); padding:12px 15px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:${wp.held ? '#10b981' : 'var(--text-muted)'}; text-transform:uppercase;">💼 Lane 1 · With Your Schwab Position ${wp.is_core_compounder ? '· CORE COMPOUNDER' : ''}</span>
+              <span class="pill ${wp.held ? 'green' : ''}" style="font-size:9.5px; padding:1px 7px; font-weight:800;">${esc(wp.verdict || 'n/a')}</span>
+            </div>
+            <div style="font-size:11.5px; color:var(--text-main); line-height:1.45; margin-top:6px;">${esc(wp.summary || '')}</div>
+            ${acctChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">${acctChips}</div>` : ''}
+          </div>
           <div style="background:var(--bg-subtle); border:1px solid rgba(6,182,212,0.35); border-left:4px solid var(--cyan); border-radius:var(--radius-md); padding:12px 15px;">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:var(--cyan); text-transform:uppercase;">🎯 WITHOUT SCHWAB POSITION (Standalone Fresh Money)</span>
+              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:var(--cyan); text-transform:uppercase;">🎯 Lane 2 · Standalone (Ignores Existing Position)</span>
               <span class="pill cyan" style="font-size:9.5px; padding:1px 7px; font-weight:800;">${esc(sa.verdict || 'n/a')}</span>
             </div>
             <div style="font-size:11.5px; color:var(--text-main); line-height:1.45; margin-top:6px;">${esc(sa.summary || '')}</div>
             ${(sa.entry_zone_low && sa.stop && sa.target_1) ? `<div style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted); margin-top:6px;">Zone <b style="color:var(--text-main);">$${Number(sa.entry_zone_low).toFixed(2)}–$${Number(sa.entry_zone_high).toFixed(2)}</b> · Stop <b style="color:#f43f5e;">$${Number(sa.stop).toFixed(2)}</b> · T1 <b style="color:#10b981;">$${Number(sa.target_1).toFixed(2)}</b>${sa.target_2 ? ` · T2 <b style="color:#10b981;">$${Number(sa.target_2).toFixed(2)}</b>` : ''}</div>` : ''}
             ${trChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">${trChips}</div>` : ''}
-          </div>
-          <div style="background:var(--bg-subtle); border:1px solid ${wp.held ? 'rgba(16,185,129,0.4)' : 'var(--border)'}; border-left:4px solid ${wp.held ? '#10b981' : 'var(--text-muted)'}; border-radius:var(--radius-md); padding:12px 15px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-              <span style="font-size:10px; font-weight:900; letter-spacing:0.6px; color:${wp.held ? '#10b981' : 'var(--text-muted)'}; text-transform:uppercase;">💼 WITH YOUR SCHWAB POSITION ${wp.is_core_compounder ? '· CORE COMPOUNDER' : ''}</span>
-              <span class="pill ${wp.held ? 'green' : ''}" style="font-size:9.5px; padding:1px 7px; font-weight:800;">${esc(wp.verdict || 'n/a')}</span>
-            </div>
-            <div style="font-size:11.5px; color:var(--text-main); line-height:1.45; margin-top:6px;">${esc(wp.summary || '')}</div>
-            ${acctChips ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">${acctChips}</div>` : ''}
           </div>
         </div>
       `;
@@ -4714,7 +4735,7 @@
       if (rawLevelsJson) {
         html += `
           <details style="margin-top:32px; border:1px solid var(--border); border-radius:6px; background:var(--bg-subtle); padding:10px 14px; font-size:11.5px;">
-            <summary style="cursor:pointer; font-weight:700; color:var(--text-muted); user-select:none;">🔧 Raw Tactical Levels JSON (Extracted for Watchlist)</summary>
+            <summary style="cursor:pointer; font-weight:700; color:var(--text-muted); user-select:none;">🔧 Raw Tactical Levels JSON (model-proposed — the binding contract below governs where they disagree)</summary>
             <pre style="margin-top:10px; padding:12px; background:rgba(0,0,0,0.4); border-radius:4px; overflow-x:auto;"><code class="language-json">${esc(rawLevelsJson)}</code></pre>
           </details>
         `;
@@ -4740,24 +4761,47 @@
       document.getElementById('lightbox-modal').style.display = 'none';
     }
 
+    function syncHeaderLiveQuote(q) {
+      const px = +(q && (q.price ?? q.live_price ?? q.last_price));
+      if (!(px > 0)) return;
+      const qSym = String((q && (q.ticker || q.symbol)) || '').toUpperCase();
+      if (qSym && State.ticker && qSym !== String(State.ticker).toUpperCase()) return;
+      const lpEl = document.getElementById('hdr-live-price');
+      if (lpEl) lpEl.innerText = `$${px.toFixed(2)}`;
+      if (State.reportData) State.reportData.live_price = px;
+      if (State.reportData && State.reportData.spot_price) {
+        const diff = px - State.reportData.spot_price;
+        const diffPct = (diff / State.reportData.spot_price) * 100;
+        const sign = diff >= 0 ? '+' : '';
+        const col = diff >= 0 ? '#10b981' : '#f43f5e';
+        const sdEl = document.getElementById('hdr-spot-diff');
+        if (sdEl) {
+          if (Math.abs(diff) > 0.01) {
+            sdEl.innerHTML = `<span style="color:${col}; font-weight:700;">${sign}${diffPct.toFixed(1)}%</span>`;
+            sdEl.title = `Live $${px.toFixed(2)} vs Report Close $${Number(State.reportData.spot_price).toFixed(2)} (${sign}$${diff.toFixed(2)} / ${sign}${diffPct.toFixed(1)}%)`;
+          } else {
+            sdEl.innerText = '';
+          }
+        }
+      }
+    }
+    window.syncHeaderLiveQuote = syncHeaderLiveQuote;
+
     // Real-Time Price Polling
     async function refreshLivePrice() {
+      const reqSym = State.ticker;
+      if (!reqSym) return;
       try {
-        const res = await fetch(`/api/quote/${encodeURIComponent(State.ticker)}`);
+        const res = await fetch(`/api/quote/${encodeURIComponent(reqSym)}`);
+        if (reqSym !== State.ticker) return;
         if (res.ok) {
           const q = await res.json();
-          if (q.price) {
-            document.getElementById('hdr-live-price').innerText = `$${Number(q.price).toFixed(2)}`;
-            if (State.reportData) State.reportData.live_price = Number(q.price);
+          if (reqSym !== State.ticker) return;
+          if (q && q.price) {
+            q.ticker = q.ticker || reqSym;
+            syncHeaderLiveQuote(q);
             if (window.ResearchDecision && window.ResearchDecision.setLiveQuote) {
               window.ResearchDecision.setLiveQuote(q);
-            }
-            if (State.reportData && State.reportData.spot_price) {
-              const diff = q.price - State.reportData.spot_price;
-              const diffPct = (diff / State.reportData.spot_price) * 100;
-              const sign = diff >= 0 ? '+' : '';
-              const col = diff >= 0 ? '#10b981' : '#f43f5e';
-              document.getElementById('hdr-spot-diff').innerHTML = `<span style="color:${col}; font-weight:700;">${sign}$${diff.toFixed(2)} (${sign}${diffPct.toFixed(1)}%)</span>`;
             }
           }
         }
@@ -4889,8 +4933,10 @@
                   }
                   showNotification(`✅ Deep Research complete for $${sym}! Reloading dossier...`, 'success');
                   setTimeout(() => {
+                    // Reload the fresh dossier; loadReportBundle picks the Decision tab when a
+                    // structured report exists — never force a stale tab.
+                    State.explicitTab = false;
                     loadReportBundle(sym, 'latest');
-                    switchTab('arb');
                   }, 1500);
                   return;
                 }
@@ -5521,12 +5567,14 @@
       const hasLocal = Boolean(data.local_dossier_md);
 
       const arbBtn = document.getElementById('tab-arb-btn');
+      const decBtn = document.getElementById('tab-dec-btn');
       const sumBtn = document.getElementById('tab-sum-btn');
       const indBtn = document.getElementById('tab-ind-btn');
       const debateBtn = document.getElementById('tab-debate-btn');
       const localBtn = document.getElementById('tab-local-btn');
 
       const dot = ok => `<span class="tab-dot ${ok ? 'ready' : 'pending'}"></span>`;
+      if (decBtn) decBtn.innerHTML = `🧭 Decision ${dot(Boolean(data.has_report_json))}`;
       if (arbBtn) arbBtn.innerHTML = `⚖️ Arb ${dot(hasRealArb)}`;
       if (sumBtn) sumBtn.innerHTML = `📊 Model A ${dot(hasRealSum)}`;
       if (indBtn) indBtn.innerHTML = `🧭 Model B ${dot(hasRealInd)}`;
@@ -5618,8 +5666,15 @@
 
       // Listen for browser Back/Forward navigation
       window.addEventListener('popstate', () => {
+        const prevSym = State.ticker;
+        const prevDt = State.date;
+        State.explicitTab = false;
         parseUrlParams();
-        renderActiveTab();
+        if (State.ticker !== prevSym || State.date !== prevDt) {
+          loadReportBundle(State.ticker, State.date);
+        } else {
+          renderActiveTab();
+        }
       });
 
       // Global event delegation for interactive action URLs & pills
@@ -5654,8 +5709,8 @@
   <!-- Open Source TradingView Lightweight Charts (Apache 2.0) -->
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
-  <script src="/static/js/trade_level_graph.js?v=6"></script>
-  <script src="/static/js/research_report.js?v=10"></script>
+  <script src="/static/js/trade_level_graph.js?v=12"></script>
+  <script src="/static/js/research_report.js?v=14"></script>
   <!-- Universal TradingView Live Chart Hover Engine -->
   <script src="/static/js/tv_hover.js?v=5"></script>
   <!-- Floating Edge Tab to Expand/Unhide Copilot when Collapsed -->

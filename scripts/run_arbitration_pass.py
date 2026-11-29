@@ -56,17 +56,21 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
         raw_dir / ticker_u / f"{ticker_u}_independent_thesis.md",
     ]
 
+    from src.logic.deep_research.deterministic import strip_contract_wrap
+
     clean_response = None
     for c in sum_candidates:
         if c.exists() and c.stat().st_size > 500:
-            clean_response = c.read_text(encoding="utf-8")
+            raw_sum = c.read_text(encoding="utf-8")
+            clean_response = strip_contract_wrap(raw_sum) if c.parent == reports_dir else raw_sum
             logger.info(f"[{ticker_u}] Found Model A report at {c} ({len(clean_response)} chars)")
             break
 
     clean_ind_response = None
     for c in ind_candidates:
         if c.exists() and c.stat().st_size > 500:
-            clean_ind_response = c.read_text(encoding="utf-8")
+            raw_ind = c.read_text(encoding="utf-8")
+            clean_ind_response = strip_contract_wrap(raw_ind) if c.parent == reports_dir else raw_ind
             logger.info(f"[{ticker_u}] Found Model B report at {c} ({len(clean_ind_response)} chars)")
             break
 
@@ -155,9 +159,11 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
     macro_grounded_block = deep_ctx.get("macro_grounded_block", "")
     alerts_list = deep_ctx.get("alerts_list", [])
 
+    from src.logic.deep_research.deterministic import _has_position
+
     # Active broker position
     active_pos_block = format_active_position_block(ticker_u)
-    is_held = bool(active_pos_block and "ACTIVE BROKER POSITION" in active_pos_block)
+    is_held = _has_position(active_pos_block)
     kind = "MANAGE" if is_held else "NEW"
 
     resolved_lane = f_parsed.get("setup_lane", "RR_SETUP") if isinstance(f_parsed, dict) else "RR_SETUP"
@@ -188,18 +194,116 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
     logger.info(f"⚖️ [{ticker_u}] Running {'contract' if use_contract else 'legacy'} arbitration...")
     t0 = time.time()
     if use_contract:
+        from src.logic.deep_research import market_events as _me
+        from src.logic.deep_research.context_builder import build_true_market_and_pead_block
         from src.logic.deep_research.deterministic import choose_side, run_contract
+
+        raw_sym_dir = raw_dir / ticker_u.replace(":", "_")
+        # Backfill live quote, GEX, grounded dossiers, news dossier, debate, position, and market tape from disk
+        if not live_quote_block:
+            rt_q = raw_sym_dir / f"{ticker_u.replace(':', '_')}_get_realtime_quote.json"
+            if rt_q.exists():
+                try:
+                    rt_obj = json.loads(rt_q.read_text(encoding="utf-8"))
+                    if isinstance(rt_obj.get("data"), str):
+                        live_quote_block = rt_obj["data"]
+                except Exception:
+                    pass
+        if not earnings_fact_block:
+            try:
+                from src.logic.prefetch_facts import build_earnings_packet, format_earnings_packet
+                earnings_fact_block = format_earnings_packet(build_earnings_packet(ticker_u, dw=dw_dict))
+            except Exception:
+                pass
+        if not macro_news:
+            try:
+                from src.clients.macro_client import get_upcoming_macro_events
+                macro_news = get_upcoming_macro_events(current_date_str=date_str)
+            except Exception:
+                pass
+        gex_block = deep_ctx.get("gex_block", "")
+        if not gex_block and (raw_sym_dir / f"{ticker_u.replace(':', '_')}_gex.json").exists():
+            try:
+                gx = json.loads((raw_sym_dir / f"{ticker_u.replace(':', '_')}_gex.json").read_text(encoding="utf-8"))
+                gex_block = gx.get("data") if isinstance(gx.get("data"), str) else json.dumps(gx)
+            except Exception:
+                pass
+        news_dossier = ""
+        for nc in (
+            raw_sym_dir / f"{ticker_u.replace(':', '_')}_news_dossier.md",
+            raw_sym_dir / f"{ticker_u.replace(':', '_')}_news.md",
+            tdir / "force" / ticker_u / f"{ticker_u}_news_dossier.md",
+            tdir / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_news_dossier.md",
+        ):
+            if nc.exists() and nc.stat().st_size > 50:
+                news_dossier = nc.read_text(encoding="utf-8", errors="ignore")
+                break
+        grounded_sections = []
+        source_links = []
+        if raw_sym_dir.exists():
+            for gp in sorted(raw_sym_dir.glob(f"{ticker_u.replace(':', '_')}_grounded_*.json")):
+                if gp.name.endswith("_grounded_plan.json"):
+                    continue
+                try:
+                    gd = json.loads(gp.read_text(encoding="utf-8"))
+                    txt = str(gd.get("text") or gd.get("data") or "").strip()
+                    title = str(gd.get("title") or gd.get("topic") or gp.stem)
+                    if txt:
+                        grounded_sections.append((f"Grounded: {title}", txt))
+                    for lk in gd.get("sources") or gd.get("links") or []:
+                        if isinstance(lk, dict) and lk.get("url"):
+                            source_links.append({**lk, "topic": gd.get("topic") or title})
+                except Exception:
+                    pass
+        debate_md = ""
+        for dc in (
+            reports_dir / f"{ticker_u}_debate.md",
+            tdir / "force" / ticker_u / f"{ticker_u}_debate.md",
+            tdir / "_DEEP_RESEARCH" / ticker_u / f"{ticker_u}_debate.md",
+        ):
+            if dc.exists() and dc.stat().st_size > 200:
+                raw_deb = dc.read_text(encoding="utf-8", errors="ignore")
+                debate_md = strip_contract_wrap(raw_deb) if dc.parent == reports_dir else raw_deb
+                break
+        mt_obj = {}
+        try:
+            mt_obj = _me.market_tape(ticker_u, raw_dir)
+        except Exception:
+            pass
+        if not (mt_obj or {}).get("rows"):
+            prior_rep = reports_dir / f"{ticker_u}_report.json"
+            if prior_rep.exists():
+                try:
+                    mt_obj = json.loads(prior_rep.read_text(encoding="utf-8")).get("market_tape") or {}
+                except Exception:
+                    pass
+        mt_block = _me.tape_section(mt_obj) if mt_obj else ""
+        active_pos = None
+        if is_held:
+            try:
+                from src.clients.schwab_client import get_active_position_for_ticker
+                active_pos = get_active_position_for_ticker(ticker_u)
+            except Exception:
+                active_pos = None
 
         doc_side = choose_side(dw_dict, resolved_lane, held=is_held)
         captured_at = datetime.fromtimestamp(dw_json_path.stat().st_mtime) if dw_json_path else datetime.now()
         sources = [
             ("Live quote", live_quote_block),
+            ("Options / GEX", gex_block),
             ("Earnings packet", earnings_fact_block),
+            ("News dossier", news_dossier),
+            *grounded_sections,
             ("Macro", macro_news),
             ("Macro grounded", macro_grounded_block),
             ("Alert context", "\n".join(str(a) for a in alerts_list) if alerts_list else ""),
+            ("Market tape (code)", mt_block),
+            ("True-Market Regime & PEAD (code/DW)", build_true_market_and_pead_block(ticker_u, dw_dict)),
         ]
-        inputs_text = f"REPORT A\n{clean_response}\n\nREPORT B\n{clean_ind_response}"
+        inputs_text = (
+            f"REPORT A\n{clean_response}\n\nREPORT B\n{clean_ind_response}"
+            + (f"\n\nBULL / BEAR DEBATE\n{debate_md}" if debate_md else "")
+        )
         contract_res = run_contract(
             ticker_u, date_str, dw_dict, side=doc_side, setup_lane=resolved_lane, kind=kind,
             captured_at=captured_at, inputs_md=inputs_text, sources=sources,
@@ -207,6 +311,8 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
             reports_dir=reports_dir, csv_path=dw_csv_path,
             lane_prior_win=lane_prior_win, lane_prior_ev=lane_prior_ev,
             report_a=clean_response, report_b=clean_ind_response,
+            debate_md=debate_md, source_links=source_links,
+            market_tape=mt_obj, position=active_pos,
         )
         res = json.dumps(contract_res)
     else:
@@ -242,8 +348,8 @@ def run_ticker_arbitration(ticker: str, date_str: str | None = None) -> bool:
     # Sync watchlist
     try:
         from run_watch_alerts import sync_reports_to_watchlist
-        sync_res = sync_reports_to_watchlist(target_date=date_str, target_ticker=ticker_u, sync_tastytrade=True)
-        logger.info(f"[{ticker_u}] Watchlist sync: {sync_res.count} targets indexed, {sync_res.tt_alerts_count} TT alerts registered.")
+        sync_res = sync_reports_to_watchlist(target_date=date_str, target_ticker=ticker_u, sync_tastytrade=None)
+        logger.info(f"[{ticker_u}] Watchlist sync: {int(sync_res)} targets indexed, {getattr(sync_res, 'tt_alerts_count', 0)} TT alerts registered.")
     except Exception as e:
         logger.warning(f"[{ticker_u}] Watchlist sync error: {e}")
 

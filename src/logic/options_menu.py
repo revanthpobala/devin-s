@@ -190,10 +190,19 @@ def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str], t
     r, d, mid = best
     k = _f(r["strike"])
     extrinsic = max(0.0, mid - max(0.0, spot - k))
+    r_t1 = None
+    if t1 and mid:
+        val_t1 = max(0.0, t1 - k)
+        if years > 0:
+            iv_c = _implied_vol(spot, k, mid, years)
+            if iv_c:
+                y_rem = max(years - (21.0 / 252.0), 1.0 / 365.0)
+                val_t1 = max(val_t1, _bs_call(t1, k, iv_c, y_rem))
+        r_t1 = round((val_t1 - mid) / mid, 2)
     out = {"structure": "LONG_CALL", "expiration": exp, "long_strike": k, "short_strike": None,
            "mid_debit": round(mid, 2), "max_loss": round(mid * 100, 2), "max_profit": None,
            "breakeven": round(k + mid, 2), "delta": round(d, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
-           "r_at_t1": round((t1 - k - mid) / mid, 2) if t1 and mid else None, "bid_ask_pct": _ba_pct(r)}
+           "r_at_t1": r_t1, "bid_ask_pct": _ba_pct(r)}
     out["summary"] = (f"{exp} {k:g} call ~{d:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
                       f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
     return out
@@ -281,10 +290,19 @@ def _bear_tier2(puts, exp: str, spot: float, today: date, earnings: Optional[str
     r, pd, mid = best
     k = _f(r["strike"])
     extrinsic = max(0.0, mid - max(0.0, k - spot))
+    r_t1_p = None
+    if t1 and mid:
+        val_t1_p = max(0.0, k - t1)
+        if years > 0:
+            iv_p = _iv_put(spot, k, mid, years)
+            if iv_p:
+                y_rem_p = max(years - (21.0 / 252.0), 1.0 / 365.0)
+                val_t1_p = max(val_t1_p, _bs_put(t1, k, iv_p, y_rem_p))
+        r_t1_p = round((val_t1_p - mid) / mid, 2)
     out = {"structure": "LONG_PUT", "expiration": exp, "long_strike": k, "short_strike": None,
            "mid_debit": round(mid, 2), "max_loss": round(mid * 100, 2), "max_profit": None,
            "breakeven": round(k - mid, 2), "delta": round(pd, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
-           "r_at_t1": round((k - t1 - mid) / mid, 2) if t1 and mid else None, "bid_ask_pct": _ba_pct(r)}
+           "r_at_t1": r_t1_p, "bid_ask_pct": _ba_pct(r)}
     out["summary"] = (f"{exp} {k:g} put ~{pd:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
                       f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
     return out

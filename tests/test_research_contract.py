@@ -247,23 +247,76 @@ def test_qqq_capitulation_floor_stop_widening_and_lazy_cash_skip_rescue():
     ts_fri = trade_state(608.45, 615.72, 620.19, 606.78, 668.57, atr=20.94, fade=0.0)
     assert ts_fri["state"] == "ARMED" and "FLOOR RECLAIM" in ts_fri["label"]
 
-    # 2. Monday QQQ $649.83: writer lazily emits CASH_SKIP with veto=NONE while Pine state is ARMED -> rescues to RR_FLOOR_LIMIT ($616.97, exact 2.0R)
+    # 2. Monday QQQ: writer lazily emits CASH_SKIP with veto=NONE while Pine state is ARMED ->
+    # when within the half-move pullback window (close $638.00), rescues to simultaneous
+    # (RR_FLOOR_LIMIT $615.00, RR_FLOOR_STOP $588.82) clearing BOTH 2.0R AND 1.25-ATR; once price
+    # has already covered >50% of the move to T1 ($649.83 -> validate_levels rejects at-market R:R 0.29),
+    # rescue preserves clean CASH_SKIP instead of self-rejecting at the level gate.
+    from src.logic.level_validation import validate_levels
+
     dw_mon = {
-        "close": 649.83,
+        "close": 638.00,
+        "RSI2 ATR14": 20.94,
         "Long Entry Zone Bot": 617.95,
         "Long Entry Zone Top": 625.32,
         "Long Stop Loss": 607.74,
         "Long Target": 667.36,
     }
     reg_mon = c.registry(dw_mon, 20.94)
-    ts_mon = trade_state(649.83, 617.95, 625.32, 607.74, 667.36, atr=20.94, fade=0.0)
+    ts_mon = trade_state(638.00, 617.95, 625.32, 607.74, 667.36, atr=20.94, fade=0.0)
     assert ts_mon["state"] == "ARMED"
     res_lazy = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
-    c._rescue_lazy_cash_skip(res_lazy, reg_mon, ts_mon, {"close": 649.83, "live": 649.84}, e_days=None, block=3)
-    assert res_lazy["verdict"] == "ARMED" and res_lazy["entry_kind"] in ("ZONE", "LIMIT")
-    assert res_lazy["levels"]["entry_low"]["price"] == 616.97
-    assert res_lazy["levels"]["stop"]["price"] == 591.78
+    c._rescue_lazy_cash_skip(res_lazy, reg_mon, ts_mon, {"close": 638.00, "live": 638.00}, e_days=None, block=3,
+                             dw=dw_mon, ticker="QQQ", date_str="2026-11-24")
+    assert res_lazy["verdict"] == "ARMED" and res_lazy["entry_kind"] == "LIMIT"
+    assert res_lazy["levels"]["entry_low"]["price"] == 615.00
+    assert res_lazy["levels"]["stop"]["price"] == 588.82
     assert res_lazy["levels"]["target_1"]["price"] == 667.36
+    ok_q, why_q = validate_levels({
+        "ticker": "QQQ", "date": "2026-11-24", "side": "LONG", "kind": "NEW", "setup_lane": "RR_SETUP",
+        "source": "contract", "is_judge": True, "spot": 638.00, "entry_type": "LIMIT",
+        "entry_zone_low": 615.00, "entry_zone_high": 615.00, "tactical_stop": 588.82, "target_1": 667.36,
+    }, dw_mon, "LONG")
+    assert ok_q, f"rescued QQQ plan must pass validate_levels: {why_q}"
+
+    dw_mon_chase = {**dw_mon, "close": 649.83}
+    ts_chase = trade_state(649.83, 617.95, 625.32, 607.74, 667.36, atr=20.94, fade=0.0)
+    res_chase = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_chase, reg_mon, ts_chase, {"close": 649.83, "live": 649.84}, e_days=None, block=3,
+                             dw=dw_mon_chase, ticker="QQQ", date_str="2026-11-24")
+    assert res_chase["verdict"] == "CASH_SKIP"
+
+    # 3. Stage-4 SOXQ ($64 flush -> $72.41 rebound): rescues in REBOUND_RECOVERY (swing_gate_open=True),
+    # stays clean CASH_SKIP in ACTIVE_WATERFALL (swing_gate_open=False).
+    dw_soxq = {
+        "close": 72.41, "RSI2 ATR14": 5.0656, "Context Stage Age Pack": 252,  # 252 % 8 == 4 (Stage 4)
+        "Long Entry Zone Bot": 68.89, "Long Entry Zone Top": 70.15,
+        "Long Stop Loss": 68.06, "Long Target": 79.57,
+    }
+    reg_soxq = c.registry(dw_soxq, 5.0656)
+    ts_soxq = trade_state(72.41, 68.89, 70.15, 68.06, 79.57, atr=5.0656, fade=0.0)
+    res_rebound = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_rebound, reg_soxq, ts_soxq, {"close": 72.41, "live": 72.41}, e_days=None, block=3,
+                             dw=dw_soxq, quant={"spy_regime": {"phase": "REBOUND_RECOVERY", "swing_gate_open": True}},
+                             ticker="SOXQ", date_str="2026-11-28")
+    assert res_rebound["verdict"] == "ARMED"
+    assert (res_rebound["levels"]["entry_low"]["price"], res_rebound["levels"]["stop"]["price"]) == (66.89, 60.55)
+
+    res_wfall = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_wfall, reg_soxq, ts_soxq, {"close": 72.41, "live": 72.41}, e_days=None, block=3,
+                             dw=dw_soxq, quant={"spy_regime": {"phase": "ACTIVE_WATERFALL", "swing_gate_open": False}},
+                             ticker="SOXQ", date_str="2026-11-28")
+    assert res_wfall["verdict"] == "CASH_SKIP"
+
+    # 4. Exhausted setup where spot already ran >50% to T1 (ORLY $96.28 vs T1 $96.52) stays clean CASH_SKIP
+    dw_orly = {"close": 96.28, "RSI2 ATR14": 2.0976, "Long Entry Zone Bot": 93.44, "Long Entry Zone Top": 94.60,
+               "Long Stop Loss": 92.80, "Long Target": 96.52}
+    reg_orly = c.registry(dw_orly, 2.0976)
+    ts_orly = trade_state(96.28, 93.44, 94.60, 92.80, 96.52, atr=2.0976, fade=0.0)
+    res_orly = {"verdict": "CASH_SKIP", "veto": "NONE", "entry_kind": "NONE", "levels": {}}
+    c._rescue_lazy_cash_skip(res_orly, reg_orly, ts_orly, {"close": 96.28, "live": 96.28}, e_days=None, block=3,
+                             dw=dw_orly, ticker="ORLY", date_str="2026-11-28")
+    assert res_orly["verdict"] == "CASH_SKIP"
 
     # Genuine HARD_FUNDAMENTAL CASH_SKIP is never overridden
     res_veto = {"verdict": "CASH_SKIP", "veto": "HARD_FUNDAMENTAL", "entry_kind": "NONE", "levels": {}}

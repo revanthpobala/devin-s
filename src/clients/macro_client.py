@@ -212,7 +212,7 @@ def get_upcoming_macro_events(current_date_str: str = None) -> str:
     
     cpi_d, cpi_days = get_next(CPI_DATES_2026)
     if cpi_d:
-        cpi_str = f"Next CPI: {cpi_d.strftime('%b %d')} ({cpi_days} days)"
+        cpi_str = f"Next CPI: {cpi_d.isoformat()} ({cpi_d.strftime('%b %d')}, {cpi_days} days)"
         bls = get_bls_cpi()
         if bls:
             cpi_str += f" | {bls}"
@@ -220,11 +220,11 @@ def get_upcoming_macro_events(current_date_str: str = None) -> str:
         
     fomc_d, fomc_days = get_next(FOMC_DATES_2026)
     if fomc_d:
-        lines.append(f"Next FOMC: {fomc_d.strftime('%b %d')} ({fomc_days} days)")
+        lines.append(f"Next FOMC: {fomc_d.isoformat()} ({fomc_d.strftime('%b %d')}, {fomc_days} days)")
         
     nfp_d, nfp_days = get_next(NFP_DATES_2026)
     if nfp_d:
-        lines.append(f"Next NFP: {nfp_d.strftime('%b %d')} ({nfp_days} days)")
+        lines.append(f"Next NFP: {nfp_d.isoformat()} ({nfp_d.strftime('%b %d')}, {nfp_days} days)")
 
     if not lines:
         return "No upcoming 2026 macro events found."

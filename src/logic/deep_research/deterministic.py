@@ -69,7 +69,7 @@ DW_LEVELS = (
 DW_LIST_LEVELS = (("KEY_SUPPORT", "_underlying_key_supports"), ("KEY_RESISTANCE", "_overhead_key_resistances"))
 
 _FILING = r"(?:8-K|10-K|10-Q|13F|13D|13G|S-1|S-3|20-F|6-K)"
-_MASK = re.compile(rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b|\b\d{{10}}-\d{{2}}-\d{{6}}\b|\b\d{{10,}}\b|\b{_FILING}\b")
+_MASK = re.compile(rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b|\b\d{{10}}-\d{{2}}-\d{{6}}\b|(?<![.\d])\d{{10,}}(?![.\d])|\b{_FILING}\b")
 _DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _NUM = re.compile(r"(?<![\w.])\$?(\d[\d,]*(?:\.\d+)?|\.\d+)")
 _CITE = re.compile(r"\[(S\d+|DW:[^\]]+|L:[A-Za-z0-9_]+)\]")
@@ -110,14 +110,25 @@ def _matches(tok: str, values: List[float]) -> bool:
 
 
 def _scalars(v: Any) -> List[float]:
+    if isinstance(v, bool) or v is None:
+        return []
     if isinstance(v, dict):
         return [x for e in v.values() for x in _scalars(e)]
     if isinstance(v, (list, tuple)):
         return [x for e in v for x in _scalars(e)]
     if isinstance(v, str):
+        s = v.strip().replace(",", "")
+        if s:
+            try:
+                fv = float(s)
+                if fv == fv and abs(fv) != float("inf"):
+                    return [fv]
+            except ValueError:
+                pass
         return [float(t) for t in numbers(v)]
     try:
-        return [float(v)]
+        fv = float(v)
+        return [fv] if (fv == fv and abs(fv) != float("inf")) else []
     except (TypeError, ValueError):
         return []
 
@@ -134,14 +145,47 @@ def _cite_values(cite: str, sections: List[Tuple[str, str]], dw: Dict[str, Any],
     return [lv["price"]] if lv else None
 
 
+def _ref_date_from_dw(dw: Dict[str, Any], ref_date: Optional[date] = None) -> Optional[date]:
+    if ref_date is not None:
+        return ref_date
+    raw_d = str(dw.get("bar_date") or dw.get("time") or "")[:10] if isinstance(dw, dict) else ""
+    try:
+        return date.fromisoformat(raw_d) if raw_d else None
+    except ValueError:
+        return None
+
+
+def _date_in_text(iso_date: str, body: Any, ref_date: Optional[date] = None) -> bool:
+    """Match ISO YYYY-MM-DD against literal ISO or month-name dates ('Dec 10', '10 December'), bounding unqualified years."""
+    txt = str(body or "")
+    if iso_date in txt:
+        return True
+    try:
+        d = date.fromisoformat(str(iso_date)[:10])
+    except ValueError:
+        return False
+    abbr, full, yr = d.strftime("%b"), d.strftime("%B"), str(d.year)
+    pat_md = rf"\b(?:{abbr}\.?|{full})\s+0?{d.day}(?:st|nd|rd|th)?(?:\s*,?\s*(\d{{4}}))?\b"
+    pat_dm = rf"\b0?{d.day}(?:st|nd|rd|th)?\s+(?:{abbr}\.?|{full})(?:\s*,?\s*(\d{{4}}))?\b"
+    for pat in (pat_md, pat_dm):
+        for m in re.finditer(pat, txt, re.I):
+            yr_tok = m.group(1)
+            if yr_tok == yr:
+                return True
+            if yr_tok is None and (ref_date is None or abs((d - ref_date).days) <= 370):
+                return True
+    return False
+
+
 def _find(t: str, is_date: bool, sections: List[Tuple[str, str]], dw: Dict[str, Any],
-          reg: Dict[str, Dict[str, Any]]) -> Optional[str]:
+          reg: Dict[str, Dict[str, Any]], ref_date: Optional[date] = None) -> Optional[str]:
     """Name of the first source that contains token t, else None."""
+    eff_ref = _ref_date_from_dw(dw, ref_date)
     for i, (title, body) in enumerate(sections):
-        if (t in str(body)) if is_date else _matches(t, _cite_values(f"S{i}", sections, dw, reg) or []):
+        if _date_in_text(t, body, eff_ref) if is_date else _matches(t, _cite_values(f"S{i}", sections, dw, reg) or []):
             return f"S{i}"
     if is_date:
-        return next((f"DW:{k}" for k, v in dw.items() if t in str(v)), None)
+        return next((f"DW:{k}" for k, v in dw.items() if _date_in_text(t, v, eff_ref)), None)
     hit = next((k for k, v in dw.items() if (not isinstance(v, str) or len(v) < 400) and _matches(t, _scalars(v))), None)
     if hit:
         return f"DW:{hit}"
@@ -159,10 +203,11 @@ def _specific(seg: str, m: "re.Match[str]") -> bool:
 
 
 def trace(field: str, text: str, sections: List[Tuple[str, str]], dw: Dict[str, Any],
-          reg: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+          reg: Dict[str, Dict[str, Any]], ref_date: Optional[date] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Every number and ISO date must appear in a source. The writer's citation is checked first; a specific number
     (decimals, 3+ digits, $/%/B-scale) not in the cited source fails outright — it cannot drift-match a coincidental
     figure elsewhere. Small structural numbers keep the every-source fallback, recorded as fell_back=True."""
+    eff_ref = _ref_date_from_dw(dw, ref_date)
     rows: List[Dict[str, Any]] = []
     fails: List[str] = []
     pos = 0
@@ -178,11 +223,11 @@ def trace(field: str, text: str, sections: List[Tuple[str, str]], dw: Dict[str, 
         raw = (sections[int(cited[1:])][1] if cited.startswith("S") and int(cited[1:]) < len(sections) else
                str(dw.get(cited[3:].strip())) if cited.startswith("DW:") else "") if cited else ""
         for t, is_date, specific in toks:
-            ok = vals is not None and ((t in raw) if is_date else _matches(t, vals))
+            ok = vals is not None and (_date_in_text(t, raw, eff_ref) if is_date else _matches(t, vals))
             if not ok and specific and cited is not None and vals is not None:
                 fails.append(f"{field}: {t} not in cited {cited}")
                 continue
-            src = cited if ok else _find(t, is_date, sections, dw, reg)
+            src = cited if ok else _find(t, is_date, sections, dw, reg, eff_ref)
             if src is None:
                 fails.append(f"{field}: {t} appears in no source")
                 continue
@@ -300,11 +345,24 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
     st = reg.get("ATR_FLOOR_STOP", {}).get("price") or pine_st
     tg = reg.get("PINE_TARGET", {}).get("price")
     if st and tg and tg > st:
+        import math as _math
         from src.logic.scenario_plans import _rr_floor
+        from src.tracking.trade_rules import STOP_ATR_MIN as _SAM_L
 
         r = _rr_floor()
-        reg["RR_FLOOR_LIMIT"] = {"price": round((tg + r * st) / (1 + r), 2),
-                                 "source": f"computed: (PINE_TARGET + {r:g} x ATR_FLOOR_STOP) / {1 + r:g}"}
+        raw_rr_lim = round((tg + r * st) / (1 + r), 2)
+        if not atr or st <= round(raw_rr_lim - _SAM_L * atr, 2) + PRICE_TOL:
+            reg["RR_FLOOR_LIMIT"] = {"price": raw_rr_lim,
+                                     "source": f"computed: (PINE_TARGET + {r:g} x ATR_FLOOR_STOP) / {1 + r:g}"}
+        else:
+            min_risk_l = _math.ceil(round(_SAM_L * atr * 100, 6)) / 100.0
+            sim_lim = _math.floor(round((tg - r * min_risk_l) * 100, 6)) / 100.0
+            sim_stp = round(sim_lim - min_risk_l, 2)
+            if sim_stp > 0 and sim_lim > sim_stp:
+                reg["RR_FLOOR_LIMIT"] = {"price": sim_lim,
+                                         "source": f"computed: PINE_TARGET - {r:g} x {_SAM_L:g} x ATR14"}
+                reg["RR_FLOOR_STOP"] = {"price": sim_stp,
+                                        "source": f"computed: RR_FLOOR_LIMIT - {_SAM_L:g} x ATR14"}
     # Short side mirrors the floor stop: the ceiling stop sits at least STOP_ATR_MIN above the
     # highest fill, and RR_CEILING_LIMIT is the lowest entry that still clears the R:R floor.
     s_base_name = "PINE_SHORT_ZONE_HIGH" if "PINE_SHORT_ZONE_HIGH" in reg else "CLOSE"
@@ -336,11 +394,24 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
     st_s = reg.get("ATR_CEILING_STOP", {}).get("price") or s_st
     tg_s = reg.get("PINE_SHORT_TARGET", {}).get("price")
     if st_s and tg_s and tg_s < st_s:
+        import math as _math_s
         from src.logic.scenario_plans import _rr_floor as _floor_s
+        from src.tracking.trade_rules import STOP_ATR_MIN as _SAM_S
 
         r_s = _floor_s()
-        reg["RR_CEILING_LIMIT"] = {"price": round((tg_s + r_s * st_s) / (1 + r_s), 2),
-                                   "source": f"computed: (PINE_SHORT_TARGET + {r_s:g} x ATR_CEILING_STOP) / {1 + r_s:g}"}
+        raw_rr_ceil = round((tg_s + r_s * st_s) / (1 + r_s), 2)
+        if not atr or st_s >= round(raw_rr_ceil + _SAM_S * atr, 2) - PRICE_TOL:
+            reg["RR_CEILING_LIMIT"] = {"price": raw_rr_ceil,
+                                       "source": f"computed: (PINE_SHORT_TARGET + {r_s:g} x ATR_CEILING_STOP) / {1 + r_s:g}"}
+        else:
+            min_risk_s = _math_s.ceil(round(_SAM_S * atr * 100, 6)) / 100.0
+            sim_lim_s = _math_s.ceil(round((tg_s + r_s * min_risk_s) * 100, 6)) / 100.0
+            sim_stp_s = round(sim_lim_s + min_risk_s, 2)
+            if sim_lim_s > tg_s:
+                reg["RR_CEILING_LIMIT"] = {"price": sim_lim_s,
+                                           "source": f"computed: PINE_SHORT_TARGET + {r_s:g} x {_SAM_S:g} x ATR14"}
+                reg["RR_CEILING_STOP"] = {"price": sim_stp_s,
+                                          "source": f"computed: RR_CEILING_LIMIT + {_SAM_S:g} x ATR14"}
     return reg
 
 
@@ -353,7 +424,7 @@ def _dw_stage(dw: Dict[str, Any]) -> Optional[int]:
 
 
 def choose_side(dw: Dict[str, Any], setup_lane: Optional[str], held: bool = False,
-                allow_shadow_short: bool = False) -> Optional[str]:
+                allow_shadow_short: bool = False, force: bool = False) -> Optional[str]:
     """Document side, set before writing. Held names always run LONG (manage mode). Stage-4 names in
     SPY <= 20 EMA tape (or explicit SHADOW_SHORT / STAGE4_BEAR_PUT lanes) route to SHORT so defined-risk
     BEAR_PUT_SPREADs (80.8% live win rate) are researched instead of forcing doomed Stage-4 longs."""
@@ -388,6 +459,8 @@ def choose_side(dw: Dict[str, Any], setup_lane: Optional[str], held: bool = Fals
         return SIDE_LONG
     if eff_short and (setup_lane in ("SHADOW_SHORT", "STAGE4_BEAR_PUT") or ps):
         return SIDE_SHORT
+    if force:
+        return SIDE_SHORT if (eff_short and ps) else SIDE_LONG
     return None
 
 
@@ -453,7 +526,10 @@ def code_facts(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optional
             "Action Long Code", "Stage")
     lines = [f"Bar {dw.get('bar_date') or dw.get('time')} ({'forming' if forming else 'closed'})",
              f"ATR14 {atr:.2f}" if atr else "ATR14 unavailable", f"Pine state {ts.get('label')}"]
-    lines += [f"{k} {_fmt(dw.get(k))}" + (" (HV-derived rank from the Pine export, not market IV)" if k == "Energy IV Rank Pct" else "")
+    lines += [f"{k} {_fmt(dw.get(k))}"
+              + (" (HV-derived rank from the Pine export, not market IV)" if k == "Energy IV Rank Pct"
+                 else " (computed against Pine stop; invalid if binding stop differs)" if k == "Long RR At Market"
+                 else "")
               for k in keys if dw.get(k) is not None]
     if any(dw.get(k) is not None for k in ("DMI DI Plus", "DMI DI Minus", "ADX 14")):
         lines.append(f"DMI: DI+ {_fmt(dw.get('DMI DI Plus'))} / DI- {_fmt(dw.get('DMI DI Minus'))} / ADX {_fmt(dw.get('ADX 14'))}")
@@ -576,10 +652,10 @@ HARD RULES (code asserts every one; a violation in a level or plan field discard
    RSI2, Q3, 8-K need no citation.
 3. LONG geometry: stop < entry low <= entry high < target_1 < target_2; stop at DYNAMIC_STRUCTURAL_STOP or at/below ATR_FLOOR_STOP
    (NEVER pick PINE_STOP when PINE_STOP sits above ATR_FLOOR_STOP / DYNAMIC_STRUCTURAL_STOP; NEXT_OPEN is exempt: its RSI2_STOP is the
-   measured fixed stop); RR_FLOOR_LIMIT is the highest entry reaching the floor ({floor:g}).
+   measured fixed stop); RR_FLOOR_LIMIT is the highest entry reaching the floor ({floor:g}) (pair RR_FLOOR_LIMIT with RR_FLOOR_STOP when present).
    SHORT geometry (when side is SHORT): target_2 < target_1 < entry low <= entry high < stop; stop at DYNAMIC_SHORT_STRUCTURAL_STOP or
    at/above ATR_CEILING_STOP (NEVER pick PINE_SHORT_STOP when tighter than ATR_CEILING_STOP); RR_CEILING_LIMIT is the lowest entry reaching
-   the floor ({floor:g}). Never use a *_STOP or *_TARGET level as an entry. When no zone entry meets the floor: use entry kind NONE with a
+   the floor ({floor:g}) (pair RR_CEILING_LIMIT with RR_CEILING_STOP when present). Never use a *_STOP or *_TARGET level as an entry. When no zone entry meets the floor: use entry kind NONE with a
    PULLBACK/BREAKOUT scenario, or CASH_SKIP. The stop you name is the only "stop":
    PINE_STOP and ATR_FLOOR_STOP are reference levels — never call them "the stop", and cite ATR_FLOOR_STOP touch
    odds only when the stop field is ATR_FLOOR_STOP. Pivot levels (PIVOT_S1, PIVOT_S2, PIVOT_R1, PIVOT_R2) are also valid ladder anchors.
@@ -976,6 +1052,30 @@ def _withholdable(k: str) -> bool:
     return bool(re.fullmatch(r"scenarios\[\d+\]\.confirm\[\d+\]", k))
 
 
+def _sync_snapped_stop_prose(obj: Dict[str, Any], old_nm: Optional[str], old_px: Optional[float], new_nm: str) -> None:
+    """After mechanical stop snap (old_nm -> new_nm), rewrite pure name/cite references in prose so thesis/technicals
+    never contradict the binding stop; skip lines that cite old_px or touch odds of old_nm."""
+    if not old_nm or old_nm == new_nm or not isinstance(obj, dict):
+        return
+    px_re = re.compile(rf"\b{re.escape(f'{old_px:.2f}')}\b") if old_px else None
+    touch_re = re.compile(rf"\b{re.escape(old_nm)}\b[^\n.;]{{0,30}}\btouch", re.I)
+    tag_re = re.compile(rf"\b{re.escape(old_nm)}\s*\[L:{re.escape(old_nm)}\]|\[L:{re.escape(old_nm)}\]|\b{re.escape(old_nm)}\b")
+
+    def _fix(s: str) -> str:
+        if old_nm not in s:
+            return s
+        if (px_re and px_re.search(s)) or touch_re.search(s):
+            return s
+        return tag_re.sub(lambda m: f"[L:{new_nm}]" if m.group(0).startswith("[L:") else new_nm, s)
+
+    for k in SOFT_SCALAR_KEYS:
+        if k != "vs_alternatives" and isinstance(obj.get(k), str):
+            obj[k] = _fix(obj[k])
+    for key in (*LIST_KEYS, *SOFT_LIST_KEYS):
+        if isinstance(obj.get(key), list):
+            obj[key] = [_fix(t) if isinstance(t, str) else t for t in obj[key]]
+
+
 def _scrub_bad(obj: Dict[str, Any], bad: set) -> None:
     """Remove withheld narrative items in place: scalars blanked, list items dropped."""
     for k in ("earnings_rationale", *SOFT_SCALAR_KEYS):
@@ -1040,15 +1140,12 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     traces: List[Dict[str, Any]] = []
     withheld: List[str] = []
     bad: set = set()
-    unverified: set = set()
     fell_back = 0
     for k, v in _prose_fields(obj):
-        rows, why = trace(k, v, sections, dw, reg)
+        rows, why = trace(k, v, sections, dw, reg, ref_date=today)
         fell_back += sum(1 for r in rows if r.get("fell_back"))
         for r in rows:
             src_t = str(r.get("source") or "")
-            if _UNVERIFIED_TITLE.search(src_t):
-                unverified.add(k)
             if k.startswith("fundamentals[") and not _DATE.fullmatch(str(r.get("number") or "")) \
                     and not _SEC_FEED.search(src_t):
                 why.append(f"{k}: {r['number']} traces to {src_t or 'no SEC feed'} — "
@@ -1057,6 +1154,8 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
             withheld += why
             bad.add(k)
             continue
+        for r in rows:
+            r["_text"] = v
         traces += rows
         fails += why
     if fell_back:
@@ -1082,7 +1181,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     if verdict == "CASH_SKIP" and has_plan:
         fails.append(f"CASH_SKIP with entry kind {kind}")
     res: Dict[str, Any] = {"verdict": verdict, "veto": veto, "stance": stance, "entry_kind": kind, "levels": {},
-                           "traces": traces, "withheld": withheld, "unverified_fields": sorted(unverified)}
+                           "traces": traces, "withheld": withheld, "unverified_fields": []}
     L = res["levels"]
     if kind in ("ZONE", "LIMIT"):
         L["entry_low"] = _level(reg, entry.get("low") if kind == "ZONE" else (entry.get("low") or entry.get("high")), "entry.low", fails, True)
@@ -1125,7 +1224,8 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     fill_high = p.get("entry_high") or p.get("trigger")
     _stop_keys = frozenset({
         "PINE_STOP", "PINE_SHORT_STOP", "ATR_FLOOR_STOP", "ATR_CEILING_STOP",
-        "CAPITULATION_FLOOR_STOP", "DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP",
+        "RR_FLOOR_STOP", "RR_CEILING_STOP",
+        "CAPITULATION_FLOOR_STOP", "DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_PULLBACK_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP",
         "RSI2_STOP", "CONF_STOP_14D",
     })
     _target_keys = frozenset({"PINE_TARGET", "PINE_SHORT_TARGET", "PINE_T1_WAYPOINT", "RSI2_TARGET"})
@@ -1168,17 +1268,20 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                     _px = (_lvl or {}).get("price")
                     if not _px or _px <= p["stop"] + PRICE_TOL or _px <= fill_high + PRICE_TOL:
                         continue
+                    _is_pair_s = (_nm == "RR_CEILING_STOP" and (L.get("entry_low") or {}).get("level") == "RR_CEILING_LIMIT" and _px >= _std_min_s - PRICE_TOL)
                     _is_dyn_c = (_nm == "DYNAMIC_SHORT_STRUCTURAL_STOP" and _px >= _dyn_min_s - PRICE_TOL)
                     _is_std_c = bool(_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL and _px >= _std_min_s - PRICE_TOL)
-                    if not (_is_dyn_c or _is_std_c):
+                    if not (_is_pair_s or _is_dyn_c or _is_std_c):
                         continue
                     _gap_s = min(min_s_ok - p["stop"], _px - p["stop"])
-                    if _gap_s <= 0.35 * atr + PRICE_TOL:
+                    if _is_pair_s or _gap_s <= 0.35 * atr + PRICE_TOL:
                         _cands_s.append((_px, _nm, _lvl))
                 for _px, _nm, _lvl in sorted(_cands_s):
                     if _px > fill_low and (fill_low - p["target_1"]) / (_px - fill_low) >= floor - 1e-9:
-                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                        _old_sn_s = (L.get("stop") or {}).get("level")
+                        withheld.append(f"stop snapped {_old_sn_s} -> {_nm} "
                                         f"({p['stop']:.2f} -> {_px:.2f}): inside the noise floor by {min_s_ok - p['stop']:.2f}; R:R still clears {floor:g}")
+                        _sync_snapped_stop_prose(obj, _old_sn_s, p["stop"], _nm)
                         L["stop"] = dict(_lvl, level=_nm)
                         p["stop"] = _px
                         obj["stop"] = _nm
@@ -1238,23 +1341,40 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 _atr_flr_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price") or 0.0
                 _std_max_l = round(fill_low - STOP_ATR_MIN * atr, 2)
                 _dyn_max_l = round(dyn_mid_l - _dyn_k * atr, 2)
+                _no_pine_z = "PINE_ZONE_LOW" not in reg
+                if _no_pine_z and used_dyn and "DYNAMIC_PULLBACK_STOP" not in reg:
+                    from src.tracking.trade_rules import compute_dynamic_stop as _cds_pb
+
+                    _sw10_pb = (reg.get("LOW_10D") or reg.get("SWING_LOW_20") or {}).get("price") or 0.0
+                    _pb_dyn = _cds_pb(
+                        entry=fill_low, atr=atr, side="LONG", horizon="SWING", dw=dw,
+                        zone_low=fill_low, zone_high=fill_high,
+                        pine_stop=(reg.get("PINE_STOP") or {}).get("price") or 0.0,
+                        swing_low_10d=_sw10_pb, close_only=True,
+                    )
+                    if _pb_dyn.get("stop") and _pb_dyn["stop"] > 0:
+                        reg["DYNAMIC_PULLBACK_STOP"] = {"price": _pb_dyn["stop"], "source": f"dynamic: {_pb_dyn['basis']}"}
                 _cands = []
                 for _nm, _lvl in reg.items():
                     _px = (_lvl or {}).get("price")
                     if not _px or _px >= p["stop"] - PRICE_TOL or _px >= fill_low - PRICE_TOL:
                         continue
-                    _is_dyn_c = (_nm == "DYNAMIC_STRUCTURAL_STOP" and _px <= _dyn_max_l + PRICE_TOL)
-                    _is_std_c = bool(_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL and _px <= _std_max_l + PRICE_TOL)
-                    if not (_is_dyn_c or _is_std_c):
+                    _is_pair_l = (_nm == "RR_FLOOR_STOP" and (L.get("entry_low") or {}).get("level") == "RR_FLOOR_LIMIT" and _px <= _std_max_l + PRICE_TOL)
+                    _is_dyn_c = (_nm in ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_PULLBACK_STOP") and _px <= _dyn_max_l + PRICE_TOL)
+                    _is_std_c = bool((_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL and _px <= _std_max_l + PRICE_TOL)
+                                     or (_no_pine_z and _px <= _std_max_l + PRICE_TOL))
+                    if not (_is_pair_l or _is_dyn_c or _is_std_c):
                         continue
                     _gap_l = min(p["stop"] - max_st_ok, p["stop"] - _px)
-                    if _gap_l <= 0.35 * atr + PRICE_TOL:
+                    if _is_pair_l or (_no_pine_z and _nm == "DYNAMIC_PULLBACK_STOP") or _gap_l <= 0.35 * atr + PRICE_TOL:
                         _cands.append((_px, _nm, _lvl))
                 for _px, _nm, _lvl in sorted(_cands, reverse=True):
                     if fill_high > _px and (p["target_1"] - fill_high) / (fill_high - _px) >= floor - 1e-9:
-                        withheld.append(f"stop snapped {(L.get('stop') or {}).get('level')} -> {_nm} "
+                        _old_sn_l = (L.get("stop") or {}).get("level")
+                        withheld.append(f"stop snapped {_old_sn_l} -> {_nm} "
                                         f"({p['stop']:.2f} -> {_px:.2f}): inside the {_dyn_k if used_dyn else STOP_ATR_MIN:g} ATR noise floor by "
                                         f"{p['stop'] - max_st_ok:.2f}; R:R at the entry high still clears {floor:g}")
+                        _sync_snapped_stop_prose(obj, _old_sn_l, p["stop"], _nm)
                         L["stop"] = dict(_lvl, level=_nm)
                         p["stop"] = _px
                         obj["stop"] = _nm
@@ -1332,12 +1452,71 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 fails.append(f"stop {p['stop']} tighter than {STOP_ATR_MIN:g} ATR below the close {close}")
         if close and p.get("target_1") and p["target_1"] <= close:
             fails.append(f"target_1 {p['target_1']} not above close {close}")
+        if close and p.get("stop") and p.get("target_1"):
+            if side == SIDE_SHORT and p["target_1"] < close < p["stop"]:
+                res["rr_at_market"] = round((close - p["target_1"]) / (p["stop"] - close), 2)
+            elif side != SIDE_SHORT and p["stop"] < close < p["target_1"]:
+                res["rr_at_market"] = round((p["target_1"] - close) / (close - p["stop"]), 2)
         if p.get("target_2") and p.get("target_1") and p["target_2"] <= p["target_1"]:
             fails.append(f"target_2 {p['target_2']} not above target_1 {p['target_1']}")
         if (em_pct or 0) > 0 and close and p.get("target_1") and p["target_1"] > close * (1 + T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100) + PRICE_TOL:
             fails.append(f"target_1 {p['target_1']} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
         if live and p.get("stop") and p.get("target_1") and not p["stop"] < live < p["target_1"]:
             fails.append(f"live quote {live} outside stop {p['stop']} / target_1 {p['target_1']}: the bar's levels are stale")
+
+    # Cross-field R:R quarantine (post-snap & post-manage): when the binding stop differs from the
+    # engine Pine stop, DW's Long/Short RR At Market reflects the wrong risk denominator and cannot be cited.
+    pine_stop_key = "PINE_SHORT_STOP" if side == SIDE_SHORT else "PINE_STOP"
+    pine_stop_px = (reg.get(pine_stop_key) or {}).get("price") or _f(
+        dw.get("Short Stop Loss" if side == SIDE_SHORT else "Long Stop Loss")
+    )
+    if plan_stop_name and p.get("stop") and pine_stop_px and abs(p["stop"] - pine_stop_px) > PRICE_TOL:
+        eng_rr_val = _fnum(
+            dw.get("Short RR At Market") or dw.get("short_rr_at_market")
+            if side == SIDE_SHORT
+            else dw.get("Long RR At Market") or dw.get("long_rr_at_market")
+        )
+        contract_rr = res.get("rr_at_market")
+        rr_diverges = eng_rr_val is not None and (contract_rr is None or abs(eng_rr_val - contract_rr) > 0.05)
+        if rr_diverges:
+            _eng_cite_re = re.compile(r"\[DW:\s*(?:long|short)[_ ]rr[_ ]at[_ ]market\s*\]", re.I)
+            _s01_rr_re = re.compile(r"(?:r:r|rr)\s+at\s+market[^\n.;]{0,40}\[S[01]\]", re.I)
+            bad_rr: set = set()
+            for fk, fv in _prose_fields(obj):
+                s01_hit = bool(_s01_rr_re.search(fv) and any(_matches(n, [eng_rr_val]) for n in numbers(fv)))
+                if _eng_cite_re.search(fv) or s01_hit:
+                    msg = (f"{fk}: cites engine R:R at market ({eng_rr_val:.2f} against {level_label(pine_stop_key)} ${pine_stop_px:.2f}) "
+                           f"while binding stop is {level_label(plan_stop_name)} ${p['stop']:.2f}"
+                           + (f" (contract R:R at market {contract_rr:.2f})" if contract_rr is not None else ""))
+                    if _withholdable(fk):
+                        withheld.append(msg)
+                        bad_rr.add(fk)
+                    else:
+                        fails.append(msg)
+            if bad_rr:
+                _scrub_bad(obj, bad_rr)
+
+    # Re-align surviving traces and unverified_fields against final post-scrub field keys so list shifts
+    # (_scrub_bad, _drop_repeated_case, bad_rr) never leave out-of-bounds indices or deleted fields.
+    _surviving_by_root_txt: Dict[Tuple[str, str], str] = {}
+    for _fk, _fv in _prose_fields(obj):
+        _root = _fk.split("[", 1)[0]
+        _surviving_by_root_txt.setdefault((_root, _fv), _fk)
+    _clean_traces: List[Dict[str, Any]] = []
+    _clean_unver: set = set()
+    for _tr in traces:
+        _orig_f = str(_tr.get("field") or "")
+        _root = _orig_f.split("[", 1)[0]
+        _new_f = _surviving_by_root_txt.get((_root, str(_tr.get("_text") or "")))
+        if _new_f is None:
+            continue
+        _tr_copy = {kk: vv for kk, vv in _tr.items() if kk != "_text"}
+        _tr_copy["field"] = _new_f
+        _clean_traces.append(_tr_copy)
+        if _UNVERIFIED_TITLE.search(str(_tr_copy.get("source") or "")):
+            _clean_unver.add(_new_f)
+    res["traces"] = _clean_traces
+    res["unverified_fields"] = sorted(_clean_unver)
 
     if (not fails and verdict == "ENTER" and veto == "NONE" and kind in ("ZONE", "LIMIT") and side == SIDE_LONG and not manage_v):
         # ENTER -> ARMED drift rescue: spot drifting above the zone during a 20-minute research pass
@@ -1445,9 +1624,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     ref = live or close
     res["scenarios_bbb"] = _check_bbb(obj, reg, fails, withheld, ref, today, quant,
                                     (L.get("stop") or {}).get("level"))
-    res["catalysts"] = _check_catalysts(obj, withheld, sections)
+    res["catalysts"] = _check_catalysts(obj, withheld, sections, ref_date=today)
     tx_drops: List[str] = []
-    res["transmission"] = _check_transmission(obj, tx_drops, sections, dw, reg, tape)
+    res["transmission"] = _check_transmission(obj, tx_drops, sections, dw, reg, tape, ref_date=today)
     res["transmission_withheld"] = tx_drops
     res["horizons"] = _check_horizons(obj, withheld)
     res["style"] = _check_style(obj, fails)
@@ -1511,7 +1690,7 @@ def _check_bbb(obj: Dict[str, Any], reg: Dict[str, Dict[str, Any]], fails: List[
 
 
 def _check_catalysts(obj: Dict[str, Any], withheld: List[str],
-                     sections: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+                     sections: List[Tuple[str, str]], ref_date: Optional[date] = None) -> List[Dict[str, Any]]:
     """Every catalyst date must be ISO and appear in a cited source (or any source when uncited)."""
     out: List[Dict[str, Any]] = []
     for i, c in enumerate(obj.get("catalysts") or []):
@@ -1527,10 +1706,10 @@ def _check_catalysts(obj: Dict[str, Any], withheld: List[str],
         found = None
         for cite in _CITE.findall(str(c.get("event") or "")):
             if cite.startswith("S") and cite[1:].isdigit() and int(cite[1:]) < len(sections) \
-                    and d in str(sections[int(cite[1:])][1]):
+                    and _date_in_text(d, sections[int(cite[1:])][1], ref_date):
                 found = cite
                 break
-        if found is None and not any(d in str(body) for _, body in sections):
+        if found is None and not any(_date_in_text(d, body, ref_date) for _, body in sections):
             withheld.append(f"catalysts[{i}] dropped (date {d} appears in no source)")
             continue
         out.append({"date": d, "event": str(c.get("event") or ""),
@@ -1543,7 +1722,7 @@ _DIRECTIONS = ("HEADWIND", "TAILWIND", "MIXED")
 
 def _check_transmission(obj: Dict[str, Any], drops: List[str], sections: List[Tuple[str, str]],
                         dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]],
-                        tape: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                        tape: Optional[Dict[str, Any]], ref_date: Optional[date] = None) -> List[Dict[str, Any]]:
     """Writer-authored event -> channel -> group -> ticker chains. Soft check: a bad chain is
     recorded in ``drops`` (res["transmission_withheld"]) — never in ``withheld``, so a chain
     can neither fail the document nor trigger/score a writer retry. Context only."""
@@ -1581,7 +1760,8 @@ def _check_transmission(obj: Dict[str, Any], drops: List[str], sections: List[Tu
             continue
         event_date = next(iter(_DATE.findall(event)), None)
         if status == "VERIFIED":
-            if not event_date or not any(event_date in str(sections[int(c[1:])][1]) for c in cites):
+            eff_ref = _ref_date_from_dw(dw, ref_date)
+            if not event_date or not any(_date_in_text(event_date, sections[int(c[1:])][1], eff_ref) for c in cites):
                 drop("VERIFIED event needs a cited ISO date")
                 continue
         if channel not in CHANNELS:
@@ -1846,13 +2026,13 @@ LEVEL_LABELS = {
     "PINE_ZONE_LOW": "Pine zone low", "PINE_ZONE_HIGH": "Pine zone high", "PINE_STOP": "Pine stop", "PINE_TARGET": "Pine target",
     "PINE_SHORT_ZONE_LOW": "Pine short zone low", "PINE_SHORT_ZONE_HIGH": "Pine short zone high",
     "PINE_SHORT_STOP": "Pine short stop", "PINE_SHORT_TARGET": "Pine short target",
-    "ATR_CEILING_STOP": "ATR-ceiling stop", "RR_CEILING_LIMIT": "R:R-ceiling entry limit",
+    "ATR_CEILING_STOP": "ATR-ceiling stop", "RR_CEILING_LIMIT": "R:R-ceiling entry limit", "RR_CEILING_STOP": "R:R-ceiling stop",
     "CAPITULATION_FLOOR_STOP": "capitulation ATR-floor stop",
-    "DYNAMIC_STRUCTURAL_STOP": "dynamic structural stop",
+    "DYNAMIC_STRUCTURAL_STOP": "dynamic structural stop", "DYNAMIC_PULLBACK_STOP": "dynamic pullback stop",
     "DYNAMIC_SHORT_STRUCTURAL_STOP": "dynamic short structural stop",
     "PIVOT_PP": "weekly pivot PP", "PIVOT_S1": "weekly pivot S1", "PIVOT_S2": "weekly pivot S2",
     "PIVOT_R1": "weekly pivot R1", "PIVOT_R2": "weekly pivot R2",
-    "ATR_FLOOR_STOP": "ATR-floor stop", "RR_FLOOR_LIMIT": "R:R-floor entry limit", "VP_VAL": "value-area low",
+    "ATR_FLOOR_STOP": "ATR-floor stop", "RR_FLOOR_LIMIT": "R:R-floor entry limit", "RR_FLOOR_STOP": "R:R-floor stop", "VP_VAL": "value-area low",
     "VP_VAH": "value-area high", "VP_POC": "volume point of control", "DARVAS_BOX_TOP": "Darvas box top",
     "OPT_GAMMA_FLIP": "gamma flip", "CLOSE": "close",
     "VP_HVN_ABOVE": "volume node above", "VP_HVN_BELOW": "volume node below",
@@ -2308,14 +2488,27 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
 
 
 def _rescue_lazy_cash_skip(res: Dict[str, Any], reg: Dict[str, Dict[str, Any]], ts: Dict[str, Any],
-                           facts: Dict[str, Any], e_days: Optional[int], block: int) -> None:
-    """When STATE is ARMED and the LLM lazily returned CASH_SKIP with veto=NONE, restore the resting Pine/RR_FLOOR_LIMIT plan."""
+                           facts: Dict[str, Any], e_days: Optional[int], block: int, *,
+                           dw: Optional[Dict[str, Any]] = None, quant: Optional[Dict[str, Any]] = None,
+                           ticker: str = "", date_str: str = "", setup_lane: Optional[str] = None,
+                           kind: str = "SWING") -> None:
+    """When STATE is ARMED and the LLM lazily returned CASH_SKIP with veto=NONE, restore the resting Pine/RR_FLOOR_LIMIT plan.
+
+    Stage-4 names carry high reversal potential when market context supports a bounce (BULL_UPTREND or
+    REBOUND_RECOVERY, swing_gate_open=True), so Stage-4 rescues are gated on market context rather than banned;
+    in ACTIVE_WATERFALL / SECULAR_BEAR (swing_gate_open=False), deliberate Stage-4 CASH_SKIPs stand.
+    Candidate plans must clear the half-move chase cut and validate_levels() so a rescue never self-rejects.
+    """
     from src.logic.scenario_plans import _rr_floor
 
     if res.get("verdict") != "CASH_SKIP" or res.get("veto") != "NONE":
         return
     if ts.get("state") != "ARMED" or (e_days is not None and e_days <= block):
         return
+    if dw is not None and _dw_stage(dw) == 4:
+        spy_reg = (quant or {}).get("spy_regime") or {}
+        if spy_reg.get("swing_gate_open") is False:
+            return
     c_px = _f(facts.get("close")) or 0.0
     l_px = _f(facts.get("live")) or c_px
     ref_lo = min(c_px, l_px) if c_px and l_px else (c_px or l_px)
@@ -2323,31 +2516,73 @@ def _rescue_lazy_cash_skip(res: Dict[str, Any], reg: Dict[str, Dict[str, Any]], 
     st_rec = reg.get("ATR_FLOOR_STOP") or reg.get("PINE_STOP")
     t1_rec = reg.get("PINE_TARGET")
     rr_lim = reg.get("RR_FLOOR_LIMIT")
+    rr_stp = reg.get("RR_FLOOR_STOP")
     pz_lo, pz_hi = reg.get("PINE_ZONE_LOW"), reg.get("PINE_ZONE_HIGH")
     if not (st_rec and t1_rec and ref_lo > 0 and ref_hi < t1_rec["price"]):
         return
     fl_r = _rr_floor()
     st_key = "ATR_FLOOR_STOP" if "ATR_FLOOR_STOP" in reg else "PINE_STOP"
+
+    cand: Optional[Dict[str, Any]] = None
     if (
         pz_lo and pz_hi
         and st_rec["price"] < pz_lo["price"] <= pz_hi["price"] < ref_lo - PRICE_TOL
         and (t1_rec["price"] - pz_hi["price"]) / (pz_hi["price"] - st_rec["price"]) >= fl_r - 1e-9
+        and (c_px - pz_hi["price"]) <= 0.5 * (t1_rec["price"] - pz_hi["price"]) + PRICE_TOL
     ):
-        res.update(verdict="ARMED", entry_kind="ZONE", levels={
+        cand = dict(verdict="ARMED", entry_kind="ZONE", levels={
             "entry_low": {"level": "PINE_ZONE_LOW", **pz_lo},
             "entry_high": {"level": "PINE_ZONE_HIGH", **pz_hi},
             "stop": {"level": st_key, **st_rec},
             "target_1": {"level": "PINE_TARGET", **t1_rec},
             "target_2": None,
         })
-    elif rr_lim and st_rec["price"] < rr_lim["price"] < ref_lo - PRICE_TOL:
-        res.update(verdict="ARMED", entry_kind="LIMIT", levels={
-            "entry_low": {"level": "RR_FLOOR_LIMIT", **rr_lim},
-            "entry_high": {"level": "RR_FLOOR_LIMIT", **rr_lim},
-            "stop": {"level": st_key, **st_rec},
-            "target_1": {"level": "PINE_TARGET", **t1_rec},
-            "target_2": None,
-        })
+    else:
+        lim_st_key = "RR_FLOOR_STOP" if rr_stp else st_key
+        lim_st_rec = rr_stp if rr_stp else st_rec
+        if (
+            rr_lim and lim_st_rec
+            and lim_st_rec["price"] < rr_lim["price"] < ref_lo - PRICE_TOL
+            and (c_px - rr_lim["price"]) <= 0.5 * (t1_rec["price"] - rr_lim["price"]) + PRICE_TOL
+        ):
+            cand = dict(verdict="ARMED", entry_kind="LIMIT", levels={
+                "entry_low": {"level": "RR_FLOOR_LIMIT", **rr_lim},
+                "entry_high": {"level": "RR_FLOOR_LIMIT", **rr_lim},
+                "stop": {"level": lim_st_key, **lim_st_rec},
+                "target_1": {"level": "PINE_TARGET", **t1_rec},
+                "target_2": None,
+            })
+    if not cand:
+        return
+    if dw is not None:
+        from src.logic.level_validation import validate_levels
+
+        clv = cand["levels"]
+        cand_plan = {
+            "ticker": ticker, "date": date_str, "side": SIDE_LONG, "kind": kind,
+            "setup_lane": setup_lane, "earnings_stance": res.get("stance") or "NONE",
+            "source": "contract", "is_judge": True, "spot": c_px,
+            "entry_type": "LIMIT",
+            "entry_zone_low": clv["entry_low"]["price"],
+            "entry_zone_high": clv["entry_high"]["price"],
+            "breakout_level": 0.0, "breakout_stop": 0.0,
+            "tactical_stop": clv["stop"]["price"],
+            "target_1": clv["target_1"]["price"], "target_2": 0.0,
+        }
+        before = {k: cand_plan[k] for k in ("entry_zone_low", "entry_zone_high", "tactical_stop", "target_1")}
+        ok, _ = validate_levels(cand_plan, dw, SIDE_LONG, ticker=ticker, date_str=date_str)
+        if not ok or any(cand_plan[k] != before[k] for k in before):
+            return
+    clv_fin = cand["levels"]
+    eh_fin, st_fin, t1_fin = clv_fin["entry_high"]["price"], clv_fin["stop"]["price"], clv_fin["target_1"]["price"]
+    if eh_fin > st_fin and t1_fin > eh_fin:
+        cand["rr_at_entry"] = round((t1_fin - eh_fin) / (eh_fin - st_fin), 2)
+    if c_px > st_fin and t1_fin > c_px:
+        cand["rr_at_market"] = round((t1_fin - c_px) / (c_px - st_fin), 2)
+    if isinstance(res.get("style"), dict) and str(res["style"].get("best_fit") or "").upper() == "AVOID":
+        cand["style"] = {"best_fit": "SWING",
+                         "reason": "Resting pullback limit armed at R:R floor with ATR-validated stop."}
+    res.update(**cand)
 
 
 def _domain(url: str) -> str:
@@ -2438,22 +2673,265 @@ def _facts(dw: Dict[str, Any], forming: bool, atr: Optional[float], state_label:
 def strip_contract_wrap(text: str) -> str:
     s = (text or "").split("\n\n---\n\n> **", 1)[0]
     s = re.sub(r"(?m)^> \*\*⚖️ BINDING CONTRACT RULING:[^\n]*\n+", "", s)
+    s = re.sub(r"\n?\n?\*\*⚠️ Post-hoc audit\*\*[^\n]*(?:\n> - [^\n]*)+", "\n\n", s)
     return re.sub(r"(\$\d[\d,]*(?:\.\d+)?) ⚠️", r"\1", s).strip()
 
 
+def _parse_chain_quotes(chains: List[Tuple[str, str]]) -> Tuple[set, Dict[Tuple[str, float, str], Dict[str, float]]]:
+    """Extract (fetched_expiries, {(expiry, strike, 'C'|'P'): {'bid','ask','mid','delta','dte'}}) from cached option chain JSONs."""
+    expiries: set = set()
+    quotes: Dict[Tuple[str, float, str], Dict[str, float]] = {}
+    for fname, raw in chains or []:
+        txt = str(raw or "")
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict) and "data" in parsed:
+                txt = str(parsed["data"] or "")
+        except Exception:
+            pass
+        fn_up = str(fname or "").upper()
+        single_right = "P" if "_PUT_" in fn_up else ("C" if "_CALL_" in fn_up else None)
+        for ln in txt.splitlines():
+            if not ln.strip().startswith("|"):
+                continue
+            cols = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if len(cols) < 6 or not _DATE.fullmatch(cols[0]):
+                continue
+            exp = cols[0]
+            try:
+                dte = float(cols[1])
+                strike = round(float(cols[2]), 2)
+            except ValueError:
+                continue
+            expiries.add(exp)
+
+            def _ba(cell: str) -> Tuple[Optional[float], Optional[float]]:
+                if "/" not in cell:
+                    return None, None
+                p0, p1 = cell.split("/", 1)
+                return _fnum(p0), _fnum(p1)
+
+            if len(cols) >= 9 and "/" in cols[6]:
+                cb, ca = _ba(cols[3])
+                cm, cd = _fnum(cols[4]), _fnum(cols[5])
+                pb, pa = _ba(cols[6])
+                pm, pd = _fnum(cols[7]), _fnum(cols[8])
+                if cm is not None:
+                    quotes[(exp, strike, "C")] = {"bid": cb or 0.0, "ask": ca or 0.0, "mid": cm, "delta": cd or 0.0, "dte": dte}
+                if pm is not None:
+                    quotes[(exp, strike, "P")] = {"bid": pb or 0.0, "ask": pa or 0.0, "mid": pm, "delta": pd or 0.0, "dte": dte}
+            else:
+                b, a = _ba(cols[3])
+                m_val, d_val = _fnum(cols[4]), _fnum(cols[5])
+                if m_val is not None:
+                    r_key = single_right or ("P" if (d_val is not None and d_val < 0) else "C")
+                    quotes[(exp, strike, r_key)] = {"bid": b or 0.0, "ask": a or 0.0, "mid": m_val, "delta": d_val or 0.0, "dte": dte}
+    return expiries, quotes
+
+
+def audit_independent_narrative(
+    clean_md: str,
+    *,
+    date_str: str,
+    dw: Dict[str, Any],
+    chains: Optional[List[Tuple[str, str]]] = None,
+) -> List[str]:
+    """Deterministic, non-destructive post-hoc audit on Model B output (vol regime, structured watch_levels, LEAPS DTE, chain quotes)."""
+    findings: List[str] = []
+    if not clean_md:
+        return findings
+    tt_reg = str(dw.get("tastytrade_volatility_regime") or "")
+    tt_iv = _fnum(dw.get("tastytrade_iv_30d"))
+    if "CHEAP_VOLATILITY" in clean_md and tt_reg and not tt_reg.upper().startswith("CHEAP"):
+        findings.append(
+            f"Volatility regime contradiction: narrative cites CHEAP_VOLATILITY, whereas broker Tastytrade IV30 is "
+            f"{f'{tt_iv:.1f}% ' if tt_iv else ''}({tt_reg})."
+        )
+
+    m_wl = re.search(r"```(?:json)?(?::watch_levels|\s+watch_levels)\s*(\{[\s\S]*?\})\s*```", clean_md)
+    if not m_wl:
+        return findings
+    try:
+        wl = json.loads(m_wl.group(1))
+    except Exception:
+        findings.append("Embedded json:watch_levels block is not valid JSON.")
+        return findings
+    if not isinstance(wl, dict):
+        return findings
+
+    from src.logic.anti_hallucination import verify_geometry
+    from src.logic.strike_validator import validate_strike_geometry
+
+    spot = _fnum(dw.get("close") or dw.get("Close") or dw.get("spot_price")) or 0.0
+    em_pct = _fnum(dw.get("Exp Move Pct 21b"))
+    try:
+        ref_date = date.fromisoformat(str(date_str)[:10])
+    except ValueError:
+        ref_date = None
+
+    sp = wl.get("shares_plan") if isinstance(wl.get("shares_plan"), dict) else {}
+    if sp:
+        side_s = str(sp.get("side") or wl.get("side") or "LONG").upper()
+        el, eh = _fnum(sp.get("entry_zone_low")) or 0.0, _fnum(sp.get("entry_zone_high")) or 0.0
+        st, t1, t2 = _fnum(sp.get("tactical_stop")) or 0.0, _fnum(sp.get("target_1")) or 0.0, _fnum(sp.get("target_2")) or 0.0
+        brk = _fnum(sp.get("breakout_level")) or 0.0
+        etype = str(sp.get("entry_type") or "LIMIT").upper()
+        if el > 0 or eh > 0 or st > 0:
+            ok_g, g_reasons = verify_geometry(side_s, el or eh, eh or el, st, t1, t2, brk, etype)
+            if not ok_g:
+                findings.extend(f"shares_plan geometry: {r}" for r in g_reasons)
+
+    # Prose R:R claims vs the report's own structured shares_plan geometry
+    el0, eh0 = _fnum(sp.get("entry_zone_low")), _fnum(sp.get("entry_zone_high"))
+    st0, t1_0, t2_0 = _fnum(sp.get("tactical_stop")), _fnum(sp.get("target_1")), _fnum(sp.get("target_2"))
+    brk0 = _fnum(sp.get("breakout_level"))
+    rr_bench = []
+    if st0 and t1_0:
+        side0 = str(sp.get("side") or wl.get("side") or "LONG").upper()
+        bst0 = _fnum(sp.get("breakout_stop")) or st0
+        for lbl, entry, stp in (("zone mid", (el0 + eh0) / 2 if el0 and eh0 else el0 or eh0, st0),
+                                ("breakout", brk0, bst0), ("at market", spot or None, st0)):
+            if entry and entry > 0 and stp:
+                for tgt in (t1_0, t2_0):
+                    if not tgt:
+                        continue
+                    if side0 == "SHORT" and entry > stp and tgt < entry:
+                        rr_bench.append((lbl, (entry - tgt) / (stp - entry)))
+                    elif side0 != "SHORT" and entry > stp and tgt > entry:
+                        rr_bench.append((lbl, (tgt - entry) / (entry - stp)))
+    if rr_bench:
+        vals = [v for _, v in rr_bench if v]
+        _rr_claim = re.compile(r"r\s*:?\s*r\D{0,25}?(\d+\.\d+)\s*:\s*1", re.I)
+        for mm in _rr_claim.finditer(clean_md):
+            ln_start = clean_md.rfind("\n", 0, mm.start())
+            ln_end = clean_md.find("\n", mm.end())
+            line = clean_md[ln_start:ln_end if ln_end > 0 else len(clean_md)]
+            if re.search(r"spread|debit|credit|width|max profit|options", line, re.I):
+                continue
+            claimed = float(mm.group(1))
+            if vals and min(abs(claimed - v) for v in vals) > max(0.35, 0.3 * claimed):
+                btxt = " / ".join(f"{l} {v:.2f}:1" for l, v in dict.fromkeys((l, round(v, 2)) for l, v in rr_bench if v) if False) or " / ".join(sorted({f"{l} {v:.2f}:1" for l, v in rr_bench if v}))
+                findings.append(
+                    f"prose R:R claim {claimed:.2f}:1 matches no shares_plan benchmark ({btxt}) — recompute or cite the spread R:R explicitly."
+                )
+                break  # one representative finding is enough
+
+    expiries, quotes = _parse_chain_quotes(chains or [])
+    tiers: List[Tuple[str, Dict[str, Any]]] = []
+    if isinstance(wl.get("options_plan"), dict) and wl["options_plan"].get("structure"):
+        tiers.append(("options_plan", wl["options_plan"]))
+    om = wl.get("options_menu") if isinstance(wl.get("options_menu"), dict) else {}
+    for tk_name in ("tactical_spread", "leaps", "income_or_csp", "covered_call"):
+        if isinstance(om.get(tk_name), dict) and om[tk_name].get("structure"):
+            tiers.append((f"options_menu.{tk_name}", om[tk_name]))
+
+    seen_sigs: set = set()
+    for label, tier in tiers:
+        struct = str(tier.get("structure") or "").upper().strip()
+        if not struct or struct == "NONE":
+            continue
+        exp = str(tier.get("expiration") or "").strip()[:10]
+        _ls_raw, _ss_raw = _fnum(tier.get("long_strike")), _fnum(tier.get("short_strike"))
+        ls = _ls_raw if (_ls_raw is not None and _ls_raw > 0) else None
+        ss = _ss_raw if (_ss_raw is not None and _ss_raw > 0) else None
+        deb = _fnum(tier.get("target_debit"))
+        cred = _fnum(tier.get("target_credit"))
+        summary_txt = str(tier.get("summary") or "")
+        is_deferred = bool(
+            (not deb or deb <= 0)
+            and (not cred or cred <= 0)
+            and re.search(r"\b(deferred|skip|wait|not actionable)\b", summary_txt, re.I)
+        )
+        sig = (struct, exp, ls, ss, deb or 0.0, cred or 0.0, label.endswith("leaps"))
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+
+        is_leaps = label.endswith("leaps") or "LEAP" in struct or "LEAP" in summary_txt.upper()
+        if struct in ("CASH_SECURED_PUT", "CSP", "LONG_CALL", "LONG_PUT", "COVERED_CALL") and ls is not None and ss is not None:
+            findings.append(
+                f"{label}: single-leg structure {struct} carries two strikes (long ${ls:g}, short ${ss:g}) — mislabelled two-leg vertical spread."
+            )
+        if exp and ref_date:
+            try:
+                dte_cal = (date.fromisoformat(exp) - ref_date).days
+                if is_leaps and dte_cal < 180:
+                    findings.append(f"{label}: labeled LEAPS but expiration {exp} is {dte_cal} calendar days (< 180 DTE minimum).")
+            except ValueError:
+                findings.append(f"{label}: invalid expiration date {exp!r}.")
+
+        mp_t, ml_t = _fnum(tier.get("max_profit")), _fnum(tier.get("max_loss"))
+        if ls is not None and ss is not None and mp_t and ml_t:
+            width_ps = abs(ls - ss)
+            tot = (mp_t + abs(ml_t)) / 100.0 if (mp_t + abs(ml_t)) > width_ps * 5 else (mp_t + abs(ml_t))
+            if abs(tot - width_ps) > max(0.50, width_ps * 0.10):
+                findings.append(
+                    f"{label}: spread arithmetic inconsistent — max_loss ${abs(ml_t):g} + max_profit ${mp_t:g} = "
+                    f"${mp_t + abs(ml_t):g} does not reconcile with width ${width_ps:g} x 100 = ${width_ps * 100:g}."
+                )
+
+        if spot > 0 and em_pct and em_pct > 0 and (ls is not None or ss is not None):
+            ok_s, s_defects = validate_strike_geometry(
+                struct, spot, em_pct, long_strike=ls, short_strike=ss,
+                max_profit=_fnum(tier.get("max_profit")), max_loss=_fnum(tier.get("max_loss")),
+            )
+            if not ok_s:
+                findings.extend(f"{label}: {d}" for d in s_defects)
+
+        if expiries and exp and _DATE.fullmatch(exp) and not is_deferred:
+            if exp not in expiries:
+                findings.append(
+                    f"{label} ({struct} {exp}): expiration {exp} was not present in any fetched option chain "
+                    f"({', '.join(sorted(expiries))}) — strikes/quotes may mix expirations or be unverified."
+                )
+            elif not any(m in struct for m in ("CONDOR", "STRANGLE", "STRADDLE", "COLLAR", "JADE", "BUTTERFLY")):
+                right = "P" if "PUT" in struct or "CSP" in struct else "C"
+                ql = quotes.get((exp, round(ls, 2), right)) if ls is not None else None
+                qs = quotes.get((exp, round(ss, 2), right)) if ss is not None else None
+                if ls is not None and ql is None:
+                    findings.append(f"{label}: long strike ${ls:g}{right} not found in fetched {exp} chain.")
+                if ss is not None and qs is None:
+                    findings.append(f"{label}: short strike ${ss:g}{right} not found in fetched {exp} chain.")
+                if ql and qs and deb and deb > 0:
+                    mid_net = round(ql["mid"] - qs["mid"], 2)
+                    nat_net = round(ql["ask"] - qs["bid"], 2) if ql["ask"] > 0 else mid_net
+                    bid_net = round(ql["bid"] - qs["bid"], 2)
+                    lo_ok, hi_ok = min(mid_net, nat_net) - 0.35, max(mid_net, nat_net) + 0.35
+                    if not (lo_ok <= deb <= hi_ok):
+                        bid_note = " (matches bid-minus-bid — long leg priced at bid instead of ask/mid)" if abs(deb - bid_net) <= 0.30 else ""
+                        findings.append(
+                            f"{label}: claimed debit ${deb:.2f} is outside executable range [mid ${mid_net:.2f}, natural ask-bid ${nat_net:.2f}]{bid_note}."
+                        )
+                elif ql and qs and cred and cred > 0:
+                    mid_cr = round(qs["mid"] - ql["mid"], 2)
+                    nat_cr = round(qs["bid"] - ql["ask"], 2) if ql["ask"] > 0 else mid_cr
+                    ask_cr = round(qs["ask"] - ql["ask"], 2)
+                    lo_cr, hi_cr = min(mid_cr, nat_cr) - 0.35, max(mid_cr, nat_cr) + 0.35
+                    if not (lo_cr <= cred <= hi_cr):
+                        ask_note = " (matches ask-minus-ask — short leg priced at ask instead of bid/mid)" if abs(cred - ask_cr) <= 0.30 else ""
+                        findings.append(
+                            f"{label}: claimed credit ${cred:.2f} is outside executable range [natural bid-ask ${nat_cr:.2f}, mid ${mid_cr:.2f}]{ask_note}."
+                        )
+    return findings
+
+
 def compose_narrative_md(base: str, title: str, report: str, allowed: List[float], *,
-                         dec_label: str, verdict: str, side: Optional[str], fails: List[str]) -> str:
+                         dec_label: str, verdict: str, side: Optional[str], fails: List[str],
+                         audit_warnings: Optional[List[str]] = None) -> str:
     clean = strip_contract_wrap(base)
     marked, n = annotate(clean, allowed)
     side_lbl = f"{str(side).upper()} side" if side else "NO PLAN"
     ruling = (f"> **⚖️ BINDING CONTRACT RULING: {dec_label or 'AVOID'} ({verdict or 'CASH_SKIP'} · {side_lbl})**"
               + (f" — {fails[0]}" if fails else "")
               + f". *Pre-arbitration {title} follows; where it disagrees with the code-verified contract below, the contract governs.*")
+    audit_sec = ""
+    if audit_warnings:
+        audit_sec = "\n\n**⚠️ Post-hoc audit** (deterministic check of this narrative — the prose above is NOT corrected; the contract below governs):\n" + "\n".join(f"> - {w}" for w in audit_warnings)
     if marked.startswith("#"):
         h1, _, rest = marked.partition("\n")
-        top_md = f"{h1}\n\n{ruling}\n\n{rest.lstrip()}" if rest.strip() else f"{h1}\n\n{ruling}"
+        top_md = f"{h1}\n\n{ruling}{audit_sec}\n\n{rest.lstrip()}" if rest.strip() else f"{h1}\n\n{ruling}"
     else:
-        top_md = f"{ruling}\n\n{marked}"
+        top_md = f"{ruling}{audit_sec}\n\n{marked}"
     cut = report.find("## 🔒 RESEARCH CONTRACT")
     contract = report[cut:] if cut >= 0 else report
     banner = (f"> **{title} (LLM narrative).** Code-verified decision and levels follow. "
@@ -2519,6 +2997,7 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
         "style": res.get("style") or {},
         "verdict": watch.get("verdict") or res.get("verdict"), "judge_verdict": res.get("verdict"),
         "level_gate_rejected": bool(watch.get("level_gate_rejected")),
+        "horizon_1m_conflict": bool(watch.get("horizon_1m_conflict")),
         "veto": res.get("veto"), "veto_fact": esc(o.get("veto_fact")),
         "as_of": {"close": _f(facts.get("close")), "close_date": facts.get("bar_date"),
                   "bar_forming": bool(facts.get("forming")), "live": live,
@@ -2578,6 +3057,8 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
                                           if str(c.get("url") or "").lower().startswith(("https://", "http://"))]), 1)],
         "audit": {"checks_passed": not fails, "fails": [esc(f) for f in fails], "adversary": adversary,
                   "adversary_reason": esc(watch.get("adversary_reason") or ""),
+                  "adversary_revised": bool(watch.get("adversary_revised")),
+                  "adversary_first_fail": esc(watch.get("adversary_first_fail") or ""),
                   "withheld": [esc(w) for w in (res.get("withheld") or [])],
                   "transmission_withheld": [esc(w) for w in (res.get("transmission_withheld") or [])],
                   "unverified_fields": res.get("unverified_fields") or [],
@@ -2606,6 +3087,18 @@ def run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, reports_dir:
         return {"ticker": ticker, "date": date_str, "verdict": "CASH_SKIP", "contract_failures": [f"crash: {e}"]}
 
 
+def _embedded_model_verdict(md_txt: Optional[str]) -> str:
+    if not md_txt:
+        return ""
+    blocks = re.findall(r"```json:watch_levels\s*(\{.*?\})\s*```", str(md_txt), re.S)
+    for raw in reversed(blocks):
+        try:
+            return str((json.loads(raw) or {}).get("verdict") or "").upper().strip()
+        except Exception:
+            continue
+    return ""
+
+
 def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optional[str], setup_lane: Optional[str],
                   kind: str, captured_at: datetime, inputs_md: str, sources: List[Tuple[str, str]], position_block: str,
                   tdir: Path, raw_dir: Path, reports_dir: Path, csv_path: Optional[Path] = None,
@@ -2614,7 +3107,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                   source_links: Optional[List[Dict[str, Any]]] = None,
                   market_tape: Optional[Dict[str, Any]] = None,
                   position: Optional[Dict[str, Any]] = None,
-                  tier: str = "FULL") -> Dict[str, Any]:
+                  tier: str = "FULL",
+                  precomputed_quant: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Write the document for one side, assert it, adjudicate PASS/FAIL, persist. Returns watch_data."""
     from src import config
     from src.logic.deep_research.arbitration import _record_research_completed
@@ -2674,7 +3168,9 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     try:
         from src.logic.deep_research import quant_facts as _quant_facts
 
-        quant = _quant_facts.build_quant_facts(ticker, dw, bars, raw_dir=raw_dir, reg=reg, atr=atr, date_str=date_str)
+        quant = precomputed_quant or _quant_facts.build_quant_facts(
+            ticker, dw, bars, raw_dir=raw_dir, reg=reg, atr=atr, date_str=date_str
+        )
         quant_text = _quant_facts.format_quant_facts(quant)
     except Exception as e:
         logger.warning(f"[{ticker}] quant facts skipped: {e}")
@@ -2690,13 +3186,37 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     facts["position_obj"] = position if isinstance(position, dict) and position.get("has_position") else None
     dw_dump = "\n".join(f"{k}: {v}" for k, v in dw.items()
                          if not str(k).startswith("_") and v not in (None, "") and len(str(v)) < 400)
+    _pm_block = ""
+    try:
+        from src.logic.postmortem import recent_card_block as _rcb
+
+        _pm_block = _rcb(ticker, today=today)
+    except Exception as _e_pm:
+        logger.debug(f"[{ticker}] recent post-mortem block skipped: {_e_pm}")
+    _cal_block = ""
+    try:
+        from src.tracking import calibration_feedback as _cal
+
+        _cal_block = _cal.build_calibration_section(
+            dw, setup_lane=setup_lane,
+            spy_phase=str(((quant or {}).get("spy_regime") or {}).get("phase") or ""),
+            stage=_dw_stage(dw),
+        )
+    except Exception as _e_cal:
+        logger.debug(f"[{ticker}] empirical calibration block skipped: {_e_cal}")
     sections = [("Code facts and level ladder", code_facts(dw, reg, atr, forming, e_date, e_days, ts, bars, setup_lane=setup_lane)),
                 ("Data Window export (every field)", dw_dump),
                 *(([("Quant facts (code)", quant_text)] if quant_text else [])),
+                *(([("Recent post-mortem (measured)", _pm_block)] if _pm_block else [])),
+                *(([("Empirical calibration & self-audit (code)", _cal_block)] if _cal_block else [])),
                 *[(t, b) for t, b in sources if str(b or "").strip()]]
-    sources_md = "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
+    def _fmt_sources_md() -> str:
+        return "\n\n".join(f"[S{i}] {t}\n{b.strip()}" for i, (t, b) in enumerate(sections))
+
+    sources_md = _fmt_sources_md()
     eff_setup_lane = ("SHADOW_SHORT" if (short_doc and str(setup_lane or "").upper() not in ("SHADOW_SHORT", "STAGE4_BEAR_PUT")) else setup_lane)
     watch: Dict[str, Any] = {"ticker": ticker, "date": date_str, "side": side, "engine": "contract",
+                             "spot_price": _f(facts.get("close")),
                              "setup_lane": eff_setup_lane, "kind": kind, "bar_forming": forming, "atr14": atr,
                              "next_earnings_date": e_date, "lane_prior_win": lane_prior_win, "lane_prior_ev": lane_prior_ev}
     obj, res, fails, adversary = None, {"levels": {}}, [], "FAIL"
@@ -2714,6 +3234,13 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                     + (f"; option legs: {legs}" if legs else "")
                     + "\n") if pos.get("has_position") else ""
         if manage:
+            _spy_reg_m = ((quant or {}).get("spy_regime") or {})
+            _rs21_m = _f(((quant or {}).get("rs_vs_spy") or {}).get("21") or ((quant or {}).get("rs_vs_spy") or {}).get(21))
+            _wf_note = (
+                f"MARKET REGIME MANAGE NOTE: SPY swing gate is CLOSED ({_spy_reg_m.get('phase')}) and this holding "
+                f"lags SPY over 21d ({_rs21_m:+.1f}pp); prefer TRIM or EXIT unless structural support clearly holds.\n"
+                if (_spy_reg_m.get("swing_gate_open") is False and _rs21_m is not None and _rs21_m <= -5.0) else ""
+            )
             verdict_rule = (
                 (f"ALLOWED VERDICTS FOR THIS HELD POSITION (MANAGE MODE): HOLD, TRIM, or EXIT (with entry.kind NONE to manage held shares) "
                  f"— OR output ENTER/ARMED ONLY if the standalone entry zone clears R:R >= {_rr_floor():g} against the valid stop "
@@ -2721,26 +3248,36 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 if has_entry_plan else
                 "ALLOWED VERDICTS FOR THIS HELD POSITION (MANAGE MODE): HOLD, TRIM, or EXIT ONLY "
                 "(entry.kind must be NONE; WATCH, ARMED, ENTER, and CASH_SKIP are FORBIDDEN).\n"
-            )
+            ) + _wf_note
         elif side == SIDE_LONG and ts["state"] != "ACTIONABLE" and not rsi2_ready:
+            _c_now = _f(facts.get("close")) or 0.0
+            _t1_now = _f((reg.get("PINE_TARGET") or {}).get("price")) or 0.0
+            _best_e = _f((reg.get("PINE_ZONE_HIGH") or {}).get("price")) or _f((reg.get("RR_FLOOR_LIMIT") or {}).get("price")) or 0.0
+            _st_now = _f((reg.get("ATR_FLOOR_STOP") or reg.get("PINE_STOP") or {}).get("price")) or 0.0
+            if _best_e and _st_now and _t1_now and (_t1_now - _best_e) / max(_best_e - _st_now, 1e-6) < _rr_floor() - 1e-9:
+                _best_e = _f((reg.get("RR_FLOOR_LIMIT") or {}).get("price")) or _best_e
+            _exhausted_half = bool(_c_now > 0 and _best_e > 0 and _t1_now > _best_e and (_c_now - _best_e) > 0.5 * (_t1_now - _best_e))
             verdict_rule = (
                 "ALLOWED VERDICTS FOR THIS STATE: ARMED or WATCH (ENTER is FORBIDDEN while Pine state is ARMED; "
                 "CASH_SKIP is ONLY allowed if veto is HARD_FUNDAMENTAL or EVENT_RISK — otherwise arm the resting limit!).\n"
-                if ts["state"] == "ARMED" else
+                if (ts["state"] == "ARMED" and not _exhausted_half) else
                 f"ALLOWED VERDICTS FOR THIS STATE: ARMED, WATCH, or CASH_SKIP (ENTER is FORBIDDEN while Pine state is {ts['state']}).\n"
             )
         else:
             verdict_rule = ""
-        user_p = (f"STATE: {ts['state']} ({ts['label']})\nBAR: {'FORMING (not closed)' if forming else 'CLOSED'}\n"
-                  + verdict_rule
-                  + f"RSI2 ORDER PENDING: {'yes' if rsi2_ready else 'no'}\n"
-                  + (f"HAS_ENTRY_PLAN: {'yes' if has_entry_plan else 'no'}\n" if manage else "")
-                  + pos_line
-                  + (f"EARNINGS: reported {reported}, already printed; the event has passed, next date unknown\n"
-                     if reported else
-                     f"EARNINGS: {e_date or 'unknown'} ({'unknown' if e_days is None else str(e_days) + ' trading days'})\n")
-                  + f"POSITION MODE: {kind}\n\nSOURCES (citable)\n{sources_md}\n\n"
-                  f"RESEARCH INPUTS (LLM-authored, not citable; never copy their numbers)\n{inputs_md}")
+        def _make_user_p() -> str:
+            return (f"STATE: {ts['state']} ({ts['label']})\nBAR: {'FORMING (not closed)' if forming else 'CLOSED'}\n"
+                    + verdict_rule
+                    + f"RSI2 ORDER PENDING: {'yes' if rsi2_ready else 'no'}\n"
+                    + (f"HAS_ENTRY_PLAN: {'yes' if has_entry_plan else 'no'}\n" if manage else "")
+                    + pos_line
+                    + (f"EARNINGS: reported {reported}, already printed; the event has passed, next date unknown\n"
+                       if reported else
+                       f"EARNINGS: {e_date or 'unknown'} ({'unknown' if e_days is None else str(e_days) + ' trading days'})\n")
+                    + f"POSITION MODE: {kind}\n\nSOURCES (citable)\n{_fmt_sources_md()}\n\n"
+                    f"RESEARCH INPUTS (LLM-authored, not citable; never copy their numbers)\n{inputs_md}")
+
+        user_p = _make_user_p()
         is_mid_t = str(tier or "FULL").upper() in ("MID", "LITE")
         w_rounds = 1 if is_mid_t else int(os.getenv("FULL_WRITER_ROUNDS", "4"))
         w_toks = int(os.getenv("MID_WRITER_MAX_TOKENS", "10000")) if is_mid_t else int(os.getenv("WRITER_MAX_TOKENS", "24000"))
@@ -2750,9 +3287,9 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         if not obj:
             _write([raw_dir / safe / f"{safe}_writer_raw.txt"], raw or "(empty)")
             logger.warning(f"[{ticker}] writer gave no parseable JSON ({len(raw or '')} chars); retrying JSON-only")
-            raw2 = _writer(sys_p, user_p + "\n\nYOUR PREVIOUS ANSWER HAD NO PARSEABLE JSON OBJECT. Output ONLY the "
-                                         "JSON object, no prose before or after it. Keep it compact: one short line "
-                                         "per field, no long sentences.", ticker, sections, max_rounds=0, reasoning="low")
+            raw2 = _writer(sys_p, _make_user_p() + "\n\nYOUR PREVIOUS ANSWER HAD NO PARSEABLE JSON OBJECT. Output ONLY the "
+                                                   "JSON object, no prose before or after it. Keep it compact: one short line "
+                                                   "per field, no long sentences.", ticker, sections, max_rounds=0, reasoning="low")
             _write([raw_dir / safe / f"{safe}_writer_raw.txt"],
                    (raw or "(empty)") + "\n\n=== JSON-ONLY RETRY ===\n\n" + (raw2 or "(empty)"))
             obj = parse_json(raw2)
@@ -2766,12 +3303,15 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             # Mechanical rescues (stop snap, ENTER->ARMED, scenario normalize) are deliberate
             # code-owned repairs, not writer mistakes — never trigger a retry or let a lazy
             # CASH_SKIP outscore a cleanly rescued plan over them.
+            ws = r.get("withheld") or []
+            had_snap = any(w.startswith("stop snapped ") for w in ws)
             return [
-                w for w in (r.get("withheld") or [])
+                w for w in ws
                 if not (
                     w.startswith("stop snapped ")
                     or w.startswith("ENTER downgraded to ARMED")
                     or (w.startswith("scenarios[") and ": normalized (" in w)
+                    or (had_snap and "cites engine R:R at market" in w)
                 )
             ]
 
@@ -2787,9 +3327,14 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 from src.tracking.trade_rules import STOP_ATR_MIN as _SAM
 
                 stop_lv = str((obj or {}).get("stop") or "")
+                ent_lv = str(((obj or {}).get("entry") or {}).get("low") or "")
                 dyn_key = "DYNAMIC_SHORT_STRUCTURAL_STOP" if side == SIDE_SHORT else "DYNAMIC_STRUCTURAL_STOP"
-                flr_key = "ATR_CEILING_STOP" if side == SIDE_SHORT else "ATR_FLOOR_STOP"
-                rec_key = flr_key if stop_lv == dyn_key else (dyn_key if dyn_key in reg else flr_key)
+                flr_key = (
+                    ("RR_CEILING_STOP" if ent_lv == "RR_CEILING_LIMIT" and "RR_CEILING_STOP" in reg else "ATR_CEILING_STOP")
+                    if side == SIDE_SHORT else
+                    ("RR_FLOOR_STOP" if ent_lv == "RR_FLOOR_LIMIT" and "RR_FLOOR_STOP" in reg else "ATR_FLOOR_STOP")
+                )
+                rec_key = flr_key if (stop_lv == dyn_key or flr_key.startswith("RR_")) else (dyn_key if dyn_key in reg else flr_key)
                 rec_px = (reg.get(rec_key) or {}).get("price")
                 if rec_px:
                     fallback_instr = (
@@ -2808,18 +3353,26 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                     "\n\nMANAGE MODE R:R FIX: the standalone entry zone does not clear the R:R floor, so switch "
                     "\"verdict\" to \"HOLD\", \"trim\" to \"NONE\", and \"entry\": {\"kind\": \"NONE\"} while keeping your protective stop and target_1."
                 )
-            obj2 = parse_json(_writer(sys_p, user_p + f"\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS:\n{note}\n"
+            obj2 = parse_json(_writer(sys_p, _make_user_p() + f"\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS:\n{note}\n"
                                       "Output the full JSON again. Fix each by citing the section that really contains the number "
                                       "(check the [S<n>] index), or drop the number.", ticker, sections, max_rounds=1))
             res2, fails2 = _check(obj2) if obj2 else (res, fails)
-            if obj2 and (len(fails2) * 10 + len(_retry_withheld(res2))) < (len(fails) * 10 + len(rw1)):
+            lazy_downgrade = (
+                not fails
+                and res.get("verdict") in ("ARMED", "ENTER")
+                and res2.get("verdict") == "CASH_SKIP"
+                and res2.get("veto") == "NONE"
+            )
+            if obj2 and not lazy_downgrade and (len(fails2) * 10 + len(_retry_withheld(res2))) < (len(fails) * 10 + len(rw1)):
                 obj, res, fails = obj2, res2, fails2
     if ((position or {}).get("has_position") or _has_position(position_block)) and not manage:
         logger.error(f"[{ticker}] position block shows shares but kind={kind}: failing the document — "
                      "held names must run in MANAGE, not publish an entry plan")
         fails.append(f"position held but kind {kind} (expected MANAGE): document closed rather than publish a new-entry plan")
     if not fails and not manage and not short_doc:
-        _rescue_lazy_cash_skip(res, reg, ts, facts, e_days, block)
+        _rescue_lazy_cash_skip(res, reg, ts, facts, e_days, block,
+                               dw=dw, quant=quant, ticker=ticker, date_str=date_str,
+                               setup_lane=setup_lane, kind=kind)
     doc_side = SIDE_SHORT if short_doc else SIDE_LONG
     if manage:
         watch["status"] = "IN_TRADE"
@@ -2833,7 +3386,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             _st_no = _px("stop")
             _buf_no = max(float(atr or 0.0) * 1.0, (_eh_no or _st_no) * 0.02)
             _nxt_el = round(min(_eh_no, max(_st_no + _buf_no, _eh_no * 0.985)), 2) if _eh_no > _st_no else round(_st_no + _buf_no, 2)
-        _used_dyn = ((_lv.get("stop") or {}).get("level") in ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP"))
+        _used_dyn = ((_lv.get("stop") or {}).get("level") in ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_PULLBACK_STOP", "DYNAMIC_SHORT_STRUCTURAL_STOP"))
         _sp = {"side": doc_side, "entry_type": {"ZONE": "LIMIT", "LIMIT": "LIMIT", "BREAKOUT": "BREAKOUT", "NEXT_OPEN": "NEXT_OPEN"}.get(cur_res.get("entry_kind"), "NO_ENTRY"),
                "entry_zone_low": _px("entry_low") or _nxt_el,
                "entry_zone_high": _px("entry_high"), "breakout_level": _px("trigger"),
@@ -2882,6 +3435,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         adv_reasoning = os.getenv("ADVERSARY_REASONING")
         adv_revised = False
         while True:
+            sources_md = _fmt_sources_md()
             plan_md = render(ticker, date_str, side, {**watch, "verdict": res.get("verdict")}, res, [], "pending", facts, obj,
                              quant=quant, source_links=source_links, include_transmission=False)
             adv_user = f"SOURCES\n{sources_md}\n\nPLAN\n{plan_md}"
@@ -2901,8 +3455,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             # 50/339 Nov runs died here with zero retry - several later printed +2R as shadow trades.
             if adv_why and not adv_revised:
                 adv_revised = True
-                watch["adversary_first_fail"] = adv_why
-                rev_user = (user_p
+                rev_user = (_make_user_p()
                             + "\n\nYOUR PREVIOUS PLAN PASSED the deterministic contract but the senior reviewer rejected it:\n"
                             + adv_why
                             + "\n\nAddress the critique directly - adjust verdict, veto, entry or stop within the same HARD RULES "
@@ -2918,6 +3471,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                         if not gf_rev:
                             obj, res, lv, sp = obj_rev, res_rev, lv_rev, sp_rev
                             watch.update(upd_rev)
+                            watch["adversary_first_fail"] = adv_why
                             watch["adversary_revised"] = True
                             continue
                 logger.info(f"[{ticker}] adversary revision unusable; original rejection stands")
@@ -2966,22 +3520,52 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             except Exception as e_opt:
                 logger.debug(f"[{ticker}] long-term options menu skipped: {e_opt}")
             watch.update(setup_lane="LONG_TERM_COMPOUNDER", status="LONG_TERM_WATCH", actionable=0)
-            try:
-                from src.tracking.suggested_trades_auditor import sync_suggested_trades_from_watch_targets
-                from src.tracking.watch_manager import upsert_watch_target
-
-                upsert_watch_target(watch)
-                sync_suggested_trades_from_watch_targets(ticker=ticker)
-            except Exception as e_lt:
-                logger.debug(f"[{ticker}] long-term watch persist skipped: {e_lt}")
-        _write([reports_dir / f"{safe}_watch_levels.json", raw_dir / safe / f"{safe}_watch_levels.json"], json.dumps(watch, indent=2))
     else:
         from src.logic.scenario_plans import attach_scenarios, scenario_markdown
         from src.tracking.trade_rules import compute_position_shares, entry_max_for_rr
 
+        manage_v = res.get("verdict") in MANAGE_VERDICTS
         watch["verdict"] = {"ENTER": "ENTER (Next Open)" if res["entry_kind"] == "NEXT_OPEN" else "ENTER (Limit @ Floor)",
                             "ARMED": "STALK"}.get(res["verdict"], res["verdict"])
-        manage_v = res.get("verdict") in MANAGE_VERDICTS
+        _spy_phase_now = str(((quant or {}).get("spy_regime") or {}).get("phase") or "")
+        # Market-regime-conditioned model-dissent guard: in BULL_UPTREND only Model A (Pine) dissent
+        # demotes ENTER -> STALK; in REBOUND_RECOVERY / ACTIVE_WATERFALL / SECULAR_BEAR either model's
+        # SKIP/AVOID dissent demotes market chases to resting STALK limits (70% 10d drop rate on dissents).
+        if str(watch["verdict"]).startswith("ENTER") and not manage_v and not short_doc:
+            _va = _embedded_model_verdict(facts.get("report_a"))
+            _vb = _embedded_model_verdict(facts.get("report_b"))
+            _a_skip = ("SKIP" in _va) or (_va in ("AVOID", "REJECTED"))
+            _b_skip = ("SKIP" in _vb) or (_vb in ("AVOID", "REJECTED"))
+            if _a_skip or (_b_skip and _spy_phase_now != "BULL_UPTREND"):
+                _who = "Model A" if _a_skip else f"Model B (in {_spy_phase_now or 'non-bull'} tape)"
+                watch["verdict_upgraded_from"] = watch["verdict"]
+                watch["verdict"] = "STALK"
+                watch["actionable"] = 0
+                res["verdict"] = "ARMED"
+                watch["model_dissent_demoted"] = True
+                watch["model_dissent_reason"] = f"{_who} dissented ({_va or 'n/a'} vs {_vb or 'n/a'}) — demoted ENTER to resting STALK limit"
+                logger.info(f"[{ticker}] {watch['model_dissent_reason']}")
+        # One-way empirical safety ratchet: a statistically negative (n >= 30, 95% CI hi < 0R AND vs-SPY alpha <= 0)
+        # non-exogenous cell demotes ENTER -> STALK. Never relaxes a stop, ATR or earnings gate.
+        if str(watch["verdict"]).startswith("ENTER") and not manage_v:
+            try:
+                from src.tracking.calibration_feedback import check_empirical_cell_guard as _cell_guard
+
+                _demote, _why = _cell_guard(
+                    setup_lane,
+                    spy_phase=_spy_phase_now,
+                    horizon_1m=str((((res.get("horizons") or {}).get("1M") or {}).get("stance")) or ""),
+                )
+                if _demote:
+                    watch["verdict_upgraded_from"] = watch["verdict"]
+                    watch["verdict"] = "STALK"
+                    watch["actionable"] = 0
+                    res["verdict"] = "ARMED"
+                    watch["empirical_cell_demoted"] = True
+                    watch["empirical_cell_reason"] = _why
+                    logger.info(f"[{ticker}] {_why}")
+            except Exception as _e_guard:
+                logger.debug(f"[{ticker}] empirical cell guard skipped: {_e_guard}")
         # Add-on triggers would arm a buy order against a held name: a manage verdict never carries them.
         watch["scenarios"] = [] if manage_v else res["scenarios"]
         spot = float(facts["close"] or 0)
@@ -3019,13 +3603,36 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 if bear_t1 < spot < bear_stop:
                     doc_side, short_doc = SIDE_SHORT, True
                     watch["side"] = SIDE_SHORT
+                    bear_el = round(spot, 2)
+                    bear_eh = round(min(bear_stop - 0.01, spot * 1.01), 2)
                     sp.update(side=SIDE_SHORT, entry_type="LIMIT", tactical_stop=bear_stop, target_1=bear_t1,
-                              entry_zone_low=round(spot, 2), entry_zone_high=round(min(bear_stop - 0.01, spot * 1.01), 2))
+                              entry_zone_low=bear_el, entry_zone_high=bear_eh)
+                    res["entry_kind"] = "LIMIT"
+                    res["levels"] = {
+                        "entry_low": {"level": "CLOSE", "price": bear_el, "source": "HARD_FUNDAMENTAL short pivot"},
+                        "entry_high": {"level": "CLOSE", "price": bear_eh, "source": "HARD_FUNDAMENTAL short pivot"},
+                        "stop": {"level": "ATR_CEILING_STOP", "price": bear_stop, "source": "HARD_FUNDAMENTAL ceiling stop"},
+                        "target_1": {"level": "KEY_SUPPORT_1", "price": bear_t1, "source": "downside support"},
+                        "target_2": None,
+                    }
+                    res["rr_at_entry"] = round((bear_el - bear_t1) / (bear_stop - bear_el), 2) if bear_stop > bear_el else None
+                    res["rr_at_market"] = round((spot - bear_t1) / (bear_stop - spot), 2) if bear_stop > spot else None
                     watch["invalidation"] = {"condition": "DAILY_CLOSE_ABOVE", "price_level": bear_stop,
                                              "rationale": "HARD_FUNDAMENTAL bear-put ceiling stop"}
 
             attach_options_menu(watch, ticker, spot, em_pct, e_date, kind=kind, position=position)
             menu = watch.get("options_menu") or {}
+            # Market-regime CSP guard: in ACTIVE_WATERFALL / SECULAR_BEAR (swing_gate_open == False),
+            # short puts suffered a 39.7% stop-breach rate (-$11.3k) vs profitable in BULL_UPTREND.
+            _spy_gate_open = ((quant or {}).get("spy_regime") or {}).get("swing_gate_open")
+            if not short_doc and _spy_gate_open is False and isinstance(menu, dict):
+                _csp_cur = menu.get("income_or_csp") or {}
+                if str(_csp_cur.get("structure") or "").upper() in ("CASH_SECURED_PUT", "CSP", "BULL_PUT_SPREAD"):
+                    menu["income_or_csp"] = {
+                        "structure": "NONE",
+                        "summary": f"CSP / short put paused in {_spy_phase_now or 'ACTIVE_WATERFALL'} (SPY swing gate closed — waterfall put-assignment risk)",
+                    }
+                    watch["options_menu"] = menu
             _spy_bull_opt = None
             try:
                 from src.ui.services.opportunity_service import _spy_above_ema20
@@ -3118,7 +3725,6 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         if sp.get("layers"):
             sp["layers"]["status"] = "ACTIVE" if watch["actionable"] else "WATCH (not ENTER)"
             extra = (extra + "\n\n" if extra else "") + layers_markdown(sp["layers"], ticker)
-        _write([tdir / f"{safe}_watch_levels.json", raw_dir / safe / f"{safe}_watch_levels.json"], json.dumps(watch, indent=2))
         from src.tracking.watch_manager import upsert_watch_target
 
         if manage_v:
@@ -3171,9 +3777,14 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     if manage and pine and not short_doc:
         from src.tracking.trade_rules import STOP_ATR_MIN as _SAM_SA
 
+        _used_rr_sa = not _f(pine.get("zone_low")) and bool(reg.get("RR_FLOOR_LIMIT"))
         _zl_sa = _f(pine.get("zone_low")) or _f((reg.get("RR_FLOOR_LIMIT") or {}).get("price")) or 0.0
         _zh_sa = _f(pine.get("zone_high")) or _f((reg.get("RR_FLOOR_LIMIT") or {}).get("price")) or 0.0
-        _st_sa = _f((reg.get("ATR_FLOOR_STOP") or reg.get("DYNAMIC_STRUCTURAL_STOP") or {}).get("price")) or _f(pine.get("stop")) or 0.0
+        _st_sa = (
+            _f((reg.get("RR_FLOOR_STOP") or reg.get("ATR_FLOOR_STOP") or {}).get("price"))
+            if _used_rr_sa else
+            (_f((reg.get("ATR_FLOOR_STOP") or reg.get("DYNAMIC_STRUCTURAL_STOP") or {}).get("price")) or _f(pine.get("stop")) or 0.0)
+        )
         _t1_sa = _f(pine.get("target")) or sp.get("target_1") or 0.0
         _dyn_sa = _f((reg.get("DYNAMIC_STRUCTURAL_STOP") or {}).get("price"))
         _max_st_sa = _dyn_sa if (_dyn_sa and abs(_st_sa - _dyn_sa) <= PRICE_TOL) else (round(_zl_sa - _SAM_SA * atr, 2) if atr and _zl_sa else _st_sa)
@@ -3225,27 +3836,20 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             sync_suggested_trades_from_watch_targets(ticker=ticker)
         except Exception as e_lt:
             logger.debug(f"[{ticker}] long-term watch persist skipped: {e_lt}")
-    _wl_targets = [reports_dir / f"{safe}_watch_levels.json"]
-    if (raw_dir / safe).exists():
-        _wl_targets.append(raw_dir / safe / f"{safe}_watch_levels.json")
+    _wl_targets = [reports_dir / f"{safe}_watch_levels.json", raw_dir / safe / f"{safe}_watch_levels.json"]
     if tdir.exists():
         _wl_targets.append(tdir / f"{safe}_watch_levels.json")
     _write(_wl_targets, json.dumps(watch, indent=2))
     report = render(ticker, date_str, watch.get("side") or side, watch, res, fails, adversary, facts, obj, extra,
                     display=(reg, sections), quant=quant, source_links=source_links)
     _write([reports_dir / f"{safe}_arbitration.md"], report)
-    try:
-        rep = build_report_obj(ticker, date_str, watch.get("side") or side, watch, res, fails, adversary, facts, obj,
-                               quant, source_links, reg=reg)
-        if watch.get("secondary_trap"):
-            rep["secondary_trap"] = watch["secondary_trap"]
-        _write([reports_dir / f"{safe}_report.json"], json.dumps(rep, indent=2))
-    except Exception as e:
-        logger.warning(f"[{ticker}] report json skipped: {e}")
     chains = [(p.name, p.read_text(encoding="utf-8", errors="ignore"))
-              for d in {Path(tdir), Path(raw_dir), Path(raw_dir) / safe} for p in sorted(d.glob("*options_chain*.json"))]
-    allowed = _allowed_numbers(reg, dw, list(sections) + chains)
+              for d in {Path(tdir), Path(raw_dir), Path(raw_dir) / safe}
+              for p in sorted(d.glob("*options_chain*.json"))
+              if p.name.upper().startswith(f"{safe.upper()}_") or d.name.upper() == safe.upper()]
+    allowed = _allowed_numbers(reg, dw, list(sections) + chains) + _scalars(facts.get("position_obj") or {})
     dec_top = decision_label({**watch, "side": watch.get("side") or side}, res, facts)
+    bases: Dict[str, Tuple[str, str]] = {}
     for name, title, body in (
         ("summary", "Model A thesis", report_a),
         ("independent", "Model B independent thesis", report_b),
@@ -3260,15 +3864,51 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             if body_clean.strip()
             else (old_clean if old_clean and "RESEARCH CONTRACT" not in old_clean[:200] and "not published" not in old_clean[:300] else "")
         )
-        if not base.strip():
-            continue
+        if base.strip():
+            bases[name] = (base, title)
+    narrative_audit: Dict[str, List[str]] = {}
+    for name in ("summary", "independent"):
+        if name in bases:
+            w = audit_independent_narrative(bases[name][0], date_str=date_str, dw=dw, chains=chains)
+            if w:
+                narrative_audit[name] = w
+    try:
+        rep = build_report_obj(ticker, date_str, watch.get("side") or side, watch, res, fails, adversary, facts, obj,
+                               quant, source_links, reg=reg)
+        if watch.get("secondary_trap"):
+            rep["secondary_trap"] = watch["secondary_trap"]
+        if narrative_audit:
+            rep.setdefault("audit", {})["narrative_audit"] = narrative_audit
+        _write([reports_dir / f"{safe}_report.json"], json.dumps(rep, indent=2))
+    except Exception as e:
+        logger.warning(f"[{ticker}] report json skipped: {e}")
+    for name, (base, title) in bases.items():
         _write([reports_dir / f"{safe}_{name}.md"], compose_narrative_md(
             base, title, report, allowed,
             dec_label=str(dec_top.get("label") or "AVOID"),
             verdict=str(watch.get("verdict") or "CASH_SKIP"),
             side=watch.get("side") or side,
             fails=fails,
+            audit_warnings=narrative_audit.get(name),
         ))
     _record_research_completed(ticker, date_str, dw, sp)
+    try:
+        from src.tracking.forward_log import record_forward_observation as _rfo
+
+        if sp.get("layers") and str((sp["layers"] or {}).get("mode") or "") == "STARTER_PLUS_LIMITS" and watch.get("actionable"):
+            _rfo("LAYERED_ENTRY", ticker, {
+                "date": date_str, "spot": _f(facts.get("close")),
+                "rr_at_market": (sp["layers"] or {}).get("rr_at_market"),
+                "tranches": (sp["layers"] or {}).get("tranches"),
+                "stop": sp.get("tactical_stop"), "target_1": sp.get("target_1"),
+            })
+        elif setup_lane in ("COIL", "MOMENTUM_BREAKOUT", "MA_RECLAIM") and not fails:
+            _rfo(setup_lane, ticker, {
+                "date": date_str, "spot": _f(facts.get("close")),
+                "rr_at_market": res.get("rr_at_market"), "stop": sp.get("tactical_stop"),
+                "target_1": sp.get("target_1"), "verdict": watch.get("verdict"),
+            })
+    except Exception as _e_fl:
+        logger.debug(f"[{ticker}] forward log skipped: {_e_fl}")
     logger.info(f"[{ticker}] contract: {watch['verdict']} · asserts {'FAIL' if fails else 'PASS'} · adversary {adversary}")
     return watch
