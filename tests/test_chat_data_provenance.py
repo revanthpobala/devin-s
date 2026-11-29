@@ -135,6 +135,39 @@ def test_tool_record_answer_non_meta():
     assert copilot._format_tool_record_answer("which stocks are good to enter", {"tools": []}) is None
 
 
+def test_open_signal_rows_refresh_spot(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCK_DB_PATH", str(_signals_db(tmp_path)))
+    import src.tracking.catalyst_ledger as cl
+    monkeypatch.setattr(cl, "db_path", lambda: _catalyst_db(tmp_path))
+    monkeypatch.setattr(copilot_context, "_refresh_quotes", lambda syms: {"NVDA": 149.8})
+
+    rows = copilot_context._open_signal_rows(posture="pullback", refresh_spot=True)
+    assert len(rows) == 1
+    assert rows[0]["spot"] == 149.8
+    assert rows[0]["zone_state"] == "IN_ZONE"
+    assert rows[0]["spot_refreshed"] is True
+
+
+def test_evaluate_entry_candidates_tool(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCK_DB_PATH", str(_signals_db(tmp_path)))
+    import src.tracking.catalyst_ledger as cl
+    monkeypatch.setattr(cl, "db_path", lambda: _catalyst_db(tmp_path))
+    monkeypatch.setattr(copilot_context, "_refresh_quotes", lambda syms: {"NVDA": 149.8})
+
+    out = llm_client.evaluate_entry_candidates_tool(posture="pullback", days=5, cap=8)
+    assert "NVDA" in out
+    assert "ENTER (in-zone)" in out
+    assert "R:R@signal 3.00" in out
+
+
+def test_provenance_footer(tmp_path, monkeypatch):
+    from src.ui.routes import copilot
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    footer = copilot._provenance_footer("2026-11-29", [{"name": "get_open_signals"}, {"name": "get_realtime_quote"}])
+    assert "screener=NO_MANIFEST" in footer
+    assert "get_open_signals" in footer and "get_realtime_quote" in footer
+
+
 def test_previous_tool_record_skips_meta_turn(tmp_path, monkeypatch):
     from src.ui.routes import copilot
 

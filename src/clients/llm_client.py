@@ -486,7 +486,7 @@ def _parse_text_tool_calls(text: str) -> list:
             "detect_candlestick_patterns", "fetch_tastytrade_volatility_and_options",
             "fetch_schwab_options_flow", "fetch_options_flow", "fetch_macro_etf_flow",
             "fetch_schwab_positions", "fetch_filled_trades", "fetch_earnings_release",
-            "fetch_sec_filings", "scrape_tradingview_chart", "query_schwab_screener", "get_open_signals"
+            "fetch_sec_filings", "scrape_tradingview_chart", "query_schwab_screener", "get_open_signals", "evaluate_entry_candidates"
         }
         if any(tool_name in text for tool_name in known_tools):
             tools_regex = '|'.join(re.escape(t) for t in sorted(known_tools, key=len, reverse=True))
@@ -1368,6 +1368,28 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "evaluate_entry_candidates",
+            "description": (
+                "Deterministic, live-refreshed entry evaluation. Returns in-zone scanner candidates ranked with the engine's R:R, "
+                "live spot, distance to entry, and the anti-chase verdict (ENTER / LIMIT ONLY / NO ENTRY AT MARKET). "
+                "Use for 'which stocks are good to enter', 'which stocks are oversold and can enter', or any entry decision. "
+                "Present the output verbatim; do not recompute R:R or claim a setup is in-zone without it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "posture": {"type": "string", "enum": ["all", "oversold", "pullback", "earnings", "mover"], "description": "Signal lane filter (default all)."},
+                    "days": {"type": "integer", "description": "Lookback window in days (default 5)."},
+                    "cap": {"type": "integer", "description": "Max rows to evaluate (default 8)."},
+                    "min_rr": {"type": "number", "description": "Minimum engine R:R at signal (e.g. 2.0)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_open_signals",
             "description": (
                 "Deterministic open scanner signals from the research DB (RSI2, R:R setups, earnings drift) with entry zone, stop, T1, "
@@ -1718,7 +1740,7 @@ def get_open_signals_tool(posture: str = "all", in_zone_only: bool = False, days
     """
     from src.ui.services.copilot_context import _build_scanner_signals_context
 
-    out = _build_scanner_signals_context(days=days, cap=cap, posture=posture, in_zone_only=in_zone_only)
+    out = _build_scanner_signals_context(days=days, cap=cap, posture=posture, in_zone_only=in_zone_only, refresh_spot=True)
     if not out:
         return (
             f"No open deterministic scanner signals for posture='{posture}', in_zone_only={in_zone_only} "
@@ -1726,6 +1748,46 @@ def get_open_signals_tool(posture: str = "all", in_zone_only: bool = False, days
             f"query_schwab_screener(posture='oversold'); if that manifest is missing, no screener run exists."
         )
     return out
+
+
+def evaluate_entry_candidates_tool(posture: str = "all", days: int = 5, cap: int = 8, min_rr: float = 0.0) -> str:
+    """Deterministic, live-refreshed entry evaluation: rank in-zone scanner candidates with the engine's R:R."""
+    from src.ui.services.copilot_context import _open_signal_rows
+
+    rows = _open_signal_rows(days=days, cap=cap, posture=posture, refresh_spot=True)
+    if not rows:
+        return "No open scanner signals for the requested lane."
+
+    def _rank(r):
+        return (r["zone_state"] == "IN_ZONE", r["rr_signal"] or 0.0, bool(r["pb_funnel"]))
+
+    lines = ["### 🎯 DETERMINISTIC ENTRY EVALUATION (live-refreshed quotes)"]
+    for r in sorted(rows, key=_rank, reverse=True):
+        rr = r["rr_signal"]
+        if rr is not None and rr < min_rr:
+            continue
+        state = r["zone_state"]
+        if r["pb_funnel"] is False:
+            verdict = "NO ENTRY (no-PB measured exclusion)"
+        elif state == "IN_ZONE":
+            verdict = "ENTER (in-zone)" if rr is None or rr >= 2.0 else "LIMIT ONLY (R:R < 2.0 at market)"
+        elif state == "BELOW_STOP":
+            verdict = "INVALIDATED (below stop)"
+        else:
+            verdict = "NO ENTRY AT MARKET (outside zone)"
+        spot = r["spot"]
+        dist = r["dist_to_entry_pct"]
+        rr_str = f"{rr:.2f}" if rr is not None else "—"
+        spot_str = f"${spot:.2f}" if spot else "unknown"
+        dist_str = f"{dist:+.1f}%" if dist is not None else "—"
+        lines.append(
+            f"- {r['ticker']} {r['date']}: {state} | {verdict} | entry {r['entry_low'] or 0:.2f}-{r['entry_high'] or 0:.2f}, "
+            f"stop {r['stop'] or 0:.2f}, T1 {r['target_1'] or 0:.2f}, spot {spot_str}, {dist_str} vs entry, "
+            f"R:R@signal {rr_str}, PB {r['pb_funnel']}, gate {r['gate_status']}, lane {r['lane']}"
+        )
+    if len(lines) == 1:
+        return "No in-zone candidates clearing the requested R:R floor after live refresh."
+    return "\n".join(lines)
 
 
 def execute_python_code_tool(code: str, ticker: str = "AMD", date_str: str = None, is_independent: bool = False) -> str:
@@ -2607,6 +2669,14 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
             res_str = f"TradingView scrape failed for {ticker}: {str(e)}"
         artifact_cache.save(date_str, ticker, cache_key, res_str)
         return res_str
+    elif function_name == "evaluate_entry_candidates":
+        logger.info(f"Chat executed tool: evaluate_entry_candidates(posture={args.get('posture', 'all')}, min_rr={args.get('min_rr', 0.0)})")
+        return evaluate_entry_candidates_tool(
+            posture=args.get("posture", "all"),
+            days=int(args.get("days", 5)),
+            cap=int(args.get("cap", 8)),
+            min_rr=float(args.get("min_rr", 0.0)),
+        )
     elif function_name == "get_open_signals":
         logger.info(f"Chat executed tool: get_open_signals(posture={args.get('posture', 'all')}, in_zone_only={args.get('in_zone_only', False)})")
         return get_open_signals_tool(

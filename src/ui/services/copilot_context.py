@@ -2202,6 +2202,23 @@ def _zone_state(spot, low, high, stop) -> str:
     return "ABOVE_ZONE"
 
 
+def _screener_status_summary(date_str: str) -> str:
+    raw_dir = config.BASE_DIR / "data" / "raw" / date_str
+    long_f = raw_dir / "schwab_survivors.json"
+    short_f = raw_dir / "short_survivors.json"
+
+    def _rows(p):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return len(data) if isinstance(data, list) else 0
+        except Exception:
+            return 0
+
+    if not long_f.exists() and not short_f.exists():
+        return "screener=NO_MANIFEST"
+    return f"screener={_rows(long_f)}L/{_rows(short_f)}S"
+
+
 def _build_screener_status_context(date_str: str) -> str:
     """Always-on screener freshness block. Read before claiming a screener run."""
     try:
@@ -2230,11 +2247,45 @@ def _build_screener_status_context(date_str: str) -> str:
     )
 
 
-def _build_scanner_signals_context(days: int = 5, cap: int = 15, posture: str = "all", in_zone_only: bool = False) -> str:
-    """Open signals from the deterministic scanners plus recent big movers, so chat sees what the scanners found.
+def _refresh_quotes(symbols, timeout_s: float = 5.0) -> Dict[str, float]:
+    """Best-effort live spot refresh for a small set of tickers, in parallel. Never raises."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    `posture` narrows the lane: oversold/rsi2, pullback/rr_setup, earnings/drift, or all.
-    `in_zone_only` keeps only rows whose last stored spot is inside the entry band."""
+    out: Dict[str, float] = {}
+    if not symbols:
+        return out
+    try:
+        from src.clients.quote_router import quote_router
+    except Exception:
+        return out
+
+    def _one(sym):
+        for fetch in (quote_router.get_live_execution_quote, quote_router.get_watchlist_quote):
+            try:
+                q = fetch(sym)
+                if q is not None and getattr(q, "last_price", None) and q.last_price > 0:
+                    return sym, float(q.last_price)
+            except Exception:
+                continue
+        return sym, None
+
+    with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:
+        futures = [pool.submit(_one, s) for s in symbols]
+        try:
+            for fut in as_completed(futures, timeout=timeout_s):
+                try:
+                    sym, px = fut.result()
+                    if px:
+                        out[sym] = px
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    return out
+
+
+def _open_signal_rows(days: int = 5, cap: int = 15, posture: str = "all", refresh_spot: bool = False) -> List[Dict[str, Any]]:
+    """Structured open scanner signals with entry/stop/target/spot and computed zone state."""
     import sqlite3
 
     posture_clean = (posture or "all").lower().strip()
@@ -2247,7 +2298,7 @@ def _build_scanner_signals_context(days: int = 5, cap: int = 15, posture: str = 
     else:
         lanes = _SCANNER_LANES
 
-    lines: List[str] = []
+    rows_out: List[Dict[str, Any]] = []
     try:
         conn = sqlite3.connect(f"file:{config.research_watch_db_path()}?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
@@ -2262,24 +2313,59 @@ def _build_scanner_signals_context(days: int = 5, cap: int = 15, posture: str = 
                 low = r["entry_low"]
                 high = r["entry_high"] or low
                 spot = r["live_spot"]
-                state = _zone_state(spot, low, high, r["stop"])
-                if in_zone_only and state != "IN_ZONE":
-                    continue
-                dist = ((spot / low) - 1.0) * 100.0 if spot and low else None
-                t1 = f", T1 {r['target_1']:.2f}" if r["target_1"] else ""
-                spot_str = f", spot {spot:.2f}" if spot else ", spot UNKNOWN"
-                dist_str = f", {dist:+.1f}% vs entry" if dist is not None else ""
-                rr = f", R:R@mkt {r['rr_at_market_at_signal']:.2f}" if r["rr_at_market_at_signal"] is not None else ""
-                pb = "PB" if r["pb_funnel"] else ("no-PB" if r["pb_funnel"] is False else "PB?")
-                lane = r["setup_lane"] or label
-                lines.append(
-                    f"- {label} [{tag}] {r['ticker']} {r['date']}: {state} | entry {low or 0:.2f}-{high or 0:.2f}, "
-                    f"stop {r['stop'] or 0:.2f}{t1}{spot_str}{dist_str}{rr} | {pb} | gate {r['gate_status'] or '?'} | lane {lane}. "
-                    f"{(r['notes'] or '')[:120]}"
-                )
+                rows_out.append({
+                    "ticker": r["ticker"], "date": r["date"], "label": label, "tag": tag,
+                    "entry_low": low, "entry_high": high, "stop": r["stop"], "target_1": r["target_1"],
+                    "spot": spot, "spot_stored": spot, "rr_signal": r["rr_at_market_at_signal"],
+                    "pb_funnel": r["pb_funnel"], "gate_status": r["gate_status"],
+                    "lane": r["setup_lane"], "notes": r["notes"] or "",
+                })
         conn.close()
     except Exception as e:
         logger.debug(f"Scanner signals unavailable: {e}")
+
+    if refresh_spot and rows_out:
+        quotes = _refresh_quotes([r["ticker"] for r in rows_out])
+        for r in rows_out:
+            if quotes.get(r["ticker"]):
+                r["spot"] = quotes[r["ticker"]]
+                r["spot_refreshed"] = True
+
+    for r in rows_out:
+        r["zone_state"] = _zone_state(r["spot"], r["entry_low"], r["entry_high"], r["stop"])
+        r["dist_to_entry_pct"] = ((r["spot"] / r["entry_low"]) - 1.0) * 100.0 if r["spot"] and r["entry_low"] else None
+    return rows_out
+
+
+def _build_scanner_signals_context(days: int = 5, cap: int = 15, posture: str = "all", in_zone_only: bool = False, refresh_spot: bool = False) -> str:
+    """Open signals from the deterministic scanners plus recent big movers, so chat sees what the scanners found.
+
+    `posture` narrows the lane: oversold/rsi2, pullback/rr_setup, earnings/drift, or all.
+    `in_zone_only` keeps only rows whose last stored spot is inside the entry band.
+    `refresh_spot` re-fetches live quotes for the returned rows (used by tools, not the always-on context)."""
+    posture_clean = (posture or "all").lower().strip()
+    rows = _open_signal_rows(days=days, cap=cap, posture=posture, refresh_spot=refresh_spot)
+
+    lines: List[str] = []
+    for r in rows:
+        if in_zone_only and r["zone_state"] != "IN_ZONE":
+            continue
+        low = r["entry_low"]
+        high = r["entry_high"]
+        spot = r["spot"]
+        state = r["zone_state"]
+        dist = r["dist_to_entry_pct"]
+        t1 = f", T1 {r['target_1']:.2f}" if r["target_1"] else ""
+        spot_str = f", spot {spot:.2f}" if spot else ", spot UNKNOWN"
+        dist_str = f", {dist:+.1f}% vs entry" if dist is not None else ""
+        rr = f", R:R@mkt {r['rr_signal']:.2f}" if r["rr_signal"] is not None else ""
+        pb = "PB" if r["pb_funnel"] else ("no-PB" if r["pb_funnel"] is False else "PB?")
+        lane = r["lane"] or r["label"]
+        lines.append(
+            f"- {r['label']} [{r['tag']}] {r['ticker']} {r['date']}: {state} | entry {low or 0:.2f}-{high or 0:.2f}, "
+            f"stop {r['stop'] or 0:.2f}{t1}{spot_str}{dist_str}{rr} | {pb} | gate {r['gate_status'] or '?'} | lane {lane}. "
+            f"{(r['notes'] or '')[:120]}"
+        )
     if posture_clean in ("all", "mover", "movers"):
         try:
             from src.tracking.catalyst_ledger import db_path as _cat_db

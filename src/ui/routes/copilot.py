@@ -256,6 +256,14 @@ def _tool_record_answer(question: str, session_id: str) -> Optional[str]:
     return _format_tool_record_answer(question, _previous_tool_record(session_id))
 
 
+def _provenance_footer(date_str: str, tools: list) -> str:
+    """Deterministic grounding footer: screener manifest state + tools actually executed."""
+    from src.ui.services.copilot_context import _screener_status_summary
+    status = _screener_status_summary(date_str)
+    names = ", ".join(dict.fromkeys(t.get("name") for t in tools if t.get("name"))) if tools else "none"
+    return f"\n\n---\n_Data: {status} · tools: {names}_"
+
+
 @router.get("/api/copilot/chats/sessions")
 def get_copilot_chat_sessions_endpoint(days: int = 15, ticker: Optional[str] = None):
     """Returns prior chat sessions from the last N days (default 15 days), ordered by most recent."""
@@ -998,9 +1006,12 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     yield f"data: {json.dumps(tool_done_payload)}\n\n"
 
                 from src.clients.llm_client import _clean_llm_response
+                footer = ""
                 raw_full = "".join(full_answer_chunks)
                 complete_answer = _clean_llm_response(raw_full)
                 if complete_answer and len(complete_answer) > 3:
+                    footer = _provenance_footer(date_str, all_executed_tool_records)
+                    complete_answer = complete_answer + footer
                     save_content = complete_answer
                     if all_executed_tool_records:
                         tools_meta = json.dumps({'tools': all_executed_tool_records, 'total_ms': total_tool_ms})
@@ -1017,6 +1028,8 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     _save_chat_turn(session_id, ticker_u, date_str, "assistant", save_content)
                     answer_saved = True
 
+                if footer:
+                    yield f"data: {json.dumps({'token': footer})}\n\n"
                 yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': all_executed_tool_records, 'total_ms': total_tool_ms})}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as stream_err:
