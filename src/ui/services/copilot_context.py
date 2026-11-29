@@ -2269,18 +2269,21 @@ def _refresh_quotes(symbols, timeout_s: float = 5.0) -> Dict[str, float]:
                 continue
         return sym, None
 
-    with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:
-        futures = [pool.submit(_one, s) for s in symbols]
-        try:
-            for fut in as_completed(futures, timeout=timeout_s):
-                try:
-                    sym, px = fut.result()
-                    if px:
-                        out[sym] = px
-                except Exception:
-                    continue
-        except Exception:
-            pass
+    pool = ThreadPoolExecutor(max_workers=min(8, len(symbols)))
+    futures = [pool.submit(_one, s) for s in symbols]
+    try:
+        for fut in as_completed(futures, timeout=timeout_s):
+            try:
+                sym, px = fut.result()
+                if px:
+                    out[sym] = px
+            except Exception:
+                continue
+    except Exception:
+        pass
+    finally:
+        # Never block on a hung quote provider past the timeout budget.
+        pool.shutdown(wait=False, cancel_futures=True)
     return out
 
 

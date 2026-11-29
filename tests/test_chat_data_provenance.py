@@ -160,6 +160,21 @@ def test_evaluate_entry_candidates_tool(tmp_path, monkeypatch):
     assert "R:R@signal 3.00" in out
 
 
+def test_load_survivors_merges_queue_and_screener(tmp_path):
+    from run_local_research import _load_survivors
+
+    (tmp_path / "survivors.json").write_text(json.dumps([
+        {"Ticker": "REGN", "source": "watch_runaway"},
+    ]), encoding="utf-8")
+    (tmp_path / "schwab_survivors.json").write_text(json.dumps([
+        {"Ticker": "NVDA", "source": "schwab_pre_move_scan"},
+    ]), encoding="utf-8")
+
+    rows = _load_survivors(tmp_path)
+    tickers = {r["Ticker"] for r in rows}
+    assert tickers == {"REGN", "NVDA"}
+
+
 def test_provenance_footer(tmp_path, monkeypatch):
     from src.ui.routes import copilot
     monkeypatch.setattr(config, "BASE_DIR", tmp_path)

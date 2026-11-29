@@ -133,14 +133,28 @@ def _load_survivors(out_dir: Path, target_ticker: str | None = None):
             }
         ]
 
-    if not manifest.exists():
+    # Merge the research queue and the screener manifests. After the split, survivors.json
+    # is the research queue and schwab_survivors.json is the screener snapshot; reading only
+    # the first found would silently drop screener candidates when the queue has rows.
+    survivors = []
+    seen = set()
+    for fpath in (manifest, out_dir / "schwab_survivors.json", out_dir / "short_survivors.json"):
+        if not fpath.exists():
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            for s in rows:
+                sym = (s.get("ticker") or s.get("Ticker") or s.get("Symbol") or "").upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    survivors.append(s)
+        except Exception as e:
+            logger.debug(f"Could not read {fpath.name}: {e}")
+    if not survivors and not manifest.exists():
         logger.error(
             f"No survivors.json at {manifest}. Run run_swing_research.py (scrape phase) first."
         )
-        return []
-
-    with open(manifest, "r", encoding="utf-8") as f:
-        survivors = json.load(f)
     return survivors
 
 
