@@ -350,6 +350,7 @@ def _detect_ticker_metadata(question: str, explicit_ticker: str = None, history:
     acronym_blacklist = {
         "ARE", "ALL", "NOW", "CAN", "SEE", "FOR", "ON", "IT", "SO", "A", "GO", "BE", "AM", "HAS", "DO",
         "ORB", "EMA", "SMA", "VWAP", "AVWAP", "GEX", "RVOL", "DTE", "ATM", "ITM", "OTM", "ROI", "PNL",
+        "RSI", "RSI2", "CRSI", "MACD", "ADX", "OBV", "POC", "HOD", "LOD", "IV", "HV", "BB", "VCP", "PEAD",
         "CALL", "PUT", "LONG", "SHORT", "STOP", "LOSS", "ZONE", "RISK", "RR", "MAX", "MIN", "HIGH",
         "LOW", "OPEN", "LAST", "CLOSE", "NEWS", "MATH", "DESK", "WEEK", "TIME", "DATE", "SELL", "BUY",
         "GAIN", "CHART", "WHAT", "WHEN", "WHY", "HOW", "SHOW", "TELL", "VIEW", "GOOD", "BEST", "NEXT",
@@ -2188,42 +2189,116 @@ _SCANNER_LANES = (
 )
 
 
-def _build_scanner_signals_context(days: int = 5, cap: int = 15) -> str:
-    """Open signals from the deterministic scanners plus recent big movers, so chat sees what the scanners found."""
+def _zone_state(spot, low, high, stop) -> str:
+    """Long-side entry-band state from the last stored quote. UNKNOWN when no quote was recorded."""
+    if spot is None or low is None:
+        return "UNKNOWN"
+    if stop and spot <= stop:
+        return "BELOW_STOP"
+    if high and low <= spot <= high:
+        return "IN_ZONE"
+    if spot < low:
+        return "BELOW_ZONE"
+    return "ABOVE_ZONE"
+
+
+def _build_screener_status_context(date_str: str) -> str:
+    """Always-on screener freshness block. Read before claiming a screener run."""
+    try:
+        from src.screener.continuous_screener_daemon import get_continuous_screener_status
+        st = get_continuous_screener_status() or {}
+    except Exception:
+        st = {}
+    raw_dir = config.BASE_DIR / "data" / "raw" / date_str
+
+    def _rows(p):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return len(data) if isinstance(data, list) else 0
+        except Exception:
+            return 0
+
+    long_f = raw_dir / "schwab_survivors.json"
+    short_f = raw_dir / "short_survivors.json"
+    return (
+        f"### 🧭 SCHWAB SCREENER STATUS ({date_str}) — read before claiming a scan:\n"
+        f"- Long manifest: {'schwab_survivors.json (' + str(_rows(long_f)) + ' rows)' if long_f.exists() else 'MISSING'}\n"
+        f"- Short manifest: {'short_survivors.json (' + str(_rows(short_f)) + ' rows)' if short_f.exists() else 'MISSING'}\n"
+        f"- Continuous screener: last_scan={st.get('last_scan_time') or 'never'} | scan_count={st.get('scan_count', 0)} | "
+        f"market_hours={st.get('market_hours')} | paused={st.get('paused')} | status={st.get('last_status') or 'unknown'}\n"
+        f"- If a manifest is MISSING there was NO screener run for this date. Never present survivors.json / the research queue as screener output."
+    )
+
+
+def _build_scanner_signals_context(days: int = 5, cap: int = 15, posture: str = "all", in_zone_only: bool = False) -> str:
+    """Open signals from the deterministic scanners plus recent big movers, so chat sees what the scanners found.
+
+    `posture` narrows the lane: oversold/rsi2, pullback/rr_setup, earnings/drift, or all.
+    `in_zone_only` keeps only rows whose last stored spot is inside the entry band."""
     import sqlite3
+
+    posture_clean = (posture or "all").lower().strip()
+    if posture_clean in ("oversold", "reversal", "rsi2"):
+        lanes = [_SCANNER_LANES[0]]
+    elif posture_clean in ("pullback", "rr_setup", "rr", "dip_buy"):
+        lanes = [_SCANNER_LANES[1]]
+    elif posture_clean in ("earnings", "drift", "pead"):
+        lanes = [_SCANNER_LANES[2]]
+    else:
+        lanes = _SCANNER_LANES
 
     lines: List[str] = []
     try:
         conn = sqlite3.connect(f"file:{config.research_watch_db_path()}?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
-        for label, tag, where in _SCANNER_LANES:
+        for label, tag, where in lanes:
             rows = conn.execute(
-                f"SELECT ticker, date, entry_low, stop, target_1, notes FROM suggestions WHERE {where} "
+                f"SELECT ticker, date, entry_low, entry_high, stop, target_1, live_spot, "
+                f"rr_at_market_at_signal, pb_funnel, gate_status, setup_lane, notes "
+                f"FROM suggestions WHERE {where} "
                 "AND scored_at IS NULL AND date >= date('now', ?) ORDER BY date DESC, ticker LIMIT ?",
                 (f"-{days} days", cap)).fetchall()
             for r in rows:
-                t1 = f", target {r['target_1']:.2f}" if r["target_1"] else ""
-                lines.append(f"- {label} [{tag}] {r['ticker']} {r['date']}: entry {r['entry_low'] or 0:.2f}, "
-                             f"stop {r['stop'] or 0:.2f}{t1}. {(r['notes'] or '')[:160]}")
+                low = r["entry_low"]
+                high = r["entry_high"] or low
+                spot = r["live_spot"]
+                state = _zone_state(spot, low, high, r["stop"])
+                if in_zone_only and state != "IN_ZONE":
+                    continue
+                dist = ((spot / low) - 1.0) * 100.0 if spot and low else None
+                t1 = f", T1 {r['target_1']:.2f}" if r["target_1"] else ""
+                spot_str = f", spot {spot:.2f}" if spot else ", spot UNKNOWN"
+                dist_str = f", {dist:+.1f}% vs entry" if dist is not None else ""
+                rr = f", R:R@mkt {r['rr_at_market_at_signal']:.2f}" if r["rr_at_market_at_signal"] is not None else ""
+                pb = "PB" if r["pb_funnel"] else ("no-PB" if r["pb_funnel"] is False else "PB?")
+                lane = r["setup_lane"] or label
+                lines.append(
+                    f"- {label} [{tag}] {r['ticker']} {r['date']}: {state} | entry {low or 0:.2f}-{high or 0:.2f}, "
+                    f"stop {r['stop'] or 0:.2f}{t1}{spot_str}{dist_str}{rr} | {pb} | gate {r['gate_status'] or '?'} | lane {lane}. "
+                    f"{(r['notes'] or '')[:120]}"
+                )
         conn.close()
     except Exception as e:
         logger.debug(f"Scanner signals unavailable: {e}")
-    try:
-        from src.tracking.catalyst_ledger import db_path as _cat_db
+    if posture_clean in ("all", "mover", "movers"):
+        try:
+            from src.tracking.catalyst_ledger import db_path as _cat_db
 
-        conn = sqlite3.connect(f"file:{_cat_db()}?mode=ro", uri=True, timeout=5)
-        for t, d, dr, mv, cat in conn.execute(
-                "SELECT ticker, date, dir, move_pct, catalyst FROM mover WHERE date >= date('now', ?) "
-                "ORDER BY abs(move_pct) DESC LIMIT ?", (f"-{days} days", cap)):
-            lines.append(f"- MOVER [INFO] {t} {d}: {dr} {mv:+.1f}% over 5 bars; catalyst: {cat or 'none known'}")
-        conn.close()
-    except Exception as e:
-        logger.debug(f"Mover signals unavailable: {e}")
+            conn = sqlite3.connect(f"file:{_cat_db()}?mode=ro", uri=True, timeout=5)
+            for t, d, dr, mv, cat in conn.execute(
+                    "SELECT ticker, date, dir, move_pct, catalyst FROM mover WHERE date >= date('now', ?) "
+                    "ORDER BY abs(move_pct) DESC LIMIT ?", (f"-{days} days", cap)):
+                lines.append(f"- MOVER [INFO] {t} {d}: {dr} {mv:+.1f}% over 5 bars; catalyst: {cat or 'none known'}")
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Mover signals unavailable: {e}")
     if not lines:
         return ""
+    suffix = (f", posture={posture_clean}" if posture_clean != "all" else "") + (", IN_ZONE only" if in_zone_only else "")
     return ("### 🔭 TODAY'S SCANNER SIGNALS (deterministic, open, last "
-            f"{days} days)\nMEASURED = forward/replay evidence behind the lane. UNMEASURED = in-sample only, watch "
-            "and size small. MOVER = information, never an entry.\n" + "\n".join(lines))
+            f"{days} days{suffix})\nMEASURED = forward/replay evidence behind the lane. UNMEASURED = in-sample only, watch "
+            "and size small. MOVER = information, never an entry. IN_ZONE = last stored spot inside the entry band; "
+            "verify with get_realtime_quote before acting.\n" + "\n".join(lines))
 
 
 _DAILY_OVERVIEW_CACHE: Dict[str, Tuple[float, Tuple[str, List[str]]]] = {}
@@ -2349,60 +2424,88 @@ def _build_daily_overview_context(date_str: Optional[str] = None, question: str 
     except Exception as je:
         logger.debug(f"Error querying research jobs: {je}")
 
-    # Check survivors.json and short_survivors.json for active date
+    # Screener manifests only. survivors.json is the research queue (watch_runaway rows);
+    # presenting it as screener output is how chat reported 196 queue names as candidates.
     try:
-        surv_file = config.BASE_DIR / "data" / "raw" / active_date / "survivors.json"
-        short_file = config.BASE_DIR / "data" / "raw" / active_date / "short_survivors.json"
+        raw_date_dir = config.BASE_DIR / "data" / "raw" / active_date
+        long_file = raw_date_dir / "schwab_survivors.json"
+        short_file = raw_date_dir / "short_survivors.json"
+        queue_file = raw_date_dir / "survivors.json"
         surv_rows = []
-        if surv_file.exists():
-            with open(surv_file, "r", encoding="utf-8") as sf:
-                s_data = json.load(sf)
-                if isinstance(s_data, list):
-                    for s in s_data:
-                        if not isinstance(s, dict):
-                            continue
-                        sym = (s.get("Symbol") or s.get("Ticker") or "").upper()
-                        if not sym:
-                            continue
-                        if sym not in today_tickers:
-                            today_tickers.append(sym)
-                        setup = s.get("screener_setup") or s.get("lane") or "Long Setup"
-                        tier = s.get("priority_tier", "")
-                        b_score = s.get("buy_score")
-                        rev_z = s.get("rev_zone_long", 0.0)
-                        is_rev = s.get("is_extreme_reversal", False)
-                        notes = []
-                        if is_rev or rev_z > 0:
-                            notes.append(f"Oversold/Reversal Zone Z{int(rev_z)}")
-                        if b_score is not None:
-                            try:
-                                notes.append(f"Score: {float(b_score):.1f}")
-                            except (ValueError, TypeError):
-                                pass
-                        if tier:
-                            notes.append(str(tier))
-                        note_str = f" ({', '.join(notes)})" if notes else ""
-                        surv_rows.append(f"• **${sym}** [LONG]: {setup}{note_str}")
-
-        if short_file.exists():
-            with open(short_file, "r", encoding="utf-8") as sf:
-                sh_data = json.load(sf)
-                if isinstance(sh_data, list):
-                    for s in sh_data:
-                        if not isinstance(s, dict):
-                            continue
-                        sym = (s.get("Symbol") or s.get("Ticker") or "").upper()
-                        if not sym:
-                            continue
-                        if sym not in today_tickers:
-                            today_tickers.append(sym)
-                        setup = s.get("screener_setup") or s.get("lane") or "Short Setup"
-                        surv_rows.append(f"• **${sym}** [SHORT]: {setup}")
+        for fpath, side_label in ((long_file, "LONG"), (short_file, "SHORT")):
+            if not fpath.exists():
+                continue
+            try:
+                s_data = json.loads(fpath.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(s_data, list):
+                continue
+            for s in s_data:
+                if not isinstance(s, dict):
+                    continue
+                sym = (s.get("Symbol") or s.get("Ticker") or "").upper()
+                if not sym:
+                    continue
+                if sym not in today_tickers:
+                    today_tickers.append(sym)
+                setup = s.get("screener_setup") or s.get("lane") or "Screener Candidate"
+                notes = []
+                if s.get("pb_funnel"):
+                    notes.append("PB")
+                if s.get("is_extreme_reversal") or (s.get("rev_zone_long") or 0) > 0:
+                    notes.append(f"Z{int(s.get('rev_zone_long') or 0)}")
+                if s.get("nr7"):
+                    notes.append("NR7")
+                if s.get("priority_score") is not None:
+                    try:
+                        notes.append(f"Score {float(s['priority_score']):.0f}")
+                    except (ValueError, TypeError):
+                        pass
+                note_str = f" ({', '.join(notes)})" if notes else ""
+                surv_rows.append(f"• **${sym}** [{side_label}]: {setup}{note_str}")
 
         if surv_rows:
+            parts.append(f"### 📋 SCHWAB 1000 SCREENER MANIFEST ({active_date}):\n" + "\n".join(surv_rows))
+        else:
+            try:
+                from src.screener.continuous_screener_daemon import get_continuous_screener_status
+                _st = get_continuous_screener_status() or {}
+                _last = _st.get("last_scan_time") or "never"
+                _status = _st.get("last_status") or "unknown"
+            except Exception:
+                _last, _status = "never", "unknown"
             parts.append(
-                f"### 📋 SCHWAB 1000 AUTONOMOUS SCREENER SURVIVORS ({active_date}):\n"
-                + "\n".join(surv_rows)
+                f"### 📋 SCHWAB 1000 SCREENER MANIFEST ({active_date}):\n"
+                f"• No schwab_survivors.json / short_survivors.json for this date. "
+                f"Continuous screener last_scan={_last}, status={_status}. "
+                f"This is NOT a zero-candidate scan; no scan has run."
+            )
+
+        # The research queue is separate and must never be labeled as screener output.
+        queue_syms = []
+        if queue_file.exists():
+            try:
+                q_data = json.loads(queue_file.read_text(encoding="utf-8"))
+                if isinstance(q_data, list):
+                    for q in q_data:
+                        if not isinstance(q, dict):
+                            continue
+                        if str(q.get("source") or "") in ("schwab_pre_move_scan", "schwab_short_scan"):
+                            continue
+                        sym = (q.get("Symbol") or q.get("Ticker") or "").upper()
+                        if sym:
+                            queue_syms.append(sym)
+            except Exception:
+                pass
+        if queue_syms:
+            uniq = list(dict.fromkeys(queue_syms))
+            parts.append(
+                f"### 🗂️ RESEARCH QUEUE — NOT SCREENER CANDIDATES ({active_date}):\n"
+                f"• {len(uniq)} rows queued by watch_runaway / mover lanes "
+                f"(e.g. {', '.join(uniq[:12])}{'…' if len(uniq) > 12 else ''}).\n"
+                f"• watch_runaway = a name that reached T1 without a fill and needs its levels refreshed. "
+                f"Do NOT present these as entry candidates or as a screener run."
             )
     except Exception as e_surv:
         logger.debug(f"Error loading screener survivors in overview: {e_surv}")
@@ -2899,6 +3002,21 @@ def _build_copilot_context_and_tools(question: str, explicit_ticker: str = None,
 
     context_parts = []
 
+    # 0. Always-on screener freshness + open scanner signals. These are cheap and are the
+    # first thing a "what should I buy" question needs; the heavy daily overview stays gated.
+    try:
+        screener_status_text = _build_screener_status_context(date_str)
+        if screener_status_text:
+            context_parts.append(screener_status_text)
+    except Exception as se:
+        logger.debug(f"Screener status context unavailable: {se}")
+    try:
+        scanner_text = _build_scanner_signals_context()
+        if scanner_text:
+            context_parts.append(scanner_text)
+    except Exception as se:
+        logger.debug(f"Scanner signals context unavailable: {se}")
+
     # 0a. Active Screen / Board Telemetry (User's Currently Visible View / Selection)
     if board_context and board_context.strip():
         context_parts.append(
@@ -3131,9 +3249,6 @@ You MUST follow this exact structure:
         daily_overview_text, today_universe_tickers = _build_daily_overview_context(date_str, question)
         if daily_overview_text:
             context_parts.append(daily_overview_text)
-        scanner_text = _build_scanner_signals_context()
-        if scanner_text:
-            context_parts.insert(0, scanner_text)
 
     # 3. Build live context for each detected ticker (up to 3 symbols).
     # The portfolio copilot answers about the real book only, so per-ticker research dossiers

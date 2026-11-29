@@ -434,9 +434,15 @@ def get_research_queue(date: Optional[str] = None):
                         elif has_report:
                             seen.add(sym)
 
-        # 2. Check survivors.json for target_date
-        surv_file = raw_root / "survivors.json" if raw_root.exists() else None
-        if surv_file and surv_file.exists():
+        # 2. Research queue (survivors.json) + screener manifests for target_date
+        for fname, reason in (
+            ("survivors.json", "Research Queue"),
+            ("schwab_survivors.json", "Screener Survivor"),
+            ("short_survivors.json", "Short Screener Survivor"),
+        ):
+            surv_file = raw_root / fname if raw_root.exists() else None
+            if not surv_file or not surv_file.exists():
+                continue
             try:
                 survs = json.loads(surv_file.read_text(encoding="utf-8"))
                 for s in survs:
@@ -450,7 +456,7 @@ def get_research_queue(date: Optional[str] = None):
                             "status": "NEEDS_SCRAPE",
                             "action": "full",
                             "action_label": "📸 Scrape & Research",
-                            "reason": "Screener Survivor",
+                            "reason": reason,
                             "has_chart": False,
                             "has_report": False,
                         })

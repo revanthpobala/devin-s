@@ -618,11 +618,16 @@ def _sync_to_survivors_file(symbol: str, date_str: str, setup: Optional[str], so
             except Exception as e:
                 logger.warning(f"Failed reading survivors.json for {date_str}: {e}")
 
+        # Dedupe by (ticker, source): a screener candidate and a watch_runaway row for the
+        # same ticker are different records and must coexist.
         existing = {
-            (s.get("Ticker") or s.get("ticker") or s.get("Symbol") or "").upper()
+            (
+                (s.get("Ticker") or s.get("ticker") or s.get("Symbol") or "").upper(),
+                str(s.get("source") or ""),
+            )
             for s in survivors
         }
-        if symbol.upper() not in existing:
+        if (symbol.upper(), source) not in existing:
             survivors.append({
                 "Ticker": symbol.upper(),
                 "source": source,

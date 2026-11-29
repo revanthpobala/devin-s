@@ -486,7 +486,7 @@ def _parse_text_tool_calls(text: str) -> list:
             "detect_candlestick_patterns", "fetch_tastytrade_volatility_and_options",
             "fetch_schwab_options_flow", "fetch_options_flow", "fetch_macro_etf_flow",
             "fetch_schwab_positions", "fetch_filled_trades", "fetch_earnings_release",
-            "fetch_sec_filings", "scrape_tradingview_chart", "query_schwab_screener"
+            "fetch_sec_filings", "scrape_tradingview_chart", "query_schwab_screener", "get_open_signals"
         }
         if any(tool_name in text for tool_name in known_tools):
             tools_regex = '|'.join(re.escape(t) for t in sorted(known_tools, key=len, reverse=True))
@@ -1368,11 +1368,36 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "get_open_signals",
+            "description": (
+                "Deterministic open scanner signals from the research DB (RSI2, R:R setups, earnings drift) with entry zone, stop, T1, "
+                "last stored spot, R:R at market, PB gate, and IN_ZONE status. Use for 'which stocks are oversold and can enter', "
+                "'which stocks can I buy on pullback', or any 'what is actionable' question. posture='oversold' selects the RSI2 lane; "
+                "posture='pullback' selects R:R setups; posture='earnings' selects earnings drift. Set in_zone_only=True to keep only "
+                "signals whose last stored spot is inside the entry band. Verify spot with get_realtime_quote before acting."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "posture": {"type": "string", "enum": ["all", "oversold", "pullback", "earnings", "mover"], "description": "Signal lane filter (default all)."},
+                    "in_zone_only": {"type": "boolean", "description": "Only signals whose last stored spot is inside the entry band."},
+                    "days": {"type": "integer", "description": "Lookback window in days (default 5)."},
+                    "cap": {"type": "integer", "description": "Max rows per lane (default 15)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "query_schwab_screener",
             "description": (
-                "Queries the Schwab 1000 screener candidate pool (983 stocks) and allows on-demand filtering or triggering. "
+                "Reads the Schwab 1000 screener manifest (schwab_survivors.json / short_survivors.json) for a date. "
                 "Filter setups by side ('long', 'short', 'both'), technical posture ('oversold', 'dip_buy', 'pullback', 'breakout', 'short_stall', 'all'), "
-                "or minimum priority score (e.g. 50+). Set trigger_new_scan=True to dispatch a fresh live scan across the Schwab 1000 universe."
+                "or minimum priority score. If the manifest is missing it reports that NO screener run exists for the date; "
+                "it never reads survivors.json, which is the research queue (watch_runaway / mover rows), not screener output. "
+                "Set trigger_new_scan=True to dispatch a fresh live scan across the Schwab 1000 universe."
             ),
             "parameters": {
                 "type": "object",
@@ -1529,42 +1554,69 @@ def query_schwab_screener_tool(
         except Exception as e_scan:
             output_lines.append(f"⚠️ Failed to trigger scan: {e_scan}\n")
 
-    # Load candidates from raw manifests
+    # Screener manifests only. survivors.json is the research queue:
+    # alert_db._sync_to_survivors_file appends watch_runaway rows to it, so it must
+    # never be presented as a screener result (that is how chat reported 196 queue
+    # names as "10 MONITOR candidates").
     raw_dir = config.BASE_DIR / "data" / "raw" / date_str
-    if not raw_dir.exists():
-        all_dates = sorted([d.name for d in (config.BASE_DIR / "data" / "raw").glob("202*") if (d / "survivors.json").exists()], reverse=True)
-        if all_dates:
-            raw_dir = config.BASE_DIR / "data" / "raw" / all_dates[0]
-            date_str = all_dates[0]
+    side_lower = (side or "long").lower()
+    manifest_specs = []
+    if side_lower in ("long", "both"):
+        manifest_specs.append(("LONG", raw_dir / "schwab_survivors.json"))
+    if side_lower in ("short", "both"):
+        manifest_specs.append(("SHORT", raw_dir / "short_survivors.json"))
 
     all_candidates = []
-    side_lower = (side or "long").lower()
+    missing = []
+    loaded = []
+    for scan_side, fpath in manifest_specs:
+        if not fpath.exists():
+            missing.append(fpath.name)
+            continue
+        try:
+            c_list = json.loads(fpath.read_text(encoding="utf-8"))
+            if isinstance(c_list, list):
+                for c in c_list:
+                    if isinstance(c, dict):
+                        c["_scan_side"] = scan_side
+                        all_candidates.append(c)
+                loaded.append(f"{fpath.name} ({len(c_list)} rows)")
+        except Exception as e:
+            output_lines.append(f"⚠️ Could not read {fpath.name}: {e}")
 
-    if side_lower in ("long", "both"):
-        for fname in ["schwab_survivors.json", "survivors.json"]:
-            fpath = raw_dir / fname
-            if fpath.exists():
-                try:
-                    c_list = json.loads(fpath.read_text(encoding="utf-8"))
-                    if isinstance(c_list, list):
-                        for c in c_list:
-                            c["_scan_side"] = "LONG"
-                        all_candidates.extend(c_list)
-                    break
-                except Exception:
-                    pass
+    try:
+        from src.screener.continuous_screener_daemon import get_continuous_screener_status
+        _st = get_continuous_screener_status() or {}
+    except Exception:
+        _st = {}
+    status_line = (
+        f"last_scan={_st.get('last_scan_time') or 'never'} | scan_count={_st.get('scan_count', 0)} | "
+        f"market_hours={_st.get('market_hours')} | paused={_st.get('paused')} | "
+        f"status={_st.get('last_status') or 'unknown'}"
+    )
 
-    if side_lower in ("short", "both"):
-        fpath = raw_dir / "short_survivors.json"
-        if fpath.exists():
-            try:
-                c_list = json.loads(fpath.read_text(encoding="utf-8"))
-                if isinstance(c_list, list):
-                    for c in c_list:
-                        c["_scan_side"] = "SHORT"
-                    all_candidates.extend(c_list)
-            except Exception:
-                pass
+    if not all_candidates:
+        latest = ""
+        try:
+            dates = sorted(
+                [d.name for d in (config.BASE_DIR / "data" / "raw").glob("202*")
+                 if (d / "schwab_survivors.json").exists() or (d / "short_survivors.json").exists()],
+                reverse=True,
+            )
+            if dates:
+                latest = f"\n- Latest screener manifest on disk: {dates[0]}"
+        except Exception:
+            pass
+        output_lines.append(
+            f"### ⚠️ NO SCHWAB SCREENER MANIFEST FOR {date_str}\n"
+            f"- Missing: {', '.join(missing) or 'manifest'}\n"
+            f"- Continuous screener: {status_line}{latest}\n"
+            f"- This is NOT a scan result. survivors.json is the research queue (watch_runaway / mover rows), "
+            f"not screener output; it is deliberately not read here.\n"
+            f"- Do not describe a screener run, candidates, MONITOR tags, or 'no edge' from this. "
+            f"Say no screener run exists for the date."
+        )
+        return "\n".join(output_lines)
 
     posture_clean = (posture or "all").lower().strip()
     filtered = []
@@ -1616,38 +1668,64 @@ def query_schwab_screener_tool(
     )[:top]
 
     if not filtered:
-        output_lines.append(f"No candidates found matching posture='{posture}', side='{side}', min_score={min_score} on {date_str}.")
-        return "\n\n".join(output_lines)
+        output_lines.append(
+            f"No screener candidates matched posture='{posture}', side='{side}', min_score={min_score} "
+            f"in {', '.join(loaded)} on {date_str} ({status_line})."
+        )
+        return "\n".join(output_lines)
 
-    output_lines.append(f"### 🎯 Schwab 1000 Screener Candidates ({side.upper()} | Posture: {posture.upper()} | Date: {date_str})")
-    output_lines.append("| Ticker | Side | Price | Setup Posture | Stage | Stop | T1 Target | Score | Edge / Volatility |")
-    output_lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    output_lines.append(
+        f"### 🎯 Schwab 1000 Screener Candidates ({side.upper()} | Posture: {posture.upper()} | Date: {date_str})\n"
+        f"Source: {', '.join(loaded)} | Continuous screener: {status_line}"
+    )
+    output_lines.append("| Ticker | Side | Price | Entry | Stop | T1 | Score | PB | Stage | Setup | Edge |")
+    output_lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
     for c in filtered:
-        sym = c.get("Symbol") or c.get("Ticker") or ""
+        sym = c.get("Symbol") or c.get("Ticker") or c.get("symbol") or ""
         cand_side = c.get("_scan_side", "LONG")
         px = f"${float(c.get('price', 0)):.2f}" if c.get('price') else "—"
-        setup = c.get("screener_setup") or c.get("lane") or "—"
+        setup = c.get("screener_setup") or c.get("setup_posture") or c.get("lane") or "—"
         stg = f"Stage {c.get('weinstein_stage')}" if c.get('weinstein_stage') else "—"
+        entry_px = c.get("support_level") if cand_side == "LONG" else c.get("ceiling_level")
+        entry = f"${float(entry_px):.2f}" if entry_px else "—"
         stop = f"${float(c.get('stop_level', 0)):.2f}" if c.get('stop_level') else "—"
         t1 = f"${float(c.get('target_level', 0)):.2f}" if c.get('target_level') else "—"
         sc = f"{float(c.get('priority_score', 0)):.1f}" if c.get('priority_score') else "—"
+        pb = "PB" if c.get("pb_funnel") else ("no-PB" if c.get("pb_funnel") is False else "—")
 
         edge_notes = []
         if c.get("is_extreme_reversal") or (c.get("rev_zone_long") or 0) > 0:
             edge_notes.append(f"Connors Z{int(c.get('rev_zone_long', 0))} Reversal")
-        if c.get("pb_funnel"):
-            edge_notes.append("PB Funnel")
         if c.get("nr7"):
             edge_notes.append("NR7 Squeeze")
         tt = c.get("tastytrade") or {}
         if isinstance(tt, dict) and tt.get("iv_rank") is not None:
             edge_notes.append(f"IVR {float(tt['iv_rank']):.0f}%")
-        edge_str = ", ".join(edge_notes) if edge_notes else c.get("priority_tier", "MONITOR")
+        edge_str = ", ".join(edge_notes) or str(c.get("lane") or "—")
 
-        output_lines.append(f"| **${sym}** | {cand_side} | {px} | {setup} | {stg} | {stop} | {t1} | {sc} | {edge_str} |")
+        output_lines.append(
+            f"| **${sym}** | {cand_side} | {px} | {entry} | {stop} | {t1} | {sc} | {pb} | {stg} | {setup} | {edge_str} |"
+        )
 
-    return "\n\n".join(output_lines)
+    return "\n".join(output_lines)
+
+
+def get_open_signals_tool(posture: str = "all", in_zone_only: bool = False, days: int = 5, cap: int = 15) -> str:
+    """Deterministic open scanner signals (RSI2, R:R setups, earnings drift) with in-zone status.
+
+    For 'which stocks are oversold and can enter' this is the measured lane, not the screener manifest.
+    """
+    from src.ui.services.copilot_context import _build_scanner_signals_context
+
+    out = _build_scanner_signals_context(days=days, cap=cap, posture=posture, in_zone_only=in_zone_only)
+    if not out:
+        return (
+            f"No open deterministic scanner signals for posture='{posture}', in_zone_only={in_zone_only} "
+            f"in the last {days} days. For the screener's Connors Z0-Z3 oversold lane, call "
+            f"query_schwab_screener(posture='oversold'); if that manifest is missing, no screener run exists."
+        )
+    return out
 
 
 def execute_python_code_tool(code: str, ticker: str = "AMD", date_str: str = None, is_independent: bool = False) -> str:
@@ -2529,6 +2607,14 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
             res_str = f"TradingView scrape failed for {ticker}: {str(e)}"
         artifact_cache.save(date_str, ticker, cache_key, res_str)
         return res_str
+    elif function_name == "get_open_signals":
+        logger.info(f"Chat executed tool: get_open_signals(posture={args.get('posture', 'all')}, in_zone_only={args.get('in_zone_only', False)})")
+        return get_open_signals_tool(
+            posture=args.get("posture", "all"),
+            in_zone_only=bool(args.get("in_zone_only", False)),
+            days=int(args.get("days", 5)),
+            cap=int(args.get("cap", 15)),
+        )
     elif function_name == "query_schwab_screener":
         side = args.get("side", "long")
         posture = args.get("posture", "all")

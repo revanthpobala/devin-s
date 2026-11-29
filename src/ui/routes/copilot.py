@@ -200,6 +200,62 @@ def _save_chat_turn(session_id: str, ticker: str, date_str: str, role: str, cont
         logger.debug(f"Error saving chat turn: {e}")
 
 
+_META_TOOL_RE = re.compile(
+    r"\b(what tools|which tools|tools did (?:you|u) run|tools (?:you|u) used|tool calls|did (?:you|u) hallucinate|what did (?:you|u) actually run|what did (?:you|u) run)\b",
+    re.IGNORECASE,
+)
+
+
+def _previous_tool_record(session_id: str) -> Optional[dict]:
+    """The previous assistant turn's authoritative tool record (None if no assistant turn)."""
+    try:
+        _init_db()
+        with _get_db() as conn:
+            row = conn.execute(
+                "SELECT content FROM copilot_chat_history WHERE session_id = ? AND role = 'assistant' "
+                "AND content NOT LIKE '<!-- meta:tool_record -->%' "
+                "AND content NOT LIKE 'Tools actually executed in your previous turn:%' "
+                "AND content NOT LIKE 'No tools were executed in your previous turn.%' "
+                "ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        m = re.search(r"<!--\s*tools:\s*(\{.*?\})\s*-->", row[0], re.DOTALL)
+        if not m:
+            return {}
+        return json.loads(m.group(1))
+    except Exception:
+        return None
+
+
+def _format_tool_record_answer(question: str, record: Optional[dict]) -> Optional[str]:
+    """Deterministic answer to 'what tools did you run' / 'did you hallucinate'.
+
+    The model's self-report is unreliable; the server's `<!-- tools -->` record is not.
+    """
+    if not _META_TOOL_RE.search(question or ""):
+        return None
+    tools = (record or {}).get("tools") or []
+    if not tools:
+        record_text = "No tools were executed in your previous turn."
+    else:
+        parts = [f"{t.get('name')} ({int(t.get('ms', 0))}ms, {t.get('chars', 0)} chars)" for t in tools]
+        record_text = "Tools actually executed in your previous turn: " + "; ".join(parts) + "."
+    if re.search(r"hallucinate", question or "", re.IGNORECASE):
+        return (
+            f"{record_text}\n\n"
+            "That record is written by the server, not by the model, so it is authoritative. "
+            "Any screener/price/entry claim in my previous answer that is not backed by those tool results "
+            "or the pre-built desk context was unverified. Do not rely on the model's own claim of which tools ran."
+        )
+    return record_text
+
+
+def _tool_record_answer(question: str, session_id: str) -> Optional[str]:
+    return _format_tool_record_answer(question, _previous_tool_record(session_id))
+
+
 @router.get("/api/copilot/chats/sessions")
 def get_copilot_chat_sessions_endpoint(days: int = 15, ticker: Optional[str] = None):
     """Returns prior chat sessions from the last N days (default 15 days), ordered by most recent."""
@@ -456,6 +512,19 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
 
         initial_ticker = (req.ticker or "").strip().upper()
         session_id = req.session_id or f"sess_{initial_ticker or 'GENERAL'}_{uuid.uuid4().hex[:8]}"
+
+        # Meta questions about tool usage are answered from the server's tool record, not the model.
+        _meta_answer = _tool_record_answer(question_text, session_id)
+        if _meta_answer is not None:
+            _save_chat_turn(session_id, initial_ticker, req.date, "user", question_text)
+            _save_chat_turn(session_id, initial_ticker, req.date, "assistant", f"<!-- meta:tool_record -->\n\n{_meta_answer}")
+
+            async def _meta_stream():
+                yield f"data: {json.dumps({'token': _meta_answer})}\n\n"
+                yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': []})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_meta_stream(), media_type="text/event-stream")
 
         async def token_generator():
             # 1. Immediately yield initial connection event with session_id so client can track/recover in <50ms

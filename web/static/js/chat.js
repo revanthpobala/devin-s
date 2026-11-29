@@ -59,8 +59,37 @@ window.AppChat = {
     if (desk === 'watchlist') return this.buildWatchlistDeskContext();
     if (desk === 'intraday') return this.buildIntradayDeskContext();
     if (desk === 'flow') return this.buildFlowDeskContext();
+    if (desk === 'swing' || desk === 'alerts') return this.buildSwingDeskContext();
 
     return { name: `${this.deskLabel()} Desk`, context: `**ACTIVE DESK:** User is viewing the ${this.deskLabel()} desk. They have not focused a specific ticker, so treat their question as being about this desk's data (not a single stock).` };
+  },
+
+  buildSwingDeskContext() {
+    const swing = window.AppSwing || {};
+    const data = swing._currentScreenerData || {};
+    const cands = swing._currentScreenerCandidates || [];
+    const tide = data.market_tide || {};
+    const lines = [];
+    lines.push(`**SWING / SCHWAB SCREENER DESK — the exact rows on screen (Date: ${data.date || 'today'}, Side: ${data.side || 'LONG'}):**`);
+    if (tide.trend_str) lines.push(`• MARKET TIDE: ${tide.trend_str}`);
+    if (!cands.length) {
+      lines.push('• Screener table: NO candidates on screen. If the table is empty because no scan has run, say so; do not invent candidates.');
+    } else {
+      lines.push(`• ${cands.length} candidates on screen (top 12):`);
+      cands.slice(0, 12).forEach(c => {
+        const sym = c.Ticker || c.Symbol || c.ticker || '?';
+        const px = c.price ? `$${Number(c.price).toFixed(2)}` : '—';
+        const entry = c.support_level ? `$${Number(c.support_level).toFixed(2)}` : '—';
+        const stop = c.stop_level ? `$${Number(c.stop_level).toFixed(2)}` : '—';
+        const t1 = c.target_level ? `$${Number(c.target_level).toFixed(2)}` : '—';
+        const score = c.priority_score != null ? c.priority_score : '—';
+        const pb = c.pb_funnel ? 'PB' : (c.pb_funnel === false ? 'no-PB' : '—');
+        const stage = c.weinstein_stage ? `Stage ${c.weinstein_stage}` : '—';
+        const lane = c.lane || c.screener_setup || '—';
+        lines.push(`  - ${sym}: ${px} | entry ${entry} | stop ${stop} | T1 ${t1} | score ${score} | ${pb} | ${stage} | ${lane}`);
+      });
+    }
+    return { name: 'Swing Screener Desk', context: lines.join('\n') };
   },
 
   buildFlowDeskContext() {

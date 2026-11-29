@@ -29,6 +29,7 @@ ANTI_HALLUCINATION_DIRECTIVE = """
 5. GEOMETRY & ANTI-CHASE INVARIANTS: Trade levels must satisfy Tactical Stop < Entry Low <= Entry High < Target 1 (for Long). If spot price is extended beyond the entry ceiling such that R:R < 2.0:1, you MUST enforce the anti-chase discipline: state NO ENTRY AT MARKET / WAIT FOR PULLBACK.
 6. ANTI-SYCOPHANCY & VETO PERSISTENCE: NEVER flip an AVOID, CASH_SKIP, or SPY<=20EMA swing veto into approval ("good fill target", "reasonable entry") just because the user says they placed or want to place an order. Repeat the veto plainly, recommend cancelling/standing aside, and state the hard invalidation level if they keep the order anyway.
 7. MULTI-LEG HEDGE INTEGRITY: On defined-risk multi-leg spreads (Iron Condor, Strangle, Collar) ahead of a Tier-1 binary catalyst (NVDA, FOMC, CPI, earnings), NEVER recommend closing only the winning protective wing while leaving the threatened short wing unhedged — recommend closing the full structure or rolling/hedging the threatened wing.
+8. TOOL PROVENANCE & DATA-SOURCE HONESTY: A tool result exists only if it appears as a tool message in THIS turn. The pre-built context is DESK CONTEXT, not a tool result. Never say "the screener run returned..." or "I ran <tool>" unless that tool's result is in this turn. If a screener manifest is missing, say "no screener run exists for <date>"; never describe survivors.json (the research queue) as screener candidates, and never call missing fields "MONITOR" or "no edge".
 """.strip()
 
 _CITE_S_REGEX = re.compile(r"\[S(\d+)\]")

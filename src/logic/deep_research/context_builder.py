@@ -311,8 +311,10 @@ def build_daily_alerts_block(ticker: str, raw_dir: Path) -> tuple[str, list[str]
         logger.debug(f"Could not load watch_alerts for {ticker}: {e}")
 
     try:
-        surv_file = raw_dir / "survivors.json"
-        if surv_file.exists():
+        for fname in ("survivors.json", "schwab_survivors.json"):
+            surv_file = raw_dir / fname
+            if not surv_file.exists():
+                continue
             s_data = json.loads(surv_file.read_text(encoding="utf-8"))
             for s_item in s_data:
                 if (s_item.get("Ticker") or s_item.get("ticker") or "").upper() == ticker.upper():
@@ -360,6 +362,12 @@ def build_true_market_and_pead_block(ticker: str, dw_dict: dict, cache_only: boo
                 _ck = (_rce.TOP_K_CORE, _rce.MAX_PER_SECTOR, round(float(_rce.TARGET_VOL_ANNUAL), 4))
                 if isinstance(_rce._CORE_CACHE, tuple) and len(_rce._CORE_CACHE) >= 3 and _rce._CORE_CACHE[0] == _ck:
                     rc = _rce._CORE_CACHE[2]
+                if rc is None:
+                    # A cold RS-Core cache must not silently delete the tape block; compute once.
+                    try:
+                        rc = _rce.compute_rs_core_portfolio()
+                    except Exception:
+                        rc = None
             else:
                 rc = _rce.compute_rs_core_portfolio()
             rg = (rc or {}).get("regime") or {}

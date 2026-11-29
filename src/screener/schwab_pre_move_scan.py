@@ -865,10 +865,13 @@ def save_scan_funnel(funnel_data: Dict[str, Any], date_str: str) -> Path:
 
 
 def save_survivors_manifest(top_picks: List[Dict[str, Any]], date_str: str) -> Path:
-    """Saves qualified survivors into data/raw/<date_str>/survivors.json for UI & pipeline consumption."""
+    """Save the screener snapshot to data/raw/<date_str>/schwab_survivors.json ONLY.
+
+    survivors.json is the research queue (watch_runaway / mover rows appended by
+    alert_db._sync_to_survivors_file). Writing screener output into it both mislabeled the
+    queue as screener candidates and silently dropped queue rows on every scan."""
     out_dir = config.BASE_DIR / "data" / "raw" / date_str
     out_dir.mkdir(parents=True, exist_ok=True)
-    surv_file = out_dir / "survivors.json"
 
     manifest = []
     for p in top_picks:
@@ -921,11 +924,10 @@ def save_survivors_manifest(top_picks: List[Dict[str, Any]], date_str: str) -> P
             }
         )
 
-    surv_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     schwab_file = out_dir / "schwab_survivors.json"
     schwab_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    logger.info(f"Saved {len(manifest)} coiled swing candidates to {surv_file} and {schwab_file}")
-    return surv_file
+    logger.info(f"Saved {len(manifest)} coiled swing candidates to {schwab_file}")
+    return schwab_file
 
 
 def evaluate_short_setup(
