@@ -11,7 +11,10 @@ from typing import Any, Dict, List
 import pandas as pd
 import numpy as np
 import logging
-import talib
+try:
+    import talib
+except ImportError:
+    talib = None  # type: ignore[assignment]
 
 from src.plugins.base_plugin import BaseAnalyticsPlugin
 
@@ -29,7 +32,7 @@ def _run_talib_pattern_recognition(
 ) -> Dict[str, Any]:
     """Execute all 61 official TA-Lib Pattern Recognition routines on OHLCV arrays."""
     n_bars = len(closes)
-    if n_bars < 3:
+    if n_bars < 3 or talib is None:
         return {"active_patterns": [], "pattern_history": []}
 
     pattern_funcs = talib.get_function_groups().get("Pattern Recognition", [])

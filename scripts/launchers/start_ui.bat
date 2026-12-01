@@ -12,6 +12,17 @@ if exist "data\ui_stopped.flag" del /f /q "data\ui_stopped.flag" >nul 2>&1
 
 echo Stopping any stale Cockpit UI / child daemons on port 8050...
 call "%~dp0stop_ui.bat" --quiet
+if errorlevel 1 (
+    net session >nul 2>&1
+    if errorlevel 1 (
+        echo [INFO] Existing process requires Administrator privileges to stop. Elevating...
+        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+        exit /b 0
+    )
+    echo [ERROR] Could not free port 8050 even with Administrator privileges.
+    pause
+    exit /b 1
+)
 if exist "data\ui_stopped.flag" del /f /q "data\ui_stopped.flag" >nul 2>&1
 
 :loop

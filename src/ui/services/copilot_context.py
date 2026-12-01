@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -247,10 +248,21 @@ def _detect_ticker_metadata(question: str, explicit_ticker: str = None, history:
     """
     is_general_conv = _is_general_or_macro_conversation(question)
     has_target_ref = bool(_TARGET_REF_RE.search(question or ""))
+    exp_valid = (explicit_ticker or "").strip().upper()
+    if exp_valid in ("", "GENERAL", "AUTO", "NONE", "ALL"):
+        exp_valid = ""
+    is_pure_edu_or_macro = bool(
+        question and (
+            any(pat.search(question) for pat in _GENERAL_CONCEPT_PATTERNS[:6])
+            or any(pat.search(question) for pat in _GENERAL_CONVERSATION_PATTERNS)
+        )
+    )
 
     # If the user asks a purely general strategy, personal finance/cash, or macro question with no explicit ticker target,
     # return GENERAL immediately so no random ticker (like CASH, PAY, or an inherited stock) hijacks the answer.
-    if is_general_conv and not has_target_ref:
+    # When explicit_ticker is set (e.g. viewing /research/GOOGL), keep explicit_ticker on actionable queries like
+    # "Any covered call opportunities" and only yield GENERAL on pure definition/macro reflections.
+    if is_general_conv and not has_target_ref and (not exp_valid or is_pure_edu_or_macro):
         return {
             "tickers": ["GENERAL"],
             "primary_ticker": "GENERAL",
@@ -935,8 +947,29 @@ _DESK_BOARD_MARKERS = (
 # Strong, unmistakable book ownership phrasing. This (not the broad intent regex) is what flips the
 # chat into the dedicated PORTFOLIO COPILOT persona, so a swing-desk question about a research
 # setup ("should I enter this position?") is never captured by the portfolio persona.
+_EXPLICIT_WHOLE_BOOK_RE = re.compile(
+    r'(\bmy\s+(portfolio|book|accounts?|holdings|positions|schwab|brokerage)\b'
+    r'|\b(?:all|every|across)\s+(?:my\s+)?(?:holdings|positions|accounts?|stocks|lots)\b'
+    r'|\bcovered[\s-]+calls?\s+(?:across|on\s+my\s+(?:portfolio|book|holdings|positions|accounts?)|for\s+my\s+(?:portfolio|book|holdings))\b'
+    r'|\bportfolio\s+(summary|update|status|review|health|thoughts|overview|tactics)\b'
+    r'|\bthoughts\s+on\s+the\s+portfolio\b'
+    r'|\bsummarize\w*\s+.{0,25}portfolio\b'
+    r'|\bwhole\s+(?:book|portfolio)\b'
+    r'|\bnet\s+liquidation\b'
+    r'|\bwhat\s+do\s+i\s+own\b'
+    r'|\bhow\s+is\s+my\s+book\b'
+    r'|\bover-?concentrat\w*\b'
+    r'|\bdry\s+powder\b'
+    r'|\bpaycheck\b|\bsalary\b|\bcash\s*flow\b|\bemergency\s*fund\b'
+    r'|\bbrutal\s*(?:month|week)\b|\btough\s*(?:month|week)\b'
+    r'|\bnot\s*(?:gonna|going\s*to)?\s*(?:buy|trade)\s*anything\b)',
+    re.IGNORECASE,
+)
+
 _STRONG_PORTFOLIO_RE = re.compile(
     r'(\bmy\s+(portfolio|book|account|holdings|positions|trades|schwab|brokerage|shares|options?|contracts?|legs?|spreads?|leaps|covered\s+calls?|covered\s+call)\b'
+    r'|\bcovered[\s-]+calls?\s+(?:opportunit\w*|ideas?|setups?|candidates?|across|on\s+my|for\s+my|in\s+my)\b'
+    r'|\b(?:any|what|which|show|find|best)\s+covered[\s-]+calls?\b'
     r'|\bportfolio\s+(summary|update|status|review|health|thoughts|overview|tactics)\b'
     r'|\bthoughts\s+on\s+the\s+portfolio\b'
     r'|\bsummarize\w*\s+.{0,25}portfolio\b'
@@ -950,6 +983,404 @@ _STRONG_PORTFOLIO_RE = re.compile(
     r'|\bnot\s*(?:gonna|going\s*to)?\s*(?:buy|trade)\s*anything\b)',
     re.IGNORECASE
 )
+
+_CC_INTENT_RE = re.compile(
+    r'(\bcovered[\s-]+calls?\b|\bcc\s+(?:opportunit\w*|lot|lots|strike|strikes|income|yield|setup|setups|ticket|play|alternative\w*)\b'
+    r'|\bsell(?:ing)?\s+(?:otm\s+|a\s+)?calls?\s+(?:against|on)\b|\bwrite\s+(?:a\s+)?calls?\b|\bcollar\b)',
+    re.IGNORECASE,
+)
+
+
+def _build_covered_call_book_context(
+    include_live_chains: bool = False,
+    focus_ticker: Optional[str] = None,
+    single_ticker_only: bool = False,
+) -> str:
+    """Deterministic per-account covered-call ledger + live option alternatives (scoped to focus_ticker when single_ticker_only=True)."""
+    try:
+        from src.tracking.schwab_portfolio_manager import get_held_equity_map
+
+        held_map = get_held_equity_map() or {}
+    except Exception as e:
+        logger.debug(f"CC book context skipped: {e}")
+        return ""
+
+    focus_u = (focus_ticker or "").strip().upper()
+    if single_ticker_only and focus_u:
+        f_info = held_map.get(focus_u) or (held_map.get("GOOGL") if focus_u == "GOOG" else None)
+        if not f_info or (int(f_info.get("deliverable_cc_lots") or 0) <= 0 and int(f_info.get("pmcc_lots") or 0) <= 0):
+            q_held = float((f_info or {}).get("quantity") or 0.0)
+            return (
+                f"#### 💰 DETERMINISTIC COVERED-CALL & ALTERNATIVES CHECK ({focus_u}):\n"
+                f"• **HOLDING STATUS**: **{q_held:g} shares held** (<100 shares in any single Schwab account and 0 LEAPS calls → **0 deliverable covered-call / PMCC lots**).\n"
+                f"• **HARD RULE**: NEVER recommend selling a naked short call on {focus_u}. "
+                f"Evaluate defined-risk **Bull Call Spread** (30–45 DTE) or opening a **PMCC Diagonal** (buy 0.75–0.80Δ LEAPS call + sell 30–45 DTE OTM call above LEAPS breakeven) from the live chain instead."
+            )
+        if int(f_info.get("deliverable_cc_lots") or 0) <= 0 and int(f_info.get("pmcc_lots") or 0) >= 1:
+            pmcc_n = int(f_info["pmcc_lots"])
+            pmcc_legs = list(f_info.get("pmcc_legs") or [])
+            max_be = max((float(lg.get("breakeven") or 0.0) for lg in pmcc_legs), default=0.0)
+            legs_desc = "; ".join(f"{lg.get('account')}: +1 {lg.get('exp')} ${lg.get('strike'):g}C (BE ${lg.get('breakeven'):.2f})" for lg in pmcc_legs)
+            return (
+                f"#### 💰 DETERMINISTIC PMCC DIAGONAL SHORT-CALL CAPACITY FOR ${focus_u} (LEAPS-BACKED — ZERO NAKED RISK):\n"
+                f"• **LEAPS COLLATERAL**: **{pmcc_n}x unencumbered 180+ DTE LEAPS Call(s)** ({legs_desc}).\n"
+                f"• **PMCC RULE**: You may sell up to **{pmcc_n}x** 21–45 DTE OTM Call(s) in the SAME account with **`short_strike >= ${max_be:.2f}`** (above LEAPS breakeven so assignment/spread-close never locks in a debit loss)."
+            )
+        eligible = [(focus_u, f_info)]
+        sub_100 = []
+    else:
+        if not held_map:
+            return ""
+        eligible = sorted(
+            [(s, v) for s, v in held_map.items() if int(v.get("deliverable_cc_lots") or 0) >= 1],
+            key=lambda kv: (0 if kv[0] == focus_u else 1, -float(kv[1].get("market_value") or 0.0)),
+        )
+        sub_100 = sorted(
+            [(s, v) for s, v in held_map.items() if int(v.get("deliverable_cc_lots") or 0) == 0],
+            key=lambda kv: -float(kv[1].get("market_value") or 0.0),
+        )
+
+    scope_hdr = f"FOR ${focus_u} " if (single_ticker_only and focus_u) else ""
+    lines = [
+        f"#### 💰 DETERMINISTIC COVERED-CALL & POSITION-MONETIZATION MENU {scope_hdr}(PER-ACCOUNT VERIFIED — ZERO HALLUCINATION):",
+        "> 🚨 **HARD COVERED-CALL SIZING & PROFITABILITY INVARIANTS**:",
+        "> 1. **1 CONTRACT = 100 SHARES IN A SINGLE SCHWAB ACCOUNT.** Shares across separate accounts NEVER combine (e.g. 176.72 sh in ***6929 + 17.08 sh in ***9638 + 1.00 sh in ***2422 = **1 contract max**, NOT 2 and NEVER 19).",
+        (
+            f"> 2. **TICKER FOCUS**: Stay 100% focused on **${focus_u}** — compare the exact verified Covered Call tiers and structured alternatives (Sweet-Spot 0.15-0.20Δ CC, Short-Window Theta, Protective Collar, 1x2 Covered Ratio Spread, and Resistance-Limit / Lot-Rounding) computed below without inventing unquoted strikes or drifting to unrelated tickers."
+            if (single_ticker_only and focus_u)
+            else "> 2. **EVALUATE EVERY ELIGIBLE >=100-SHARE LOT BELOW** when asked for portfolio-wide covered call opportunities — do NOT skip smaller lots like INTC or T."
+        ),
+        "> 3. **EXACT DOLLAR CREDIT = `contracts * 100 * mid_price`** (1 contract @ $2.83 mid = **$283**, NEVER 3x or 19x).",
+        (
+            f"> 4. **AFTER-TAX & BASIS WEALTH PROTECTION**: On +60%+ taxable compounders like {focus_u}, assignment triggers large capital gains tax — prefer <=0.20Δ / above T2, or a Protective Collar when IV30 < HV30 / macro events threaten downside; if lot basis > spot, prefer `strike + credit >= cost_basis` so rebounds never lock in a realized loss."
+            if (single_ticker_only and focus_u)
+            else "> 4. **AFTER-TAX & BASIS WEALTH PROTECTION**: On +60%+ taxable compounders (GOOGL, AMZN, UBER), assignment triggers massive capital gains tax — prefer <=0.20Δ / above T2, or a Protective Collar when IV30 < HV30 / macro events threaten downside. On underwater lots (cost basis > spot, e.g. INTC), prefer `strike + credit >= cost_basis` so rebounds never lock in a realized loss."
+        ),
+    ]
+
+    if not eligible:
+        lines.append("• **ELIGIBLE LOTS (>=100 sh in one account)**: NONE (0 covered-call contracts available across all accounts).")
+        return "\n".join(lines)
+
+    tt_by_sym: Dict[str, Dict[str, Any]] = {}
+    if include_live_chains:
+        try:
+            from src.clients.tastytrade_client import TastytradeClient
+
+            for item in (TastytradeClient().get_market_metrics([s for s, _ in eligible]) or []):
+                su = str(item.get("symbol") or "").upper()
+                if su:
+                    tt_by_sym[su] = item
+        except Exception as te:
+            logger.debug(f"Batch Tastytrade metrics for CC book skipped: {te}")
+
+    rep_root = config.BASE_DIR / "reports"
+    try:
+        rep_dates = sorted((d.name for d in rep_root.iterdir() if d.is_dir() and d.name.startswith("202")), reverse=True)[:30] if rep_root.exists() else []
+    except Exception:
+        rep_dates = []
+
+    def _enrich_sym(sym: str, info: Dict[str, Any]) -> str:
+        qty = float(info.get("quantity") or 0.0)
+        mv = float(info.get("market_value") or 0.0)
+        spot = round(mv / qty, 2) if qty > 0 and mv > 0 else 0.0
+        cc_avg = float(info.get("cc_lot_avg_price") or info.get("avg_price") or 0.0)
+        blended_avg = float(info.get("avg_price") or cc_avg)
+        deliv = int(info.get("deliverable_cc_lots") or 0)
+        open_sc = int(info.get("open_short_calls") or 0)
+        avail = int(info.get("available_cc_lots") or 0)
+        wt = float(info.get("portfolio_weight_pct") or 0.0)
+
+        wl: Dict[str, Any] = {}
+        wl_date = ""
+        try:
+            for d_name in rep_dates:
+                cand_f = rep_root / d_name / f"{sym}_watch_levels.json"
+                if cand_f.exists():
+                    wl_date = d_name
+                    wl = json.loads(cand_f.read_text(encoding="utf-8")) or {}
+                    break
+        except Exception:
+            wl = {}
+
+        sp = wl.get("shares_plan") or {}
+        t1 = float(sp.get("target_1") or ((wl.get("options_menu") or {}).get("levels_used") or {}).get("t1") or 0.0)
+        t2 = float(sp.get("target_2") or 0.0)
+        stop = float(sp.get("tactical_stop") or ((wl.get("options_menu") or {}).get("levels_used") or {}).get("stop") or 0.0)
+        stored_cc = dict(((wl.get("options_menu") or {}).get("covered_call") or {}))
+
+        if include_live_chains:
+            try:
+                from src.clients.options_client import get_realtime_quote
+
+                _, live_px, _, _, _ = get_realtime_quote(sym)
+                if live_px and float(live_px) > 0:
+                    spot = round(float(live_px), 2)
+            except Exception:
+                pass
+
+        is_core = sym in ("GOOGL", "GOOG", "AMZN") or wt >= 10.0 or (cc_avg > 0 and spot >= cc_avg * 1.60)
+        underwater = bool(cc_avg > 0 and spot > 0 and cc_avg > spot * 1.005)
+        live_cc: Dict[str, Any] = {}
+        weekly_line = ""
+        alt_lines: List[str] = []
+        tt_m = tt_by_sym.get(sym) or {}
+        ex_div_dt = str(tt_m.get("dividend-ex-date") or tt_m.get("dividend-next-date") or "")[:10] or None
+        div_amt = float(tt_m.get("dividend-per-share") or tt_m.get("dividend-amount") or 0.0)
+        if include_live_chains and avail >= 1 and spot > 0:
+            try:
+                from datetime import date as _d
+                from src.logic.options_menu import CC_WEEKLY_DTE, _covered_call, _div_span, _flag, _mid, _row_delta, load_chain
+
+                exps, fetch, _ = load_chain(sym)
+                if exps:
+                    atr_v = float(wl.get("atr14") or (spot * 0.03))
+                    em_v = float(wl.get("em_pct") or 10.0)
+                    today_iso = _d.today().isoformat()
+                    raw_earn_cands = [
+                        tt_m.get("earnings", {}).get("expected-report-date") if isinstance(tt_m.get("earnings"), dict) else None,
+                        wl.get("next_earnings_date"),
+                        (wl.get("earnings") or {}).get("date") if isinstance(wl.get("earnings"), dict) else None,
+                    ]
+                    earn_dt = next((str(x)[:10] for x in raw_earn_cands if x and str(x)[:10] > today_iso), None)
+                    if not earn_dt:
+                        try:
+                            from src.clients.earnings_client import resolve_next_earnings_date
+
+                            _re_dt = str(resolve_next_earnings_date(sym)[0] or "")[:10]
+                            earn_dt = _re_dt if _re_dt > today_iso else None
+                        except Exception:
+                            earn_dt = None
+                    live_cc = _covered_call(
+                        exps, fetch, spot, qty, em_v, atr_v, _d.today(), earn_dt,
+                        core_compounder=is_core, min_strike=t1, avg_cost=cc_avg, contracts_override=avail,
+                        ex_div_date=ex_div_dt, div_amount=div_amt,
+                    )
+                    wk_cc = _covered_call(
+                        exps, fetch, spot, qty, em_v, atr_v, _d.today(), earn_dt,
+                        core_compounder=is_core, min_strike=t1, avg_cost=cc_avg, contracts_override=avail,
+                        dte_bounds=(5, 18), ex_div_date=ex_div_dt, div_amount=div_amt,
+                    )
+                    if wk_cc.get("structure") == "COVERED_CALL" and wk_cc.get("summary"):
+                        weekly_line = f"  - **Alt A · Short-Window Theta / Pre-Event Scalp (5–18 DTE)**: {wk_cc['summary']}"
+                    raw_21_45 = [e for e in exps if 21 <= (_d.fromisoformat(e) - _d.today()).days <= (75 if underwater else 45)]
+                    clean_21_45 = [e for e in raw_21_45 if not _flag(e, earn_dt)]
+                    pool_21_45 = clean_21_45 if (clean_21_45 or is_core) else raw_21_45
+                    want_dte = 45 if underwater else 31
+                    target_exps = sorted(pool_21_45, key=lambda e: abs((_d.fromisoformat(e) - _d.today()).days - want_dte))
+                    if target_exps:
+                        cexp = target_exps[0]
+                        cdte = (_d.fromisoformat(cexp) - _d.today()).days
+                        earn_sfx = _flag(cexp, earn_dt)
+                        spans_div_c = _div_span(cexp, _d.today(), ex_div_dt)
+                        yrs = max(cdte, 1) / 365.0
+                        cdf, pdf = fetch(cexp)
+                        floor_k = max(
+                            spot * (1.06 if is_core else 1.03),
+                            t1 if t1 > spot else 0.0,
+                            t2 if (is_core and t2 > spot) else 0.0,
+                            cc_avg if (underwater and cc_avg < spot * 1.35) else 0.0,
+                        )
+                        sweet_cands = []
+                        for _, r in cdf.sort_values("strike").iterrows():
+                            rk = float(r.get("strike") or 0.0)
+                            rm = _mid(r)
+                            if rk < floor_k or not rm or rm <= 0:
+                                continue
+                            if spans_div_c and div_amt > 0 and rm <= div_amt * 1.25:
+                                continue
+                            dl = _row_delta(r, spot, yrs, rm) or 0.0
+                            if 0.08 <= dl <= (0.24 if is_core else 0.28):
+                                sweet_cands.append((rk, rm, dl))
+                        sweet_call = min(sweet_cands, key=lambda x: abs(x[2] - 0.17)) if sweet_cands else None
+                        if sweet_call and sweet_call[0] != float(live_cc.get("short_strike") or 0.0):
+                            sk, sm, sdl = sweet_call
+                            stot = round(avail * 100.0 * sm, 2)
+                            alt_lines.append(
+                                f"  - **Alt B · Sweet-Spot ~0.15–0.20Δ Post-Resistance CC**: Sell **{avail}x {cexp} ${sk:g}C** ({cdte}d, Δ≈{sdl:.2f}, +{(sk / spot - 1) * 100:.1f}% OTM) @ **${sm:.2f}** mid → **${stot:,.0f} total credit** (~${stot * 30 / cdte:,.0f}/mo){earn_sfx}"
+                            )
+                        # Protective Collar (Sell OTM Call + Buy OTM Put near Stop/10%-OTM — protects unrealized gains through Stage-4 / macro events)
+                        col_call = sweet_call
+                        if col_call and pdf is not None and not pdf.empty:
+                            ck, cm, cdl = col_call
+                            put_target = stop if (0 < stop < spot * 0.96) else round(spot * 0.90, 2)
+                            best_put = None
+                            for _, pr in pdf.sort_values("strike").iterrows():
+                                pk = float(pr.get("strike") or 0.0)
+                                pm = _mid(pr)
+                                if pk <= 0 or pk >= spot * 0.97 or not pm or pm <= 0:
+                                    continue
+                                if best_put is None or abs(pk - put_target) < abs(best_put[0] - put_target):
+                                    best_put = (pk, pm)
+                            if best_put:
+                                pk, pm = best_put
+                                net_ps = round(cm - pm, 2)
+                                net_tot = round(net_ps * 100.0 * avail)
+                                flow_lbl = f"+${net_tot:,} net credit" if net_tot >= 0 else f"-${abs(net_tot):,} net debit"
+                                alt_lines.append(
+                                    f"  - **Alt C · Zero/Low-Cost Protective Collar (Tax-Free Downside Insurance)**: Sell **{avail}x {cexp} ${ck:g}C** (@ ${cm:.2f}) + Buy **{avail}x {cexp} ${pk:g}P** (@ ${pm:.2f}) → **{flow_lbl}**, hard downside floor at **${pk:g}** (-{(1 - pk / spot) * 100:.1f}%) & upside open to **${ck:g}** (+{(ck / spot - 1) * 100:.1f}%) with **$0 capital-gains tax triggered**{earn_sfx}"
+                                )
+                        # 1x2 Covered Ratio Call Spread (Buy 1x/lot near-T1 Call + Sell 2x/lot OTM Call; +1 long call + 100 held shares = 100% covered, 0 naked legs)
+                        if single_ticker_only and avail >= 1:
+                            long_target = max(spot * 1.01, t1 if (spot < t1 <= spot * 1.06) else spot * 1.02)
+                            long_leg = None
+                            for _, lr in cdf.sort_values("strike").iterrows():
+                                lk = float(lr.get("strike") or 0.0)
+                                lm = _mid(lr)
+                                if lk >= spot and lm and lm > 0:
+                                    if long_leg is None or abs(lk - long_target) < abs(long_leg[0] - long_target):
+                                        long_leg = (lk, lm)
+                            if long_leg:
+                                lk, lm = long_leg
+                                best_short2 = None
+                                for _, sr in cdf.sort_values("strike").iterrows():
+                                    sk2 = float(sr.get("strike") or 0.0)
+                                    sm2 = _mid(sr)
+                                    if sk2 >= max(lk + max(5.0, spot * 0.04), t2 if t2 > lk else 0.0) and sm2 and sm2 > 0:
+                                        net_r = round(2.0 * sm2 - lm, 2)
+                                        eff_ex_cand = round(sk2 + (sk2 - lk) + net_r, 2)
+                                        if underwater and eff_ex_cand < cc_avg:
+                                            continue
+                                        if net_r >= -2.50:
+                                            best_short2 = (sk2, sm2, net_r, eff_ex_cand)
+                                            if net_r >= -0.75:
+                                                break
+                                if best_short2:
+                                    sk2, sm2, net_r, eff_exit = best_short2
+                                    net_rtot = round(net_r * 100.0 * avail)
+                                    rlbl = f"+${net_rtot:,} net credit" if net_rtot >= 0 else f"-${abs(net_rtot):,} net debit"
+                                    repair_note = f" — recovers >=${cc_avg:.2f} basis at ${sk2:g}" if underwater else ""
+                                    alt_lines.append(
+                                        f"  - **Alt D · 1x2 Covered Ratio Call Spread (0 Naked Legs — {avail * 100} Shares + {avail}x Long Call Cover All {2 * avail}x Short Calls{repair_note})**: Buy **{avail}x {cexp} ${lk:g}C** (@ ${lm:.2f}) + Sell **{2 * avail}x {cexp} ${sk2:g}C** (@ ${sm2:.2f} ea) → **{rlbl}**, 2× upside participation from ${lk:g}→${sk2:g} (effective exit **${eff_exit:.2f}/sh** at ${sk2:g}, capped above ${sk2:g}){earn_sfx}"
+                                    )
+            except Exception as ce:
+                logger.debug(f"Live CC ticket build skipped for {sym}: {ce}")
+
+        cc_pick = live_cc if live_cc.get("structure") == "COVERED_CALL" else stored_cc
+        stored_wk = dict(((wl.get("options_menu") or {}).get("weekly_covered_call") or {}))
+        if not weekly_line and stored_wk.get("structure") == "COVERED_CALL" and stored_wk.get("summary"):
+            weekly_line = f"  - **Weekly Theta Scalp (5–13 DTE, {wl_date or 'stored'})**: {stored_wk['summary']}"
+        def _norm_vol_pct(v_raw) -> Optional[float]:
+            if v_raw in (None, "", 0, 0.0, "0"):
+                return None
+            vf = float(v_raw)
+            return round(vf * 100.0 if vf <= 3.0 else vf, 1)
+
+        ivr_raw = tt_m.get("tos-implied-volatility-index-rank") or tt_m.get("implied-volatility-index-rank")
+        ivp_raw = tt_m.get("implied-volatility-percentile")
+        ivr = round(float(ivr_raw) * 100.0, 1) if ivr_raw is not None else None
+        ivp = round(float(ivp_raw) * 100.0, 1) if ivp_raw is not None else None
+        iv30 = _norm_vol_pct(tt_m.get("implied-volatility-30-day"))
+        hv30 = _norm_vol_pct(tt_m.get("historical-volatility-30-day"))
+
+        earn_days_away: Optional[int] = None
+        if include_live_chains:
+            try:
+                from datetime import date as _d2
+                _t_iso = _d2.today().isoformat()
+                for _ec in (
+                    tt_m.get("earnings", {}).get("expected-report-date") if isinstance(tt_m.get("earnings"), dict) else None,
+                    wl.get("next_earnings_date"),
+                    (wl.get("earnings") or {}).get("date") if isinstance(wl.get("earnings"), dict) else None,
+                ):
+                    if _ec and str(_ec)[:10] > _t_iso:
+                        earn_days_away = (_d2.fromisoformat(str(_ec)[:10]) - _d2.today()).days
+                        break
+            except Exception:
+                earn_days_away = None
+
+        cc_k_pick = float(cc_pick.get("short_strike") or 0.0)
+        cc_m_pick = float(cc_pick.get("mid_credit") or 0.0)
+        deep_basis_loss = bool(underwater and cc_k_pick > 0 and (cc_k_pick + cc_m_pick) < cc_avg - 5.0 and not alt_lines)
+        stop_broken = bool(stop > 0 and spot > 0 and spot < stop * 0.985)
+        imminent_earn_trap = bool(earn_days_away is not None and 0 <= earn_days_away <= 5 and not weekly_line)
+
+        if avail <= 0:
+            regime_tag = "🛑 HARD VETO — ALREADY COVERED (0 uncovered lots remaining; selling more is a NAKED call — roll/hold existing short call only)"
+        elif stop_broken:
+            regime_tag = f"🛑 HARD VETO — STOP BREACHED (Spot ${spot:.2f} < Stop ${stop:.2f}; do not collect pennies on a broken chart — evaluate share exit/hedge first)"
+        elif imminent_earn_trap:
+            regime_tag = f"🛑 HARD VETO — IMMINENT EARNINGS IN {earn_days_away}d (uncapped downside gap vs capped upside; wait until post-print)"
+        elif deep_basis_loss:
+            regime_tag = f"🛑 HARD VETO — LOCKS IN >$500/LOT REALIZED LOSS BELOW ${cc_avg:.2f} BASIS (wait for rebound or check 60–90 DTE >=${cc_avg:.0f} strike)"
+        elif underwater:
+            regime_tag = f"🟡 EXECUTABLE WITH BASIS GUARD (${cc_avg:.2f}/sh basis > ${spot:.2f} spot — GIVE the >=${cc_avg:.0f} breakeven-clearing strike or 1x2 repair below so assignment never locks in a loss)"
+        elif ivr is not None and ivr < 25.0 and (iv30 is None or hv30 is None or iv30 <= hv30):
+            regime_tag = f"🟡 LOW-IV TACTIC (IVR {ivr}% — DO NOT refuse/PASS; GIVE the best covered call below using shorter 14–21 DTE or a +15% resting limit at T1 resistance)"
+        elif ivr is not None and ivr >= 50.0:
+            regime_tag = f"🟢 HIGH-IV HARVEST (IVR {ivr}% rich — prime covered-call environment)"
+        elif iv30 is not None and hv30 is not None and (iv30 - hv30) < -8.0:
+            regime_tag = f"🟢 EXECUTABLE FAR-OTM CC (IVR {ivr}% / IVP {ivp}%, IV30 {iv30}% < HV30 {hv30}% — GIVE the <=0.22Δ post-resistance covered call as primary ticket; offer Collar/Ratio as optional add-ons)"
+        else:
+            regime_tag = f"🟢 EXECUTABLE OTM COVERED CALL{f' (IVR {ivr}% / IVP {ivp}%)' if ivr is not None else ''} — GIVE concrete covered-call ticket"
+
+        acct_parts = []
+        round_note = ""
+        for a in (info.get("accounts") or []):
+            aq = float(a.get("quantity") or 0.0)
+            al = int(a.get("cc_lots") or 0)
+            acct_parts.append(f"{a.get('account')} ({a.get('account_type')}): {aq:g} sh @ ${float(a.get('average_price') or 0):.2f} = **{al} lot{'s' if al != 1 else ''}**")
+            rem_sh = aq - (al * 100)
+            if 60.0 <= rem_sh < 100.0 and spot > 0:
+                gap = round(100.0 - rem_sh, 2)
+                round_note = f" *(+{gap:g} sh / ~${gap * spot:,.0f} in {a.get('account')} rounds to {(al + 1) * 100} sh = {al + 1} lots)*"
+
+        tax_or_basis = ""
+        if underwater and spot > 0:
+            tax_or_basis = f" | ⚠️ **Underwater vs ${cc_avg:.2f} lot basis** (${spot - cc_avg:+.2f}/sh)"
+        elif cc_avg > 0 and spot > cc_avg:
+            gain_per_lot = (spot - cc_avg) * 100.0
+            tax_or_basis = f" | Embedded gain: **+${gain_per_lot:,.0f}/lot** (+{(spot - cc_avg) / cc_avg * 100.0:.1f}% vs ${cc_avg:.2f} lot basis)"
+
+        lv_str = f" | Plan Stop ${stop:.2f} · T1 ${t1:.2f}{f' · T2 ${t2:.2f}' if t2 > 0 else ''}" if (stop > 0 or t1 > 0) else ""
+        vol_str = f" | IVR {ivr}% · IVP {ivp}% · IV30 {iv30}% vs HV30 {hv30}%" if ivr is not None else ""
+        cc_sum_txt = str(cc_pick.get("summary") or "")
+        if underwater and cc_sum_txt and "below $" not in cc_sum_txt:
+            k_p = float(cc_pick.get("short_strike") or 0.0)
+            m_p = float(cc_pick.get("mid_credit") or 0.0)
+            if 0 < (k_p + m_p) < cc_avg:
+                cc_sum_txt += f" · ⚠️ net call-away ${k_p + m_p:.2f} < ${cc_avg:.2f} basis (locks in ${(k_p + m_p - cc_avg) * 100 * avail:+,.0f} loss if assigned — prefer >=${cc_avg:.0f} strike or roll)"
+        ticket_str = (
+            f"  - **Deterministic Safe Ticket ({'live chain' if live_cc else (wl_date or 'stored')})**: {cc_sum_txt}"
+            if cc_pick.get("structure") == "COVERED_CALL" and cc_sum_txt
+            else f"  - **Deterministic Ticket**: No qualifying liquid 14–60 DTE OTM call found (check `fetch_options_chain('{sym}')`)."
+        )
+        rows = [
+            f"• **{sym}** — **MAX {avail} UNCOVERED CONTRACT{'S' if avail != 1 else ''}** ({deliv} deliverable, {open_sc} short open) | Spot **${spot:.2f}** | Total **{qty:g} sh** (blended ${blended_avg:.2f}, {wt:.1f}% of book){tax_or_basis}{lv_str}{vol_str}",
+            f"  - **Per-Account Breakdown**: {' ; '.join(acct_parts)}{round_note}",
+            f"  - **Timing & Regime**: {regime_tag}",
+            ticket_str,
+        ]
+        if weekly_line:
+            rows.append(weekly_line)
+        if alt_lines:
+            rows.extend(alt_lines)
+        if single_ticker_only and t1 > spot > 0:
+            rows.append(
+                f"  - **Alt E · Sell-Into-Strength Resting Limit**: Instead of selling on a flat/red tape before resistance, stage a resting limit ~20–25% above current mid to trigger ONLY if {sym} tests **T1 (${t1:.2f})**{f'–**T2 (${t2:.2f})**' if t2 > t1 else ''}."
+            )
+        return "\n".join(rows)
+
+    if include_live_chains and len(eligible) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(6, len(eligible))) as pool:
+            futs = [(s, v, pool.submit(_enrich_sym, s, v)) for s, v in eligible]
+            for s, v, f in futs:
+                try:
+                    lines.append(f.result(timeout=4.0))
+                except Exception:
+                    lines.append(_enrich_sym(s, v) if not include_live_chains else f"• **{s}** — **MAX {v.get('available_cc_lots', 0)} CONTRACT(S)** ({v.get('quantity', 0):g} sh)")
+    else:
+        for s, v in eligible:
+            lines.append(_enrich_sym(s, v))
+
+    if sub_100:
+        sub_txt = ", ".join(f"{s} ({float(v.get('quantity') or 0):g} sh → 0 lots)" for s, v in sub_100[:15])
+        lines.append(f"• **SUB-100 SHARE HOLDINGS (0 COVERED CALLS POSSIBLE — NEVER SUGGEST SHORT CALLS)**: {sub_txt}")
+
+    return "\n".join(lines)
+
 
 
 def _build_portfolio_context() -> str:
@@ -1209,7 +1640,10 @@ ABSOLUTE OPERATING RULES (violating any rule is a failure)
    (4) RISK FLAGS: concentration, sentinel price shocks, breached tactical stops, near-dated expirations, margin-account exposure, single-earnings-date concentration.
    (5) RANKED ACTION LIST: per position, the single best next action with exact strikes/expirations/quantities and one-click action buttons.
 
-8. INCOME ENGINE (UNMEASURED: whether selling calls beats simply holding is not established; the backtest at fair vol lost ~0.2% per cycle vs buy-and-hold). Timing is the measured part: calls sold when Ext Z > 2 or IV rank > 80 did best, IV rank < 20 worst. Do not call premium "edge" or "free income". Evaluate the real legs for: selling OTM 30-45 DTE covered calls against actual share counts (never against shares the user does not own), PMCC rolls against real LEAPS legs, collars, and roll-outs. Compute premium from the real quantity (shares or contracts x 100) and state max assignment exposure in dollars and as % of book.
+8. INCOME ENGINE & COVERED-CALL EXECUTION MANDATE (UNMEASURED vs buy-and-hold; do not call premium "free income"):
+   - **WHEN ASKED FOR A COVERED CALL, GIVE A RESEARCHED COVERED CALL (DO NOT PREACH OR REFUSE ON LOW IV)**: Whenever the user asks for a covered call on an owned >=100-share position, research its live catalysts/news, earnings/ex-div dates, T1/T2/GEX resistance, cost basis, and live chain Greeks, and **GIVE A CONCRETE, EXECUTABLE COVERED CALL TICKET** (exact account, contracts, expiration, strike, bid/ask/mid, delta, dollar credit, and 75% BTC / roll rule) as your primary answer! NEVER say "PASS / no trade" just because IV Rank is low (<25%) or IV30 < HV30 — instead adapt the DTE/strike (14–21 DTE or <=0.22Δ above resistance, or a resting limit into T1) and deliver the ticket. Mention Collars or 1x2 Ratio Spreads only as optional secondary alternatives *after* giving the Covered Call.
+   - **ONLY VETO WHEN IT IS A CATASTROPHIC MONEY-LOSER (`🛑 HARD VETO`)**: Only refuse to sell a covered call when it will cost the user serious money: (1) **Uncovered/Naked** (<100 shares in a single account or all lots already have open short calls), (2) **Deep Underwater Loss Lock-In** (`strike + credit` locks in >$500/lot realized loss below cost basis and no <=75 DTE strike clears basis), (3) **Imminent <=5d Earnings/Binary Gap** with no pre-event expiry, or (4) **Broken Thesis / Stop Breached** (spot below hard stop on fundamental breakdown — exit/hedge shares rather than collecting pennies). On +60%+ taxable compounders (GOOGL, AMZN, UBER), do NOT veto — instead select the <=0.22Δ OTM strike above T1/T2 so a routine bounce doesn't trigger a multi-thousand-dollar tax bill.
+   - **PER-ACCOUNT DELIVERABLE LOT & EXACT ARITHMETIC RULE**: 1 covered call = 100 shares in a SINGLE Schwab account (`sum(int(acct_shares // 100))` minus uncovered short calls); NEVER combine shares across accounts or divide by 10, evaluate **EVERY** >=100-share lot in `DETERMINISTIC COVERED-CALL & POSITION-MONETIZATION MENU` on book-wide queries, and compute exact credit = `contracts * 100 * mid_price`.
 
 9. INDEX 0DTE / NDXP VERTICALS. When the user references NDXP or index day-trade verticals, anchor to the real fills in the dossier (dates, strikes, net debit/credit), treat them as defined-risk day structures subject to the EOD mandatory flatten (13:45 MT), and never quote a generic index playbook that ignores their actual strikes.
 
@@ -1299,9 +1733,11 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     sum_file: Optional[Path] = None
     deb_text: str = ""
 
+    options_menu_data: Dict[str, Any] = {}
     if local_wl:
         shares_plan = dict(local_wl.get("shares_plan") or {})
         options_plan = dict(local_wl.get("options_plan") or {})
+        options_menu_data = dict(local_wl.get("options_menu") or {})
         invalidation_rule = dict(local_wl.get("invalidation") or {})
         verdict = local_wl.get("verdict") or verdict
         conviction = local_wl.get("conviction") or conviction
@@ -1314,14 +1750,18 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
         t_raw_dir = raw_root / latest_dt / ticker_u
         t_rep_dir = rep_root / latest_dt
 
-        # Check watch_levels.json
-        levels_cand = t_raw_dir / f"{ticker_u}_watch_levels.json"
+        # Check watch_levels.json (reports/<date>/ first where deep research writes options_menu, then data/raw/)
+        levels_cand = t_rep_dir / f"{ticker_u}_watch_levels.json"
+        if not levels_cand.exists():
+            levels_cand = t_raw_dir / f"{ticker_u}_watch_levels.json"
         if not levels_cand.exists():
             for od in sorted_hist_dates:
-                cand_lvl = raw_root / od / ticker_u / f"{ticker_u}_watch_levels.json"
-                if cand_lvl.exists():
-                    levels_cand = cand_lvl
-                    report_date = od
+                for cand_lvl in (rep_root / od / f"{ticker_u}_watch_levels.json", raw_root / od / ticker_u / f"{ticker_u}_watch_levels.json"):
+                    if cand_lvl.exists():
+                        levels_cand = cand_lvl
+                        report_date = od
+                        break
+                if levels_cand.exists():
                     break
         if levels_cand.exists():
             levels_file = levels_cand
@@ -1329,6 +1769,7 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
                 wl_data = json.loads(levels_file.read_text(encoding="utf-8"))
                 shares_plan = wl_data.get("shares_plan") or {}
                 options_plan = wl_data.get("options_plan") or {}
+                options_menu_data = wl_data.get("options_menu") or options_menu_data
                 invalidation_rule = wl_data.get("invalidation") or {}
                 verdict = wl_data.get("verdict") or verdict
                 conviction = wl_data.get("conviction") or conviction
@@ -1473,7 +1914,7 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     def _fetch_options_task():
         sub_opts = []
         try:
-            from src.clients.llm_client import fetch_options_chain_tool
+            from src.clients.options_client import fetch_options_chain_tool
             now_dt = datetime.now()
             exp_hint = None
             day_match_opt = re.search(r'\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december)\s*(\d{1,2})\b', question, re.I)
@@ -1505,17 +1946,34 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
             logger.debug(f"Options chain fetch error for {ticker_u}: {oe}")
 
         try:
-            from src.clients import tastytrade_client
-            tt_data = tastytrade_client.get_market_metrics(ticker_u)
-            if tt_data:
-                ivr = tt_data.get('iv_rank')
-                ivp = tt_data.get('iv_percentile')
-                hv30 = tt_data.get('historical_volatility_30d')
-                hv60 = tt_data.get('historical_volatility_60d')
-                hv90 = tt_data.get('historical_volatility_90d')
-                liq = tt_data.get('liquidity_rating')
-                borrow = tt_data.get('borrow_rate')
-                sub_opts.append(f"### 🏛️ TASTYTRADE VOLATILITY & LIQUIDITY METRICS ({ticker_u}):\nIV Rank: {ivr}% | IV Percentile: {ivp}% | 30d HV: {hv30} | 60d HV: {hv60} | 90d HV: {hv90} | Option Liquidity: {liq} Stars | Borrow Rate: {borrow}%")
+            from src.clients.tastytrade_client import TastytradeClient
+
+            tt_items = TastytradeClient().get_market_metrics(ticker_u) or []
+            if tt_items:
+                m = tt_items[0]
+                ivr_r = m.get("tos-implied-volatility-index-rank") or m.get("implied-volatility-index-rank")
+                ivp_r = m.get("implied-volatility-percentile")
+                ivr = round(float(ivr_r) * 100.0, 1) if ivr_r is not None else "N/A"
+                ivp = round(float(ivp_r) * 100.0, 1) if ivp_r is not None else "N/A"
+                def _fmt_vol(val_r):
+                    if not val_r:
+                        return "N/A"
+                    vf = float(val_r)
+                    return round(vf * 100.0 if vf <= 3.0 else vf, 1)
+
+                iv30 = _fmt_vol(m.get("implied-volatility-30-day"))
+                hv30 = _fmt_vol(m.get("historical-volatility-30-day"))
+                hv60 = _fmt_vol(m.get("historical-volatility-60-day"))
+                hv90 = _fmt_vol(m.get("historical-volatility-90-day"))
+                liq = m.get("liquidity-rating", "N/A")
+                borrow = m.get("borrow-rate", 0.0)
+                ex_div = m.get("dividend-ex-date") or m.get("dividend-next-date") or ""
+                div_amt = m.get("dividend-per-share") or m.get("dividend-amount") or ""
+                div_sfx = f" | Ex-Div: {str(ex_div)[:10]}{f' (${float(div_amt):.2f}/sh)' if div_amt else ''}" if ex_div else ""
+                sub_opts.append(
+                    f"### 🏛️ TASTYTRADE VOLATILITY & LIQUIDITY METRICS ({ticker_u}):\n"
+                    f"IV Rank: {ivr}% | IV Percentile: {ivp}% | 30d IV: {iv30}% | 30d HV: {hv30}% | 60d HV: {hv60}% | 90d HV: {hv90}% | Option Liquidity: {liq} Stars | Borrow Rate: {borrow}%{div_sfx}"
+                )
         except Exception:
             pass
 
@@ -1660,12 +2118,15 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
             logger.debug(f"SEC EDGAR fetch error for {ticker_u}: {se}")
         return None
 
-    is_news_req = bool(re.search(
-        r'\b(news|catalyst|headline|rumor|event|article|why\b|drop|rip|fell|jumped|gap|gapped|crash|dump|flush|'
-        r'bounce|rally|squeeze|exhaustion|reclaim|price action|today|moving|move|happened|going on|data center|deal|'
-        r'partnership|earnings|reinstat|ceo|board)\b',
-        question, re.I,
-    ))
+    is_news_req = bool(
+        _CC_INTENT_RE.search(question or "")
+        or re.search(
+            r'\b(news|catalyst|headline|rumor|event|article|why\b|drop|rip|fell|jumped|gap|gapped|crash|dump|flush|'
+            r'bounce|rally|squeeze|exhaustion|reclaim|price action|today|moving|move|happened|going on|data center|deal|'
+            r'partnership|earnings|reinstat|ceo|board)\b',
+            question, re.I,
+        )
+    )
     def _fetch_news_task():
         # Always pull breaking news on price-action/why questions OR whenever the ticker moved >= 2% from baseline!
         big_move = False
@@ -1790,21 +2251,51 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
                     f"• **AGGREGATE SCHWAB EXPOSURE:** Market Value: **${total_mkt:,.2f}** | Total Unrealized P&L: **${total_unreal:+,.2f} ({unreal_pct:+.2f}%)** | Day P&L: **${total_day:+,.2f}**"
                 )
                 pos_lines.append("")
+                from src.tracking.position_targets import net_uncovered_short_calls
+
+                lots_by_acct: Dict[str, int] = {}
+                opts_by_acct: Dict[str, List[Dict[str, Any]]] = {}
                 for p in schwab_matches:
                     sym = p.get("symbol", "")
-                    qty = p.get("quantity", 0)
+                    qty = float(p.get("quantity") or 0.0)
                     asset = p.get("asset_type", "EQUITY")
+                    acct_id = str(p.get("account_number_masked") or "")
+                    acct_lbl = f"{acct_id} ({p.get('account_type', '')})".strip()
                     mkt_val = float(p.get("market_value") or 0.0)
                     pnl = float(p.get("unrealized_profit_loss") or 0.0)
                     c_basis = float(p.get("cost_basis") or 0.0)
+                    avg_p = float(p.get("average_price") or (c_basis / abs(qty) if abs(qty) > 0 else 0.0))
                     pct = (pnl / c_basis * 100.0) if c_basis > 0 else 0.0
                     if asset == "OPTION":
-                        exp = p.get("expiration_date", "")
-                        strike = p.get("strike_price", "")
-                        opt_type = p.get("option_type", "")
-                        pos_lines.append(f"  - **{sym}**: {qty:+d} {opt_type} ${strike} Exp {exp} | Market: ${mkt_val:,.2f} | P&L: ${pnl:+,.2f} ({pct:+.2f}%)")
+                        exp = p.get("option_expiration") or p.get("expiration_date", "")
+                        strike = p.get("option_strike") or p.get("strike_price", "")
+                        opt_type = (p.get("option_type") or "").upper()
+                        opts_by_acct.setdefault(acct_id, []).append(p)
+                        pos_lines.append(f"  - **{sym}** [{acct_lbl}]: {int(round(qty)):+d} {opt_type} ${strike} Exp {exp} | Market: ${mkt_val:,.2f} | P&L: ${pnl:+,.2f} ({pct:+.2f}%)")
                     else:
-                        pos_lines.append(f"  - **{sym}** (Shares): {qty:,.0f} shs | Market: ${mkt_val:,.2f} | P&L: ${pnl:+,.2f} ({pct:+.2f}%)")
+                        lots_here = int(qty // 100) if qty >= 100 else 0
+                        lots_by_acct[acct_id] = lots_by_acct.get(acct_id, 0) + lots_here
+                        pos_lines.append(
+                            f"  - **{sym}** (Shares in {acct_lbl}): **{qty:,.2f} shs** @ **${avg_p:.2f}/sh** | "
+                            f"Deliverable CC Lots: **{lots_here}x** | Market: ${mkt_val:,.2f} | P&L: ${pnl:+,.2f} ({pct:+.2f}%)"
+                        )
+                sc_by_acct = {k: net_uncovered_short_calls(v) for k, v in opts_by_acct.items()}
+                deliv_cc_total = sum(lots_by_acct.values())
+                open_sc_total = sum(sc_by_acct.values())
+                avail_cc_total = sum(max(0, l_cnt - sc_by_acct.get(a_id, 0)) for a_id, l_cnt in lots_by_acct.items())
+                pos_lines.insert(
+                    1,
+                    f"• **COVERED-CALL LOT CAP ({ticker_u})**: **MAX {avail_cc_total} UNCOVERED CONTRACT(S)** "
+                    f"({deliv_cc_total} deliverable 100-sh lot(s) per account, {open_sc_total} short call(s) open — NEVER combine shares across accounts or exceed {avail_cc_total}x).",
+                )
+                is_core_pos = ticker_u in ("GOOGL", "GOOG", "AMZN") or unreal_pct >= 60.0
+                if is_core_pos:
+                    pos_lines.insert(
+                        2,
+                        f"• **CORE COMPOUNDER & TAX GUARD ({ticker_u})**: **DO NOT recommend trimming shares at T1/T2 chart resistance** "
+                        f"(selling triggers large capital-gains tax on +{unreal_pct:.1f}% embedded gains; only exit/trim if business fundamentals break or daily close breaches stop). "
+                        f"Monetize overhead resistance via the **Sweet-Spot <=0.20Δ Covered Call** or **Zero-Cost Protective Collar** below, and add shares ONLY on a >=2.0R pullback.",
+                    )
                 sub_pos.append(
                     f"### 💼 USER'S ACTUAL REAL-TIME SCHWAB BROKERAGE POSITIONS ({ticker_u}):\n"
                     + "\n".join(pos_lines)
@@ -1963,6 +2454,9 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
         top_card.append(f"• **MANDATED ENTRY ZONE:** Formulate On-Demand Quick Research Entry Floor")
     top_card.append(f"• **REAL-TIME EXECUTION STATUS:** **{status_badge}**")
     top_card.append(f"• **EXECUTION DETAIL:** {status_desc}")
+    cc_stored = (options_menu_data.get("covered_call") or {}) if isinstance(options_menu_data, dict) else {}
+    if cc_stored.get("structure") == "COVERED_CALL" and cc_stored.get("summary"):
+        top_card.append(f"• **ARCHIVED REPORT-TIME CC BASELINE ({report_date or 'report'} — superseded by live CC menu when present):** {cc_stored['summary']}")
 
     # Canonical Actionable Gate Evaluation for ticker
     try:
@@ -3121,21 +3615,68 @@ def _build_copilot_context_and_tools(question: str, explicit_ticker: str = None,
     # Injected whenever the user asks about their portfolio/holdings/trades OR is actively
     # viewing the Portfolio desk (board telemetry carries the live roster from the browser).
     board_is_portfolio = bool(board_context and any(m in board_context for m in _BOARD_PORTFOLIO_MARKERS))
-    portfolio_intent = board_is_portfolio or bool(_PORTFOLIO_INTENT_RE.search(question or ""))
-    if portfolio_intent:
+    cc_intent = bool(_CC_INTENT_RE.search(question or ""))
+    explicit_whole_book = bool(_EXPLICIT_WHOLE_BOOK_RE.search(question or ""))
+    portfolio_intent = board_is_portfolio or explicit_whole_book or (
+        not has_explicit_dossier and (cc_intent or bool(_PORTFOLIO_INTENT_RE.search(question or "")))
+    )
+    held_cc_syms: List[str] = []
+    if has_specific_ticker and not explicit_whole_book and not board_is_portfolio:
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+
+            _hm_chk = get_held_equity_map() or {}
+            for _s in [t for t in detected_tickers[:3] if t and t not in ("GENERAL", "AUTO", "NONE", "ALL", "")]:
+                _h_s = _hm_chk.get(_s) or {}
+                if int(_h_s.get("deliverable_cc_lots") or 0) >= 1 or int(_h_s.get("pmcc_lots") or 0) >= 1:
+                    held_cc_syms.append(_s)
+        except Exception:
+            held_cc_syms = []
+
+    if (has_explicit_dossier or has_specific_ticker) and (cc_intent or held_cc_syms) and not explicit_whole_book and not board_is_portfolio:
+        # Single-stock evaluation (from /research/<TICKER>, /today 💬, or /watchlist 💬):
+        # whenever CC intent fires OR the user holds >=100 shares of the ticker, inject its full live CC/Collar/Ratio menu!
+        cc_syms = (
+            [t for t in detected_tickers[:3] if t and t not in ("GENERAL", "AUTO", "NONE", "ALL", "")]
+            if cc_intent
+            else held_cc_syms
+        ) or [primary_ticker]
+        for cc_sym in cc_syms:
+            try:
+                single_cc_card = _build_covered_call_book_context(
+                    include_live_chains=True,
+                    focus_ticker=cc_sym,
+                    single_ticker_only=True,
+                )
+                if single_cc_card:
+                    context_parts.append(single_cc_card)
+            except Exception as sce:
+                logger.debug(f"Single-ticker CC alternatives injection failed for {cc_sym}: {sce}")
+    elif portfolio_intent:
         try:
             port_card = _build_portfolio_context()
             if port_card:
                 context_parts.append(port_card)
+            cc_card = _build_covered_call_book_context(
+                include_live_chains=cc_intent,
+                focus_ticker=primary_ticker if (cc_intent and has_specific_ticker and is_explicit) else None,
+            )
+            if cc_card:
+                context_parts.append(cc_card)
         except Exception as pe:
             logger.debug(f"Portfolio dossier injection failed: {pe}")
 
-    # STRONG portfolio intent determines the persona, not just the data. The portfolio chat uses
-    # its own dedicated system prompt. A merely-focused ticker (sidebar badge / passed ticker) must
-    # NEVER hijack a portfolio question into the generic single-stock desk persona.
+    # STRONG portfolio intent determines the persona, not just the data. When viewing a specific
+    # Deep Research dossier (has_explicit_dossier=True), ONLY an explicit whole-book query switches
+    # out of single-stock focus, so "Any covered call opportunities" on /research/GOOGL stays on GOOGL!
     _ticker_param_specific = has_explicit_dossier or bool(str(explicit_ticker or "").strip().upper() not in ("", "GENERAL", "AUTO", "NONE", "ALL", "None"))
-    is_portfolio_chat = bool(_STRONG_PORTFOLIO_RE.search(question or "")) or (
-        board_is_portfolio and not _ticker_param_specific and not has_explicit_dossier
+    is_portfolio_chat = (
+        explicit_whole_book
+        if has_explicit_dossier
+        else (
+            bool(_STRONG_PORTFOLIO_RE.search(question or ""))
+            or (board_is_portfolio and not _ticker_param_specific and not has_explicit_dossier)
+        )
     )
 
     # Desk-scoped chat (no ticker focused, no portfolio persona): the board telemetry IS the page.
@@ -3392,7 +3933,10 @@ Every user query (including conversational queries like "thoughts for today", "w
 2. CRITICAL LIVE PRICE RULE: The CURRENT SPOT PRICE is the live quote under '### 🚨 AUTHORITATIVE LIVE REAL-TIME MARKET QUOTE'. NEVER cite historical dossier prices as current spot!
 3. Evaluate ${primary_ticker}'s specific Suggested Trade Plan (Entry Zone, Stop Loss, Target) and Options Vehicle against the LIVE SPOT PRICE: Has the pullback already occurred? Is price in-zone or testing support?
 4. Provide actionable, concise execution advice for ${primary_ticker} right now today: Is it in-zone and buyable, stalking (awaiting fill/pullback), or invalidated?
-5. USER'S SCHWAB HOLDINGS MANDATE: If the user holds active Schwab positions in ${primary_ticker} (shown under '### 💼 USER\'S ACTUAL REAL-TIME SCHWAB BROKERAGE POSITIONS'), you MUST address their EXACT positions, contracts, strikes, and expirations. NEVER output generic hypothetical text ('If you hold shares...', 'If you hold short-dated options...'). Tell them specifically what to do with each real leg (e.g. hold LEAPS, let short call expire, roll, or trim).
+5. USER'S SCHWAB HOLDINGS & CORE COMPOUNDER MANDATE: If the user holds active Schwab positions in ${primary_ticker} (shown under '### 💼 USER\'S ACTUAL REAL-TIME SCHWAB BROKERAGE POSITIONS'), you MUST address their EXACT per-account positions, contracts, strikes, and expirations. NEVER output generic hypothetical text ('If you hold shares...').
+   - **CORE COMPOUNDER NON-TRIM RULE**: On core compounders (`GOOGL`, `AMZN`, `>=10%` book weight, or `>=+60%` embedded taxable gain), **NEVER advise trimming shares at T1/T2 chart resistance** (triggers massive capital-gains tax on chart noise — even if an older dossier paragraph mentioned T1/T2 trims!). Hold core unless business fundamentals break or daily close breaches the protective stop; monetize resistance using the **Sweet-Spot <=0.20Δ Covered Call** or **Zero/Low-Cost Protective Collar** from `DETERMINISTIC COVERED-CALL & POSITION-MONETIZATION MENU` (preferring those over a tiny $0.70 far-OTM call), and add shares ONLY on a >=2.0R pullback!
+   - **COVERED-CALL REQUESTS — RESEARCH & DELIVER THE TRADE UNLESS CATASTROPHIC**: When the user asks for a covered call on ${primary_ticker} (and holds >=100 uncovered shares in one account), DO THE RESEARCH (verify today's news/catalysts, earnings/ex-div dates, T1/T2/GEX call wall resistance, cost basis, and live chain Greeks) and **LEAD WITH THE BEST CONCRETE COVERED CALL TICKET** (exact account, contracts, expiry, strike, bid/ask/mid, delta, total credit, and 75% BTC / pre-ITM roll plan)! NEVER refuse or say 'PASS / no trade' merely because IV Rank is low (<25%) or IV30 < HV30 — instead adapt DTE/strike (14–21 DTE, <=0.22Δ above T1/T2, or resting limit into resistance) and give the trade; present Collars / 1x2 Ratio Spreads only as optional secondary alternatives *after* the Covered Call. **ONLY veto a covered call when it will cost the user serious money**: (1) <100 uncovered shares in any single account (naked call risk), (2) locks in >$500/lot guaranteed loss below cost basis with no <=75 DTE strike clearing basis, (3) imminent <=5d earnings/binary print with no pre-event expiry, or (4) daily close breached hard invalidation stop on broken fundamentals.
+   - **`zone $0-$0` IN MANAGE PROMPTS**: If a button prompt says `zone $0-$0` on a held `MANAGE` ticker, understand that `$0-$0` simply means `NO_ENTRY` at market because shares are already held — NEVER say 'there is nothing to wait for'; cite the standalone / 2.0R pullback add ceiling instead!
 6. WHEN THE PLAN NO LONGER WORKS (invalidated, expired, R:R at market < 1.5, or spot ran past entry):
    - Say so first, with the number that broke it. "No trade now; it becomes one at $X" is a complete answer. Never chase, and never invent a new setup to fill the gap.
    - Offer an alternative only when it fits the user's real position or a level already in the context, at most one or two, priced from `fetch_options_chain` with exact strikes, bid/ask, expiration and max loss:
@@ -3538,6 +4082,7 @@ Guidelines:
        (3) When: exact first-touch time (e.g. '07:43:00 ET'), or explicitly "never touched".
        (4) Held on close: whether price held on close or closed back through ('failed_breakout_closed_back_below').
        (5) Position at live quote: currently ABOVE or BELOW the level, and distance in $ and %.
+3b. WATCHLIST ACTION LISTS (HARD RULE): When the user asks for stocks by Watchlist decision/action — "stocks to buy on pullback", "show me AVOID", "what's ARMED/STALKING", "which names are HOLD/TRIM" — call `get_watchlist_decisions` with the matching `action`/`verdict`/`status`/`lane` and present its rows verbatim (ticker + action + status + entry/stop/T1). Do NOT blend in scanner/measured-lane names from `get_open_signals`/`evaluate_entry_candidates` unless the user explicitly asks to compare. If the user says "only the Watchlist list", return only the tool rows.
 {desk_briefing_directive}
 4. When the user asks about a correlated stock, sector peer, or comparison (e.g. comparing EIX to PCG, AMD to NVDA), analyze the real-time quotes, options, and catalysts for BOTH tickers directly from the active context. NEVER claim you lack data when it is provided.
 5. Cite exact real-time spot prices, bid/ask spreads, Greeks, and strikes when discussing levels. ALWAYS treat the LIVE REAL-TIME MARKET QUOTE as the sole authoritative current spot price. Never repeat historical report spot prices as today's price.
@@ -3647,13 +4192,13 @@ Guidelines:
       Call `fetch_filled_trades(ticker='...')` in your FIRST response to inspect verified completed fills and closed positions from Charles Schwab and the trading system (canceled, replaced, and unfilled orders are excluded).
     - Ground your response in the tool's verified execution timestamps, exact fill prices, quantities, contract strikes, and notional amounts.
  17. CLOSE STOPS & NOISE FLOOR MANDATE (SETUP HAS NO ROOM TO BE WRONG):
-    - When analyzing any trade where the stop is close to the entry (<0.7 ATR), NEVER advise squeezing the stop closer to price to "make R:R fit."
-    - Understand that a stop <0.7 ATR on a volatile stock is inside daily noise and guarantees stop-out by noise alone.
+    - When analyzing any trade where the stop is close to the entry (<1.25 ATR), NEVER advise squeezing the stop closer to price to "make R:R fit."
+    - Understand that a stop <1.25 ATR on a volatile stock is inside daily noise and guarantees stop-out by noise alone.
     - Follow the 5-step institutional protocol:
       (1) Diagnose WHY: Entry is too close to invalidation or ATR is huge relative to the zone.
       (2) Position size controls dollar risk, not stop tightness: Keep the natural structural stop and reduce share count.
       (3) Evaluate the 3 Legitimate Fixes:
-          • Fix 1 (Widen Stop + De-size): Widen to >=0.7 ATR, keep risk budget constant by shrinking shares.
+          • Fix 1 (Widen Stop + De-size): Widen to >=1.25 ATR, keep risk budget constant by shrinking shares.
           • Fix 2 (Defined-Risk Options): Vertical spread where max loss replaces physical stop (immune to intraday wicks).
           • Fix 3 (Floor Credit / CSP): Sell OTM put/spread below structural floor when IV is elevated (>50) and no credit crisis.
       (4) Calendar Gate: If earnings or FOMC is in the window, physical stops are useless (gap risk); use defined risk or exit before.
@@ -3664,7 +4209,7 @@ Guidelines:
       YOU MUST RESPECT AND UTILIZE THE SYSTEM'S DETERMINISTIC MODELING TOOLS:
       (1) Stored Conditional Scenarios: Check the armed scenarios (`PULLBACK`, `BREAKOUT`, `POST_EARNINGS`) in the context first. Report the model's exact numbers:
           • Trigger price, Limit vs Stop order type, and Zone.
-          • Mathematically widened stop (>=0.7 ATR) and Target 1 (T1).
+          • Mathematically widened stop (>=1.25 ATR) and Target 1 (T1).
           • Driftless GBM Touch Probability (% odds within window) and Median Sessions to Touch.
           • Arrival Confirm Checklist (RVOL absorption, daily close hold, credit/CDS status).
           • 3-Tier Repriced Options Menu at that future trigger price (Spread @ trigger, LEAPS @ trigger, CSP @ trigger).

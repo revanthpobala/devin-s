@@ -103,17 +103,21 @@ window.AppChat = {
     const lines = [
       `**LIVE OPTIONS FLOW & WHALE TAPE DESK (${sym})**`,
       `• Spot Quote: ${spot} | Put/Call Volume Ratio: ${pc} | Sentiment: ${data.sentiment_label || data.flow_sentiment || 'Active'}`,
+      `• All flow, GEX and 0DTE reads are descriptive and unmeasured — never use them to take, size or veto a trade.`,
     ];
     if (zSetup) {
-      lines.push(`• 0DTE SETUP: ${zSetup.play || ''} (${zSetup.verdict_label || ''}, Conviction: ${zSetup.conviction || 7}/10)`);
-      lines.push(`  Entry: ${zSetup.entry || '--'} | Stop: ${zSetup.stop || '--'} | Target: ${zSetup.target1 || '--'}`);
+      const measured = zSetup.measured === true;
+      lines.push(`• 0DTE ${measured ? 'SETUP' : 'FLOW CONTEXT (unmeasured — not a trade)'}: ${zSetup.play || ''} (${zSetup.verdict_label || ''}${measured ? `, Conviction: ${zSetup.conviction || 7}/10` : ''})`);
+      lines.push(measured
+        ? `  Entry: ${zSetup.entry || '--'} | Stop: ${zSetup.stop || '--'} | Target: ${zSetup.target1 || '--'}`
+        : `  Reference spot: ${zSetup.entry || '--'} | Invalidation ref: ${zSetup.stop || '--'} | Gamma wall ref: ${zSetup.target1 || '--'}`);
       lines.push(`  Why: ${zSetup.why || ''}`);
     }
     const topWhales = (data.anomalies || []).slice(0, 5);
     if (topWhales.length) {
-      lines.push(`• Top Whale Orders on Tape:`);
+      lines.push(`• Largest cumulative session notional (descriptive — not 'smart money', not a single block):`);
       topWhales.forEach(w => {
-        lines.push(`  - ${w.expiry} $${w.strike} ${w.c_p || w.type} ($${((w.premium||0)/1e6).toFixed(1)}M · ${w.vol_to_oi||1}x OI · ${w.side||'Mid'})`);
+        lines.push(`  - ${w.expiry} $${w.strike} ${w.c_p || w.type} ($${((w.premium||0)/1e6).toFixed(1)}M session · ${w.vol_to_oi||1}x vol/OI · last print ${w.side||'Mid'})`);
       });
     }
     return { name: `Options Flow (${sym})`, context: lines.join('\n') };
@@ -247,7 +251,8 @@ window.AppChat = {
 
   buildWatchlistDeskContext() {
     const wl = window.AppWatchlist;
-    const targets = (wl && wl._allTargets) || [];
+    const all = (wl && wl._allTargets) || [];
+    const targets = (wl && typeof wl.getFilteredTargets === 'function') ? wl.getFilteredTargets() : all;
     if (!targets.length) return null;
 
     const lines = ['**LIVE WATCHLIST — every research target on screen (spot, distance to entry, stop, targets, status):**'];
@@ -364,7 +369,7 @@ window.AppChat = {
 
   getActiveBoardContext(source) {
     const reportModal = document.getElementById('report-modal');
-    const isModalOpen = reportModal && reportModal.style.display !== 'none';
+    const isModalOpen = reportModal && getComputedStyle(reportModal).display !== 'none';
 
     // 1. Check if user selected text anywhere on the screen
     const sel = window.getSelection() ? window.getSelection().toString().trim() : '';
@@ -453,7 +458,7 @@ window.AppChat = {
       }
 
       if (currentDesk === 'watchlist') {
-        const table = document.getElementById('watchlist-table');
+        const table = document.getElementById('watchlist-table') || document.querySelector('.watchlist-table');
         return {
           name: 'Watchlist Radar Table',
           context: `**ACTIVE RADAR & STALKING TABLE VIEW:**\n${table ? table.innerText.slice(0, 3000) : ''}`
@@ -525,7 +530,7 @@ window.AppChat = {
   async captureActiveBoardSnapshot(source = 'sidebar') {
     const isSidebar = source === 'sidebar';
     const reportModal = document.getElementById('report-modal');
-    const isModalOpen = reportModal && reportModal.style.display !== 'none';
+    const isModalOpen = reportModal && getComputedStyle(reportModal).display !== 'none';
 
     let targetEl = null;
     if (isModalOpen || source === 'modal') {
@@ -1398,7 +1403,7 @@ window.AppChat = {
     }
 
     const reportModal = document.getElementById('report-modal');
-    const isModalOpen = reportModal && reportModal.style.display !== 'none';
+    const isModalOpen = reportModal && getComputedStyle(reportModal).display !== 'none';
     if (isModalOpen) {
       if (reportModal.classList.contains('collapsed')) {
         if (window.AppSwing && typeof window.AppSwing.toggleMinimizeReportModal === 'function') {
@@ -1539,8 +1544,9 @@ window.AppChat = {
         if (window.AppUtils && window.AppUtils.showToast) {
           window.AppUtils.showToast(`🎯 Added ${ticker} to Active Watchlist Radar${extra}!`, 'success');
         }
-        if (window.AppWatchlist && typeof window.AppWatchlist.refreshWatchTargets === 'function') {
-          window.AppWatchlist.refreshWatchTargets();
+        if (window.AppWatchlist) {
+          if (typeof window.AppWatchlist.refreshWatchTargets === 'function') window.AppWatchlist.refreshWatchTargets();
+          else if (typeof window.AppWatchlist.loadWatchlist === 'function') window.AppWatchlist.loadWatchlist();
         }
       } else {
         const errMsg = data.detail || data.error || 'Failed to add watch target';
@@ -2181,6 +2187,9 @@ window.AppChat = {
                   if (contentBody) contentBody.innerHTML = `<em>⚙️ Running live quantitative tools...</em>`;
                 } else if (data.status === 'tool_done') {
                   this._rcToolDone(assistantBubble, data.tools || [], data.total_ms || 0);
+                } else if (data.replace_content) {
+                  fullAnswer = data.replace_content;
+                  this._flushRcStreamRender(assistantBubble, fullAnswer, chatHeaderTitle, true);
                 } else if (data.token) {
                   fullAnswer += data.token;
                   if (!this._rcStreamT0) this._rcStreamT0 = Date.now();
@@ -2782,6 +2791,12 @@ window.AppChat = {
                     }
                     const thread = document.getElementById('modal-chat-thread');
                     if (thread) thread.scrollTop = thread.scrollHeight;
+                  }
+                } else if (data.replace_content) {
+                  streamObj.fullAnswer = data.replace_content;
+                  if (window.AppState.activeChatTicker === sym) {
+                    const contentEl = document.getElementById('modal-stream-content');
+                    if (contentEl) contentEl.innerHTML = window.AppUtils.renderMarkdown(streamObj.fullAnswer);
                   }
                 } else if (data.token) {
                   streamObj.fullAnswer += data.token;

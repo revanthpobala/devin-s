@@ -65,6 +65,7 @@ edge_scanner_tmp/
 *.gif
 *.webp
 *.svg
+!web/static/favicon.svg
 _test_script_0.js
 # --- llama.cpp server builds (any variant) ---
 /llama-cpp-server*/

@@ -27,7 +27,7 @@ import logging
 import sqlite3
 import statistics as st
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.tracking.watch_manager import _db_lock, _get_connection, _now_iso
 

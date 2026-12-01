@@ -221,7 +221,7 @@ def test_research_ticker_trades_page(client):
     response = client.get("/research/CAT/trades")
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
-    assert "Prior Trades" in response.text or "Suggested Trades" in response.text
+    assert "Prior Executed Trades" in response.text or "Prior Trades" in response.text or "Suggested Trades" in response.text
 
 
 def test_api_research_ticker_trades(client):
@@ -303,6 +303,20 @@ def test_api_research_run_tier_support(client, monkeypatch):
     assert data["tier"] == "FULL"
     assert data["mode"] == "deep_only"
 
+    # 5. CLOUD tier is a provider switch: full mode collapses to deep_only
+    res = client.post("/api/research/run", json={"ticker": "TESTC", "mode": "full", "tier": "CLOUD", "force": True})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["tier"] == "CLOUD"
+    assert data["mode"] == "deep_only"
+
+    # 6. Shortcut mode cloud_only -> deep_only + CLOUD
+    res = client.post("/api/research/run", json={"ticker": "TESTD", "mode": "cloud_only", "force": True})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["tier"] == "CLOUD"
+    assert data["mode"] == "deep_only"
+
 
 def test_api_indexes_endpoint(client, monkeypatch):
     """Verify /api/indexes returns structured quotes for key market indexes."""
@@ -369,6 +383,44 @@ def test_api_indexes_error_resilience(client, monkeypatch):
     data = res.json()
     assert data["status"] == "ok"
     assert data["indexes"][0]["symbol"] == "SPY"
+
+
+def test_options_flow_verification_is_context_only():
+    """Flow bias / GEX walls / 0DTE card must never be presented as measured trade signals."""
+    from src.ui.routes.research import _build_options_flow_verification
+
+    ver = _build_options_flow_verification({
+        "data_source": "Schwab test chain",
+        "as_of": "14:05:00",
+        "days_out": 45,
+    })
+    assert ver["flow_bias"]["status"] == "CONTEXT"
+    assert ver["gex_walls"]["status"] == "CONTEXT"
+    assert ver["zero_dte_card"]["status"] in ("UNMEASURED", "FORWARD_LOG")
+    assert "FWD LOG" in ver["zero_dte_card"]["badge"]
+    assert ver["zero_dte_card"]["observations"] >= 0
+    assert ver["source"] == "Schwab test chain"
+    assert ver["as_of_et"] == "14:05:00"
+    assert ver["chain_days"] == 45
+    assert "prior-session" in ver["oi_note"]
+    assert "last print" in ver["side_note"]
+    assert isinstance(ver["gex_walls"]["validation"], dict)
+
+
+def test_options_flow_verification_reports_0dte_forward_log_progress(tmp_path, monkeypatch):
+    from src.tracking import forward_log as fl
+    from src.ui.routes.research import _build_options_flow_verification
+
+    ledger = tmp_path / "fwd_0dte.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: ledger)
+    fl.record_forward_observation("OPTIONS_FLOW_0DTE", "SPY", {
+        "date": "2026-11-30", "time_et": "13:41:00", "side": "CALL",
+        "verdict": "TAKE_CALLS", "entry_px": 100.0, "stop_px": 99.0, "target_px": 102.0,
+    })
+
+    ver = _build_options_flow_verification({"data_source": "test", "as_of": "13:41:09", "days_out": 45})
+    assert ver["zero_dte_card"]["observations"] == 1
+    assert "n=1/200" in ver["zero_dte_card"]["badge"]
 
 
 

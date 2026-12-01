@@ -128,8 +128,10 @@ def _plan_from_watch_levels(chosen: Path) -> Optional[Dict[str, Any]]:
         logger.debug(f"dossier parse failed for {chosen}: {e}")
         return None
     sp = data.get("shares_plan") or {}
+    p_name = chosen.parent.name
+    setup_dt = p_name if len(p_name) == 10 else str(chosen.parent.parent.name)[:10]
     return {
-        "setup_date": str(chosen.parent.parent.name)[:10],
+        "setup_date": setup_dt[:10],
         "source": str(chosen),
         "entry_zone_low": sp.get("entry_zone_low") or (sp.get("entry_zone") or [0, 0])[0],
         "entry_zone_high": sp.get("entry_zone_high") or (sp.get("entry_zone") or [0, 0])[1],
@@ -181,20 +183,49 @@ def _latest_dossier_plan(ticker: str, dossier_date: Optional[str] = None) -> Opt
     base = config.BASE_DIR / "data"
     watch_candidates: List[Path] = []
     thesis_candidates: List[Path] = []
+    d_limit = str(dossier_date)[:10] if dossier_date else "9999-99-99"
     for sub in ("raw", "triage"):
         sub_root = base / sub
         if not sub_root.exists():
             continue
-        watch_candidates.extend(sub_root.glob(f"*/{safe}/{safe}_watch_levels.json"))
-        thesis_candidates.extend(sub_root.glob(f"*/{safe}/{safe}_thesis.json"))
+        for dt_dir in sub_root.iterdir():
+            if not dt_dir.is_dir() or len(dt_dir.name) != 10 or not dt_dir.name[:4].isdigit() or dt_dir.name > d_limit:
+                continue
+            wl = dt_dir / safe / f"{safe}_watch_levels.json"
+            if wl.exists():
+                watch_candidates.append(wl)
+            for th in (
+                dt_dir / safe / f"{safe}_thesis.json",
+                dt_dir / "_DEEP_RESEARCH" / f"{safe}_thesis.json",
+                dt_dir / "force" / f"{safe}_thesis.json",
+                dt_dir / "WATCH" / f"{safe}_thesis.json",
+                dt_dir / "CUT" / f"{safe}_thesis.json",
+                dt_dir / "PASS" / f"{safe}_thesis.json",
+            ):
+                if th.exists():
+                    thesis_candidates.append(th)
+    rep_root = config.BASE_DIR / "reports"
+    if rep_root.exists():
+        for dt_dir in rep_root.iterdir():
+            if not dt_dir.is_dir() or len(dt_dir.name) != 10 or not dt_dir.name[:4].isdigit() or dt_dir.name > d_limit:
+                continue
+            wl = dt_dir / f"{safe}_watch_levels.json"
+            if wl.exists():
+                watch_candidates.append(wl)
+
+    def _cand_date(p: Path) -> str:
+        for anc in (p.parent, p.parent.parent):
+            if len(anc.name) == 10 and anc.name[:4].isdigit():
+                return anc.name
+        return str(p.parent.parent.name)[:10]
 
     if dossier_date:
         d_str = str(dossier_date)[:10]
-        watch_candidates = [p for p in watch_candidates if str(p.parent.parent.name)[:10] <= d_str]
-        thesis_candidates = [p for p in thesis_candidates if str(p.parent.parent.name)[:10] <= d_str]
+        watch_candidates = [p for p in watch_candidates if _cand_date(p) <= d_str]
+        thesis_candidates = [p for p in thesis_candidates if _cand_date(p) <= d_str]
 
     def prefers(paths: List[Path]) -> List[Path]:
-        return [p for p in paths if dossier_date and str(p.parent.parent.name).startswith(str(dossier_date)[:10])]
+        return [p for p in paths if dossier_date and _cand_date(p).startswith(str(dossier_date)[:10])]
 
     watch_pref = prefers(watch_candidates)
     if watch_pref:
@@ -202,7 +233,7 @@ def _latest_dossier_plan(ticker: str, dossier_date: Optional[str] = None) -> Opt
         if plan:
             return plan
     if watch_candidates:
-        watch_candidates.sort(key=lambda p: str(p.parent.parent.name), reverse=True)
+        watch_candidates.sort(key=_cand_date, reverse=True)
         plan = _plan_from_watch_levels(watch_candidates[0])
         if plan:
             return plan
@@ -212,7 +243,7 @@ def _latest_dossier_plan(ticker: str, dossier_date: Optional[str] = None) -> Opt
         if plan:
             return plan
     if thesis_candidates:
-        thesis_candidates.sort(key=lambda p: str(p.parent.parent.name), reverse=True)
+        thesis_candidates.sort(key=_cand_date, reverse=True)
         return _plan_from_thesis(thesis_candidates[0])
     return None
 
@@ -286,6 +317,24 @@ def discover_episodes(
                     "source": "dossier_scan",
                     "last_verdict": "STALK",
                 }
+    rep_root = config.BASE_DIR / "reports"
+    if rep_root.exists():
+        for dt_dir in rep_root.iterdir():
+            if not dt_dir.is_dir() or len(dt_dir.name) != 10 or dt_dir.name > end_date:
+                continue
+            for wl in dt_dir.glob("*_watch_levels.json"):
+                sym = wl.name.replace("_watch_levels.json", "").upper()
+                if sym in episodes:
+                    continue
+                plan = _plan_from_watch_levels(wl)
+                if not plan or not (_f(plan.get("tactical_stop")) > 0 and _f(plan.get("target_1")) > 0):
+                    continue
+                episodes[sym] = {
+                    "ticker": sym,
+                    **plan,
+                    "source": "dossier_scan",
+                    "last_verdict": "STALK",
+                }
     out = [e for e in episodes.values() if _f(e.get("tactical_stop")) > 0 and _f(e.get("target_1")) > 0]
     return out[:max_episodes]
 
@@ -344,10 +393,11 @@ def rule_signal(rule: str, plan: Dict[str, Any], series: List[Dict[str, float]])
         refreshed_stop = min([b["low"] for b in walk[: t1_bar_idx + 1] if b["low"] > 0] + [stop])
         reentry_bar = walk[t1_bar_idx]
         px = max(reentry_bar["open"], t1)
-        if px <= refreshed_stop or t2 <= px:
+        next_target = t2 if t2 > t1 else round(t1 * 1.02, 4)
+        if px <= refreshed_stop or next_target <= px:
             return None
         return dict(entry_type="BREAKOUT", breakout_level=t1, stop_loss=refreshed_stop,
-                    target_1=t2 or t1 * 1.02, target_2=None,
+                    target_1=next_target, target_2=None,
                     trigger_index=t1_bar_idx, trigger_px=px, refreshed_stop=refreshed_stop)
     return None
 
@@ -609,8 +659,10 @@ def main() -> int:
         episodes.setdefault(ep["ticker"], ep)
 
     if not episodes:
-        logger.error("No replayable episodes (no stored dossiers with real plan levels).")
-        return 1
+        logger.warning(
+            "No in-sample episodes on disk <= %s; writing honest 0-episode UNMEASURED summary + named fixtures.",
+            args.end_date,
+        )
 
     rows: List[Dict[str, Any]] = []
     for ep in episodes.values():

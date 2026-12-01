@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>REV TERMINAL — Institutional Options Flow &amp; Whale Tape</title>
+<title>REV TERMINAL — Options Flow &amp; Whale Tape</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=123"/>
 <!-- Typography Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -18,12 +19,13 @@
   })();
 </script>
 <!-- Markdown Parser & Canvas Capture -->
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script defer src="/static/vendor/marked.min.js?v=123"></script>
 <!-- Modular Stylesheets -->
-<link href="/static/css/base.css?v=89" rel="stylesheet"/>
-<link href="/static/css/layout.css?v=88" rel="stylesheet"/>
-<link href="/static/css/components.css?v=89" rel="stylesheet"/>
-<link href="/static/css/modals.css?v=89" rel="stylesheet"/>
+<link href="/static/css/base.css?v=123" rel="stylesheet"/>
+<link href="/static/css/layout.css?v=123" rel="stylesheet"/>
+<link href="/static/css/components.css?v=123" rel="stylesheet"/>
+<link href="/static/css/modals.css?v=123" rel="stylesheet"/>
+  <script defer src="/static/js/shell.js?v=123"></script>
 </head>
 <body style="min-height:100vh; display:flex; flex-direction:column;">
 
@@ -98,10 +100,10 @@
             <span id="of-page-ticker" style="font-family:'Outfit',sans-serif; font-size:24px; font-weight:900; color:var(--cyan);">SPY</span>
             <span id="of-page-spot" style="font-family:'JetBrains Mono',monospace; font-size:18px; font-weight:900; color:var(--text-main); display:none;"></span>
             <span id="of-page-spot-chg" style="font-family:'JetBrains Mono',monospace; font-size:11px; font-weight:800; display:none; padding:2px 7px; border-radius:4px;"></span>
-            <span style="font-size:13px; font-weight:800; color:var(--text-muted); letter-spacing:0.6px;">INSTITUTIONAL OPTIONS FLOW &amp; WHALE TAPE</span>
+            <span style="font-size:13px; font-weight:800; color:var(--text-muted); letter-spacing:0.6px;">OPTIONS FLOW &amp; WHALE TAPE</span>
             <span class="pill cyan" style="font-size:10px; font-weight:800; padding:2px 8px;">DEDICATED FULL SCREEN</span>
           </div>
-          <div style="font-size:11.5px; color:var(--text-dim); margin-top:2px;">Live Schwab Option Chain Volume, Open Interest &amp; Cumulative Dollar Premium across 90 Days</div>
+          <div style="font-size:11.5px; color:var(--text-dim); margin-top:2px;">Schwab option-chain session volume, prior-session open interest &amp; cumulative session premium</div>
         </div>
       </div>
 
@@ -143,13 +145,13 @@
       <!-- Initial Loading Skeleton (Replaced immediately upon data arrival) -->
       <div style="padding:48px 24px; text-align:center; background:var(--bg-card); border:1px solid var(--border); border-radius:var(--radius-lg, 8px); font-family:var(--font-mono, monospace); box-shadow:var(--shadow-card);">
         <div style="font-size:36px; margin-bottom:14px; display:inline-block; animation:spin 2s linear infinite;">🌊</div>
-        <div style="font-size:17px; font-weight:800; color:var(--text-main); letter-spacing:0.5px;">Connecting to Live Institutional Options Stream...</div>
+        <div style="font-size:17px; font-weight:800; color:var(--text-main); letter-spacing:0.5px;">Connecting to the Options Flow Stream...</div>
         <div style="font-size:12.5px; margin-top:8px; color:var(--text-muted); max-width:540px; margin-left:auto; margin-right:auto; line-height:1.5;">
-          Aggregating real-time open interest, unusual sweeps, whale block orders, and dealer gamma positioning across 90-day option chains.
+          Aggregating session volume, prior-session open interest, unusual sweeps, and dealer gamma context.
         </div>
         <div style="margin-top:20px; display:inline-flex; align-items:center; gap:8px; font-size:11px; color:var(--cyan); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.25); border-radius:6px; padding:6px 14px; font-weight:700;">
           <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--cyan); animation:pulse 1.2s infinite;"></span>
-          Querying Schwab &amp; Multi-Broker Feeds...
+          Querying Schwab option chain &amp; volatility feeds...
         </div>
       </div>
     </div>
@@ -203,10 +205,10 @@
         </div>
       </div>
       <div class="chat-suggestions-body" id="rev-chat-suggestions-body" style="display:none;">
-        <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Analyze the live options flow, Put/Call volume ratio, and aggressive sweeps for this ticker.')" style="font-size:10px; padding:2px 7px; color:var(--cyan-glow); font-weight:700;">🔥 Analyze Options Flow</button>
+        <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Analyze the surfaced options tape, Put/Call tape volume ratio, and last-print sweeps for this ticker.')" style="font-size:10px; padding:2px 7px; color:var(--cyan-glow); font-weight:700;">🔥 Analyze Options Flow</button>
         <button class="ticker-pill-btn" onclick="AppChat.askRevChat('What is the recommended 0DTE action play based on current order flow and gamma flip inflection?')" style="font-size:10px; padding:2px 7px; color:var(--amber); font-weight:700;">⚡ 0DTE Action Play</button>
         <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Explain dealer GEX mechanics, Gamma Flip level, and major strike walls.')" style="font-size:10px; padding:2px 7px; color:#c084fc; font-weight:700;">🌊 GEX &amp; Gamma Flip</button>
-        <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Breakdown the top $1M+ whale block orders and Vol > OI unusual anomalies.')" style="font-size:10px; padding:2px 7px; color:#10b981; font-weight:700;">🐋 Whale Sweeps Breakdown</button>
+        <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Break down the largest $1M+ session-notional contracts and Vol > OI anomalies.')" style="font-size:10px; padding:2px 7px; color:#10b981; font-weight:700;">🐋 Large-Notional Breakdown</button>
         <button class="ticker-pill-btn" onclick="AppChat.askRevChat('Get live real-time price quotes, bid/ask, and day range.')" style="font-size:10px; padding:2px 7px; font-weight:600;">📊 Live Quote</button>
       </div>
     </div>
@@ -214,7 +216,7 @@
     <div id="rev-chat-thread" style="flex:1; min-height:0; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; font-size:12.5px; line-height:1.5; background:var(--bg-surface);">
       <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
         <div style="font-weight:700; color:var(--blue); font-size:11px; margin-bottom:4px;">⚡ OPTIONS FLOW COPILOT READY</div>
-        <div style="color:var(--text-muted); font-size:12px;">Ask any question about institutional sweeps, 0DTE actionable setups, dealer gamma walls, or order book positioning for the active ticker!</div>
+        <div style="color:var(--text-muted); font-size:12px;">Ask about session sweeps, 0DTE flow context, dealer gamma reference levels, or surfaced tape positioning for the active ticker.</div>
       </div>
     </div>
     <!-- Attached Context & Image Preview Bar -->
@@ -234,7 +236,7 @@
         <div class="chat-resizer-handle-pill"></div>
       </div>
       <div class="chat-input-body">
-        <textarea class="chat-textarea" id="rev-chat-input" onkeydown="if(event.key==='Enter' &amp;&amp; !event.shiftKey){event.preventDefault(); AppChat.sendRevChatMsg();}" placeholder="Ask about options flow, sweeps, 0DTE plays, or paste screenshots (Ctrl+V)..."></textarea>
+        <textarea class="chat-textarea" id="rev-chat-input" onkeydown="if(event.key==='Enter' &amp;&amp; !event.shiftKey){event.preventDefault(); AppChat.sendRevChatMsg();}" placeholder="Ask about options flow, sweeps, 0DTE context, or paste screenshots (Ctrl+V)..."></textarea>
         <div class="chat-input-toolbar">
           <div class="chat-input-toolbar-left">
             <button class="btn secondary" id="btn-rev-sync-board" onclick="AppChat.toggleActiveBoardSync('sidebar')" style="padding:3px 7px; font-size:11px;" title="Sync active flow tape to chat context">📌 <span style="font-size:10px;">Board</span></button>
@@ -258,11 +260,11 @@
 </div>
 
 <!-- Scripts -->
-<script src="/static/js/state.js?v=91"></script>
-<script src="/static/js/utils.js?v=91"></script>
-<script src="/static/js/api.js?v=112"></script>
-<script src="/static/js/chat.js?v=94"></script>
-<script src="/static/js/desk.js?v=135"></script>
+<script defer src="/static/js/state.js?v=123"></script>
+<script defer src="/static/js/utils.js?v=123"></script>
+<script defer src="/static/js/api.js?v=123"></script>
+<script defer src="/static/js/chat.js?v=123"></script>
+<script defer src="/static/js/desk.js?v=123"></script>
 <script>
   function toggleDeskTheme() {
     const cur = document.documentElement.getAttribute('data-theme') || 'light';

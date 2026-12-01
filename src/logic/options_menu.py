@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -45,12 +45,17 @@ def _implied_vol(spot: float, k: float, mid: float, years: float) -> Optional[fl
     return (lo + hi) / 2
 
 
+def _norm_iv(v: Any) -> float:
+    iv = _f(v)
+    return iv / 100.0 if iv > 3.0 else iv
+
+
 def _row_delta(row, spot: float, years: float, mid: float) -> Optional[float]:
     """Broker delta when quoted, else implied from the mid via Black-Scholes."""
     d = row.get("delta")
     if d is not None and not pd.isna(d) and 0 < _f(d) <= 1:
         return _f(d)
-    iv = _f(row.get("impliedVolatility")) or _implied_vol(spot, _f(row.get("strike")), mid, years)
+    iv = _norm_iv(row.get("impliedVolatility")) or _implied_vol(spot, _f(row.get("strike")), mid, years)
     return _delta(spot, _f(row.get("strike")), iv or 0.0, years)
 
 
@@ -111,8 +116,13 @@ def _pick_exp(exps: List[str], today: date, lo: int, hi: int, want: int, fetch=N
     return max(c, key=lambda e: (depth(e) if fetch and spot else 0, -abs((date.fromisoformat(e) - today).days - want)))
 
 
-def _flag(exp: str, earnings: Optional[str]) -> str:
-    return f" ⚠ expiry spans earnings {earnings}" if earnings and exp >= earnings else ""
+def _flag(exp: str, earnings: Optional[str], today: Optional[date] = None) -> str:
+    if not earnings:
+        return ""
+    e_s = str(earnings)[:10]
+    if today is not None and e_s <= today.isoformat():
+        return ""
+    return f" ⚠ expiry spans earnings {e_s}" if exp >= e_s else ""
 
 
 def _levels(plan: Dict[str, Any], spot: float, em_pct: float, side: str = "LONG") -> Dict[str, float]:
@@ -171,7 +181,7 @@ def _tier1(calls, exp: str, spot: float, t1: float, stop: float, earnings: Optio
         return {"structure": "NONE", "summary": f"no liquid call spread {exp} with short strike <= T1 {t1:.2f}"}
     best["summary"] = (f"{exp} {best['long_strike']:g}/{best['short_strike']:g} call spread, debit {best['mid_debit']:.2f} "
                        f"(max loss ${best['max_loss']:.0f}, max gain ${best['max_profit']:.0f}), BE {best['breakeven']}, "
-                       f"R at T1 {best['r_at_t1']}:1{' - thin' if best['r_at_t1'] < 1.5 else ''}{_flag(exp, earnings)} · {TAG}")
+                       f"R at T1 {best['r_at_t1']}:1{' - thin' if best['r_at_t1'] < 1.5 else ''}{_flag(exp, earnings, today)} · {TAG}")
     return best
 
 
@@ -204,7 +214,7 @@ def _tier2(calls, exp: str, spot: float, today: date, earnings: Optional[str], t
            "breakeven": round(k + mid, 2), "delta": round(d, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
            "r_at_t1": r_t1, "bid_ask_pct": _ba_pct(r)}
     out["summary"] = (f"{exp} {k:g} call ~{d:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
-                      f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
+                      f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings, today)} · {TAG}")
     return out
 
 
@@ -222,7 +232,7 @@ def _tier3(puts, exp: str, spot: float, stop: float, today: date, earnings: Opti
                    "r_at_t1": round(mid / (k - mid), 2) if k > mid else None, "bid_ask_pct": _ba_pct(row)}
             out["summary"] = (f"{exp} {k:g} put, credit {mid:.2f}, collateral ${k * 100:,.0f}, BE {out['breakeven']}, "
                               f"{out['yield_pct']}% in {days}d (~{out['annualized_pct']}% ann), {out['below_spot_pct']}% below spot"
-                              f"{_flag(exp, earnings)} · {TAG}")
+                              f"{_flag(exp, earnings, today)} · {TAG}")
             return out
     return {"structure": "NONE", "summary": f"no liquid put at or below stop {stop:.2f} for {exp}"}
 
@@ -269,7 +279,7 @@ def _bear_tier1(puts, exp: str, spot: float, t1: float, stop: float, earnings: O
         return {"structure": "NONE", "summary": f"no liquid put spread {exp} with short strike >= T1 {t1:.2f}"}
     best["summary"] = (f"{exp} {best['long_strike']:g}/{best['short_strike']:g} put spread, debit {best['mid_debit']:.2f} "
                        f"(max loss ${best['max_loss']:.0f}, max gain ${best['max_profit']:.0f}), BE {best['breakeven']}, "
-                       f"R at T1 {best['r_at_t1']}:1{' - thin' if best['r_at_t1'] < 1.5 else ''}{_flag(exp, earnings)} · {TAG}")
+                       f"R at T1 {best['r_at_t1']}:1{' - thin' if best['r_at_t1'] < 1.5 else ''}{_flag(exp, earnings, today)} · {TAG}")
     return best
 
 
@@ -304,7 +314,7 @@ def _bear_tier2(puts, exp: str, spot: float, today: date, earnings: Optional[str
            "breakeven": round(k - mid, 2), "delta": round(pd, 2), "extrinsic_pct": round(100 * extrinsic / spot, 1),
            "r_at_t1": r_t1_p, "bid_ask_pct": _ba_pct(r)}
     out["summary"] = (f"{exp} {k:g} put ~{pd:.2f} delta, debit {mid:.2f} (${out['max_loss']:.0f}), BE {out['breakeven']}, "
-                      f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings)} · {TAG}")
+                      f"time value {out['extrinsic_pct']}% of spot{_flag(exp, earnings, today)} · {TAG}")
     return out
 
 
@@ -335,7 +345,7 @@ def _bear_tier3(calls, exp: str, spot: float, stop: float, today: date, earnings
            "breakeven": round(sk + credit, 2), "r_at_t1": round(credit / risk, 2), "bid_ask_pct": ba}
     out["summary"] = (f"{exp} {sk:g}/{lk:g} bear call spread, credit {credit:.2f} "
                       f"(max gain ${out['max_profit']:.0f}, max loss ${out['max_loss']:.0f}), BE {out['breakeven']}, "
-                      f"R {out['r_at_t1']}:1 in {days}d{_flag(exp, earnings)} · {TAG}")
+                      f"R {out['r_at_t1']}:1 in {days}d{_flag(exp, earnings, today)} · {TAG}")
     return out
 
 
@@ -414,6 +424,7 @@ def shifted_chain(chain, spot_now: float, spot_at: float, today: date, entry_day
 
 
 CC_DTE = (14, 60)
+CC_WEEKLY_DTE = (5, 13)
 
 
 def _cc_monthly_target() -> float:
@@ -425,63 +436,147 @@ def _cc_monthly_target() -> float:
         return 100.0
 
 
+def _div_span(exp: str, today: date, ex_div_date: Optional[str]) -> bool:
+    if not ex_div_date:
+        return False
+    try:
+        ed = date.fromisoformat(str(ex_div_date)[:10])
+        return today < ed <= date.fromisoformat(exp)
+    except ValueError:
+        return False
+
+
 def _covered_call(exps: List[str], fetch, spot: float, shares: float, em_pct: float, atr: float,
                   today: date, earnings: Optional[str], target: Optional[float] = None,
-                  core_compounder: bool = False, min_strike: float = 0.0) -> Dict[str, Any]:
+                  core_compounder: bool = False, min_strike: float = 0.0,
+                  avg_cost: float = 0.0, contracts_override: Optional[int] = None,
+                  dte_bounds: Tuple[int, int] = CC_DTE,
+                  ex_div_date: Optional[str] = None, div_amount: float = 0.0) -> Dict[str, Any]:
     """Covered call sized to a monthly income goal: scan every OTM call 14-60 DTE and take the one that meets
     the goal with the lowest odds of the shares being called away. Without a qualifying strike, the best
     monthly income that keeps those odds at or under 50% (<=20% on core compounders)."""
     from src.logic.scenario_plans import daily_sigma, touch_odds
 
     target = _cc_monthly_target() if target is None else target
-    contracts = int(shares // 100)
-    sigma = daily_sigma(spot, em_pct, atr)
-    cands = []
-    for exp in exps:
-        days = (date.fromisoformat(exp) - today).days
-        if not CC_DTE[0] <= days <= CC_DTE[1]:
-            continue
-        try:
-            calls = fetch(exp)[0]
-        except Exception:
-            continue
-        for _, r in calls.iterrows():
-            k, mid = _f(r.get("strike")), _mid(r)
-            if k <= spot or not mid:
+    contracts = int(contracts_override) if contracts_override is not None else int(shares // 100)
+    if contracts <= 0:
+        return {"structure": "NONE", "summary": "no uncovered 100-share lot in a single account"}
+    sigma_fallback = daily_sigma(spot, em_pct, atr)
+    underwater = bool(avg_cost > spot * 1.005)
+    is_weekly = dte_bounds[1] < CC_DTE[0]
+    max_p = (15.0 if is_weekly else 20.0) if core_compounder else (25.0 if is_weekly else 50.0)
+    max_d = (0.12 if is_weekly else 0.22) if core_compounder else (0.25 if is_weekly else 0.35)
+
+    def _within_cap(c: Dict[str, Any]) -> bool:
+        if c["delta"] is not None:
+            return c["delta"] <= max_d if core_compounder else (c["delta"] <= max_d and c["p"] <= max_p)
+        return c["p"] <= max_p
+
+    def _risk_rank(c: Dict[str, Any]) -> float:
+        return max(c["p"], c["delta"] * 100.0) if c["delta"] is not None else c["p"]
+
+    def _scan_bounds(lo_d: int, hi_d: int) -> List[Dict[str, Any]]:
+        out_c = []
+        for exp in exps:
+            days = (date.fromisoformat(exp) - today).days
+            if not lo_d <= days <= hi_d:
                 continue
-            p, _ = touch_odds(spot, k, sigma, max(1, round(days * 5 / 7)))
-            monthly = mid * contracts * 100 * 30 / days
-            cands.append({"exp": exp, "k": k, "mid": mid, "days": days, "p": 100.0 if p is None else p,
-                          "monthly": monthly, "earn": bool(_flag(exp, earnings))})
+            try:
+                calls = fetch(exp)[0]
+            except Exception:
+                continue
+            spans_div = _div_span(exp, today, ex_div_date)
+            years = max(days, 1) / 365.0
+            for _, r in calls.iterrows():
+                k, mid = _f(r.get("strike")), _mid(r)
+                if k <= spot or not mid:
+                    continue
+                iv_c = _norm_iv(r.get("impliedVolatility")) or _implied_vol(spot, k, mid, years)
+                iv_sig = (iv_c / math.sqrt(252.0)) if (iv_c and 0.05 <= iv_c <= 3.0) else 0.0
+                sig_c = iv_sig if iv_sig > 0 else sigma_fallback
+                d_c = _row_delta(r, spot, years, mid)
+                p, _ = touch_odds(spot, k, sig_c, max(1, round(days * 5 / 7)))
+                monthly = mid * contracts * 100 * 30 / days
+                div_early = bool(spans_div and div_amount > 0 and mid <= div_amount * 1.25)
+                out_c.append({"exp": exp, "k": k, "mid": mid, "days": days,
+                              "p": 100.0 if p is None else p,
+                              "delta": round(float(d_c), 3) if (d_c is not None and 0.0 < d_c < 1.0) else None,
+                              "monthly": monthly, "earn": bool(_flag(exp, earnings, today)),
+                              "spans_div": spans_div, "div_early": div_early})
+        return out_c
+
+    cands = _scan_bounds(dte_bounds[0], dte_bounds[1])
+    if underwater and dte_bounds == CC_DTE and not any(
+        (c["k"] + c["mid"]) >= avg_cost and _within_cap(c) and c["monthly"] >= min(target, 25.0) and not c["div_early"]
+        for c in cands if not c["earn"]
+    ):
+        cands.extend([c for c in _scan_bounds(dte_bounds[1] + 1, 90) if (c["k"] + c["mid"]) >= avg_cost])
     if not cands:
-        return {"structure": "NONE", "summary": f"no liquid OTM call {CC_DTE[0]}-{CC_DTE[1]} DTE"}
+        return {"structure": "NONE", "summary": f"no liquid OTM call {dte_bounds[0]}-{dte_bounds[1]} DTE"}
     if core_compounder:
         clean = [c for c in cands if not c["earn"]]
         if not clean:
             return {"structure": "NONE", "summary": "core compounder: skipped — all expiries cross earnings"}
-        otm_floor = max(spot * 1.06, float(min_strike or 0.0))
+        no_div_trap = [c for c in clean if not c["div_early"]]
+        if no_div_trap:
+            clean = no_div_trap
+        otm_pct = 1.035 if is_weekly else 1.06
+        otm_floor = max(spot * otm_pct, float(min_strike or 0.0) if not is_weekly else spot * otm_pct)
         far_otm = [c for c in clean if c["k"] >= otm_floor]
         if far_otm:
             clean = far_otm
     else:
-        clean = [c for c in cands if not c["earn"]] or cands
-    max_p = 20.0 if core_compounder else 50.0
-    hit = [c for c in clean if c["monthly"] >= target and (not core_compounder or c["p"] <= max_p)]
+        clean = [c for c in cands if not c["earn"] and not c["div_early"]] or [c for c in cands if not c["earn"]] or cands
+
+    if underwater:
+        above_basis = [c for c in clean if (c["k"] + c["mid"]) >= avg_cost and _within_cap(c)]
+        if any(c["monthly"] >= min(target, 25.0) for c in above_basis):
+            clean = above_basis
+        else:
+            max_p = min(max_p, 20.0 if is_weekly else 30.0)
+            max_d = min(max_d, 0.18 if is_weekly else 0.25)
+    hit = [c for c in clean if c["monthly"] >= target and _within_cap(c)]
     if hit:
-        best = min(hit, key=lambda c: (c["p"], -c["monthly"]))
+        best = min(hit, key=lambda c: (_risk_rank(c), -c["monthly"]))
     else:
-        safe = [c for c in clean if c["p"] <= max_p] or clean
-        best = max(safe, key=lambda c: c["monthly"])
+        safe = [c for c in clean if _within_cap(c)]
+        if safe:
+            best = max(safe, key=lambda c: c["monthly"])
+        elif core_compounder or underwater:
+            # Never relax the call-away / basis guard to chase the income goal: take the
+            # lowest-risk candidate when no strike clears the cap (and flag it below).
+            best = min(clean, key=lambda c: (_risk_rank(c), -c["monthly"]))
+        else:
+            best = max(clean, key=lambda c: c["monthly"])
     credit = best["mid"] * contracts * 100
+    below_basis = bool(underwater and (best["k"] + best["mid"]) < avg_cost)
+    meets_goal = bool(best["monthly"] >= target)
+    relaxed = not _within_cap(best)
     out = {"structure": "COVERED_CALL", "expiration": best["exp"], "short_strike": best["k"], "long_strike": None,
            "mid_credit": round(best["mid"], 2), "contracts": contracts, "touch_pct": best["p"],
+           "delta": round(best["delta"], 2) if best["delta"] is not None else None,
            "credit_total": round(credit, 2), "monthly_income": round(best["monthly"], 2),
-           "monthly_target": target, "meets_target": bool(hit)}
-    goal = (f"meets the ${target:,.0f}/month goal" if hit
+           "monthly_target": target, "meets_target": meets_goal, "below_cost_basis": below_basis,
+           "ex_dividend_risk": bool(best["div_early"]),
+           "touch_cap_relaxed": relaxed}
+    goal = (f"meets the ${target:,.0f}/month goal" if meets_goal
             else f"short of the ${target:,.0f}/month goal — best available")
+    basis_note = f" · ⚠️ below ${avg_cost:,.2f} basis (roll up/out if tested)" if below_basis else ""
+    div_note = (
+        f" · ⚠️ ex-div {str(ex_div_date)[:10]} (${div_amount:.2f}/sh > extrinsic cushion: early-assignment risk)"
+        if best["div_early"]
+        else (f" (spans ex-div {str(ex_div_date)[:10]})" if best["spans_div"] else "")
+    )
+    d_lbl = f"Δ≈{best['delta']:.2f}, " if best["delta"] is not None else ""
+    cap_breach = (
+        f"Δ {best['delta']:.2f} > {max_d:.2f}Δ"
+        if (best["delta"] is not None and best["delta"] > max_d)
+        else f"touch {best['p']:g}% > {max_p:g}%"
+    )
+    cap_note = f" · ⚠️ {cap_breach} call-away cap (safest available; size down)" if relaxed else ""
     out["summary"] = (f"sell {contracts}x {best['exp']} {best['k']:g} call ({best['days']}d), credit {best['mid']:.2f} "
-                      f"(${credit:,.0f} ≈ ${best['monthly']:,.0f}/month, {goal}), ~{best['p']:g}% odds price touches "
-                      f"{best['k']:g} by expiry — caps upside above {best['k']:g}{_flag(best['exp'], earnings)} · {TAG}")
+                      f"(${credit:,.0f} ≈ ${best['monthly']:,.0f}/month, {goal}), {d_lbl}~{best['p']:g}% odds price touches "
+                      f"{best['k']:g} by expiry — caps upside above {best['k']:g}{_flag(best['exp'], earnings, today)}{div_note}{basis_note}{cap_note} · {TAG}")
     return out
 
 
@@ -489,7 +584,9 @@ def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: f
                        earnings: Optional[str] = None, today: Optional[date] = None, chain=None,
                        tactical_lo: int = 28, kind: Optional[str] = None, held_qty: float = 0.0,
                        atr: float = 0.0, income_only: bool = False,
-                       side: str = "LONG") -> Dict[str, Any]:
+                       side: str = "LONG", avg_cost: float = 0.0,
+                       cc_contracts: Optional[int] = None,
+                       ex_div_date: Optional[str] = None, div_amount: float = 0.0) -> Dict[str, Any]:
     """chain = (expiries, fetch(exp)->(calls_df, puts_df)[, source]). Defaults to broker routing, then yfinance."""
     today = today or date.today()
     bear = str(side or "LONG").upper() == "SHORT"
@@ -533,15 +630,29 @@ def build_options_menu(ticker: str, spot: float, plan: Dict[str, Any], em_pct: f
                     menu["tactical_spread"]["entry_zone_quote"] = {"at_price": round(zone_ref, 2), **zq}
         except Exception as e:
             logger.debug(f"[{ticker}] shifted_chain zone quote skipped: {e}")
-    if str(kind or "").upper() == "MANAGE" and held_qty >= 100 and not bear:
-        try:
-            is_core = str(ticker or "").upper() in ("GOOGL", "GOOG", "AMZN")
-            menu["covered_call"] = _covered_call(
-                exps, fetch, spot, held_qty, em_pct, atr, today, earnings,
-                core_compounder=is_core, min_strike=float(lv.get("t1") or 0.0),
-            )
-        except Exception as e:
-            menu["covered_call"] = {"structure": "NONE", "summary": f"chain error: {type(e).__name__}"}
+    if str(kind or "").upper() == "MANAGE" and (held_qty >= 100 or (cc_contracts is not None and cc_contracts >= 0)) and not bear:
+        eff_lots = int(cc_contracts) if cc_contracts is not None else int(held_qty // 100)
+        if eff_lots <= 0 and held_qty >= 100:
+            menu["covered_call"] = {"structure": "NONE", "summary": "all 100-share lots already covered by open short calls — monitor/roll existing leg"}
+        elif eff_lots >= 1:
+            try:
+                is_core = str(ticker or "").upper() in ("GOOGL", "GOOG", "AMZN") or (avg_cost > 0 and spot >= avg_cost * 1.60)
+                menu["covered_call"] = _covered_call(
+                    exps, fetch, spot, held_qty, em_pct, atr, today, earnings,
+                    core_compounder=is_core, min_strike=float(lv.get("t1") or 0.0),
+                    avg_cost=avg_cost, contracts_override=eff_lots,
+                    ex_div_date=ex_div_date, div_amount=div_amount,
+                )
+                wk_cc = _covered_call(
+                    exps, fetch, spot, held_qty, em_pct, atr, today, earnings,
+                    core_compounder=is_core, min_strike=float(lv.get("t1") or 0.0),
+                    avg_cost=avg_cost, contracts_override=eff_lots,
+                    dte_bounds=CC_WEEKLY_DTE, ex_div_date=ex_div_date, div_amount=div_amount,
+                )
+                if wk_cc.get("structure") == "COVERED_CALL":
+                    menu["weekly_covered_call"] = wk_cc
+            except Exception as e:
+                menu["covered_call"] = {"structure": "NONE", "summary": f"chain error: {type(e).__name__}"}
     return menu
 
 
@@ -555,20 +666,42 @@ def attach_options_menu(watch_data: Dict[str, Any], ticker: str, spot: float, em
     # A covered call is income on a position you keep; on an EXIT verdict it contradicts the ruling.
     cc_kind = kind if str(watch_data.get("verdict") or "").upper() != "EXIT" else None
     held_qty = _f((position or {}).get("quantity"))
+    cc_lots: Optional[int] = None
+    cc_avg_cost = _f((position or {}).get("average_price") or (position or {}).get("avg_price"))
+    ex_div_dt: Optional[str] = None
+    div_amt = 0.0
     # Debit spreads, LEAPS and cash-secured puts open new exposure: on HOLD/TRIM/EXIT the only vehicle is income on the shares held.
     income_only = (str(kind or "").upper() == "MANAGE"
                    and str(watch_data.get("verdict") or "").upper() in ("HOLD", "TRIM", "EXIT"))
-    if str(cc_kind or "").upper() == "MANAGE" and held_qty <= 0:
+    if str(cc_kind or "").upper() == "MANAGE":
         try:
-            from src.tracking.position_targets import held_shares
+            from src.tracking.position_targets import deliverable_cc_lots_for_position, held_shares
 
-            held_qty = _f(held_shares(ticker))
+            if held_qty <= 0:
+                held_qty = _f(held_shares(ticker))
+            lot_info = deliverable_cc_lots_for_position(ticker, position)
+            if lot_info.get("deliverable_lots", 0) > 0 or (position and (position.get("accounts") or "deliverable_cc_lots" in position)):
+                cc_lots = int(lot_info["available_lots"])
+                if lot_info.get("avg_cost", 0.0) > 0:
+                    cc_avg_cost = float(lot_info["avg_cost"])
+        except Exception:
+            pass
+        try:
+            import os as _os
+            if not _os.getenv("PYTEST_CURRENT_TEST"):
+                from src.clients.tastytrade_client import TastytradeClient
+
+                m_items = TastytradeClient().get_market_metrics(ticker) or []
+                if m_items:
+                    ex_div_dt = str(m_items[0].get("dividend-ex-date") or m_items[0].get("dividend-next-date") or "")[:10] or None
+                    div_amt = _f(m_items[0].get("dividend-per-share") or m_items[0].get("dividend-amount"))
         except Exception:
             pass
     try:
         menu = build_options_menu(ticker, spot, watch_data.get("shares_plan") or {}, em_pct, earnings,
                                   kind=cc_kind, held_qty=held_qty, atr=_f(watch_data.get("atr14")) or 0.0,
-                                  income_only=income_only, side=side)
+                                  income_only=income_only, side=side, avg_cost=cc_avg_cost,
+                                  cc_contracts=cc_lots, ex_div_date=ex_div_dt, div_amount=div_amt)
     except Exception as e:
         logger.warning(f"[{ticker}] options menu skipped: {e}")
         return
@@ -577,7 +710,7 @@ def attach_options_menu(watch_data: Dict[str, Any], ticker: str, spot: float, em
     if legs:
         menu["existing_legs"] = legs
     if legs or any((menu.get(k) or {}).get("structure") not in (None, "NONE")
-                   for k in ("tactical_spread", "leaps", "income_or_csp", "covered_call")):
+                   for k in ("tactical_spread", "leaps", "income_or_csp", "covered_call", "weekly_covered_call")):
         watch_data["options_menu"] = menu
 
 
@@ -670,7 +803,7 @@ def promote_primary_option(menu: Dict[str, Any], tier: Optional[str] = None, sid
     """Flat options_plan dict (structure/summary/strikes/debit) for the DB columns and cards."""
     if not isinstance(menu, dict):
         return {}
-    order = (tier,) if tier else ("tactical_spread", "leaps", "income_or_csp", "covered_call")
+    order = (tier,) if tier else ("tactical_spread", "leaps", "income_or_csp", "covered_call", "weekly_covered_call")
     for key in order:
         m = menu.get(key) or {}
         s = str(m.get("structure") or "").upper()

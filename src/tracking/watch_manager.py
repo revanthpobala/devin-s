@@ -24,8 +24,12 @@ DB_PATH = config.research_watch_db_path()
 def _get_connection() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=30000;")
+    try:
+        if str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL;")
+    except sqlite3.OperationalError:
+        pass
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1056,6 +1060,10 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                 f"(watch_targets.status = 'EXPIRED' AND {newer}) OR (watch_targets.status = 'INVALIDATED' AND {same_or_newer} "
                 "AND (watch_targets.last_price IS NULL OR watch_targets.last_price > excluded.tactical_stop))"
             )
+            roll_identity = (
+                f"(watch_targets.status != 'IN_TRADE' OR watch_targets.status IS NULL) AND ("
+                f"({revived}) OR ({newer}) OR watch_targets.status IN ('UNRESEARCHED', 'WATCH') OR watch_targets.status IS NULL)"
+            )
 
             for s in suggestions:
                 t = s["ticker"].upper().strip()
@@ -1092,13 +1100,21 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                            "WATCH" if _v_up.startswith("WATCH") else
                            "SKIPPED_NO_PLAN")
 
+                _c_date = str(s.get("date") or now[:10])[:10]
+                _t_id = f"{t}_{_c_date}"
+                try:
+                    _exp_on = _add_trading_days(datetime.strptime(_c_date, "%Y-%m-%d").date())
+                except ValueError:
+                    _exp_on = None
+
                 cursor.execute(
                     f"""
                     INSERT INTO watch_targets (
                         ticker, date, verdict, side, entry_zone_low, entry_zone_high, tactical_stop,
                         target_1, target_2, status, updated_at,
-                        signal_pack, fade, action_long, ext_z, atr_at_signal, rr_at_market_at_signal
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        signal_pack, fade, action_long, ext_z, atr_at_signal, rr_at_market_at_signal,
+                        thesis_id, created_date, expires_on
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(ticker) DO UPDATE SET
                         verdict = CASE WHEN watch_targets.verdict IS NULL OR watch_targets.verdict IN ('UNRESEARCHED', 'EXPIRED') THEN excluded.verdict ELSE watch_targets.verdict END,
                         entry_zone_low = CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.entry_zone_low ELSE COALESCE(excluded.entry_zone_low, watch_targets.entry_zone_low) END,
@@ -1114,8 +1130,9 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                             WHEN watch_targets.status IN ('STALKING', 'IN_ZONE') AND excluded.status IN ('SKIPPED_NO_PLAN', 'WATCH') THEN excluded.status
                             ELSE watch_targets.status 
                         END,
-                        created_date = CASE WHEN {revived} THEN excluded.date ELSE watch_targets.created_date END,
-                        expires_on = CASE WHEN {revived} THEN NULL ELSE watch_targets.expires_on END,
+                        thesis_id = CASE WHEN {roll_identity} THEN excluded.thesis_id ELSE COALESCE(NULLIF(watch_targets.thesis_id, ''), excluded.thesis_id) END,
+                        created_date = CASE WHEN {roll_identity} THEN excluded.created_date ELSE COALESCE(NULLIF(watch_targets.created_date, ''), excluded.created_date) END,
+                        expires_on = CASE WHEN {roll_identity} THEN excluded.expires_on ELSE COALESCE(NULLIF(watch_targets.expires_on, ''), excluded.expires_on) END,
                         is_active = CASE WHEN {revived} THEN 1 ELSE watch_targets.is_active END,
                         date = CASE WHEN excluded.date > COALESCE(watch_targets.date, '') THEN excluded.date ELSE watch_targets.date END,
                         signal_pack = COALESCE(excluded.signal_pack, watch_targets.signal_pack),
@@ -1129,7 +1146,8 @@ def sync_active_suggestions_to_watch_targets(lookback_days: int = 21) -> int:
                     (
                         t, s.get("date"), verdict, side, e_low, e_high, stop_val,
                         t1, t2, _st_new, now,
-                        s.get("signal_pack"), s.get("fade"), s.get("action_long"), s.get("ext_z"), s.get("atr_at_signal"), s.get("rr_at_market_at_signal")
+                        s.get("signal_pack"), s.get("fade"), s.get("action_long"), s.get("ext_z"), s.get("atr_at_signal"), s.get("rr_at_market_at_signal"),
+                        _t_id, _c_date, _exp_on
                     ),
                 )
                 if s.get("breakout_target_1"):

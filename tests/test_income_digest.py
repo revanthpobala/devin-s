@@ -162,8 +162,10 @@ def test_income_pushes_once_per_ticker_per_day(quiet_channel, monkeypatch):
 # =====================================================================================
 
 def _watch(ticker, rr_target, ext_z=0.3, action=1, packs=True):
+    from src.tracking.rr_config import STOP_ATR_MIN
+
     o = Onset(
-        ticker=ticker, date="2026-09-30", close=100.0, stop=96.5, target=rr_target, atr=5.0,
+        ticker=ticker, date="2026-09-30", close=100.0, stop=round(100.0 - STOP_ATR_MIN * 5.0, 2), target=rr_target, atr=5.0,
         ext_z=ext_z, regime=0, exp_move_pct=7.0, action_code=action,
         long_in_zone=True, long_rr_valid=True, fade_long=False, pb_funnel=True,
         packs_present=packs,
@@ -214,8 +216,10 @@ def test_digest_ranks_the_watch_list_by_rr_with_stop_width():
     assert watch.index("HIGHRR") < watch.index("LOWRR") < watch.index("TIGHTSTOP"), (
         "a stop inside noise must never outrank a row with a measurable stop, however big its RR"
     )
+    from src.tracking.rr_config import STOP_ATR_MIN
+
     assert "inside noise" in watch
-    assert "0.70 ATR" in watch, "and a sane stop still shows its measured width"
+    assert f"{STOP_ATR_MIN:.2f} ATR" in watch, "and a sane stop still shows its measured width"
 
 
 def test_a_noise_stop_cannot_take_the_top_slot():
@@ -227,10 +231,12 @@ def test_a_noise_stop_cannot_take_the_top_slot():
 
 
 def test_digest_does_not_flag_a_stop_exactly_at_the_threshold():
-    """0.70 ATR is the corpus median, not a defect. The flag is for strictly narrower."""
+    """STOP_ATR_MIN is the noise threshold, not a defect. The flag is for strictly narrower."""
+    from src.tracking.rr_config import STOP_ATR_MIN
+
     body = build_digest("2026-09-30", onsets=[_watch("MEDIAN", 125.0)])
     assert "inside noise" not in body
-    assert "0.70 ATR" in body
+    assert f"{STOP_ATR_MIN:.2f} ATR" in body
 
 
 def test_digest_flags_a_stop_inside_noise():
@@ -279,3 +285,24 @@ def test_run_digest_end_to_end(quiet_channel, monkeypatch):
     tiers = [t for t, _, _ in sent]
     assert "INCOME" in tiers and "DIGEST" in tiers
     assert "HELD" in out["digest_body"]
+
+
+def test_enrich_income_attaches_live_ticket_without_breaking_honesty_contract():
+    from datetime import date, timedelta
+    import pandas as pd
+    from src.tracking.income_digest import enrich_income_with_live_chains
+
+    sig = covered_call_candidate(_extended(ticker="GOOGL", close=292.0, em=10.0))
+    exp_30d = (date.today() + timedelta(days=30)).isoformat()
+    calls = pd.DataFrame([{"strike": 325.0, "bid": 1.40, "ask": 1.50}, {"strike": 340.0, "bid": 0.70, "ask": 0.76}])
+    enrich_income_with_live_chains(
+        [sig],
+        held_map={"GOOGL": {"available_cc_lots": 1, "cc_lot_avg_price": 161.03}},
+        chain_loader=lambda tk: ([exp_30d], lambda e: (calls, pd.DataFrame()), "Schwab"),
+    )
+    body = income_body(sig)
+    assert "Live deliverable ticket: sell 1x" in body
+    assert "touch probability, not an expectancy" in body
+    assert "EXCLUSION, not an edge" in body
+    for forbidden in ("expectancy of", "expected profit", "win rate", "edge of"):
+        assert forbidden not in body.lower()

@@ -345,11 +345,12 @@ window.AppStatus = {
   },
 
   async loadSessions() {
+    const host = document.getElementById('session-history-container');
+    if (!host) return;
     try {
       const data = await window.AppApi.getSessions(45);
       this._sessionRows = data.sessions || [];
-      const host = document.getElementById('session-history-container');
-      if (host) host.innerHTML = this.renderSessionHistory(this._sessionRows);
+      host.innerHTML = this.renderSessionHistory(this._sessionRows);
     } catch (e) {
       console.error('Failed loading session history', e);
     }
@@ -616,13 +617,13 @@ window.AppStatus = {
         this._queueDate = this._todayStr();
       }
       const fetchDate = this._queueDate === 'all' ? 'all' : (this._queueDate || this._todayStr());
-      const data = await window.AppApi.getJobs(fetchDate);
-      this._lastJobs = data;
-      this._queueDates = data.available_dates || [];
       const targets = [
         document.getElementById('active-procs-container')
       ].filter(Boolean);
       if (targets.length === 0) return;
+      const data = await window.AppApi.getJobs(fetchDate);
+      this._lastJobs = data;
+      this._queueDates = data.available_dates || [];
 
       const localJobs = data.local_queue || (data.jobs || []).filter(j => j.mode === 'local_only');
       const deepJobs = data.deep_queue || (data.jobs || []).filter(j => j.mode !== 'local_only');
@@ -669,11 +670,15 @@ window.AppStatus = {
 
       const localMax = data.local_slots_max || 2;
       const deepMax = data.deep_slots_max || 2;
+      const cloudMax = data.cloud_slots_max || 3;
+      const activeCloud = activeDeep.filter(j => String(j.tier || '').toUpperCase() === 'CLOUD');
       const localUsed = data.local_slots_used !== undefined ? data.local_slots_used : activeLocal.length;
-      const deepUsed = data.deep_slots_used !== undefined ? data.deep_slots_used : activeDeep.length;
+      const deepUsed = data.deep_slots_used !== undefined ? data.deep_slots_used : Math.max(0, activeDeep.length - activeCloud.length);
+      const cloudUsed = data.cloud_slots_used !== undefined ? data.cloud_slots_used : activeCloud.length;
 
       const localSlotColor = localUsed >= localMax ? 'red' : (localUsed > 0 ? 'amber' : 'green');
       const deepSlotColor = deepUsed >= deepMax ? 'red' : (deepUsed > 0 ? 'amber' : 'green');
+      const cloudSlotColor = cloudUsed >= cloudMax ? 'red' : (cloudUsed > 0 ? 'amber' : 'green');
 
       // Helper to render Local Queue table
       const renderLocalQueue = () => {
@@ -922,6 +927,7 @@ window.AppStatus = {
                       title="Active / queued / finished${this._queueDate ? ' — ' + escHtml(this._queueDate) : ' — all dates'}">
                   ${activeDeep.length}A · ${queuedDeep.length}Q · ${finishedDeep.length} done</span>
                 <span class="pill ${deepSlotColor}" style="font-size:10px; padding:2px 6px; font-weight:700;">${deepUsed} / ${deepMax} Slots${queuedDeep.length > 0 ? ` (${queuedDeep.length} Q)` : ''}</span>
+                <span class="pill ${cloudSlotColor}" title="External-model cloud research slots (no local GPU)" style="font-size:10px; padding:2px 6px; font-weight:700;">☁️ ${cloudUsed} / ${cloudMax}</span>
               </div>
             </div>
             <div style="overflow-x:auto;">
@@ -979,7 +985,7 @@ window.AppStatus = {
   async restartResearch(ticker, mode = 'full', date = '', tier = 'FULL') {
     try {
       const res = await window.AppApi.triggerResearch(ticker, mode, date, true, tier);
-      const stageName = mode === 'local_only' ? 'Local Research' : (tier === 'MID' ? 'Mid Research' : 'Deep Research');
+      const stageName = mode === 'local_only' ? 'Local Research' : (tier === 'CLOUD' ? 'Cloud Research' : (tier === 'MID' ? 'Mid Research' : 'Deep Research'));
       if (res.status === 'started') {
         alert(`🚀 Started ${stageName} for ${ticker} in open slot!`);
       } else if (res.status === 'queued') {
@@ -1061,6 +1067,15 @@ window.AppStatus = {
         desc: 'Debate + Vision + PM Arb (~10+ loops, max budget)',
         color: '#60a5fa',
         hoverBg: 'rgba(96, 165, 250, 0.15)'
+      },
+      {
+        tier: 'CLOUD',
+        mode: 'deep_only',
+        icon: '☁️',
+        title: 'Cloud Deep Research',
+        desc: 'Mid depth, every LLM call on the external model',
+        color: '#22d3ee',
+        hoverBg: 'rgba(34, 211, 238, 0.15)'
       }
     ];
 

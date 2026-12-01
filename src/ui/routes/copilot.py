@@ -28,6 +28,29 @@ logger = logging.getLogger("ui_server")
 
 router = APIRouter(tags=["copilot"])
 
+from src.ui.services.watchlist_intent import watchlist_query as _watchlist_query
+
+
+def _watchlist_action_answer(question: str) -> Optional[str]:
+    """Deterministic Watchlist answer — bypasses the LLM so the rows cannot be hallucinated."""
+    filters = _watchlist_query(question)
+    if not filters:
+        return None
+    from src.clients.llm_client import get_watchlist_decisions_tool
+
+    body = get_watchlist_decisions_tool(
+        action=filters["action"],
+        verdict=filters["verdict"],
+        status=filters["status"],
+        lane=filters["lane"],
+        cap=40,
+    )
+    header = (
+        "**Deterministic Watchlist answer — no LLM synthesis.** "
+        "Source: `/api/watch-targets` + `reports/<date>/<TICKER>_report.json` `decision.label`.\n\n"
+    )
+    return header + body
+
 
 def _make_async_openai_client(
     base_url: str,
@@ -398,6 +421,20 @@ def copilot_chat_endpoint(req: CopilotChatRequest):
         from src.clients.llm_client import query_local_llm
         
         question_val = (req.question or req.prompt or "").strip()
+        routed = _watchlist_action_answer(question_val)
+        if routed:
+            routed_ticker = (req.ticker or "").strip().upper()
+            routed_date = req.date or ""
+            session_id = req.session_id or f"sess_{routed_ticker or 'GENERAL'}_{routed_date}_{uuid.uuid4().hex[:8]}"
+            _save_chat_turn(session_id, routed_ticker, routed_date, "user", question_val)
+            _save_chat_turn(session_id, routed_ticker, routed_date, "assistant", routed)
+            return {
+                "answer": routed,
+                "ticker": routed_ticker,
+                "date": routed_date,
+                "session_id": session_id,
+                "tools": ["get_watchlist_decisions"],
+            }
         system_prompt, messages, user_prompt, ticker_u, date_str = _build_copilot_context_and_tools(
             question=question_val,
             explicit_ticker=req.ticker,
@@ -455,6 +492,14 @@ def copilot_chat_endpoint(req: CopilotChatRequest):
 
         from src.clients.llm_client import _clean_llm_response
         response_text = _clean_llm_response(response_text)
+        try:
+            from src.logic.anti_hallucination import sanitize_covered_call_sizing
+
+            response_text, _cc_v = sanitize_covered_call_sizing(response_text)
+            if _cc_v:
+                logger.warning(f"[COPILOT CC SIZING CLAMP] {session_id} - {_cc_v}")
+        except Exception as _cc_err:
+            logger.debug(f"[COPILOT CC SIZING CLAMP] Skipped: {_cc_err}")
         _save_chat_turn(session_id, ticker_u, date_str, "assistant", response_text)
 
         return {
@@ -533,6 +578,20 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(_meta_stream(), media_type="text/event-stream")
+
+        from starlette.concurrency import run_in_threadpool
+        _routed_answer = await run_in_threadpool(_watchlist_action_answer, question_text)
+        if _routed_answer is not None:
+            _save_chat_turn(session_id, initial_ticker, req.date, "user", question_text)
+            _save_chat_turn(session_id, initial_ticker, req.date, "assistant", _routed_answer)
+
+            async def _routed_stream():
+                yield f"data: {json.dumps({'status': 'connecting', 'ticker': initial_ticker, 'session_id': session_id})}\n\n"
+                yield f"data: {json.dumps({'token': _routed_answer})}\n\n"
+                yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': ['get_watchlist_decisions']})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_routed_stream(), media_type="text/event-stream")
 
         async def token_generator():
             # 1. Immediately yield initial connection event with session_id so client can track/recover in <50ms
@@ -1009,7 +1068,18 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                 footer = ""
                 raw_full = "".join(full_answer_chunks)
                 complete_answer = _clean_llm_response(raw_full)
+                was_cc_clamped = False
                 if complete_answer and len(complete_answer) > 3:
+                    try:
+                        from src.logic.anti_hallucination import sanitize_covered_call_sizing
+
+                        sanitized_ans, _cc_v = sanitize_covered_call_sizing(complete_answer)
+                        if _cc_v and sanitized_ans != complete_answer:
+                            logger.warning(f"[COPILOT STREAM CC SIZING CLAMP] {session_id} - {_cc_v}")
+                            complete_answer = sanitized_ans
+                            was_cc_clamped = True
+                    except Exception as _cc_err:
+                        logger.debug(f"[COPILOT STREAM CC SIZING CLAMP] Skipped: {_cc_err}")
                     footer = _provenance_footer(date_str, all_executed_tool_records)
                     complete_answer = complete_answer + footer
                     save_content = complete_answer
@@ -1028,7 +1098,9 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     _save_chat_turn(session_id, ticker_u, date_str, "assistant", save_content)
                     answer_saved = True
 
-                if footer:
+                if was_cc_clamped:
+                    yield f"data: {json.dumps({'replace_content': complete_answer})}\n\n"
+                elif footer:
                     yield f"data: {json.dumps({'token': footer})}\n\n"
                 yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': all_executed_tool_records, 'total_ms': total_tool_ms})}\n\n"
                 yield "data: [DONE]\n\n"

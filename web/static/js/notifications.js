@@ -210,11 +210,13 @@
   }
 
   function build() {
-    const host = document.querySelector('header');
+    const host = document.getElementById('status-ribbon') || document.querySelector('header');
     if (!host || document.getElementById('notif-bell')) return;
     bell = document.createElement('button');
     bell.id = 'notif-bell';
-    bell.style.cssText = 'position:relative;margin-left:auto;background:none;border:1px solid var(--border);border-radius:8px;padding:4px 9px;cursor:pointer;font-size:15px;color:var(--text-main)';
+    bell.className = 'btn secondary';
+    bell.title = 'Notifications';
+    bell.setAttribute('aria-label', 'Open notifications');
     bell.innerHTML = '🔔<span id="notif-badge" style="display:none;position:absolute;top:-6px;right:-6px;min-width:16px;padding:0 4px;border-radius:9px;font-size:10px;font-weight:800;color:#fff;text-align:center"></span>';
     host.appendChild(bell);
     badge = bell.querySelector('#notif-badge');

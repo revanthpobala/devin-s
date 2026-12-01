@@ -516,7 +516,8 @@ def _build_today_payload_sync(force: bool = False) -> Dict[str, Any]:
                 elif "RR@mkt" in str(missing_cond):
                     missing_cond_display = f"R:R < {min_rr_floor:.1f}"
                 elif "stop width" in str(missing_cond):
-                    missing_cond_display = "Stop width < 0.7 ATR"
+                    from src.tracking.rr_config import STOP_ATR_MIN
+                    missing_cond_display = f"Stop width < {STOP_ATR_MIN:g} ATR"
                 elif "not in the long zone" in str(missing_cond):
                     missing_cond_display = f"Entry Zone ({dist:+.1f}%)" if dist is not None else "Entry Zone"
 

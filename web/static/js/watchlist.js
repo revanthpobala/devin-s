@@ -4,6 +4,8 @@
 window.AppWatchlist = {
   _allTargets: [],
   _activeFilter: 'ACTIONABLE',
+  _decisionFilter: 'ALL',
+  _actionFilter: 'ALL',
   _auditData: null,
   _activeAuditTab: 'ALL',
   _auditSearchQuery: '',
@@ -72,9 +74,11 @@ window.AppWatchlist = {
   },
 
   async loadWatchlist() {
+    if (this._loadingWatchlist) return;
+    this._loadingWatchlist = true;
     try {
       const data = await window.AppApi.getWatchTargets();
-      if (!data) return;
+      if (!data || data.notModified) return;
       const newTargets = Array.isArray(data.targets) ? data.targets : [];
       try {
         const sg = await window.AppApi.getSuggestedTrades();
@@ -84,6 +88,8 @@ window.AppWatchlist = {
           if (x) {
             t.action = x.action;
             t.rr_live = x.rr_live;
+            if (x.distance_to_entry_pct != null) t.distance_to_entry_pct = x.distance_to_entry_pct;
+            if (!t.last_price && x.last_price) t.last_price = x.last_price;
             if (!t.agent && x.agent) t.agent = x.agent;
           }
         });
@@ -98,7 +104,9 @@ window.AppWatchlist = {
       try { this.loadAuditSummaryOnly(); } catch (e) { }
 
       // If data has not changed at all, skip full DOM rebuilds entirely
-      if (isUnchanged) return;
+      const wlContainer = document.getElementById('watchlist-content-container');
+      const needsInitialPaint = wlContainer && String(wlContainer.textContent || '').includes('Loading watchlist');
+      if (isUnchanged && !needsInitialPaint) return;
 
       // Always update full table tab if on watchlist desk
       try { this.render(); } catch (err1) { console.error('Error in render():', err1); }
@@ -122,6 +130,8 @@ window.AppWatchlist = {
           `;
         }
       }
+    } finally {
+      this._loadingWatchlist = false;
     }
   },
 
@@ -198,12 +208,44 @@ window.AppWatchlist = {
     }
   },
 
-  setFilterTab(tab) {
-    this._activeFilter = tab;
-    this._currentPage = 1;
+  _syncStatusTabs() {
     document.querySelectorAll('.tab-pill-btn[data-tab]').forEach(b => {
-      b.classList.toggle('active', b.dataset.tab === tab);
+      b.classList.toggle('active', !this._searchQuery && b.dataset.tab === this._activeFilter);
     });
+  },
+
+  _clearSearchBox(id) {
+    const inp = document.getElementById(id);
+    if (inp && inp.value) inp.value = '';
+  },
+
+  _matchesSearch(t, query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return true;
+    const flat = v => Array.isArray(v) ? v.join(' ') : (v == null ? '' : String(v));
+    const comp = (window.AppUtils && window.AppUtils.getCompanyName) ? window.AppUtils.getCompanyName(t.ticker) : '';
+    const pj = t.parsed_json || {};
+    const act = t.action || {};
+    const hay = [
+      t.ticker, comp, t.date, t.research_timestamp, t.status, t.side,
+      t.verdict, pj.judge_verdict, t.decision_label, t.decision_code, t.decision_why,
+      act.label, act.why, t.setup_lane, t.trade_label, t.options_summary, t.options_structure,
+      t.entry_zone_low, t.entry_zone_high, t.breakout_level, t.tactical_stop, t.target_1, t.target_2, t.last_price,
+      t.thesis, pj.thesis, t.notes
+    ].map(flat).join(' ').toLowerCase();
+    return q.split(/\s+/).every(tok => {
+      const clean = tok.replace(/^\$/, '');
+      return !clean || hay.includes(clean);
+    });
+  },
+
+  setFilterTab(tab) {
+    this._activeFilter = tab || 'ALL';
+    this._decisionFilter = 'ALL';
+    this._actionFilter = 'ALL';
+    this._searchQuery = '';
+    this._clearSearchBox('watchlist-search-input');
+    this._currentPage = 1;
     this.render();
   },
 
@@ -211,6 +253,89 @@ window.AppWatchlist = {
     this._searchQuery = (query || '').trim().toLowerCase();
     this._currentPage = 1;
     this.render();
+  },
+
+  setDecisionFilter(key) {
+    this._decisionFilter = key || 'ALL';
+    this._activeFilter = 'ALL';
+    this._actionFilter = 'ALL';
+    this._searchQuery = '';
+    this._clearSearchBox('watchlist-search-input');
+    this._currentPage = 1;
+    this.render();
+  },
+
+  updateDecisionChips() {
+    const el = document.getElementById('watchlist-decision-chips');
+    if (!el) return;
+    const all = this._allTargets || [];
+    const defs = [
+      ['ALL', 'All'], ['ENTER', 'ENTER'], ['ARMED', 'ARMED'], ['STALK', 'STALK'],
+      ['WATCH', 'WATCH'], ['HOLD', 'HOLD'], ['TRIM', 'TRIM'], ['SKIP', 'SKIP'], ['OTHER', 'OTHER']
+    ];
+    const counts = { ALL: all.length };
+    all.forEach(t => {
+      const k = this._radarDecisionKey(t);
+      counts[k] = (counts[k] || 0) + 1;
+    });
+    el.innerHTML = defs
+      .filter(([k]) => k === 'ALL' || counts[k] > 0)
+      .map(([k, label]) => {
+        const active = !this._searchQuery && (k === 'ALL'
+          ? this._activeFilter === 'ALL' && (this._decisionFilter || 'ALL') === 'ALL'
+          : (this._decisionFilter || 'ALL') === k);
+        return `<button class="tab-pill-btn ${active ? 'active' : ''}" onclick="AppWatchlist.setDecisionFilter('${k}')">${label} (${counts[k] || 0})</button>`;
+      }).join('');
+  },
+
+  _actionKey(t) {
+    const v = String(t.decision_label || '').toUpperCase().trim();
+    if (!v) return 'NONE';
+    if (v.startsWith('BUY ON PULLBACK')) return 'BUY_ON_PULLBACK';
+    if (v.startsWith('BUY NOW')) return 'BUY_NOW';
+    if (v.startsWith('WAIT')) return 'WAIT';
+    if (v.startsWith('AVOID')) return 'AVOID';
+    if (v.startsWith('HOLD')) return 'HOLD';
+    if (v.startsWith('TRIM')) return 'TRIM';
+    if (v.startsWith('SELL ON RALLY')) return 'SELL_ON_RALLY';
+    if (v.startsWith('SELL NOW')) return 'SELL_NOW';
+    if (v.startsWith('SELL')) return 'SELL';
+    if (v.startsWith('EXIT')) return 'EXIT';
+    return 'OTHER';
+  },
+
+  setActionFilter(key) {
+    this._actionFilter = key || 'ALL';
+    this._activeFilter = 'ALL';
+    this._decisionFilter = 'ALL';
+    this._searchQuery = '';
+    this._clearSearchBox('watchlist-search-input');
+    this._currentPage = 1;
+    this.render();
+  },
+
+  updateActionChips() {
+    const el = document.getElementById('watchlist-action-chips');
+    if (!el) return;
+    const all = this._allTargets || [];
+    const defs = [
+      ['ALL', 'All'], ['BUY_ON_PULLBACK', 'BUY ON PULLBACK'], ['BUY_NOW', 'BUY NOW'],
+      ['WAIT', 'WAIT'], ['AVOID', 'AVOID'], ['HOLD', 'HOLD'], ['TRIM', 'TRIM'],
+      ['SELL_ON_RALLY', 'SELL ON RALLY'], ['SELL_NOW', 'SELL NOW'], ['NONE', 'NO REPORT'], ['OTHER', 'OTHER']
+    ];
+    const counts = { ALL: all.length };
+    all.forEach(t => {
+      const k = this._actionKey(t);
+      counts[k] = (counts[k] || 0) + 1;
+    });
+    el.innerHTML = defs
+      .filter(([k]) => k === 'ALL' || counts[k] > 0)
+      .map(([k, label]) => {
+        const active = !this._searchQuery && (k === 'ALL'
+          ? this._activeFilter === 'ALL' && (this._actionFilter || 'ALL') === 'ALL'
+          : (this._actionFilter || 'ALL') === k);
+        return `<button class="tab-pill-btn ${active ? 'active' : ''}" onclick="AppWatchlist.setActionFilter('${k}')">${label} (${counts[k] || 0})</button>`;
+      }).join('');
   },
 
   setSort(col) {
@@ -352,40 +477,44 @@ window.AppWatchlist = {
   getFilteredTargets() {
     let list = this._allTargets || [];
 
-    // 1. Status Filter Tab
-    if (this._activeFilter === 'MY_TRADES') {
-      list = list.filter(t => this.isBrokerOrTakenRow(t));
-    } else if (this._activeFilter === 'ACTIONABLE') {
-      list = list.filter(t => {
-        if (t.action) return this.isActionableNow(t);
-        const st = (t.status || '').toUpperCase();
-        return st === 'IN_ZONE' || st === 'IN_TRADE';
-      });
-    } else if (this._activeFilter === 'RESEARCHED') {
-      list = list.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
-    } else if (this._activeFilter === 'REVERSALS') {
-      list = list.filter(t => this.isReversalSetup(t));
-    } else if (this._activeFilter === 'UNRESEARCHED') {
-      list = list.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED');
-    } else if (this._activeFilter === 'IN_TRADE' || this._activeFilter === 'PAPER_TRADES') {
-      list = list.filter(t => this.isPaperTradeRow(t));
-    } else if (this._activeFilter === 'TARGET_HIT') {
-      list = list.filter(t => ['TARGET_HIT', 'COMPLETED'].includes((t.status || '').toUpperCase()));
-    } else if (this._activeFilter !== 'ALL') {
-      list = list.filter(t => (t.status || '').toUpperCase() === this._activeFilter);
-    }
-
-    // 2. Search Query
     if (this._searchQuery) {
-      const q = this._searchQuery;
-      list = list.filter(t => {
-        const sym = (t.ticker || '').toLowerCase();
-        const dt = (t.date || '').toLowerCase();
-        const st = (t.status || '').toLowerCase();
-        const opt = (t.options_summary || '').toLowerCase();
-        const v = (t.verdict || '').toLowerCase();
-        return sym.includes(q) || dt.includes(q) || st.includes(q) || opt.includes(q) || v.includes(q);
-      });
+      // 2. Search Query
+      list = list.filter(t => this._matchesSearch(t, this._searchQuery));
+    } else {
+      // 1. Status Filter Tab
+      if (this._activeFilter === 'MY_TRADES') {
+        list = list.filter(t => this.isBrokerOrTakenRow(t));
+      } else if (this._activeFilter === 'ACTIONABLE') {
+        list = list.filter(t => {
+          if (t.action) return this.isActionableNow(t);
+          const st = (t.status || '').toUpperCase();
+          return st === 'IN_ZONE' || st === 'IN_TRADE';
+        });
+      } else if (this._activeFilter === 'RESEARCHED') {
+        list = list.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
+      } else if (this._activeFilter === 'REVERSALS') {
+        list = list.filter(t => this.isReversalSetup(t));
+      } else if (this._activeFilter === 'UNRESEARCHED') {
+        list = list.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED');
+      } else if (this._activeFilter === 'IN_TRADE' || this._activeFilter === 'PAPER_TRADES') {
+        list = list.filter(t => this.isPaperTradeRow(t));
+      } else if (this._activeFilter === 'TARGET_HIT') {
+        list = list.filter(t => ['TARGET_HIT', 'COMPLETED'].includes((t.status || '').toUpperCase()));
+      } else if (this._activeFilter === 'INVALIDATED') {
+        list = list.filter(t => ['INVALIDATED', 'STOP_BREACHED', 'STOPPED'].includes((t.status || '').toUpperCase()));
+      } else if (this._activeFilter !== 'ALL') {
+        list = list.filter(t => (t.status || '').toUpperCase() === this._activeFilter);
+      }
+
+      // 1b. Decision-summary filter
+      if (this._decisionFilter && this._decisionFilter !== 'ALL') {
+        list = list.filter(t => this._radarDecisionKey(t) === this._decisionFilter);
+      }
+
+      // 1c. Action-label filter (BUY ON PULLBACK / BUY NOW / WAIT / AVOID / ...)
+      if (this._actionFilter && this._actionFilter !== 'ALL') {
+        list = list.filter(t => this._actionKey(t) === this._actionFilter);
+      }
     }
 
     // 3. Sorting
@@ -419,13 +548,16 @@ window.AppWatchlist = {
       let valA = a[this._sortCol];
       let valB = b[this._sortCol];
 
-      if (valA === null || valA === undefined) valA = this._sortAsc ? Infinity : -Infinity;
-      if (valB === null || valB === undefined) valB = this._sortAsc ? Infinity : -Infinity;
+      const nullA = valA === null || valA === undefined || valA === '';
+      const nullB = valB === null || valB === undefined || valB === '';
+      if (nullA && nullB) return 0;
+      if (nullA) return 1;
+      if (nullB) return -1;
 
-      if (typeof valA === 'string') {
-        return this._sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
+      if (typeof valA === 'string' || typeof valB === 'string') {
+        return this._sortAsc ? String(valA).localeCompare(String(valB)) : String(valB).localeCompare(String(valA));
       }
-      return this._sortAsc ? valA - valB : valB - valA;
+      return this._sortAsc ? Number(valA) - Number(valB) : Number(valB) - Number(valA);
     });
 
     return list;
@@ -434,7 +566,7 @@ window.AppWatchlist = {
   updateFilterCounts() {
     const all = this._allTargets || [];
     const countAll = all.length;
-    const countActionable = all.filter(t => this.isActionableNow(t)).length;
+    const countActionable = all.filter(t => t.action ? this.isActionableNow(t) : ['IN_ZONE', 'IN_TRADE'].includes((t.status || '').toUpperCase())).length;
     const countResearched = all.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED').length;
     const countReversals = all.filter(t => this.isReversalSetup(t)).length;
     const countUnresearched = all.filter(t => (t.status || '').toUpperCase() === 'UNRESEARCHED').length;
@@ -443,7 +575,7 @@ window.AppWatchlist = {
     const countInTrade = all.filter(t => this.isPaperTradeRow(t)).length;
     const countPaperOpen = all.filter(t => Boolean(t.is_paper_open || ((t.status || '').toUpperCase() === 'IN_TRADE' && !t.is_manage_holding))).length;
     const countTargetHit = all.filter(t => ['TARGET_HIT', 'COMPLETED'].includes((t.status || '').toUpperCase())).length;
-    const countInvalid = all.filter(t => ['INVALIDATED', 'STOP_BREACHED'].includes((t.status || '').toUpperCase())).length;
+    const countInvalid = all.filter(t => ['INVALIDATED', 'STOP_BREACHED', 'STOPPED'].includes((t.status || '').toUpperCase())).length;
     const countMyTrades = all.filter(t => this.isBrokerOrTakenRow(t)).length;
 
     const setBadge = (id, count) => {
@@ -607,7 +739,10 @@ window.AppWatchlist = {
   },
 
   render() {
+    this._syncStatusTabs();
     this.updateFilterCounts();
+    this.updateDecisionChips();
+    this.updateActionChips();
     const container = document.getElementById('watchlist-content-container');
     if (!container) return;
 
@@ -661,6 +796,8 @@ window.AppWatchlist = {
           <th onclick="AppWatchlist.setSort('tactical_stop')">TACTICAL STOP ${sortIndicator('tactical_stop')}</th>
           <th>TARGET 1 / 2</th>
           <th onclick="AppWatchlist.setSort('status')">STATUS ${sortIndicator('status')}</th>
+          <th>VERDICT / LANE</th>
+          <th>ACTION</th>
           <th>OPTIONS STRUCTURE</th>
           <th>ACTIONS</th>
         </tr>
@@ -716,6 +853,12 @@ window.AppWatchlist = {
           </td>
           <td>
             <span class="pill" style="background:rgba(148,163,184,0.12); border:1px solid rgba(148,163,184,0.3); color:var(--text-muted); font-size:10px; font-weight:700;">⏳ UNRESEARCHED</span>
+          </td>
+          <td>
+            <span style="color:var(--text-muted); font-size:11px;">--</span>
+          </td>
+          <td>
+            <span style="color:var(--text-muted); font-size:11px;">--</span>
           </td>
           <td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${cleanDesc}">
             <span style="font-size:11px; color:var(--text-muted); font-style:italic;">${cleanDesc}</span>
@@ -941,7 +1084,7 @@ window.AppWatchlist = {
 
     const drawerHtml = isIdeasOpen ? `
       <tr class="trade-ideas-row">
-        <td colspan="11" style="padding:14px 18px; background:var(--bg-card); border-top:1px solid var(--border); border-bottom:1px solid var(--border);">
+        <td colspan="13" style="padding:14px 18px; background:var(--bg-card); border-top:1px solid var(--border); border-bottom:1px solid var(--border);">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
             <div style="display:flex; align-items:center; gap:8px;">
               <span style="font-size:14px;">⚡</span>
@@ -972,6 +1115,13 @@ window.AppWatchlist = {
 
     const compW = window.AppUtils ? AppUtils.getCompanyName(t.ticker) : t.ticker;
     const compTitle = (compW || t.ticker).replace(/"/g, '&quot;');
+    const verdict = String(t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '--').trim();
+    const lane = (t.setup_lane && !['DEFAULT', 'None'].includes(t.setup_lane)) ? t.setup_lane : '';
+    const vKey = this._radarDecisionKey(t);
+    const vColor = { ENTER: '#059669', ARMED: '#0891b2', STALK: '#d97706', WATCH: '#d97706', HOLD: '#2563eb', TRIM: '#ea580c', SKIP: '#6b7280', OTHER: '#6b7280' }[vKey] || '#6b7280';
+    const actionLabel = String(t.decision_label || '--').trim();
+    const actionKey = this._actionKey(t);
+    const aColor = { BUY_ON_PULLBACK: '#0891b2', BUY_NOW: '#059669', WAIT: '#d97706', AVOID: '#6b7280', HOLD: '#2563eb', TRIM: '#ea580c', SELL_ON_RALLY: '#dc2626', SELL_NOW: '#dc2626', SELL: '#dc2626', EXIT: '#dc2626', NONE: '#6b7280', OTHER: '#6b7280' }[actionKey] || '#6b7280';
 
     return `
       <tr ${isOpenPos ? 'style="background:rgba(6,182,212,0.03);"' : ''}>
@@ -1034,6 +1184,13 @@ window.AppWatchlist = {
         </td>
         <td>
           ${this.actionBadge(t, false) || `<span class="status-badge-lg ${statusBadgeClass}">${statusIcon} ${statusUpper}</span>`}
+        </td>
+        <td style="max-width:170px; white-space:normal; line-height:1.35;">
+          <span class="pill" style="font-size:9.5px; font-weight:800; color:${vColor}; background:var(--bg-subtle); border:1px solid var(--border);">${verdict}</span>
+          ${lane ? `<span class="pill" style="font-size:9px; padding:1px 5px; font-weight:700; margin-left:3px;">${lane}</span>` : ''}
+        </td>
+        <td style="max-width:150px; white-space:normal; line-height:1.35;">
+          <span class="pill" style="font-size:9.5px; font-weight:800; color:${aColor}; background:var(--bg-subtle); border:1px solid var(--border);">${actionLabel}</span>
         </td>
         <td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${optionsText}">
           ${optionsBadgeHtml}<span style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono);">${optionsText}</span>
@@ -1543,8 +1700,9 @@ window.AppWatchlist = {
 
   _radarSort: 'research_time',
   _radarFilter: 'ALL',
+  _radarDecisionFilter: 'ALL',
   _radarDateFilter: 'ALL',
-  _radarViewMode: 'cards',
+  _radarViewMode: 'table',
 
   setRadarSort(sortKey) {
     this._radarSort = sortKey || 'research_time';
@@ -1567,9 +1725,37 @@ window.AppWatchlist = {
 
   setRadarFilter(filterKey) {
     this._radarFilter = filterKey || 'ALL';
+    this._radarDecisionFilter = 'ALL';
+    this._radarSearchQuery = '';
+    this._clearSearchBox('radar-search-input');
     document.querySelectorAll('[data-radar-filter]').forEach(b => {
       b.classList.toggle('active', b.getAttribute('data-radar-filter') === this._radarFilter);
     });
+    this.renderRadarWidget();
+  },
+
+  _radarDecisionKey(t) {
+    const v = String(t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '').toUpperCase().trim();
+    if (v.startsWith('ENTER') || v.startsWith('BUY')) return 'ENTER';
+    if (v.startsWith('ARMED')) return 'ARMED';
+    if (v.startsWith('STALK')) return 'STALK';
+    if (v.startsWith('WATCH')) return 'WATCH';
+    if (v.startsWith('HOLD')) return 'HOLD';
+    if (v.startsWith('TRIM')) return 'TRIM';
+    if (['SKIP', 'CUT', 'STAND_ASIDE', 'AVOID', 'NO_TRADE', 'REJECT'].some(k => v.includes(k))) return 'SKIP';
+    return 'OTHER';
+  },
+
+  setRadarDecisionFilter(key) {
+    this._radarDecisionFilter = key || 'ALL';
+    if (this._radarDecisionFilter !== 'ALL') {
+      this._radarFilter = 'ALL';
+      document.querySelectorAll('[data-radar-filter]').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-radar-filter') === 'ALL');
+      });
+    }
+    this._radarSearchQuery = '';
+    this._clearSearchBox('radar-search-input');
     this.renderRadarWidget();
   },
 
@@ -1596,12 +1782,26 @@ window.AppWatchlist = {
     }
   },
 
+  _renderStatusBadge(st) {
+    const s = String(st || '').toUpperCase();
+    if (s === 'IN_ZONE') return '<span class="badge in_zone">🎯 IN ZONE</span>';
+    if (s === 'IN_TRADE') return '<span class="badge in_trade" style="background:#e0e7ff; color:#3730a3; border:1px solid #c7d2fe; font-weight:800;">🎯 IN TRADE</span>';
+    if (s.includes('TARGET')) return '<span class="badge target_hit">🏁 TARGET HIT</span>';
+    if (s === 'MISSED_RUNAWAY') return '<span class="badge runaway">🚀 RUNAWAY</span>';
+    if (s === 'INVALIDATED' || s === 'STOP_BREACHED') return '<span class="badge invalid">🛑 STOPPED</span>';
+    if (s === 'LONG_TERM_WATCH') return '<span class="badge" style="background:#eef2ff; color:#3730a3; border:1px solid #c7d2fe; font-weight:800;">📊 LONG TERM</span>';
+    if (s === 'SKIPPED_NO_PLAN') return '<span class="badge" style="background:#f3f4f6; color:#6b7280; border:1px solid #e5e7eb; font-weight:700;">SKIPPED</span>';
+    return `<span class="badge stalking">⏳ ${s || 'WAITING'}</span>`;
+  },
+
   renderRadarWidget() {
     const radarEl = document.getElementById('swing-radar-widget');
     if (!radarEl) return;
 
     const allTargets = this._allTargets || [];
     if (allTargets.length === 0) {
+      const decisionEl = document.getElementById('radar-decision-chips');
+      if (decisionEl) decisionEl.innerHTML = '<span style="font-size:11px; color:var(--text-muted);">No decisions</span>';
       radarEl.innerHTML = `
         <div style="color:var(--text-muted); font-size:13px; text-align:center; padding:24px;">
           No active research targets in database. Launch research or scan queue above to populate targets.
@@ -1645,42 +1845,61 @@ window.AppWatchlist = {
     setBadge('rf-count-runaway', runawayCount);
     setBadge('rf-count-invalid', invalidCount);
 
+    // Decision-summary chips (verdict categories from the research dossier)
+    const decisionDefs = [
+      ['ALL', 'All'], ['ENTER', 'ENTER'], ['ARMED', 'ARMED'], ['STALK', 'STALK'],
+      ['WATCH', 'WATCH'], ['HOLD', 'HOLD'], ['TRIM', 'TRIM'], ['SKIP', 'SKIP'], ['OTHER', 'OTHER']
+    ];
+    const decisionCounts = {};
+    decisionDefs.forEach(([k]) => { decisionCounts[k] = 0; });
+    decisionCounts.ALL = allTargets.length;
+    allTargets.forEach(t => {
+      const k = this._radarDecisionKey(t);
+      if (decisionCounts[k] !== undefined) decisionCounts[k]++;
+    });
+    const decisionEl = document.getElementById('radar-decision-chips');
+    if (decisionEl) {
+      decisionEl.innerHTML = decisionDefs
+        .filter(([k]) => k === 'ALL' || decisionCounts[k] > 0)
+        .map(([k, label]) => {
+          const active = (this._radarDecisionFilter || 'ALL') === k;
+          return `<button class="tab-pill-btn ${active ? 'active' : ''}" data-radar-decision="${k}" onclick="AppWatchlist.setRadarDecisionFilter('${k}')">${label} (${decisionCounts[k]})</button>`;
+        }).join('');
+    }
+
     // Apply Date Filter
     let targets = allTargets;
-    if (this._radarDateFilter && this._radarDateFilter !== 'ALL') {
-      targets = targets.filter(t => t.date === this._radarDateFilter);
-    }
-
-    // Apply Status Filter Tab
-    if (this._radarFilter === 'RESEARCHED') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
-    } else if (this._radarFilter === 'MY_TRADES') {
-      targets = targets.filter(t => this.isBrokerOrTakenRow(t));
-    } else if (this._radarFilter === 'IN_TRADE') {
-      targets = targets.filter(t => this.isPaperTradeRow(t));
-    } else if (this._radarFilter === 'IN_ZONE') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE');
-    } else if (this._radarFilter === 'STALKING') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() === 'STALKING');
-    } else if (this._radarFilter === 'TARGET_HIT') {
-      targets = targets.filter(t => (t.status || '').toUpperCase().includes('TARGET'));
-    } else if (this._radarFilter === 'MISSED_RUNAWAY') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() === 'MISSED_RUNAWAY');
-    } else if (this._radarFilter === 'INVALIDATED') {
-      targets = targets.filter(t => (t.status || '').toUpperCase() === 'INVALIDATED' || (t.status || '').toUpperCase() === 'STOP_BREACHED');
-    }
-
-    // Apply search query filter if entered
     if (this._radarSearchQuery) {
-      const q = this._radarSearchQuery;
-      targets = targets.filter(t =>
-        (t.ticker || '').toUpperCase().includes(q) ||
-        (t.status || '').toUpperCase().includes(q) ||
-        (t.date || '').includes(q) ||
-        (t.options_summary || '').toUpperCase().includes(q) ||
-        (t.options_structure || '').toUpperCase().includes(q) ||
-        (t.verdict || '').toUpperCase().includes(q)
-      );
+      // Apply search query filter if entered
+      targets = targets.filter(t => this._matchesSearch(t, this._radarSearchQuery));
+    } else {
+      if (this._radarDateFilter && this._radarDateFilter !== 'ALL') {
+        targets = targets.filter(t => t.date === this._radarDateFilter);
+      }
+
+      // Apply Status Filter Tab
+      if (this._radarFilter === 'RESEARCHED') {
+        targets = targets.filter(t => (t.status || '').toUpperCase() !== 'UNRESEARCHED');
+      } else if (this._radarFilter === 'MY_TRADES') {
+        targets = targets.filter(t => this.isBrokerOrTakenRow(t));
+      } else if (this._radarFilter === 'IN_TRADE') {
+        targets = targets.filter(t => this.isPaperTradeRow(t));
+      } else if (this._radarFilter === 'IN_ZONE') {
+        targets = targets.filter(t => (t.status || '').toUpperCase() === 'IN_ZONE');
+      } else if (this._radarFilter === 'STALKING') {
+        targets = targets.filter(t => (t.status || '').toUpperCase() === 'STALKING');
+      } else if (this._radarFilter === 'TARGET_HIT') {
+        targets = targets.filter(t => (t.status || '').toUpperCase().includes('TARGET'));
+      } else if (this._radarFilter === 'MISSED_RUNAWAY') {
+        targets = targets.filter(t => (t.status || '').toUpperCase() === 'MISSED_RUNAWAY');
+      } else if (this._radarFilter === 'INVALIDATED') {
+        targets = targets.filter(t => ['INVALIDATED', 'STOP_BREACHED', 'STOPPED'].includes((t.status || '').toUpperCase()));
+      }
+
+      // Apply decision-summary filter
+      if (this._radarDecisionFilter && this._radarDecisionFilter !== 'ALL') {
+        targets = targets.filter(t => this._radarDecisionKey(t) === this._radarDecisionFilter);
+      }
     }
 
     if (targets.length === 0) {
@@ -1738,12 +1957,13 @@ window.AppWatchlist = {
     if (this._radarViewMode === 'table') {
       radarEl.innerHTML = `
         <div style="overflow-x:auto;">
-          <table class="data-table" style="width:100%; min-width:1000px; border-collapse:collapse; font-size:12px;">
+          <table class="data-table" style="width:100%; min-width:1150px; border-collapse:collapse; font-size:12px;">
             <thead>
               <tr style="background:var(--bg-subtle); border-bottom:1px solid var(--border);">
                 <th style="text-align:left; padding:9px 10px; width:120px;">Ticker</th>
                 <th style="text-align:left; padding:9px 10px; width:110px;">Date &amp; Time</th>
                 <th style="text-align:center; padding:9px 10px; width:115px;">Status</th>
+                <th style="text-align:left; padding:9px 10px; width:140px;">Decision</th>
                 <th style="text-align:right; padding:9px 10px; width:85px;">Spot</th>
                 <th style="text-align:right; padding:9px 10px; width:80px;">Dist %</th>
                 <th style="text-align:left; padding:9px 10px; width:130px;">Limit Zone</th>
@@ -1770,6 +1990,10 @@ window.AppWatchlist = {
                   : '--';
                 const stopStr = t.tactical_stop ? `$${Number(t.tactical_stop).toFixed(2)}` : '--';
                 const targetsStr = (t.target_1 || t.target_2) ? `T1: $${t.target_1 || '--'}${t.target_2 ? ` · T2: $${t.target_2}` : ''}` : '--';
+                const verdict = String(t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '--').trim();
+                const lane = (t.setup_lane && !['DEFAULT', 'None'].includes(t.setup_lane)) ? t.setup_lane : '';
+                const vKey = this._radarDecisionKey(t);
+                const vColor = { ENTER: '#059669', ARMED: '#0891b2', STALK: '#d97706', WATCH: '#d97706', HOLD: '#2563eb', TRIM: '#ea580c', SKIP: '#6b7280', OTHER: '#6b7280' }[vKey] || '#6b7280';
                 return `
                   <tr style="border-bottom:1px solid var(--border); transition:background 0.15s ease;" onmouseenter="this.style.background='var(--bg-subtle)'" onmouseleave="this.style.background=''">
                     <td style="padding:8px 10px; font-weight:800; font-family:var(--font-mono);">
@@ -1779,6 +2003,10 @@ window.AppWatchlist = {
                     </td>
                     <td style="padding:8px 10px; font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">${t.date || '--'}</td>
                     <td style="padding:8px 10px; text-align:center;">${sBadge}</td>
+                    <td style="padding:8px 10px; white-space:normal; line-height:1.35;">
+                      <span class="pill" style="font-size:9.5px; font-weight:800; color:${vColor}; background:var(--bg-subtle); border:1px solid var(--border);">${verdict}</span>
+                      ${lane ? `<span class="pill" style="font-size:9px; padding:1px 5px; font-weight:700; margin-left:4px;">${lane}</span>` : ''}
+                    </td>
                     <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700;">${spotStr}</td>
                     <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:${distColor};">${distStr}</td>
                     <td style="padding:8px 10px; font-family:var(--font-mono); color:#059669; font-weight:700;">${zoneStr}</td>
@@ -1859,6 +2087,14 @@ window.AppWatchlist = {
       } else {
         statusBadge = `<span class="badge stalking">⏳ WAITING (${distStr ? distStr + ' to zone' : 'Active'})</span>`;
       }
+
+      const verdict = String(t.verdict || (t.parsed_json && t.parsed_json.judge_verdict) || '').trim();
+      const lane = (t.setup_lane && !['DEFAULT', 'None'].includes(t.setup_lane)) ? t.setup_lane : '';
+      const vKey = this._radarDecisionKey(t);
+      const vColor = { ENTER: '#059669', ARMED: '#0891b2', STALK: '#d97706', WATCH: '#d97706', HOLD: '#2563eb', TRIM: '#ea580c', SKIP: '#6b7280', OTHER: '#6b7280' }[vKey] || '#6b7280';
+      const decisionBadge = verdict
+        ? `<span class="pill" style="font-size:9.5px; font-weight:800; color:${vColor}; background:var(--bg-subtle); border:1px solid var(--border);" title="Research decision">${verdict}${lane ? ` · ${lane}` : ''}</span>`
+        : '';
 
       // Action Directive Banner (What should I take action on)
       let actionHtml = '';
@@ -2000,6 +2236,7 @@ window.AppWatchlist = {
 
             <!-- Right: Status / Hit Outcome Badge & Quick Buttons -->
             <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+              ${decisionBadge}
               ${statusBadge}
               ${t.user_taken ? `
                 <button class="btn secondary" onclick="AppTrades.untakeTrade('${t.ticker}', ${t.id || t.row_id || 'null'})" style="padding:3px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:var(--emerald-light); background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.5); cursor:pointer;" title="Personally logged fill (${t.quantity || 100} shs @ $${Number(t.fill_price || spot).toFixed(2)}). Click to untake.">💼 Taken ($${Number(t.fill_price || spot).toFixed(2)})</button>
@@ -3573,12 +3810,14 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Self-initialize on DOM ready
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => {
-    if (window.AppWatchlist) window.AppWatchlist.loadWatchlist();
-  });
-} else {
+// Self-initialize only where a watchlist surface exists; other desks load it through App.switchDesk.
+function bootWatchlist() {
+  if (!document.getElementById('watchlist-content-container') && !document.getElementById('swing-radar-widget')) return;
   if (window.AppWatchlist) window.AppWatchlist.loadWatchlist();
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootWatchlist);
+} else {
+  bootWatchlist();
 }
 

@@ -397,6 +397,38 @@ def test_executive_brief_buckets_never_mix_stage4_into_compounders(audit_db, tmp
     assert "Act today" in income_digest.format_executive_brief_md(brief) or brief["act_now"] == []
 
 
+def test_executive_brief_reprices_from_live_batch_and_drops_old_reports(audit_db, tmp_path, monkeypatch):
+    """The brief must not serve a signal-day price as today's: the live batch re-prices every row,
+    and a dossier older than the lookback window is not a today plan."""
+    from src.tracking import income_digest
+    import src.clients.price_client as price_client
+
+    hz = {"1W": "NEUTRAL", "1M": "FAVORABLE", "3M": "FAVORABLE", "6M": "FAVORABLE",
+          "1Y": "FAVORABLE", "MULTI_YEAR": "FAVORABLE"}
+    for date_dir, sym, live_px in (("2026-11-19", "LIVE", 100.0), ("2026-01-05", "OLD", 100.0)):
+        rep = tmp_path / "reports" / date_dir
+        rep.mkdir(parents=True)
+        (rep / f"{sym}_report.json").write_text(json.dumps({
+            "ticker": sym, "date": date_dir, "side": "LONG", "verdict": "STALK",
+            "as_of": {"live_price": live_px},
+            "horizons": {k: {"stance": v} for k, v in hz.items()},
+            "plan": {"entry_zone_low": 95.0, "entry_zone_high": 96.0,
+                     "tactical_stop": 90.0, "target_1": 130.0},
+        }), encoding="utf-8")
+
+    monkeypatch.setattr("src.config.BASE_DIR", tmp_path)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(price_client, "get_current_prices_batch",
+                        lambda syms, context="surveillance": {"LIVE": 95.5})
+    income_digest._BRIEF_CACHE[1] = None
+    brief = income_digest.build_executive_brief(5)
+
+    row = next(r for r in brief["compounders"] if r["ticker"] == "LIVE")
+    assert row["spot"] == 95.5, "signal-day price must be replaced by the live batch quote"
+    assert row["in_zone"] is True, "zone membership is re-derived from the live price"
+    assert not any(r["ticker"] == "OLD" for r in brief["compounders"]), "stale dossier leaked into today"
+
+
 def test_tastytrade_none_mid_does_not_crash(monkeypatch):
     """A Tastytrade row with no bid/ask/mid must not raise TypeError on round(None, 2)."""
     from src.clients import options_client as oc
@@ -629,28 +661,26 @@ def test_catalyst_lanes_macro_surprise_day0_and_0dte_confluence(audit_db, tmp_pa
     import src.logic.index_trade_engine as eng
     from src.tracking import catalyst_ledger as cl
 
-    monkeypatch_targets = {"_spot": lambda s: 100.0,
-                           "_structure": lambda s, n, p, **k: {"trend_15m": "UP", "vol_expanding": True},
-                           "_ivr": lambda s: 40.0}
-    saved = {k: getattr(eng, k) for k in ("_structure", "_ivr", "_intraday_plan")}
-    try:
-        for k in ("_structure", "_ivr"):
-            setattr(eng, k, monkeypatch_targets[k])
-        cl._spot = monkeypatch_targets["_spot"]
-        cl._one_week_bias = lambda t: "LONG"
-        cl.day0_reactions = lambda d: []
-        eng._intraday_plan = lambda *a, **k: {"state": "TRIGGERED", "side": "LONG", "entry": 100.0,
-                                              "stop": 99.0, "target_1": 102.0, "rr": 2.0}
-        rows = cl.evaluate_catalyst_0dte(now)
-        assert rows and all(r["status"] == "CONFLUENCE_TRIGGERED" for r in rows if r["ticker"] == "SPY" or True)
-        eng._intraday_plan = lambda *a, **k: {"state": "TRIGGERED", "side": "SHORT", "entry": 100.0,
-                                              "stop": 101.0, "target_1": 98.0, "rr": 2.0}
-        cl._0DTE_CACHE.clear()  # 30s cache is intentional; clear to re-evaluate the flipped tape
-        rows2 = cl.evaluate_catalyst_0dte(now)
-        assert all(r["status"] == "CONFLICT" for r in rows2 if r["research_side"] == "LONG")
-    finally:
-        for k, v in saved.items():
-            setattr(eng, k, v)
+    monkeypatch.setattr(eng, "_structure", lambda s, n, p, **k: {"trend_15m": "UP", "vol_expanding": True})
+    monkeypatch.setattr(eng, "_ivr", lambda s: 40.0)
+    monkeypatch.setattr(cl, "_spot", lambda s: 100.0)
+    monkeypatch.setattr(cl, "_one_week_bias", lambda t: "LONG")
+    monkeypatch.setattr(cl, "day0_reactions", lambda d: [])
+    monkeypatch.setattr(
+        eng,
+        "_intraday_plan",
+        lambda *a, **k: {"state": "TRIGGERED", "side": "LONG", "entry": 100.0, "stop": 99.0, "target_1": 102.0, "rr": 2.0},
+    )
+    rows = cl.evaluate_catalyst_0dte(now)
+    assert rows and all(r["status"] == "CONFLUENCE_TRIGGERED" for r in rows if r["ticker"] == "SPY" or True)
+    monkeypatch.setattr(
+        eng,
+        "_intraday_plan",
+        lambda *a, **k: {"state": "TRIGGERED", "side": "SHORT", "entry": 100.0, "stop": 101.0, "target_1": 98.0, "rr": 2.0},
+    )
+    cl._0DTE_CACHE.clear()  # 30s cache is intentional; clear to re-evaluate the flipped tape
+    rows2 = cl.evaluate_catalyst_0dte(now)
+    assert all(r["status"] == "CONFLICT" for r in rows2 if r["research_side"] == "LONG")
 
 
 def test_analyze_exhaustion_playbook_opex_and_analogs_offline(monkeypatch):

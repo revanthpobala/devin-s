@@ -365,56 +365,67 @@ window.AppPortfolio = {
     // TAB 2: EVALUATED TRADE ACTIVITY & EXECUTION AUDIT
     // =========================================================================
     else if (this.activeSummaryTab === 'trades') {
-      const todayExec = evals.today_execution || {};
-      const cc = evals.covered_call_discipline || {};
-      const leaps = evals.leaps_and_spreads || {};
+      const latestOpt = evals.latest_option_execution || {};
+      const ccBook = evals.covered_call_book || {};
+      const ccPm = ccBook.postmortem || {};
+      const delivLots = ccBook.deliverable_lots || [];
       const directives = evals.tactical_pm_directives || [];
+      const hasLatestOpt = Boolean(latestOpt.legs);
+      const pmN = Number(ccPm.n || 0);
+      const pmKeptPct = pmN > 0 ? Math.round(Number(ccPm.expired_otm_pct || 0) + Number(ccPm.bought_back_pct || 0)) : null;
+      const pmDollars = Number(ccPm.leg_dollars || 0);
+      const lotChips = delivLots.map(r => `
+        <button class="btn secondary" onclick="if(window.AppChat) AppChat.openChatWithPrompt('Give me a covered call on $${r.symbol}', '${r.symbol}')"
+                style="padding:2px 7px; font-size:10.5px; font-family:var(--font-mono); font-weight:700; color:${r.available_lots > 0 ? 'var(--cyan)' : 'var(--text-muted)'};"
+                title="Research live covered call on ${r.symbol} (${r.accounts || 'LEAPS'})">
+          💬 ${r.symbol} ${r.available_lots}/${r.deliverable_lots}x
+        </button>`).join('');
 
       html += `
         <div style="display:flex; flex-direction:column; gap:14px;">
           
-          <!-- Row 1: Today's Execution & Covered Call Harvesting Scorecard -->
+          <!-- Row 1: Latest Verified Option Execution & Live Covered-Call Book -->
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:14px;">
             
-            <!-- Card 1: Today's Execution -->
+            <!-- Card 1: Latest Option Execution (Schwab API Verified) -->
             <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:10px; padding:14px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                 <span style="font-size:11.5px; font-weight:800; color:var(--cyan); text-transform:uppercase; letter-spacing:0.5px;">
-                  ⚡ Today's Execution (Oct 1)
+                  ⚡ Latest Option Execution${latestOpt.date ? ` (${latestOpt.date})` : ''}
                 </span>
                 <span class="badge" style="border-color:var(--cyan); color:var(--cyan); font-weight:800; font-size:10px;">
-                  Active Defined-Risk
+                  ${hasLatestOpt ? (latestOpt.order_type || 'FILLED') : 'No Recent Fill'}
                 </span>
               </div>
-              <div style="font-size:13px; font-weight:800; color:var(--text-main); margin-bottom:4px;">
-                ${todayExec.name || 'NDXP 0DTE Vertical Call Spread'}
+              <div style="font-size:12.5px; font-weight:800; color:var(--text-main); margin-bottom:4px; font-family:var(--font-mono);">
+                ${hasLatestOpt ? latestOpt.legs : (latestOpt.note || 'No filled option orders in current Schwab lookback window')}
               </div>
               <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:8px; font-family:var(--font-mono);">
-                ${todayExec.details || 'Bought 1x 30020 Call vs Sold 1x 30025 Call @ $4.90 Net Debit'}
+                ${hasLatestOpt ? `Fill Price: ${latestOpt.price ? '$' + latestOpt.price : 'MKT'} · Spreads Filled (Window): ${evals.spread_orders_filled || 0}` : `Open Short Calls: ${ccBook.open_short_calls || 0} · Open Short Puts: ${(evals.csp_book || {}).open_short_puts || 0}`}
               </div>
               <div style="background:rgba(6,182,212,0.06); border:1px solid rgba(6,182,212,0.2); border-radius:8px; padding:8px 10px; font-size:11px; line-height:1.4; color:var(--text-main);">
-                <b>Audit Critique:</b> ${todayExec.critique || 'Disciplined execution. Strict $490 maximum risk ceiling prevents overnight gap exposure.'}
+                <b>Live Book Status:</b> ${ccBook.open_short_calls || 0} active short call(s)${(ccBook.symbols && ccBook.symbols.length) ? ' (' + ccBook.symbols.join(', ') + ')' : ''} · ${ccBook.filled_sell_to_open_orders || 0} equity CC opening fill(s) in order feed.
               </div>
             </div>
 
-            <!-- Card 2: Covered Call Harvesting Scorecard -->
+            <!-- Card 2: Live Covered-Call Capacity & Settled Postmortem -->
             <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:10px; padding:14px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                 <span style="font-size:11.5px; font-weight:800; color:var(--green); text-transform:uppercase; letter-spacing:0.5px;">
-                  🎯 Covered Call Harvesting Discipline
+                  🎯 Covered-Call Capacity &amp; Postmortem
                 </span>
                 <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px;">
-                  Score: ${cc.rating || 'A+ (100% Win Rate)'}
+                  ${ccBook.total_available_lots ?? 0}/${ccBook.total_deliverable_lots ?? 0} Lots Uncovered
                 </span>
               </div>
               <div style="font-size:13px; font-weight:800; color:var(--text-main); margin-bottom:4px;">
-                100% Win Rate Across Past 12 Weekly Expirations
+                ${pmN > 0 ? `${pmN} Settled Equity CCs · ${pmKeptPct}% Kept Shares (${ccPm.called_away_pct || 0}% Called Away) · ${pmDollars >= 0 ? '+' : '-'}$${Math.abs(pmDollars).toLocaleString()} Net` : 'No settled equity covered calls logged yet'}
               </div>
-              <div style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">
-                Underlyings: <b>GOOGL</b>, <b>AMZN</b>, <b>WMT</b> · 12/12 Expired Worthless
+              <div style="display:flex; gap:5px; flex-wrap:wrap; margin:6px 0 8px 0;">
+                ${lotChips || '<span style="font-size:11px; color:var(--text-muted);">No >=100-share equity lots currently held</span>'}
               </div>
               <div style="background:rgba(16,185,129,0.06); border:1px solid rgba(16,185,129,0.2); border-radius:8px; padding:8px 10px; font-size:11px; line-height:1.4; color:var(--text-main);">
-                <b>Audit Critique:</b> ${cc.critique || 'Systematic premium extraction. Deltas maintained safely OTM, locking 100% premium without shares called away.'}
+                <b>Postmortem Verdict:</b> ${ccPm.verdict || 'Click any eligible 100-share lot above to research live covered-call strikes, Greeks, and catalysts.'}
               </div>
             </div>
 
@@ -695,7 +706,9 @@ window.AppPortfolio = {
       } else if (isFund) {
         assetBadge = `<span style="font-size:10.5px; padding:2px 6px; border-radius:4px; background:rgba(139,92,246,0.15); color:#a78bfa; border:1px solid rgba(139,92,246,0.3);">FUND</span>`;
       } else {
-        assetBadge = `<span style="font-size:10.5px; padding:2px 6px; border-radius:4px; background:rgba(59,130,246,0.15); color:#60a5fa; border:1px solid rgba(59,130,246,0.3);">EQUITY</span>`;
+        const rowCcLots = Math.floor(Number(p.quantity || 0) / 100);
+        assetBadge = `<span style="font-size:10.5px; padding:2px 6px; border-radius:4px; background:rgba(59,130,246,0.15); color:#60a5fa; border:1px solid rgba(59,130,246,0.3);">${p.asset_type === 'COLLECTIVE_INVESTMENT' ? 'ETF' : 'EQUITY'}</span>`
+          + (rowCcLots >= 1 ? `<span style="font-size:10px; font-weight:700; margin-left:4px; padding:2px 6px; border-radius:4px; background:rgba(6,182,212,0.14); color:var(--cyan); border:1px solid rgba(6,182,212,0.35);" title="${rowCcLots} deliverable covered-call lot(s) in ${p.account_number_masked}">💰 ${rowCcLots}x CC</span>` : '');
       }
 
       // Account Badge
@@ -751,9 +764,11 @@ window.AppPortfolio = {
       const rootMatch = cleanRoot.match(/^([A-Z]{1,6})/);
       if (rootMatch) cleanRoot = rootMatch[1];
 
-      // Actions Column: 🔬 Deep Research, 📈 TV Chart
+      // Actions Column: 💬 Covered Call (when >=100 sh), 🔬 Deep Research, 📈 TV Chart
+      const canRowCc = !isOption && !isFund && Math.floor(Number(p.quantity || 0) / 100) >= 1;
       const actions = `
         <div style="display:inline-flex; align-items:center; gap:6px;">
+          ${canRowCc ? `<button class="btn secondary" onclick="if(window.AppChat) AppChat.openChatWithPrompt('Give me a covered call on $${cleanRoot}', '${cleanRoot}')" style="padding:3px 8px; font-size:11px; font-weight:700; color:var(--cyan); border-color:rgba(6,182,212,0.4);" title="Research live covered call on ${cleanRoot}">💬 CC</button>` : ''}
           <button class="btn" onclick="AppPortfolio.launchDeepResearch('${cleanRoot}')" style="padding:3px 8px; font-size:11px; font-weight:700;" title="Launch full Agentic Deep Research on ${cleanRoot}">
             🔬 Research
           </button>

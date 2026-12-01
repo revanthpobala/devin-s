@@ -32,20 +32,9 @@ jobs:
       # roster, scroll/focus restore, memoisation degradation, chat context leaks) only ran when
       # somebody remembered to run them by hand. Listed explicitly, because there is no JS test
       # runner to discover them.
-      - name: Run JS UI guards
+      - name: Run all JS UI & desk suites
         run: |
-          node tests/desk_rerender_guard.test.js
-          node tests/desk_render_guard.test.js
-          node tests/rev_chat_focus.test.js
-          node tests/chat_context_guard.test.js
-          node tests/session_calendar.test.js
-          node tests/session_modal.test.js
-      - name: Run JS desk characterisation & behaviour
-        run: |
-          node tests/desk_loadtoday_characterization.test.js
-          node tests/desk_loadtoday_rerender.test.js
-          node tests/app_poll_loop_guard.test.js
-          node tests/desk_render_field_coverage.test.js
+          for f in tests/*.test.js; do echo "=== $f ==="; node "$f" || exit 1; done
       # One repo-wide contract: every onclick handler, in the HTML and in the JS renderers that
       # build it, must resolve to a defined object.method. The `AppDesk.triggerResearch` TypeError
       # shipped because only the HTML half was audited.

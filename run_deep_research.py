@@ -164,8 +164,8 @@ if __name__ == "__main__":
         "--tier",
         type=str,
         default="MID",
-        choices=["LITE", "MID", "FULL", "lite", "mid", "full"],
-        help="Deep research depth tier (default: MID). All tiers run Bull/Bear Debate + Dual Models + PM Arbitration; LITE caps tool rounds at 1, MID/FULL allow multi-round tool loops.",
+        choices=["LITE", "MID", "FULL", "CLOUD", "lite", "mid", "full", "cloud"],
+        help="Deep research tier (default: MID). CLOUD uses MID depth but routes every LLM call to the external provider.",
     )
     parser.add_argument(
         "--force",
@@ -209,7 +209,7 @@ if __name__ == "__main__":
     # --force requires a local-research pass that routes the ticker into the
     # force subdir BEFORE deep research runs. If no explicit target/ticker is
     # given, force the listed tickers through local research first.
-    if force_tickers and not args.skip_local:
+    if force_tickers and not args.skip_local and tier != "CLOUD":
         from run_local_research import run_local_research
 
         run_local_research(target_date, target_ticker, force_tickers)

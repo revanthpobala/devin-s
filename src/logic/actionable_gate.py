@@ -487,8 +487,8 @@ def diagnose_tight_stop_resolution(
     iv_rank: Optional[float] = None,
     risk_budget_usd: float = 500.0,
 ) -> Dict[str, Any]:
-    """Evaluates the 3 legitimate institutional fixes when a stop is tighter than 0.7 ATR:
-    1. Fix 1: Widen stop to >= 0.7 ATR + shrink share count (respect volatility, keep $ risk constant).
+    """Evaluates the 3 legitimate institutional fixes when a stop is tighter than STOP_ATR_MIN:
+    1. Fix 1: Widen stop to >= STOP_ATR_MIN + shrink share count (respect volatility, keep $ risk constant).
     2. Fix 2: Defined-risk vertical options spread (contractual max loss eliminates wick-out).
     3. Fix 3: Floor credit (CSP) if IV rank is elevated and price sits on support.
     4. Fix 0: Pass (if none produce >= 2.0:1 R:R with a valid stop).
@@ -542,8 +542,8 @@ def diagnose_tight_stop_resolution(
         "fix3_viable": fix3_viable,
         "recommended_action": recommended_action,
         "diagnosis": (
-            "Stop is inside noise floor (<0.7 ATR). The setup has no room to be wrong."
+            f"Stop is inside noise floor (<{STOP_ATR_MIN:g} ATR). The setup has no room to be wrong."
             if is_tight
-            else "Stop width is statistically viable (>=0.7 ATR)."
+            else f"Stop width is statistically viable (>={STOP_ATR_MIN:g} ATR)."
         ),
     }

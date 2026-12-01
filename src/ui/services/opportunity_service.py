@@ -480,8 +480,9 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
                     vintage_str = "⚡ TODAY (Screener)" if check_d == today_mt_str else "📅 Yesterday (Screener)"
 
-                    # Validate coil levels with level_validation: stop below entry, stop width >= 0.7 ATR
+                    # Validate coil levels with level_validation: stop below entry, stop width >= STOP_ATR_MIN
                     from src.logic.level_validation import check_geometry
+                    from src.tracking.rr_config import STOP_ATR_MIN
                     atr_val = float(c.get("atr") or c.get("atr14") or c.get("ATR") or 0.0)
                     geo_errs = check_geometry("LONG", "LIMIT", entry_low=sup, entry_high=sup, breakout_level=0.0, stop=stop_lvl, t1=t1_lvl, t2=t2_lvl)
                     if geo_errs:
@@ -489,8 +490,8 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                         continue
                     if atr_val > 0 and stop_lvl > 0 and sup > 0:
                         stop_w_atr = (sup - stop_lvl) / atr_val
-                        if stop_w_atr < 0.7:
-                            logger.debug(f"[{sym}] Screener coil dropped due to tight stop width {stop_w_atr:.2f} < 0.7 ATR")
+                        if stop_w_atr < STOP_ATR_MIN:
+                            logger.debug(f"[{sym}] Screener coil dropped due to tight stop width {stop_w_atr:.2f} < {STOP_ATR_MIN:g} ATR")
                             continue
 
                     raw_setups.append({
@@ -809,17 +810,18 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                 atr_val = 0.0
 
         if not is_terminal and is_geo_valid and (live_rr < active_floor):
+            from src.tracking.rr_config import STOP_ATR_MIN
             calc_limit = round((t1 + active_floor * stop) / (1.0 + active_floor), 2)
             if side == "SHORT":
                 if calc_limit < stop and (spot <= 0 or calc_limit > spot):
-                    if atr_val <= 0.0 or ((stop - calc_limit) / atr_val) >= 0.7:
+                    if atr_val <= 0.0 or ((stop - calc_limit) / atr_val) >= STOP_ATR_MIN:
                         limit_price = calc_limit
                         s["limit_price"] = limit_price
                         s["wait_for"] = f"wait for ${limit_price:.2f}"
             else:
-                # Limit buy must be below current spot price and above stop, and stop width >= 0.7 ATR
+                # Limit buy must be below current spot price and above stop, and stop width >= STOP_ATR_MIN
                 if calc_limit > stop and (spot <= 0 or calc_limit < spot):
-                    if atr_val <= 0.0 or ((calc_limit - stop) / atr_val) >= 0.7:
+                    if atr_val <= 0.0 or ((calc_limit - stop) / atr_val) >= STOP_ATR_MIN:
                         limit_price = calc_limit
                         s["limit_price"] = limit_price
                         s["wait_for"] = f"wait for ${limit_price:.2f}"

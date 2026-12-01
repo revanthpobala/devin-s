@@ -173,6 +173,13 @@ def _normalize_intraday(candles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def get_m5_candles(sym: str, lookback_bars: int = 400) -> List[Dict[str, Any]]:
+    """Normalized 5m candles for forward scoring (Schwab, yfinance fallback)."""
+    from src.clients.schwab_client import get_intraday_candles
+
+    return _normalize_intraday(get_intraday_candles(sym, frequency=5, lookback_bars=lookback_bars))
+
+
 def fetch_candles(
     ticker: str,
     interval: str = "5m",

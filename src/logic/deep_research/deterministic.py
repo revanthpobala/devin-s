@@ -579,7 +579,7 @@ def chart_truth(dw: Dict[str, Any], reg: Dict[str, Dict[str, Any]], atr: Optiona
                    f"close {'above' if c > s0 else 'below'} it")
     if len(closes) >= 30 and c:
         up = dn = 0.0
-        prev = None
+        prev = cur = None
         for i in range(1, len(closes)):
             d = closes[i] - closes[i - 1]
             up, dn = up * 0.5 + max(d, 0) * 0.5, dn * 0.5 + max(-d, 0) * 0.5
@@ -2652,7 +2652,8 @@ def _directives(watch: Dict[str, Any], res: Dict[str, Any], facts: Dict[str, Any
     menu = watch.get("options_menu") or {}
     tiers = [(t, menu.get(k)) for t, k in (("Tactical spread (30-50 DTE)", "tactical_spread"), ("LEAPS (6-12 months)", "leaps"),
                                            ("Income / CSP (20-50 DTE)", "income_or_csp"),
-                                           ("Covered call (monthly income)", "covered_call"))
+                                           ("Covered call (monthly income)", "covered_call"),
+                                           ("Weekly covered call (5-13 DTE scalp)", "weekly_covered_call"))
              if (menu.get(k) or {}).get("structure") not in (None, "NONE")]
     out += [f"* **{t}:** {m.get('structure')} - {m.get('summary')}" for t, m in tiers]
     legs = menu.get("existing_legs") or []
@@ -2821,7 +2822,7 @@ def audit_independent_narrative(
     if isinstance(wl.get("options_plan"), dict) and wl["options_plan"].get("structure"):
         tiers.append(("options_plan", wl["options_plan"]))
     om = wl.get("options_menu") if isinstance(wl.get("options_menu"), dict) else {}
-    for tk_name in ("tactical_spread", "leaps", "income_or_csp", "covered_call"):
+    for tk_name in ("tactical_spread", "leaps", "income_or_csp", "covered_call", "weekly_covered_call"):
         if isinstance(om.get(tk_name), dict) and om[tk_name].get("structure"):
             tiers.append((f"options_menu.{tk_name}", om[tk_name]))
 
@@ -3278,7 +3279,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                     f"RESEARCH INPUTS (LLM-authored, not citable; never copy their numbers)\n{inputs_md}")
 
         user_p = _make_user_p()
-        is_mid_t = str(tier or "FULL").upper() in ("MID", "LITE")
+        is_mid_t = str(tier or "FULL").upper() in ("MID", "LITE", "CLOUD")
         w_rounds = 1 if is_mid_t else int(os.getenv("FULL_WRITER_ROUNDS", "4"))
         w_toks = int(os.getenv("MID_WRITER_MAX_TOKENS", "10000")) if is_mid_t else int(os.getenv("WRITER_MAX_TOKENS", "24000"))
         w_reas = "medium" if is_mid_t else None
@@ -3505,7 +3506,15 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         # real levels is still a compounder to track (and its LEAPS tier priced) instead of being dropped.
         _hz = res.get("horizons") or {}
         _long_fav = any((_hz.get(k) or {}).get("stance") == "FAVORABLE" for k in ("1Y", "MULTI_YEAR"))
-        if not manage and not short_doc and sp.get("tactical_stop") and _long_fav:
+        if manage and not short_doc:
+            try:
+                from src.logic.options_menu import attach_options_menu
+
+                attach_options_menu(watch, ticker, float(facts.get("close") or 0), em_pct, e_date,
+                                    kind=kind, position=position)
+            except Exception as e_opt:
+                logger.debug(f"[{ticker}] manage options menu on failed contract skipped: {e_opt}")
+        elif not manage and not short_doc and sp.get("tactical_stop") and _long_fav:
             try:
                 from src.logic.options_menu import attach_options_menu, promote_primary_option
 

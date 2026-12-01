@@ -366,9 +366,106 @@ def test_ai_summary_none_resilience():
     summary = etf_flow_engine.generate_options_flow_ai_summary("SPY", flow_with_nones)
     assert summary["status"] == "ok"
     assert len(summary["bullets"]) == 4
-    assert any("Dominant Whale Clusters" == b["title"] for b in summary["bullets"])
+    assert any("Largest Session-Notional Contracts" == b["title"] for b in summary["bullets"])
+    assert all(b["tag"] != "ACTIONABLE PLAYBOOK" for b in summary["bullets"])
+    assert any("cumulative session notional" in b["text"] for b in summary["bullets"])
     assert summary["zero_dte_setup"]["conviction"] <= 4
     assert summary["zero_dte_setup"]["measured"] is False
+
+
+def test_flow_0dte_logs_actionable_card(monkeypatch):
+    """An actionable 0DTE card must be forward-logged for later 5m scoring."""
+    import src.data.gex as gex_mod
+    import src.tracking.forward_log as fl
+
+    monkeypatch.setattr(gex_mod, "fetch_gex", lambda *a, **k: {
+        "status": "ok",
+        "intraday": {"regime": "LONG_GAMMA", "gamma_flip": 730.23,
+                     "call_wall": 737.0, "put_wall": 728.0},
+        "swing": {},
+    })
+    calls = []
+    monkeypatch.setattr(fl, "record_forward_observation", lambda rule, ticker, data: calls.append((rule, ticker, data)))
+
+    summary = etf_flow_engine.generate_options_flow_ai_summary("SPY", {
+        "underlying_price": 734.89,
+        "put_to_call": 0.72,
+        "total_call_premium": 90_000_000,
+        "total_put_premium": 30_000_000,
+        "total_call_volume": 500_000,
+        "total_put_volume": 360_000,
+        "anomalies": [{
+            "c_p": "Call", "strike": 733.0, "price": 4.20, "premium": 98_900_000,
+            "dte": 0, "vol_to_oi": 104.9, "open_interest": 2240,
+            "side": "Ask", "bid": 4.15, "ask": 4.25,
+        }],
+    })
+
+    assert summary["zero_dte_setup"]["verdict"] == "TAKE_CALLS"
+    assert calls and calls[0][0] == "OPTIONS_FLOW_0DTE" and calls[0][1] == "SPY"
+    data = calls[0][2]
+    assert data["side"] == "CALL"
+    assert data["entry_px"] > 0 and data["stop_px"] > 0 and data["target_px"] > 0
+    assert data["date"] and data["time_et"]
+
+
+def test_flow_0dte_does_not_log_stand_aside(monkeypatch):
+    import src.data.gex as gex_mod
+    import src.tracking.forward_log as fl
+
+    monkeypatch.setattr(gex_mod, "fetch_gex", lambda *a, **k: {"status": "error"})
+    calls = []
+    monkeypatch.setattr(fl, "record_forward_observation", lambda rule, ticker, data: calls.append((rule, ticker, data)))
+
+    summary = etf_flow_engine.generate_options_flow_ai_summary("SPY", {
+        "underlying_price": 734.89,
+        "put_to_call": 0.84,
+        "total_call_premium": 56_000_000,
+        "total_put_premium": 44_000_000,
+        "total_call_volume": 500_000,
+        "total_put_volume": 360_000,
+        "anomalies": [],
+    })
+
+    assert summary["zero_dte_setup"]["verdict"] == "STAND_ASIDE"
+    assert calls == []
+
+
+def test_options_flow_copy_is_descriptive_not_a_trade(monkeypatch):
+    """The flow page must never present an unmeasured flow read as a trade ticket."""
+    import src.data.gex as gex_mod
+
+    monkeypatch.setattr(gex_mod, "fetch_gex", lambda *a, **k: {
+        "status": "ok",
+        "intraday": {"regime": "LONG_GAMMA", "gamma_flip": 730.23,
+                     "call_wall": 737.0, "put_wall": 728.0},
+        "swing": {},
+    })
+
+    summary = etf_flow_engine.generate_options_flow_ai_summary("SPY", {
+        "underlying_price": 734.89,
+        "put_to_call": 0.72,
+        "total_call_premium": 90_000_000,
+        "total_put_premium": 30_000_000,
+        "total_call_volume": 500_000,
+        "total_put_volume": 360_000,
+        "anomalies": [{
+            "c_p": "Call", "strike": 733.0, "price": 4.20, "premium": 98_900_000,
+            "dte": 0, "vol_to_oi": 104.9, "open_interest": 2240,
+            "side": "Ask", "bid": 4.15, "ask": 4.25,
+        }],
+    })
+
+    z = summary["zero_dte_setup"]
+    assert z["measured"] is False
+    assert "cumulative session notional" in z["why"]
+    assert "printed on" not in z["why"]
+    assert "not a trade signal" in z["why"]
+    assert "Call Wall reference" in z["target1"]
+    assert "not a trade stop" in z["kill_it_if"]
+    assert all(b["tag"] != "ACTIONABLE PLAYBOOK" for b in summary["bullets"])
+    assert all("smart money heavily concentrated" not in b["text"].lower() for b in summary["bullets"])
+    assert all("institutional" not in b["title"].lower() for b in summary["bullets"])
 
 
 def test_classify_master_regime_no_cross_contamination():

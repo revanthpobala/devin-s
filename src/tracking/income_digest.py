@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from src.logic.data_window_filter import decode_action
@@ -65,6 +65,7 @@ class IncomeSignal:
     bars_to_expiry: Optional[int] = None
     blocked: bool = False
     reasons: List[str] = None
+    live_ticket: Optional[str] = None
 
     def __post_init__(self):
         if self.reasons is None:
@@ -151,6 +152,8 @@ def income_body(sig: IncomeSignal) -> str:
         "",
     ])
     lines.extend(f"- {r}" for r in sig.reasons)
+    if sig.live_ticket:
+        lines.append(f"- Live deliverable ticket: {sig.live_ticket}")
     lines.extend([
         "",
         "**This is a touch probability, not an expectancy.** No options price data exists in "
@@ -158,6 +161,52 @@ def income_body(sig: IncomeSignal) -> str:
         "unmeasured here.",
     ])
     return "\n".join(lines)
+
+
+def enrich_income_with_live_chains(
+    signals: List[IncomeSignal],
+    held_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    chain_loader=None,
+) -> None:
+    """Attach live per-account covered-call strikes & credits to non-blocked INCOME spike signals."""
+    import os
+    from datetime import date as _d
+    from src.logic.options_menu import CC_DTE, CC_WEEKLY_DTE, _covered_call, load_chain
+
+    if os.getenv("PYTEST_CURRENT_TEST") and chain_loader is None:
+        return
+    if held_map is None:
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+
+            held_map = get_held_equity_map() or {}
+        except Exception:
+            held_map = {}
+    loader = chain_loader or load_chain
+    for sig in signals:
+        if sig.blocked or not sig.close or sig.close <= 0:
+            continue
+        info = held_map.get(sig.ticker.upper()) or {}
+        avail = int(info.get("available_cc_lots") if "available_cc_lots" in info else 1)
+        if avail <= 0:
+            continue
+        cc_avg = float(info.get("cc_lot_avg_price") or info.get("avg_price") or 0.0)
+        is_core = sig.ticker.upper() in ("GOOGL", "GOOG", "AMZN") or (cc_avg > 0 and sig.close >= cc_avg * 1.60)
+        try:
+            exps, fetch, *_ = loader(sig.ticker)
+            if not exps:
+                continue
+            bounds = CC_WEEKLY_DTE if sig.is_post_crash else CC_DTE
+            cc = _covered_call(
+                exps, fetch, float(sig.close), avail * 100, float(sig.exp_move_pct or 10.0),
+                float(sig.close) * 0.03, _d.today(), None,
+                core_compounder=is_core, min_strike=float(sig.strike or 0.0),
+                avg_cost=cc_avg, contracts_override=avail, dte_bounds=bounds,
+            )
+            if cc.get("structure") == "COVERED_CALL" and cc.get("summary"):
+                sig.live_ticket = cc["summary"]
+        except Exception as ce:
+            logger.debug(f"[{sig.ticker}] live income ticket skipped: {ce}")
 
 
 def fire_income(signals: List[IncomeSignal], date: str, force: bool = False) -> List[str]:
@@ -207,14 +256,17 @@ class DigestSection:
 # The one screen the user actually reads: what to act on, what to accumulate, what to wait for.
 _BRIEF_CACHE: List[Any] = [0.0, None]
 _BRIEF_TTL_SEC = 60.0
+# A month-old dossier is not a "today" plan: the desk's opportunity set only looks back days.
+BRIEF_REPORT_MAX_AGE_DAYS = 14
+# The quick-trade bucket is rent-only for 0DTE-5d: a bounce call older than a week is not that trade.
+BRIEF_QUICK_TRADE_MAX_AGE_DAYS = 7
 
 
-def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
-    """Three buckets from the latest research dossiers + watch_targets. Read-only, cached 60s.
+def _brief_core() -> Dict[str, Any]:
+    """Expensive half: latest report per ticker, watch_targets, warm catalyst lanes. Cached 60s.
 
-    act_now      actionable in-zone shares (R:R >= 2) and actionable defined-risk spreads
-    compounders  3M+6M+1Y+MULTI_YEAR FAVORABLE, veto NONE, above stop, 1M not UNFAVORABLE
-    shopping     same long thesis but 1W/1M UNFAVORABLE (Stage-4 pullback): wait for the trend
+    Live quotes are NOT applied here -- build_executive_brief() overlays them on every call, so
+    the prices on screen never ride this cache.
     """
     now_ts = time.time()
     if _BRIEF_CACHE[1] is not None and (now_ts - _BRIEF_CACHE[0]) < _BRIEF_TTL_SEC:
@@ -229,9 +281,13 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
 
         from src import config
 
+        cutoff = (datetime.now() - timedelta(days=BRIEF_REPORT_MAX_AGE_DAYS)).strftime("%Y-%m-%d")
+        quick_cutoff = (datetime.now() - timedelta(days=BRIEF_QUICK_TRADE_MAX_AGE_DAYS)).strftime("%Y-%m-%d")
         latest: Dict[str, tuple] = {}
         for fp in glob.glob(os.path.join(str(config.BASE_DIR), "reports", "*", "*_report.json")):
             d, fn = fp.replace("\\", "/").split("/")[-2:]
+            if d < cutoff:
+                continue
             tk = fn.replace("_report.json", "").upper()
             if tk not in latest or d > latest[tk][0]:
                 latest[tk] = (d, fp)
@@ -240,14 +296,18 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
         wt: Dict[str, Dict[str, Any]] = {}
         if os.path.exists(str(db)):
             # Read-only brief must never stall on a writer lock or fail the whole brief if WAL -shm cannot open ?mode=ro.
-            for uri_opts in ("mode=ro", "immutable=1"):
+            # mode=rw sits between the two: when ?mode=ro cannot attach the WAL it still reads the WAL
+            # (a normal reader never blocks a WAL writer), where immutable=1 would silently serve the
+            # last checkpoint and hide the rows the engine just wrote.
+            for uri_opts in ("mode=ro", "mode=rw", "immutable=1"):
                 try:
                     conn = sqlite3.connect(f"file:{db}?{uri_opts}", uri=True, timeout=0.2)
                     try:
                         conn.row_factory = sqlite3.Row
                         wt = {r["ticker"]: dict(r) for r in conn.execute(
-                            "SELECT ticker, last_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,"
-                            " verdict, status, options_structure, options_summary, options_actionable FROM watch_targets")}
+                            "SELECT ticker, date, last_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,"
+                            " atr_at_signal, verdict, status, options_structure, options_summary, options_actionable"
+                            " FROM watch_targets")}
                     finally:
                         conn.close()
                     break
@@ -265,12 +325,13 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
             veto = (rep.get("audit") or {}).get("veto") or rep.get("veto") or "NONE"
             w = wt.get(tk) or {}
             plan = rep.get("plan") or {}
+            dl_wo = ((rep.get("dual_lens") or {}).get("without_position") or {})
             spot = float(w.get("last_price") or (rep.get("as_of") or {}).get("live_price")
                          or (rep.get("as_of") or {}).get("close") or 0)
-            lo = float(w.get("entry_zone_low") or plan.get("entry_zone_low") or 0)
-            hi = float(w.get("entry_zone_high") or plan.get("entry_zone_high") or 0)
-            stop = float(w.get("tactical_stop") or plan.get("tactical_stop") or 0)
-            t1 = float(w.get("target_1") or plan.get("target_1") or 0)
+            lo = float(w.get("entry_zone_low") or plan.get("entry_zone_low") or dl_wo.get("entry_zone_low") or 0)
+            hi = float(w.get("entry_zone_high") or plan.get("entry_zone_high") or dl_wo.get("entry_zone_high") or 0)
+            stop = float(w.get("tactical_stop") or plan.get("tactical_stop") or dl_wo.get("stop") or 0)
+            t1 = float(w.get("target_1") or plan.get("target_1") or dl_wo.get("target_1") or 0)
             if not spot:
                 continue
             q = rep.get("quant") or {}
@@ -281,9 +342,10 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
             long_fav = st["1Y"] == "FAVORABLE" or st["MULTI_YEAR"] == "FAVORABLE"
             in_zone = bool(lo > 0 and hi > 0 and lo <= spot <= hi * 1.005)
             leaps = ((rep.get("options_menu") or {}).get("leaps") or {})
+            is_held_rep = bool((rep.get("position") or {}).get("has_position") or str(rep.get("kind") or "").upper() == "MANAGE")
             row = {"ticker": tk, "date": d, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
                    "stop": round(stop, 2), "t1": round(t1, 2), "in_zone": in_zone, "dd_52w_pct": round(dd52, 1),
-                   "hv20": round(hv20, 1),
+                   "hv20": round(hv20, 1), "held": is_held_rep,
                    "thesis": str((hz.get("MULTI_YEAR") or {}).get("why")
                                  or (hz.get("1Y") or {}).get("why") or "")[:150],
                    "leaps": leaps.get("summary"), "leaps_time_value_pct": leaps.get("time_value_pct")}
@@ -293,7 +355,8 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
             dvol = float(q.get("dollar_vol_20d") or 0)
             if hv20 >= 62.0 and (dd52 <= -20.0 or st["1M"] == "UNFAVORABLE"):
                 mode_q = "Bear Put / Credit Call" if st["1M"] == "UNFAVORABLE" else "1-5d Oversold Bounce"
-                out["quick_trades"].append({**row, "vehicle": mode_q, "kind": "QUICK_TACTICAL"})
+                if d >= quick_cutoff:
+                    out["quick_trades"].append({**row, "vehicle": mode_q, "kind": "QUICK_TACTICAL"})
                 continue
 
             if veto not in ("NONE", "EVENT_RISK") or not long_fav:
@@ -318,7 +381,8 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
                 lo, hi = float(w.get("entry_zone_low") or 0), float(w.get("entry_zone_high") or 0)
                 stop, t1 = float(w.get("tactical_stop") or 0), float(w.get("target_1") or 0)
                 if spot > 0 and not (stop > 0 and ((t1 > stop and spot <= stop) or (t1 < stop and spot >= stop))):
-                    out["act_now"].append({"ticker": tk, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
+                    out["act_now"].append({"ticker": tk, "date": str(w.get("date") or ""),
+                                           "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
                                            "stop": round(stop, 2), "t1": round(t1, 2), "rr": 1.8,
                                            "vehicle": w.get("options_structure"),
                                            "vehicle_summary": w.get("options_summary"), "kind": "OPTIONS", "in_zone": True})
@@ -333,8 +397,10 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
             rr = (t1 - spot) / (spot - stop) if spot > stop else 0.0
             if rr < 2.0 or not str(w.get("verdict") or "").upper().startswith(("ENTER", "STALK")):
                 continue
-            out["act_now"].append({"ticker": tk, "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
+            out["act_now"].append({"ticker": tk, "date": str(w.get("date") or ""),
+                                   "spot": round(spot, 2), "zone": [round(lo, 2), round(hi, 2)],
                                    "stop": round(stop, 2), "t1": round(t1, 2), "rr": round(rr, 2),
+                                   "atr": float(w.get("atr_at_signal") or 0),
                                    "vehicle": "SHARES", "kind": "SHARES", "in_zone": True})
 
         # Read warm catalyst caches only (never block /api/desk/today on cold provider calls).
@@ -361,82 +427,97 @@ def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
         except Exception as e:
             logger.debug(f"catalyst lanes skipped in brief: {e}")
 
-        # Live-quote overlay for all brief tickers (single fast Schwab batch call, <250ms, cached 60s)
-        # so NVDA/AVGO/AMD/GOOGL NEVER show stale Friday closes or conflicting prices across columns.
-        all_buckets = ("act_now", "compounders", "bottom_fish", "shopping_list", "quick_trades")
-        brief_syms = sorted({str(r.get("ticker") or "").upper() for k in all_buckets for r in out[k] if r.get("ticker")})
-        live_map: Dict[str, Dict[str, float]] = {}
-        if brief_syms and not os.getenv("PYTEST_CURRENT_TEST"):
-            try:
-                from src.clients.schwab_client import get_schwab_client
-                q_resp = get_schwab_client().get_quotes(brief_syms).json()
-                if isinstance(q_resp, dict):
-                    for sym_k, payload_q in q_resp.items():
-                        qd = (payload_q or {}).get("quote") or {}
-                        px = float(qd.get("lastPrice") or qd.get("mark") or 0.0)
-                        hi52 = float(qd.get("52WeekHigh") or 0.0)
-                        if px > 0:
-                            live_map[sym_k.upper()] = {"spot": px, "hi52": hi52}
-            except Exception as e_lq:
-                logger.debug(f"executive brief live Schwab batch skipped: {e_lq}")
-
-        for k in all_buckets:
-            deduped = []
-            seen_tk = set()
-            for r in out[k]:
-                tk_u = str(r.get("ticker") or "").upper()
-                if not tk_u or tk_u in seen_tk:
-                    continue
-                seen_tk.add(tk_u)
-                lq = live_map.get(tk_u)
-                if lq:
-                    px = round(lq["spot"], 2)
-                    r["spot"] = px
-                    if lq["hi52"] > 0:
-                        r["dd_52w_pct"] = round(((px / lq["hi52"]) - 1.0) * 100.0, 1)
-                    z = r.get("zone") or [0, 0]
-                    lo_z, hi_z = float(z[0] or 0), float(z[1] or 0)
-                    r["in_zone"] = bool(lo_z > 0 and hi_z > 0 and lo_z <= px <= hi_z * 1.005)
-                    if hi_z > 0 and "above_zone_pct" in r:
-                        r["above_zone_pct"] = round(((px - hi_z) / hi_z) * 100.0, 1)
-                    st_z, t1_z = float(r.get("stop") or 0), float(r.get("t1") or 0)
-                    if k == "act_now" and r.get("kind") == "SHARES":
-                        if not (st_z > 0 and t1_z > px and r["in_zone"] and px > st_z):
-                            continue
-                        rr_live = round((t1_z - px) / (px - st_z), 2)
-                        if rr_live < 2.0:
-                            continue
-                        r["rr"] = rr_live
-                # Drop bottom-fish entries that have already rallied out of -20% discount territory
-                if k == "bottom_fish" and float(r.get("dd_52w_pct") or 0.0) > -18.0:
-                    continue
-                deduped.append(r)
-            out[k] = deduped
-
-        # Re-check act_now share stops against STOP_ATR_MIN so sub-noise fake R:R 7.97 rows don't surface
-        from src.tracking.rr_config import STOP_ATR_MIN
-        clean_act = []
-        for r in out["act_now"]:
-            if r.get("kind") == "SHARES":
-                sp_a, st_a = float(r.get("spot") or 0), float(r.get("stop") or 0)
-                if sp_a > 0 and st_a > 0 and ((sp_a - st_a) / sp_a) < 0.015:
-                    continue
-            clean_act.append(r)
-        out["act_now"] = clean_act
-
-        out["compounders"].sort(key=lambda x: (not x["in_zone"], abs(x.get("above_zone_pct") or 0)))
-        out["bottom_fish"].sort(key=lambda x: float(x.get("dd_52w_pct") or 0))  # deepest franchise discount first
-        out["act_now"].sort(key=lambda x: -float(x.get("rr") or 0))
-        for k in all_buckets:
-            out[k] = out[k][:max(1, int(limit))]
-        from zoneinfo import ZoneInfo
-        out["as_of"] = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
+        _BRIEF_CACHE[0], _BRIEF_CACHE[1] = now_ts, out
+        return out
     except Exception as e:
-        logger.warning(f"executive brief build failed: {e}")
-        # A locked/absent DB must degrade to the last good brief, never to an empty desk.
-        if _BRIEF_CACHE[1] is not None:
-            return _BRIEF_CACHE[1]
-    _BRIEF_CACHE[0], _BRIEF_CACHE[1] = now_ts, out
+        logger.warning(f"executive brief scan failed: {e}")
+        # A locked/absent DB must degrade to the last good scan, never to an empty desk.
+        return _BRIEF_CACHE[1] if _BRIEF_CACHE[1] is not None else out
+
+
+def build_executive_brief(limit: int = 5) -> Dict[str, Any]:
+    """Three buckets from the latest research dossiers + watch_targets.
+
+    act_now      actionable in-zone shares (R:R >= 2) and actionable defined-risk spreads
+    compounders  3M+6M+1Y+MULTI_YEAR FAVORABLE, veto NONE, above stop, 1M not UNFAVORABLE
+    shopping     same long thesis but 1W/1M UNFAVORABLE (Stage-4 pullback): wait for the trend
+
+    The dossier scan is cached 60s; the quote overlay and every price-derived filter run on
+    every call, so a displayed price is never older than the quote router's surveillance TTL.
+    """
+    import copy
+    import os
+
+    out = copy.deepcopy(_brief_core())
+    all_buckets = ("act_now", "compounders", "bottom_fish", "shopping_list", "quick_trades")
+    brief_syms = sorted({str(r.get("ticker") or "").upper() for k in all_buckets for r in out[k] if r.get("ticker")})
+    live_map: Dict[str, float] = {}
+    if brief_syms and not os.getenv("PYTEST_CURRENT_TEST"):
+        # The same surveillance route the Opportunities tab prices with (Yahoo/Alpaca/Tastytrade,
+        # stale-cached fallback). The old raw Schwab batch died whole on one bad symbol (BRK.B,
+        # HET.A) and left every row sitting on its signal-day price.
+        try:
+            from src.clients.price_client import get_current_prices_batch
+            live_map = {s: float(px) for s, px in get_current_prices_batch(brief_syms, context="surveillance").items()
+                        if px and float(px) > 0}
+        except Exception as e_lq:
+            logger.debug(f"executive brief live quotes skipped: {e_lq}")
+
+    from src.tracking.rr_config import STOP_ATR_MIN
+
+    for k in all_buckets:
+        deduped = []
+        seen_tk = set()
+        for r in out[k]:
+            tk_u = str(r.get("ticker") or "").upper()
+            if not tk_u or tk_u in seen_tk:
+                continue
+            px_live = live_map.get(tk_u)
+            if px_live:
+                old_px, old_dd = float(r.get("spot") or 0), float(r.get("dd_52w_pct") or 0)
+                px = round(px_live, 2)
+                r["spot"] = px
+                # 52w DD from the same ratio that produced the stored one: the high does not move.
+                if old_px > 0 and -100.0 < old_dd <= 0.0:
+                    r["dd_52w_pct"] = round(((1.0 + old_dd / 100.0) * px / old_px - 1.0) * 100.0, 1)
+                z = r.get("zone") or [0, 0]
+                lo_z, hi_z = float(z[0] or 0), float(z[1] or 0)
+                r["in_zone"] = bool(lo_z > 0 and hi_z > 0 and lo_z <= px <= hi_z * 1.005)
+                if hi_z > 0 and "above_zone_pct" in r:
+                    r["above_zone_pct"] = round(((px - hi_z) / hi_z) * 100.0, 1)
+                st_z, t1_z = float(r.get("stop") or 0), float(r.get("t1") or 0)
+                if k == "compounders" and st_z > 0 and px <= st_z:
+                    continue
+                if k == "act_now" and r.get("kind") == "SHARES":
+                    if not (st_z > 0 and t1_z > px and r["in_zone"] and px > st_z):
+                        continue
+                    rr_live = round((t1_z - px) / (px - st_z), 2)
+                    if rr_live < 2.0:
+                        continue
+                    r["rr"] = rr_live
+            # Drop bottom-fish entries that have already rallied out of -20% discount territory
+            if k == "bottom_fish" and float(r.get("dd_52w_pct") or 0.0) > -18.0:
+                continue
+            # Re-check act_now share stops against STOP_ATR_MIN so sub-noise fake R:R 7.97 rows don't surface
+            if k == "act_now" and r.get("kind") == "SHARES":
+                sp_a, st_a = float(r.get("spot") or 0), float(r.get("stop") or 0)
+                atr_a = float(r.get("atr") or 0)
+                if sp_a > 0 and st_a > 0:
+                    if atr_a > 0 and ((sp_a - st_a) / atr_a) < STOP_ATR_MIN:
+                        continue
+                    if atr_a <= 0 and ((sp_a - st_a) / sp_a) < 0.015:
+                        continue
+            seen_tk.add(tk_u)
+            deduped.append(r)
+        out[k] = deduped
+
+    out["compounders"].sort(key=lambda x: (not x["in_zone"], abs(x.get("above_zone_pct") or 0)))
+    out["bottom_fish"].sort(key=lambda x: float(x.get("dd_52w_pct") or 0))  # deepest franchise discount first
+    out["act_now"].sort(key=lambda x: -float(x.get("rr") or 0))
+    for k in all_buckets:
+        out[k] = out[k][:max(1, int(limit))]
+    from zoneinfo import ZoneInfo
+    out["as_of"] = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
     return out
 
 
@@ -562,20 +643,30 @@ def run_digest(
     }
 
     if holdings is None:
+        held_syms: List[str] = []
         try:
             from src.tracking.position_state import list_open
             pos_data = list_open()
             if isinstance(pos_data, dict):
                 open_pos = pos_data.get("open_positions", pos_data)
                 if isinstance(open_pos, dict):
-                    holdings = list(open_pos.keys())
+                    held_syms.extend(open_pos.keys())
                 elif isinstance(open_pos, list):
-                    holdings = [p.get("ticker", "") for p in open_pos if isinstance(p, dict)]
+                    held_syms.extend(p.get("ticker", "") for p in open_pos if isinstance(p, dict))
         except Exception as e:
             logger.warning(f"Could not load holdings for income digest: {e}")
-            holdings = []
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+
+            for sym_k, info_k in (get_held_equity_map() or {}).items():
+                if int(info_k.get("deliverable_cc_lots") or 0) >= 1:
+                    held_syms.append(sym_k)
+        except Exception as se:
+            logger.debug(f"Schwab CC holdings merge skipped in run_digest: {se}")
+        holdings = sorted({s.upper() for s in held_syms if s})
 
     income_signals = collect_income(onsets, holdings=holdings)
+    enrich_income_with_live_chains(income_signals)
     # Only deliver out-of-window when the digest itself is actually due.
     after_close = is_digest_time()
     income_pushed = fire_income(income_signals, date, force=after_close) if notify_enabled else []

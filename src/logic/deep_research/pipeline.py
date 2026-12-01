@@ -101,10 +101,20 @@ def run_deep_research(
       - LITE: Bull/Bear Debate + Dual Models (tool rounds capped at 1) + PM Arbitration.
       - MID (default): Bull/Bear Debate + Dual Models (tool rounds capped at MID_MAX_TOOL_ROUNDS=4) + PM Arbitration.
       - FULL: Full multi-pass flow (Bull/Bear Debate, Model A, Model B, PM Arbitration).
+      - CLOUD: MID depth, but every LLM call (debate, Models A/B, judge, planner, drift check)
+        is routed to the external provider. Requires a remote key; no local fallback.
     """
     tier = str(tier or os.getenv("DEEP_RESEARCH_TIER", "MID")).upper().strip()
-    if tier not in ("LITE", "MID", "FULL"):
+    if tier not in ("LITE", "MID", "FULL", "CLOUD"):
         tier = "MID"
+    is_cloud = tier == "CLOUD"
+    if is_cloud and force_local:
+        logger.error("CLOUD tier requires an external model; --local is incompatible. Aborting.")
+        return
+    if is_cloud:
+        # Every LLM helper in this process (grounded planner, drift check, contract writer)
+        # reads this flag and routes to the external provider.
+        os.environ["DEEP_RESEARCH_CLOUD"] = "1"
 
     import time
     from src.tracking.watch_manager import record_research_timing
@@ -308,10 +318,13 @@ def run_deep_research(
                         base_cmd + [str(config.BASE_DIR / "run_swing_research.py"), date_str, "--ticker", single_ticker],
                         check=True,
                     )
-                    subprocess.run(
-                        base_cmd + [str(config.BASE_DIR / "run_local_research.py"), date_str, "--ticker", single_ticker],
-                        check=True,
-                    )
+                    # CLOUD runs every LLM call externally; the deterministic Data Window
+                    # triage below is enough, so skip the local-LLM research pass.
+                    if not is_cloud:
+                        subprocess.run(
+                            base_cmd + [str(config.BASE_DIR / "run_local_research.py"), date_str, "--ticker", single_ticker],
+                            check=True,
+                        )
                 except Exception as e:
                     logger.error(f"[{single_ticker}] Error running scraper: {e}")
 
@@ -432,8 +445,14 @@ def run_deep_research(
     # a dead llama-server must abort here instead of letting every ticker burn its
     # prefetch/debate budget and then write a contract report with an empty Model A.
     will_use_remote, provider_label = _detect_provider(not force_local)
+    logger.info(f"Deep research provider: {provider_label}")
+    if is_cloud and not will_use_remote:
+        logger.error(
+            "CLOUD tier selected but no external model key is configured "
+            "(META_AI_API_KEY / OPENROUTER_KEY / OPENROUTER_API_KEY / CHAT_OPENROUTER_API_KEY). Aborting."
+        )
+        return
     if not will_use_remote:
-        logger.info(f"Deep research provider: {provider_label}")
         assert_local_llm_ready()
 
     def _model_a_system_prompt(dw: dict) -> str:
@@ -777,7 +796,8 @@ def run_deep_research(
                 )
                 os.environ["_DR_ACTIVE_TIER"] = chosen_tier
                 debate_result = run_debate(
-                    ticker, date_str, debate_payload, tdir, dw_str=data_window_str, force_local=force_local
+                    ticker, date_str, debate_payload, tdir, dw_str=data_window_str,
+                    force_local=force_local, force_remote=is_cloud,
                 )
                 debate_block = format_debate_block(debate_result)
                 debate_md = format_debate_markdown(ticker, date_str, debate_result)
@@ -932,9 +952,10 @@ def run_deep_research(
                 logger.info(f"[{ticker}] ⚡ Wrap-up requested — running Pass 2 with 0 extra tool loops to finalize report fast.")
             mid_tool_limit = int(os.getenv("MID_MAX_TOOL_ROUNDS", "1"))
             full_tool_limit = int(os.getenv("FULL_MAX_TOOL_ROUNDS", "5"))
-            max_tools_a = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit))
-            max_tools_b = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if chosen_tier == "MID" else full_tool_limit))
-            pass2_max_toks = 8192 if chosen_tier == "LITE" else (int(os.getenv("MID_PASS2_MAX_TOKENS", "8192")) if chosen_tier == "MID" else int(os.getenv("FULL_PASS2_MAX_TOKENS", "16384")))
+            mid_like = chosen_tier in ("MID", "CLOUD")
+            max_tools_a = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if mid_like else full_tool_limit))
+            max_tools_b = 0 if _wrap_p2 else (1 if chosen_tier == "LITE" else (mid_tool_limit if mid_like else full_tool_limit))
+            pass2_max_toks = 8192 if chosen_tier == "LITE" else (int(os.getenv("MID_PASS2_MAX_TOKENS", "8192")) if mid_like else int(os.getenv("FULL_PASS2_MAX_TOKENS", "16384")))
 
             stats_a = {}
             stats_b = {}
@@ -1105,6 +1126,7 @@ def run_deep_research(
                     lane_prior_ev=lane_prior_ev,
                     prior_plan_outcome_block=prior_plan_outcome_block,
                     debate_block=debate_block if debate_md else "",
+                    force_remote=is_cloud,
                 )
             arb_sec = round(time.time() - t_arb_start, 3)
             record_research_timing(

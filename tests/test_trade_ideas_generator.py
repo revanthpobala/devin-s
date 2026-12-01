@@ -96,3 +96,22 @@ def test_genuine_invalid_geometry():
     assert len(ideas) == 1
     assert ideas[0]["category"] == "INVALID GEOMETRY"
     assert ideas[0]["badge"] == "INVALID SETUP"
+
+
+def test_open_position_separates_share_avg_from_cc_lot_avg():
+    """Share scale-out math uses blended average_price while covered-call basis uses cc_lot_avg_price."""
+    target = {"ticker": "XYZ", "last_price": 105.0, "tactical_stop": 95.0, "target_1": 120.0}
+    pos = {
+        "has_position": True,
+        "quantity": 150,
+        "average_price": 100.0,
+        "cc_lot_avg_price": 125.0,
+        "available_cc_lots": 1,
+        "deliverable_cc_lots": 1,
+        "accounts": [{"account": "...111", "quantity": 100}, {"account": "...222", "quantity": 50}],
+        "side": "LONG",
+    }
+    ideas = {i["id"]: i for i in generate_trade_ideas_for_target(target, position=pos)}
+    assert "breakeven ($100.00)" in ideas["scale_out"]["action"]
+    assert "$125.00+" in ideas["options_yield"]["action"]
+    assert "cost basis ($125.00)" in ideas["options_yield"]["action"]

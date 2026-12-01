@@ -169,9 +169,9 @@ def plan_grounded_queries(
             return cached
 
     try:
-        from src.clients.llm_client import _extract_json_response, local_llm_ready, query_local_llm
+        from src.clients.llm_client import _extract_json_response, cloud_mode, local_llm_ready, query_local_llm
 
-        if not local_llm_ready(timeout=1.0):
+        if not cloud_mode() and not local_llm_ready(timeout=1.0):
             logger.info(f"[{ticker}] Dynamic grounded planner skipped: local LLM unavailable; using static topics.")
             return []
 
@@ -195,13 +195,14 @@ def plan_grounded_queries(
             f"BASELINE COVERAGE CHECKLIST:\n{checklist}\n\n"
             f"CONTEXT:\n{context_blob}"
         )
-        logger.info(f"[{ticker}] Dynamic grounded planner running on local LLM...")
+        _cloud = cloud_mode()
+        logger.info(f"[{ticker}] Dynamic grounded planner running on {'external model' if _cloud else 'local LLM'}...")
         raw = query_local_llm(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             json_mode=True,
             json_schema=_PLANNER_SCHEMA,
-            use_openrouter=False,
+            use_openrouter=_cloud,
             use_tools=False,
             disable_thinking=True,
             max_tokens=1000,

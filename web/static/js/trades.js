@@ -76,7 +76,7 @@ window.AppTrades = {
     set('count-trades-live', by((t) => G(t) === 'LIVE'));
     set('count-trades-paper', by((t) => Boolean(t.is_paper_trade)));
     set('count-trades-taken', by((t) => Boolean(t.is_taken)));
-    set('count-trades-in-zone', by((t) => L(t) === 'ACT' || L(t) === 'CHECK' || (L(t) === 'SKIP' && (t.distance_to_entry_pct || 0) === 0)));
+    set('count-trades-in-zone', by((t) => L(t) === 'ACT' || L(t) === 'CHECK' || (L(t) === 'SKIP' && t.distance_to_entry_pct != null && Number(t.distance_to_entry_pct) === 0)));
     set('count-trades-stalking', by((t) => L(t) === 'WAIT'));
     set('count-trades-target-hit', by((t) => G(t) === 'DONE'));
     set('count-trades-stopped', by((t) => G(t) === 'DEAD'));
@@ -352,6 +352,8 @@ window.AppTrades = {
 
   setFilter(status) {
     this._activeFilter = status;
+    this._searchQuery = '';
+    document.querySelectorAll('input[oninput*="AppTrades.setSearch"]').forEach(el => { if (el.value) el.value = ''; });
     this._currentPage = 1; // Reset to page 1 on filter
     document.querySelectorAll('.trades-filter-btn').forEach(b => {
       b.classList.toggle('active', b.dataset.filter === status);
@@ -555,28 +557,30 @@ window.AppTrades = {
 
     let list = [...this._trades];
 
-    // 1. Filter
-    if (this._activeFilter !== 'ALL') {
+    if (this._searchQuery) {
+      // 2. Search query
+      const tokens = this._searchQuery.split(/\s+/).map(x => x.replace(/^\$/, '')).filter(Boolean);
+      list = list.filter(t => {
+        const act = t.action || {};
+        const hay = [
+          t.ticker, t.company_name, t.date, t.status, t.side, t.verdict,
+          t.setup_lane, t.options_structure, t.options_summary, act.label, act.why,
+          t.entry_zone_low, t.entry_zone_high, t.tactical_stop, t.target_1
+        ].map(v => v == null ? '' : String(v)).join(' ').toLowerCase();
+        return tokens.every(tok => hay.includes(tok));
+      });
+    } else if (this._activeFilter !== 'ALL') {
+      // 1. Filter
       list = list.filter(t => {
         const act = t.action || {};
         if (this._activeFilter === 'MY_TRADES' || this._activeFilter === 'TAKEN') return Boolean(t.is_taken || t.user_taken || t.taken || t.broker_held);
         if (this._activeFilter === 'PAPER_TRADES') return Boolean(t.is_paper_trade);
         if (this._activeFilter === 'LIVE') return act.group === 'LIVE';
-        if (this._activeFilter === 'IN_ZONE') return act.label === 'ACT' || act.label === 'CHECK' || (act.label === 'SKIP' && (t.distance_to_entry_pct || 0) === 0);
+        if (this._activeFilter === 'IN_ZONE') return act.label === 'ACT' || act.label === 'CHECK' || (act.label === 'SKIP' && t.distance_to_entry_pct != null && Number(t.distance_to_entry_pct) === 0);
         if (this._activeFilter === 'STALKING') return act.label === 'WAIT';
         if (this._activeFilter === 'TARGET_HIT') return act.group === 'DONE';
         if (this._activeFilter === 'STOP_BREACHED') return act.group === 'DEAD';
         return (t.status || '').toUpperCase() === this._activeFilter;
-      });
-    }
-
-    // 2. Search query
-    if (this._searchQuery) {
-      list = list.filter(t => {
-        const sym = (t.ticker || '').toLowerCase();
-        const comp = (t.company_name || '').toLowerCase();
-        const opts = (t.options_structure || '').toLowerCase();
-        return sym.includes(this._searchQuery) || comp.includes(this._searchQuery) || opts.includes(this._searchQuery);
       });
     }
 
@@ -740,6 +744,7 @@ window.AppTrades = {
 
           <!-- 2. TICKER & COMPANY -->
           <td style="padding:10px 14px;">
+            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
               <a href="/research/${sym}/trades" 
                  class="ticker-with-tooltip" 
                  title="${compTitle} ($${sym}) · Click to open modal · Ctrl/Cmd+Click for new tab" 

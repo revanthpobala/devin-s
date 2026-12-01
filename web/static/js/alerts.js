@@ -185,12 +185,15 @@ window.AppAlerts = {
     }
 
     // 3. Compute counts for active date dataset
-    const enterCount = candidateReports.filter(r => (r.verdict || '').toUpperCase() === 'ENTER').length;
-    const stalkCount = candidateReports.filter(r => (r.verdict || '').toUpperCase() === 'STALK').length;
-    const avoidCount = candidateReports.filter(r => {
-      const v = (r.verdict || '').toUpperCase();
-      return v !== 'ENTER' && v !== 'STALK';
-    }).length;
+    const _drBucket = vRaw => {
+      const v = String(vRaw || '').toUpperCase().trim();
+      if (v.startsWith('ENTER') || v.startsWith('BUY')) return 'ENTER';
+      if (v.startsWith('STALK') || v.startsWith('ARMED') || v.startsWith('WATCH')) return 'STALK';
+      return 'AVOID';
+    };
+    const enterCount = candidateReports.filter(r => _drBucket(r.verdict) === 'ENTER').length;
+    const stalkCount = candidateReports.filter(r => _drBucket(r.verdict) === 'STALK').length;
+    const avoidCount = candidateReports.filter(r => _drBucket(r.verdict) === 'AVOID').length;
 
     const setElText = (id, txt) => {
       const el = document.getElementById(id);
@@ -222,19 +225,12 @@ window.AppAlerts = {
 
     // 5. Filter reports
     let filtered = candidateReports;
-    if (this._drVerdictFilter === 'ENTER') {
-      filtered = filtered.filter(r => (r.verdict || '').toUpperCase() === 'ENTER');
-    } else if (this._drVerdictFilter === 'STALK') {
-      filtered = filtered.filter(r => (r.verdict || '').toUpperCase() === 'STALK');
-    } else if (this._drVerdictFilter === 'AVOID') {
-      filtered = filtered.filter(r => {
-        const v = (r.verdict || '').toUpperCase();
-        return v !== 'ENTER' && v !== 'STALK';
-      });
+    if (this._drVerdictFilter === 'ENTER' || this._drVerdictFilter === 'STALK' || this._drVerdictFilter === 'AVOID') {
+      filtered = filtered.filter(r => _drBucket(r.verdict) === this._drVerdictFilter);
     }
 
     if (this._drSearchQuery) {
-      const q = this._drSearchQuery;
+      const q = this._drSearchQuery.replace(/^\$/, '');
       filtered = filtered.filter(r =>
         (r.ticker || '').toUpperCase().includes(q) ||
         (r.options_summary || '').toUpperCase().includes(q) ||
@@ -255,9 +251,9 @@ window.AppAlerts = {
         const dateB = b.researched_at || b.date || '';
         return dir * dateA.localeCompare(dateB);
       } else if (field === 'verdict') {
-        const rank = v => (v === 'ENTER' ? 1 : v === 'STALK' ? 2 : v === 'WATCH' ? 3 : 4);
-        const rA = rank((a.verdict || '').toUpperCase());
-        const rB = rank((b.verdict || '').toUpperCase());
+        const rank = v => (_drBucket(v) === 'ENTER' ? 1 : _drBucket(v) === 'STALK' ? 2 : 4);
+        const rA = rank(a.verdict);
+        const rB = rank(b.verdict);
         if (rA !== rB) return dir * (rA - rB);
         return dir * (Number(b.conviction || 0) - Number(a.conviction || 0));
       } else if (field === 'price') {
@@ -282,7 +278,7 @@ window.AppAlerts = {
         const sym = (r.ticker || '').toUpperCase();
         const dateStr = r.date || this._drSelectedDate;
         const v = (r.verdict || 'PENDING').toUpperCase();
-        const vClass = v === 'ENTER' ? 'in_zone' : (v === 'STALK' ? 'stalking' : 'danger');
+        const vClass = _drBucket(v) === 'ENTER' ? 'in_zone' : (_drBucket(v) === 'STALK' ? 'stalking' : 'danger');
 
         const spotVal = Number(r.spot_price || 0);
         const spotStr = spotVal > 0 ? `$${spotVal.toFixed(2)}` : '--';

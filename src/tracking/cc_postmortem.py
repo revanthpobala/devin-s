@@ -20,6 +20,7 @@ from src import config
 
 MIN_N = 30
 LOOKBACK_DAYS = 30
+CASH_INDEX_ROOTS = ("SPX", "SPXW", "NDX", "NDXP", "RUT", "RUTW", "VIX", "VIXW", "DJX", "XSP")
 
 
 def db_path():
@@ -46,13 +47,21 @@ def parse_orders(orders: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]
     for o in orders:
         if o.get("status") != "FILLED":
             continue
+        legs = o.get("orderLegCollection") or []
+        opt_legs = [l for l in legs if (l.get("instrument") or {}).get("assetType") == "OPTION"]
+        # Exclude verticals/condors (which open a long option via BUY_TO_OPEN), while preserving 2-leg CC rolls (BUY_TO_CLOSE + SELL_TO_OPEN)
+        if len(opt_legs) > 1 and any("BUY_TO_OPEN" in str(l.get("instruction") or "") for l in opt_legs):
+            continue
         fills: Dict[Any, List[Any]] = {}
         for act in o.get("orderActivityCollection") or []:
             for leg in act.get("executionLegs") or []:
                 fills.setdefault(leg.get("legId"), []).append(leg)
-        for i, leg in enumerate(o.get("orderLegCollection") or [], 1):
+        for i, leg in enumerate(legs, 1):
             inst, ins = leg.get("instruction"), leg.get("instrument") or {}
             if ins.get("assetType") != "OPTION" or inst not in ("SELL_TO_OPEN", "BUY_TO_CLOSE"):
+                continue
+            und = (ins.get("underlyingSymbol") or ins.get("symbol", "").split()[0]).upper()
+            if und in CASH_INDEX_ROOTS:
                 continue
             det = parse_option_details(ins.get("symbol", ""), ins.get("description", ""), ins.get("putCall"))
             if det["option_type"] != "CALL" or not det["strike"] or not det["expiration"]:
@@ -65,8 +74,7 @@ def parse_orders(orders: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]
             row = {"order_id": str(o.get("orderId")), "symbol": ins.get("symbol", "").strip(), "qty": qty,
                    "px": round(px, 4), "date": when[:10]}
             if inst == "SELL_TO_OPEN":
-                opens.append({**row, "underlying": (ins.get("underlyingSymbol") or ins.get("symbol", "").split()[0]).upper(),
-                              "strike": det["strike"], "expiry": det["expiration"]})
+                opens.append({**row, "underlying": und, "strike": det["strike"], "expiry": det["expiration"]})
             else:
                 closes.append(row)
     return {"opens": opens, "closes": closes}
@@ -175,10 +183,17 @@ def sync(today: Optional[str] = None, orders: Optional[List[Dict[str, Any]]] = N
 def summary() -> Dict[str, Any]:
     if not db_path().exists():
         return {"n": 0, "verdict": "no covered calls logged yet"}
+    placeholders = ",".join("?" for _ in CASH_INDEX_ROOTS)
     with sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=5) as conn:
         conn.row_factory = sqlite3.Row
-        rows = [dict(r) for r in conn.execute("SELECT * FROM cc WHERE settled_at IS NOT NULL")]
-        live = conn.execute("SELECT COUNT(*) FROM cc WHERE settled_at IS NULL").fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT * FROM cc WHERE settled_at IS NOT NULL AND UPPER(underlying) NOT IN ({placeholders})",
+            CASH_INDEX_ROOTS,
+        )]
+        live = conn.execute(
+            f"SELECT COUNT(*) FROM cc WHERE settled_at IS NULL AND UPPER(underlying) NOT IN ({placeholders})",
+            CASH_INDEX_ROOTS,
+        ).fetchone()[0]
 
     def agg(rs: List[Dict[str, Any]]) -> Dict[str, Any]:
         n = len(rs)

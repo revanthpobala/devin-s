@@ -72,9 +72,16 @@ header {
   border-radius: var(--radius-md, 6px);
   border: 1px solid var(--border);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
-  overflow: visible;
-  flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: 0 1 auto;
+  min-width: 0;
+  scrollbar-width: none;
   user-select: none;
+}
+
+.site-header-nav::-webkit-scrollbar {
+  display: none;
 }
 
 .site-header-nav .nav-item {
@@ -203,7 +210,8 @@ header {
   background: currentColor;
 }
 
-#btn-settings {
+#btn-settings,
+#notif-bell {
   width: 26px;
   height: 24px;
   padding: 0;
@@ -212,6 +220,13 @@ header {
   justify-content: center;
   font-size: 12px;
   border-radius: var(--radius-sm, 3px);
+  box-sizing: border-box;
+}
+
+#notif-bell {
+  position: relative;
+  color: var(--text-main);
+  flex: 0 0 auto;
 }
 
 /* Header Chat Toggle Button */
@@ -291,6 +306,150 @@ header {
   box-shadow: var(--shadow-modal, 0 18px 50px rgba(0, 0, 0, 0.35));
 }
 
+#settings-modal .settings-modal-content {
+  width: min(620px, 92vw);
+  max-width: 620px;
+  height: auto;
+  max-height: 86vh;
+  overflow: hidden;
+}
+
+.settings-modal-header {
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+}
+
+.settings-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-display, 'Outfit', sans-serif);
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+}
+
+.settings-close {
+  padding: 3px 10px;
+  font-size: 11px;
+}
+
+.settings-modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+}
+
+.settings-section-title {
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 8px;
+}
+
+.settings-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 7px;
+}
+
+.settings-status-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-status-label {
+  font-size: 9px;
+  color: var(--text-dim);
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.settings-clock {
+  font-weight: 700;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+}
+
+.settings-service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-service-row,
+.settings-appearance-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: var(--text-main);
+  text-align: left;
+}
+
+.settings-service-button {
+  cursor: pointer;
+  font: inherit;
+}
+
+.settings-service-button:hover {
+  border-color: var(--border-subtle);
+  background: var(--bg-card-hover);
+}
+
+.settings-service-name {
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.settings-service-copy {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.settings-service-row .btn,
+.settings-appearance-row .btn {
+  padding: 6px 14px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.settings-standalone-only {
+  display: none;
+}
+
+.settings-standalone .settings-requires-status {
+  display: none;
+}
+
+.settings-standalone .settings-standalone-only {
+  display: block;
+}
+
+.settings-ops-link {
+  margin-top: 8px;
+  display: inline-flex;
+  text-decoration: none;
+}
+
 /* Tablet / desktop: let the brand subtitle drop so the ribbon and nav keep their room */
 @media (max-width: 1380px) {
   .brand-sub {
@@ -298,13 +457,22 @@ header {
   }
 }
 
+@media (max-width: 1100px) {
+  .brand .pill {
+    display: none;
+  }
+}
+
 @media (max-width: 900px) {
   header {
-    padding: 9px 14px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .brand-title {
+    font-size: 12px;
   }
   .status-ribbon {
-    width: 100%;
-    justify-content: flex-start;
+    justify-content: flex-end;
     margin-left: 0;
   }
 }

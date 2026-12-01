@@ -9,7 +9,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.clients.llm_client import API_URL, query_local_llm
+from src.clients.llm_client import API_URL, cloud_mode, query_local_llm
 from src.logic.deep_research.pass2 import _gpu_guard
 
 logger = logging.getLogger(__name__)
@@ -59,9 +59,10 @@ def _run_agent(
     max_tokens: int = 4096,
     force_local: bool = False,
     local_up: bool = True,
+    force_remote: bool = False,
 ) -> str:
     res = ""
-    if local_up or force_local:
+    if (local_up or force_local) and not force_remote:
         local_prompt = (
             user_prompt[:_MAX_LOCAL_DEBATE_CHARS]
             if len(user_prompt) > _MAX_LOCAL_DEBATE_CHARS
@@ -100,14 +101,17 @@ def run_debate(
     dw_str: str = "",
     force_local: bool = False,
     max_tokens: int = 4096,
+    force_remote: bool = False,
 ) -> DebateResult:
-    """Run Bull/Bear debate + rebuttals (local LLM, 2 workers each round).
+    """Run Bull/Bear debate + rebuttals (local LLM by default, external for CLOUD tier).
 
     Uses ``{ticker}_debate_v2.json`` as a cache so re-runs skip the LLM calls.
     Returns a :class:`DebateResult`.
     """
     import concurrent.futures
     import hashlib
+
+    force_remote = force_remote or cloud_mode()
 
     safe = ticker.replace(":", "_")
     cache_file = tdir / f"{safe}_debate_v2.json"
@@ -136,8 +140,8 @@ def run_debate(
         except Exception as e:
             logger.warning(f"[{ticker}] Failed to read cached debate ({e}), recomputing...")
 
-    local_up = _local_server_up()
-    if os.getenv("_DR_ACTIVE_TIER") == "MID":
+    local_up = _local_server_up() and not force_remote
+    if os.getenv("_DR_ACTIVE_TIER") in ("MID", "CLOUD"):
         max_tokens = int(os.getenv("MID_DEBATE_MAX_TOKENS", "1536"))
     def _await_pair(f1, f2, label: str, timeout_s: float = 600.0) -> tuple[str, str]:
         deadline = time.monotonic() + timeout_s
@@ -154,8 +158,8 @@ def run_debate(
     logger.info(f"[{ticker}] Running Bull and Bear Agents (workers=2, max_tokens={max_tokens})...")
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     try:
-        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
-        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up)
+        f_bull = executor.submit(_run_agent, _BULL_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up, force_remote)
+        f_bear = executor.submit(_run_agent, _BEAR_SYS, f"TICKER: {ticker}\n\nDATA PAYLOAD:\n{debate_payload}", max_tokens, force_local, local_up, force_remote)
         bull_case, bear_case = _await_pair(f_bull, f_bear, "Debate Round 1", 600.0)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -176,6 +180,7 @@ def run_debate(
                 max_tokens,
                 force_local,
                 local_up,
+                force_remote,
             )
             f_bear_reb = executor_r.submit(
                 _run_agent,
@@ -184,6 +189,7 @@ def run_debate(
                 max_tokens,
                 force_local,
                 local_up,
+                force_remote,
             )
             bull_rebuttal, bear_rebuttal = _await_pair(f_bull_reb, f_bear_reb, "Debate Round 2", 600.0)
         finally:

@@ -63,8 +63,11 @@ def load_triage_record(
                         continue
 
                     data = json.loads(p.read_text(encoding="utf-8"))
-                    # _thesis.json wraps the record; _triage.json is flat.
-                    rec = data.get("triage") or data.get("llm_data") or data
+                    # _thesis.json wraps the record under "triage" (dict); _triage.json is flat ("triage" is a string).
+                    nested = data.get("triage") if isinstance(data.get("triage"), dict) else (
+                        data.get("llm_data") if isinstance(data.get("llm_data"), dict) else None
+                    )
+                    rec = nested or data
                     if isinstance(rec, dict) and rec:
                         _TRIAGE_CACHE[cache_key] = dict(rec)
                         return rec

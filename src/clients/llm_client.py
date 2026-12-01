@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 API_URL = os.getenv("LOCAL_LLM_API_URL", "http://127.0.0.1:8000/v1")
 
 
+def cloud_mode() -> bool:
+    """True for a CLOUD-tier deep research subprocess: every LLM call must go external."""
+    return os.getenv("DEEP_RESEARCH_CLOUD", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 class LocalLLMUnreachableError(RuntimeError):
     """The local llama-server is not listening.
 
@@ -1413,6 +1418,30 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "get_watchlist_decisions",
+            "description": (
+                "Active Watchlist rows joined to the deep-research decision label: BUY ON PULLBACK, BUY NOW, "
+                "WAIT FOR CONFIRMATION, AVOID, HOLD, TRIM, SELL ON RALLY, SELL NOW. Returns ticker, date, status, "
+                "verdict, lane, entry zone, stop, T1, spot and R:R. Use for 'provide me the stocks to buy on pullback', "
+                "'show me the AVOID list', 'what is armed/stalking', or any question that maps to the Watchlist "
+                "DECISION/ACTION filters. Do not substitute scanner signals for this report-level action."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "Decision label filter, e.g. 'BUY ON PULLBACK', 'BUY NOW', 'WAIT', 'AVOID', 'HOLD', 'TRIM', 'SELL ON RALLY' (default ALL)."},
+                    "verdict": {"type": "string", "description": "Watchlist verdict filter, e.g. ENTER, ARMED, STALK, WATCH, HOLD, TRIM, SKIP (default ALL)."},
+                    "status": {"type": "string", "description": "Execution status filter, e.g. IN_ZONE, STALKING, IN_TRADE, TARGET_HIT, INVALIDATED (default ALL)."},
+                    "lane": {"type": "string", "description": "Setup lane filter, e.g. RR_SETUP, CODE20, OVERSOLD, COIL, LONG_TERM_COMPOUNDER (default ALL)."},
+                    "cap": {"type": "integer", "description": "Max rows (default 30)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "query_schwab_screener",
             "description": (
                 "Reads the Schwab 1000 screener manifest (schwab_survivors.json / short_survivors.json) for a date. "
@@ -1787,6 +1816,58 @@ def evaluate_entry_candidates_tool(posture: str = "all", days: int = 5, cap: int
         )
     if len(lines) == 1:
         return "No in-zone candidates clearing the requested R:R floor after live refresh."
+    return "\n".join(lines)
+
+
+def get_watchlist_decisions_tool(action: str = "ALL", verdict: str = "ALL", status: str = "ALL",
+                                 lane: str = "ALL", cap: int = 30) -> str:
+    """Active Watchlist rows joined to the report decision label (BUY ON PULLBACK, AVOID, ...)."""
+    from src.ui.routes.watchlist import get_watch_targets
+
+    data = get_watch_targets(refresh=False) or {}
+    rows = data.get("targets") or []
+
+    def _norm(v: Any) -> str:
+        return " ".join(str(v or "").upper().replace("_", " ").split())
+
+    def _match(val: Any, want: str) -> bool:
+        if not want or want == "ALL":
+            return True
+        v = _norm(val)
+        return bool(v) and (v == want or v.startswith(want) or want in v)
+
+    action_u, verdict_u, status_u, lane_u = _norm(action), _norm(verdict), _norm(status), _norm(lane)
+    out = []
+    for t in rows:
+        if not _match(t.get("decision_label"), action_u):
+            continue
+        if not _match(t.get("verdict"), verdict_u):
+            continue
+        if not _match(t.get("status"), status_u):
+            continue
+        if not _match(t.get("setup_lane"), lane_u):
+            continue
+        out.append(t)
+
+    if not out:
+        return (
+            f"No active Watchlist rows match action='{action}', verdict='{verdict}', "
+            f"status='{status}', lane='{lane}'."
+        )
+    out = out[:max(1, min(int(cap or 30), 100))]
+    lines = [f"### 🎯 WATCHLIST DECISIONS (action={action_u}, verdict={verdict_u}, status={status_u}, lane={lane_u})"]
+    for t in out:
+        try:
+            rr = f"{float(t.get('rr_ratio')):.2f}" if t.get("rr_ratio") not in (None, "") else "--"
+        except (TypeError, ValueError):
+            rr = "--"
+        lines.append(
+            f"- {t.get('ticker')} {t.get('date')} | status={t.get('status')} | verdict={t.get('verdict')} | "
+            f"action={t.get('decision_label') or '--'} | lane={t.get('setup_lane') or '--'} | "
+            f"entry {float(t.get('entry_zone_low') or 0):.2f}-{float(t.get('entry_zone_high') or 0):.2f} | "
+            f"stop {float(t.get('tactical_stop') or 0):.2f} | T1 {float(t.get('target_1') or 0):.2f} | "
+            f"spot {float(t.get('last_price') or 0):.2f} | R:R {rr}"
+        )
     return "\n".join(lines)
 
 
@@ -2685,6 +2766,18 @@ def execute_tool_call(tool_call, date_str: str = None, is_independent: bool = Fa
             days=int(args.get("days", 5)),
             cap=int(args.get("cap", 15)),
         )
+    elif function_name == "get_watchlist_decisions":
+        logger.info(
+            f"Chat executed tool: get_watchlist_decisions(action={args.get('action', 'ALL')}, "
+            f"verdict={args.get('verdict', 'ALL')}, status={args.get('status', 'ALL')})"
+        )
+        return get_watchlist_decisions_tool(
+            action=args.get("action", "ALL"),
+            verdict=args.get("verdict", "ALL"),
+            status=args.get("status", "ALL"),
+            lane=args.get("lane", "ALL"),
+            cap=int(args.get("cap", 30)),
+        )
     elif function_name == "query_schwab_screener":
         side = args.get("side", "long")
         posture = args.get("posture", "all")
@@ -2963,7 +3056,12 @@ def _build_client_and_model(use_openrouter: bool, model: str | None = None):
       3. NVIDIA NIM           — NVIDIA_API_KEY / NVDIA_DEV_API_KEY (+ model) set
       4. Local Unsloth server (fallback)
     Returns (client, model, provider_tag). provider_tag is "meta" | "openrouter" | "nvidia" | "local".
+
+    A CLOUD-tier deep research run (DEEP_RESEARCH_CLOUD=1) forces use_openrouter=True so
+    every call from that subprocess goes to an external provider, even local-first helpers.
     """
+    if cloud_mode():
+        use_openrouter = True
     meta_key = os.getenv("META_AI_API_KEY")
     openrouter_key = (
         os.getenv("CHAT_OPEN_ROUTER_API_KEY")
@@ -3488,7 +3586,7 @@ def query_local_llm(
                                         raise
                                 _b_txt = _clean_llm_response(_extract_text(_b_resp.choices[0].message))
                                 if _b_txt and len(_b_txt) >= 300:
-                                    _record_stats_and_audit(_b_txt)
+                                    _populate_stats(_b_txt)
                                     return _b_txt
                         except Exception as _eb_wrap:
                             logger.warning(f"Wrap-up mid-loop cloud burst failed ({_eb_wrap}); finishing on Local GPU.")

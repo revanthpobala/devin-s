@@ -8,9 +8,11 @@ ship date and require n >= 200 observed live instances before any edge claim.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -116,6 +118,12 @@ UNMEASURED_RULES = {
         "status": "UNMEASURED",
         "min_observations": MIN_FORWARD_OBSERVATIONS,
     },
+    "OPTIONS_FLOW_0DTE": {
+        "ship_date": "2026-11-30",
+        "description": "Options-flow 0DTE reference card: first actionable CALL/PUT/CONDOR per ticker-day, underlying reference-level R (5m close through the published invalidation, published wall target, flat at 15:45 ET). Underlying R, not option P&L.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
 }
 
 
@@ -130,6 +138,91 @@ def _is_test_ticker(tk: str) -> bool:
     return not u or "_" in u or u in {"TEST", "FAKE", "TST", "AAA", "BBB"}
 
 
+_LEDGER_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _ledger_file_lock(path: Path):
+    """Serialize ledger read-modify-write across threads and processes.
+
+    Best-effort: if the OS lock cannot be taken (e.g. a Windows share), recording
+    still proceeds because _write_ledger's atomic replace prevents truncation.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    with _LEDGER_THREAD_LOCK:
+        fh = None
+        locked = False
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(lock_path, "a+b")
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:  # Windows
+                import msvcrt
+
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
+        except Exception as e:
+            logger.warning(f"Forward ledger lock unavailable ({e}); using atomic write only")
+        try:
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except ImportError:
+                        try:
+                            import msvcrt
+
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                fh.close()
+
+
+def _read_ledger(path: Path) -> Optional[Dict[str, List[Dict[str, Any]]]]:
+    """Read the ledger; return None when it exists but cannot be parsed.
+
+    None means "do not write": a partial/concurrent read must never be treated as
+    an empty ledger, or one writer would erase every prior observation.
+    """
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning(f"Forward ledger unreadable at {path}; preserving it and skipping write: {e}")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_ledger(path: Path, ledger: Dict[str, List[Dict[str, Any]]]) -> None:
+    """Atomic replace so a concurrent reader never sees a truncated JSON file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.01)
+
+
 def record_forward_observation(rule_name: str, ticker: str, data: Dict[str, Any]) -> None:
     """Record a live observation of an unmeasured lane or mover trigger (deduped per rule+ticker+day)."""
     rule_name = rule_name.upper()
@@ -142,42 +235,40 @@ def record_forward_observation(rule_name: str, ticker: str, data: Dict[str, Any]
         return
     if not ticker_u:
         return
-    ledger: Dict[str, List[Dict[str, Any]]] = {}
 
-    if path.exists():
+    with _ledger_file_lock(path):
+        ledger = _read_ledger(path)
+        if ledger is None:
+            return
+
+        if rule_name not in ledger:
+            ledger[rule_name] = []
+
+        now_iso = datetime.now().isoformat()
+        obs_day = str((data or {}).get("date") or (data or {}).get("signal_date") or now_iso)[:10]
+        if any(
+            str(x.get("ticker") or "").upper() == ticker_u
+            and str((x.get("data") or {}).get("date") or (x.get("data") or {}).get("signal_date") or x.get("timestamp") or "")[:10] == obs_day
+            for x in ledger[rule_name]
+        ):
+            return
+
+        rule_meta = UNMEASURED_RULES.get(rule_name, {})
+        observation = {
+            "ticker": ticker_u,
+            "timestamp": now_iso,
+            "rule": rule_name,
+            # Frozen at the rule's own ship date: a rule registered later keeps its own
+            # date so the observation window is honest about when the lane went live.
+            "ship_date": rule_meta.get("ship_date", SHIP_DATE),
+            "data": data,
+        }
+        ledger[rule_name].append(observation)
+
         try:
-            ledger = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            ledger = {}
-
-    if rule_name not in ledger:
-        ledger[rule_name] = []
-
-    now_iso = datetime.now().isoformat()
-    obs_day = str((data or {}).get("date") or (data or {}).get("signal_date") or now_iso)[:10]
-    if any(
-        str(x.get("ticker") or "").upper() == ticker_u
-        and str((x.get("data") or {}).get("date") or (x.get("data") or {}).get("signal_date") or x.get("timestamp") or "")[:10] == obs_day
-        for x in ledger[rule_name]
-    ):
-        return
-
-    rule_meta = UNMEASURED_RULES.get(rule_name, {})
-    observation = {
-        "ticker": ticker_u,
-        "timestamp": now_iso,
-        "rule": rule_name,
-        # Frozen at the rule's own ship date: a rule registered later keeps its own
-        # date so the observation window is honest about when the lane went live.
-        "ship_date": rule_meta.get("ship_date", SHIP_DATE),
-        "data": data,
-    }
-    ledger[rule_name].append(observation)
-
-    try:
-        path.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
-    except Exception as e:
-        logger.debug(f"Failed to persist forward observation for {ticker}: {e}")
+            _write_ledger(path, ledger)
+        except Exception as e:
+            logger.debug(f"Failed to persist forward observation for {ticker}: {e}")
 
 
 def sanitize_forward_log_ledger() -> int:
@@ -185,35 +276,35 @@ def sanitize_forward_log_ledger() -> int:
     path = get_forward_log_path()
     if not path.exists():
         return 0
-    try:
-        ledger = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
     default_path = config.tracking_dir() / "forward_log_ledger.json"
-    removed = 0
-    cleaned: Dict[str, List[Dict[str, Any]]] = {}
-    for rname, obs_list in (ledger or {}).items():
-        seen = set()
-        kept = []
-        for o in (obs_list or []):
-            tk = str(o.get("ticker") or "").upper().strip()
-            if not tk or (path == default_path and _is_test_ticker(tk)):
-                removed += 1
-                continue
-            d = o.get("data") or {}
-            dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
-            if (tk, dt) in seen:
-                removed += 1
-                continue
-            seen.add((tk, dt))
-            kept.append(o)
-        cleaned[rname] = kept
-    if removed > 0:
-        try:
-            path.write_text(json.dumps(cleaned, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-    return removed
+    with _ledger_file_lock(path):
+        ledger = _read_ledger(path)
+        if ledger is None:
+            return 0
+        removed = 0
+        cleaned: Dict[str, List[Dict[str, Any]]] = {}
+        for rname, obs_list in ledger.items():
+            seen = set()
+            kept = []
+            for o in (obs_list or []):
+                tk = str(o.get("ticker") or "").upper().strip()
+                if not tk or (path == default_path and _is_test_ticker(tk)):
+                    removed += 1
+                    continue
+                d = o.get("data") or {}
+                dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
+                if (tk, dt) in seen:
+                    removed += 1
+                    continue
+                seen.add((tk, dt))
+                kept.append(o)
+            cleaned[rname] = kept
+        if removed > 0:
+            try:
+                _write_ledger(path, cleaned)
+            except Exception:
+                pass
+        return removed
 
 
 def get_rule_forward_stats(rule_name: str) -> Dict[str, Any]:
@@ -547,6 +638,87 @@ def load_forward_lane_scorecard() -> Optional[Dict[str, Any]]:
         return None
 
 
+_M5_BARS_CACHE: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def _score_flow_0dte(ticker: str, d: Dict[str, Any]) -> Optional[float]:
+    """Grade one OPTIONS_FLOW_0DTE card on 5m bars (underlying R, not option P&L).
+
+    Rule is fixed at log time: entry = published reference spot, stop = 5m close
+    through the published invalidation, target = published wall, flat at 15:45 ET.
+    """
+    from src.tracking.candle_service import get_m5_candles
+
+    sym = str(ticker or "").upper().strip()
+    date_et = str(d.get("date") or d.get("date_et") or "")[:10]
+    time_et = str(d.get("time_et") or "09:30:00")[:5]
+    if not sym or len(date_et) != 10:
+        return None
+
+    if sym not in _M5_BARS_CACHE:
+        _M5_BARS_CACHE[sym] = get_m5_candles(sym, lookback_bars=400) or []
+    bars = [
+        b for b in _M5_BARS_CACHE[sym]
+        if str(b.get("date") or "") == date_et
+        and time_et <= str(b.get("ts") or "")[11:16] <= "15:40"
+    ]
+    if not bars:
+        return None
+    bars.sort(key=lambda b: str(b.get("ts") or ""))
+
+    side = str(d.get("side") or "").upper()
+    if side == "CONDOR" or str(d.get("verdict") or "").upper() == "TAKE_CONDOR":
+        opt = d.get("option") or {}
+        sp = float(opt.get("put_short_strike") or 0.0)
+        sc = float(opt.get("call_short_strike") or 0.0)
+        lp = float(opt.get("put_long_strike") or 0.0)
+        lc = float(opt.get("call_long_strike") or 0.0)
+        credit = float(opt.get("mid_credit") or 0.0)
+        max_loss = float(opt.get("max_loss") or 0.0)
+        if not (sp > 0 and sc > sp and credit > 0 and max_loss > 0):
+            return None
+        exp_date = str(opt.get("expiration") or date_et)[:10]
+        if exp_date and exp_date != date_et:
+            exp_bars = [
+                b for b in _M5_BARS_CACHE[sym]
+                if str(b.get("date") or "") == exp_date and str(b.get("ts") or "")[11:16] <= "15:40"
+            ]
+            if not exp_bars:
+                return None
+            end_c = float(sorted(exp_bars, key=lambda b: str(b.get("ts") or ""))[-1]["close"])
+        else:
+            end_c = float(bars[-1]["close"])
+        payoff = credit
+        payoff -= max(0.0, sp - end_c) - max(0.0, lp - end_c)
+        payoff -= max(0.0, end_c - sc) - max(0.0, end_c - lc)
+        return round(payoff * 100.0 / max_loss, 2)
+
+    entry = float(d.get("entry_px") or 0.0)
+    stop = float(d.get("stop_px") or 0.0)
+    target = float(d.get("target_px") or 0.0)
+    if side == "CALL":
+        risk = entry - stop
+        if entry <= 0 or risk <= 0 or target <= entry:
+            return None
+        for b in bars:
+            if float(b["close"]) <= stop:
+                return -1.0
+            if float(b["high"]) >= target:
+                return round((target - entry) / risk, 2)
+        return round((float(bars[-1]["close"]) - entry) / risk, 2)
+    if side == "PUT":
+        risk = stop - entry
+        if entry <= 0 or risk <= 0 or target >= entry:
+            return None
+        for b in bars:
+            if float(b["close"]) >= stop:
+                return -1.0
+            if float(b["low"]) <= target:
+                return round((entry - target) / risk, 2)
+        return round((entry - float(bars[-1]["close"])) / risk, 2)
+    return None
+
+
 def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
     """Replay forward_log_ledger.json & data/gex_ledger.jsonl against daily OHLC bars
     fetched via fast batch Alpaca REST (`prefetch_bars_batch`), grading win rate, avg R,
@@ -554,9 +726,14 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
     from datetime import timedelta
     from src.tracking.execution_validator import prefetch_bars_batch, get_bars_since_date
 
-    sanitize_forward_log_ledger()
+    if write_output:
+        sanitize_forward_log_ledger()
+    _M5_BARS_CACHE.clear()
     ledger_path = get_forward_log_path()
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {}
+    ledger = _read_ledger(ledger_path)
+    if ledger is None:
+        logger.warning("Forward ledger unreadable; scoring with an empty ledger (file preserved)")
+        ledger = {}
     gex_path = config.BASE_DIR / "data" / "gex_ledger.jsonl"
 
     # Collect unique (ticker, date) universe across both ledgers for a single fast batch fetch
@@ -627,6 +804,13 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             if not tk or len(dt) != 10 or (tk, dt) in seen:
                 continue
             seen.add((tk, dt))
+            if rule_name == "OPTIONS_FLOW_0DTE":
+                r_v = _score_flow_0dte(tk, d)
+                if r_v is not None:
+                    r_vals.append(r_v)
+                    wins += 1 if r_v >= 0.1 else 0
+                    losses += 1 if r_v <= -0.1 else 0
+                continue
             df = _bar_series(tk, dt)
             if df is None or len(df) < 2:
                 continue
@@ -644,12 +828,27 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
                 opt_d = d.get("option") or {}
                 sp_k = float(d.get("short_put") or opt_d.get("put_short_strike") or d.get("stop_low") or 0.0)
                 sc_k = float(d.get("short_call") or opt_d.get("call_short_strike") or d.get("stop_high") or 0.0)
-                if sp_k > 0 and sc_k > sp_k:
-                    end_c = float(post[c_col].iloc[0 if "0DTE" in rule_name else min(len(post) - 1, 20)])
-                    r_v = 0.50 if (sp_k <= end_c <= sc_k) else -1.0
+                lp_k = float(opt_d.get("put_long_strike") or 0.0)
+                lc_k = float(opt_d.get("call_long_strike") or 0.0)
+                credit = float(opt_d.get("mid_credit") or 0.0)
+                max_loss = float(opt_d.get("max_loss") or 0.0)
+                if sp_k > 0 and sc_k > sp_k and credit > 0 and max_loss > 0:
+                    if "0DTE" in rule_name:
+                        if "1DTE" in str(d.get("horizon") or ""):
+                            after = post[post.index.astype(str).str[:10] > dt]
+                            end_c = float((after if len(after) else post)[c_col].iloc[0])
+                        else:
+                            end_c = float(post[c_col].iloc[0])
+                    else:
+                        end_c = float(post[c_col].iloc[min(len(post) - 1, 20)])
+                    # Expiry intrinsic payoff per share, divided by the per-contract max loss.
+                    payoff = credit
+                    payoff -= max(0.0, sp_k - end_c) - max(0.0, lp_k - end_c)
+                    payoff -= max(0.0, end_c - sc_k) - max(0.0, end_c - lc_k)
+                    r_v = round(payoff * 100.0 / max_loss, 2)
                     r_vals.append(r_v)
-                    wins += 1 if r_v > 0 else 0
-                    losses += 1 if r_v < 0 else 0
+                    wins += 1 if r_v >= 0.1 else 0
+                    losses += 1 if r_v <= -0.1 else 0
             else:
                 spot_e = float(d.get("spot") or d.get("entry") or d.get("price") or d.get("signal_close") or 0.0)
                 try:
@@ -781,8 +980,39 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
         "lanes": lanes_out,
         "gex_validation": gex_summary,
     }
+
+    # Preserve the last good measurement for any lane the reset ledger cannot reproduce,
+    # while still writing new lanes (e.g. OPTIONS_FLOW_0DTE) and their live progress.
+    prev = load_forward_lane_scorecard() or {}
+    prev_lanes = prev.get("lanes") or {}
+    for name, lane in lanes_out.items():
+        old = prev_lanes.get(name) or {}
+        old_n = int(old.get("scored_n") or 0)
+        new_n = int(lane.get("scored_n") or 0)
+        if old_n >= 30 and new_n < old_n * 0.5:
+            lane["current_ledger"] = {
+                k: lane.get(k) for k in
+                ("observations", "scored_n", "wins", "losses", "win_rate_pct", "avg_r", "profit_factor", "status")
+            }
+            lane.update({
+                k: old.get(k) for k in
+                ("observations", "scored_n", "wins", "losses", "win_rate_pct", "avg_r", "profit_factor", "status")
+            })
+            lane["stale_from"] = prev.get("scored_at")
+            lane["stale_reason"] = "ledger reset; last good measurement preserved"
+    for name, old in prev_lanes.items():
+        if name not in lanes_out:
+            lanes_out[name] = dict(old)
+            lanes_out[name]["stale_from"] = prev.get("scored_at")
+            lanes_out[name]["stale_reason"] = "absent from current ledger; last good measurement preserved"
+
     if write_output:
         p = get_scorecard_path()
         p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists():
+            try:
+                p.with_name(p.name + ".prev").write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+            except Exception:
+                pass
         p.write_text(json.dumps(out, indent=2), encoding="utf-8")
     return out

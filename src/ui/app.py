@@ -83,14 +83,14 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def add_no_cache_header(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/static/vendor"):
-            response.headers["Cache-Control"] = "public, max-age=86400"
-            if "Pragma" in response.headers:
-                del response.headers["Pragma"]
-            if "Expires" in response.headers:
-                del response.headers["Expires"]
-        elif request.url.path.startswith("/static"):
-            response.headers["Cache-Control"] = "no-cache"
+        if request.url.path.startswith("/static"):
+            if request.url.path.startswith("/static/vendor") or request.query_params.get("v"):
+                response.headers["Cache-Control"] = "public, max-age=86400, immutable"
+            else:
+                response.headers["Cache-Control"] = "public, max-age=3600"
+            for hdr in ("Pragma", "Expires"):
+                if hdr in response.headers:
+                    del response.headers[hdr]
         else:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
@@ -131,6 +131,12 @@ def create_app() -> FastAPI:
         # Warm RS-Core cache in background so Chat's cache_only=True regime block is populated from turn 1.
         import threading as _th
         def _warm_rs():
+            try:
+                from src.tracking.watch_manager import backfill_watch_target_identity, ensure_universe_prepopulated
+                backfill_watch_target_identity()
+                ensure_universe_prepopulated()
+            except Exception:
+                pass
             try:
                 from src.screener.rs_core_engine import compute_rs_core_portfolio
                 compute_rs_core_portfolio()

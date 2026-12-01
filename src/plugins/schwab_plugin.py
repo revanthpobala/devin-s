@@ -127,10 +127,20 @@ def format_active_position_block(ticker: str, pos: dict | None = None) -> str:
         accts = pos.get("accounts") or []
         split = "; ".join(f"{a['account']}: {_fnum(a.get('quantity')):g} @ ${_fnum(a.get('average_price')):,.2f}" for a in accts)
         opts = "; ".join(f"{_fnum(o.get('quantity')):+g} {str(o.get('symbol') or '').strip()} (${_fnum(o.get('market_value')):,.0f})" for o in pos.get("options") or [])
+        from src.tracking.position_targets import deliverable_cc_lots_for_position
+
+        lot_info = deliverable_cc_lots_for_position(ticker, pos)
+        cc_lots = int(lot_info["available_lots"])
+        deliv_lots = int(lot_info["deliverable_lots"])
+        cc_accts = ", ".join(f"{a['account']} ({int(_fnum(a.get('quantity')) // 100)}x)" for a in accts if _fnum(a.get("quantity")) >= 100)
         cc = (
-            f"up to {int(qty // 100)} contract(s) could be sold against {qty:g} shares (unwritten capacity — NOT an existing position)"
-            if asset_type == "EQUITY" and qty >= 100
-            else "under 100 shares: no covered calls"
+            f"{cc_lots} covered-call contract(s) possible ({cc_accts + '; ' if cc_accts else ''}against {qty:g} total shares; unwritten capacity — NOT an existing position)"
+            if asset_type in ("EQUITY", "COLLECTIVE_INVESTMENT") and cc_lots >= 1
+            else (
+                f"0 unwritten covered-call contracts remaining ({deliv_lots}x deliverable lot(s) already covered by open short call(s))"
+                if asset_type in ("EQUITY", "COLLECTIVE_INVESTMENT") and deliv_lots >= 1
+                else "under 100 shares in any single account: no covered calls"
+            )
         )
         return (
             f"--- USER ACTIVE BROKER POSITION ({source}) ---\n"

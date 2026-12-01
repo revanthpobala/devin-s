@@ -21,6 +21,7 @@ def test_no_plan_not_held_skips_models(monkeypatch, tmp_path):
     tdir.mkdir(parents=True)
     (tdir / f"{safe}_chart.png").write_bytes(b"png")
     (tdir / f"{safe}_datawindow.json").write_text(json.dumps(DW_NO_PLAN), encoding="utf-8")
+    (tdir / f"{safe}_triage.json").write_text(json.dumps({"triage": "WATCH", "setup_lane": "WATCH_SHADOW"}), encoding="utf-8")
 
     calls = {"contract": []}
     monkeypatch.setattr("src.logic.deep_research.deterministic.run_contract",
@@ -36,7 +37,7 @@ def test_no_plan_not_held_skips_models(monkeypatch, tmp_path):
     monkeypatch.setattr("src.clients.schwab_client.get_all_active_positions", lambda: [])
     monkeypatch.setattr("src.tracking.watch_manager.record_research_timing", lambda *a, **kw: None)
 
-    pipeline.run_deep_research(date_str, target_ticker=safe, force=True)
+    pipeline.run_deep_research(date_str, target_ticker=safe, force=False)
 
     assert calls["contract"], "run_contract was never called for the stub"
     assert calls["contract"][0]["kw"]["side"] is None
@@ -132,8 +133,8 @@ def test_default_mid_tier_runs_bull_bear_debate_and_wires_outputs(monkeypatch, t
         market_tape={},
     )
 
-    def _fake_debate(ticker, d_str, payload, out_tdir, dw_str="", force_local=False):
-        calls["debate"] = {"ticker": ticker, "force_local": force_local, "payload": payload}
+    def _fake_debate(ticker, d_str, payload, out_tdir, dw_str="", force_local=False, force_remote=False):
+        calls["debate"] = {"ticker": ticker, "force_local": force_local, "force_remote": force_remote, "payload": payload}
         return DebateResult(
             bull_case="Bull cites Long RR At Market 2.4",
             bear_case="Bear cites overhead supply",
@@ -143,7 +144,10 @@ def test_default_mid_tier_runs_bull_bear_debate_and_wires_outputs(monkeypatch, t
 
     def _fake_pass2(**kw):
         calls["pass2"] = kw
-        return Pass2Result(response="# NVDA | Model A\n\n" + ("A" * 260), ind_response="# NVDA | Model B\n\n" + ("B" * 260))
+        return Pass2Result(
+            response="# NVDA | Model A\n\n" + ("The bull case cites Long RR At Market 2.4 and the Pine zone. " * 20),
+            ind_response="# NVDA | Model B\n\n" + ("The independent study cites volume profile and macro context. " * 20),
+        )
 
     def _fake_contract(*a, **kw):
         calls["contract"] = kw

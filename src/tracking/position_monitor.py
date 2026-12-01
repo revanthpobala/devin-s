@@ -24,6 +24,7 @@ import queue
 import re
 import threading
 from datetime import datetime, timezone
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from src import config
@@ -111,16 +112,16 @@ DEFAULT_QTY = 100.0
 #
 # | Threshold | Value | Location | Backtest Status |
 # |-----------|-------|----------|-----------------|
-# | 1.25x ATR stop | ATR_STOP_MULTIPLIER | _catastrophic_stop_distance | PENDING — scripts/replay_verify.py |
-# | 2.5% drawdown | FLAT_CATASTROPHIC_PCT | _catastrophic_breached | PENDING — scripts/replay_verify.py |
-# | 30% premium loss | OPTION_PREMIUM_CATASTROPHIC_PCT | _catastrophic_breached | PENDING — scripts/replay_verify.py |
-# | BE lock: 0.5x ATR x qty | be_trigger | _tick (was $100 flat) | PENDING — scripts/replay_verify.py |
-# | BE buffer: max($0.05, 0.1x ATR) | be_buffer | _tick (was $0.05 flat) | PENDING — scripts/replay_verify.py |
-# | Runner lock: 2.0x ATR x qty | runner_trigger | _tick (was $200 flat) | PENDING — scripts/replay_verify.py |
-# | Midday chop window | 35 min in 11:15-12:45 MT | _tick | PENDING — scripts/replay_verify.py |
-# | DAY_PAUSE 3-loss | in alert_evaluator.py | evaluate_risk_vetoes | PENDING — scripts/replay_verify.py |
-# | Lunch-gate score 88 | in alert_evaluator.py | evaluate_risk_vetoes | PENDING — scripts/replay_verify.py |
-# | RVOL 1.8x bypass | in alert_evaluator.py | evaluate_risk_vetoes | PENDING — scripts/replay_verify.py |
+# | 1.25x ATR stop | ATR_STOP_MULTIPLIER | _catastrophic_stop_distance | UNMEASURED (n=26 live trade_events < 200 floor; 2026-11-30 audit) |
+# | 2.5% drawdown | FLAT_CATASTROPHIC_PCT | _catastrophic_breached | CONFIRMED tail-only breaker (n=755 stops: med 0.22%, p90 0.51%, >2.5% = 1/755; 2026-11-30) |
+# | 30% premium loss | OPTION_PREMIUM_CATASTROPHIC_PCT | _catastrophic_breached | UNMEASURED (n=26 live trade_events < 200 floor; 2026-11-30 audit) |
+# | BE lock: 0.5x ATR x qty | be_trigger | _tick (was $100 flat) | UNMEASURED (n=26 live trade_events < 200 floor; 2026-11-30 audit) |
+# | BE buffer: max($0.05, 0.1x ATR) | be_buffer | _tick (was $0.05 flat) | UNMEASURED (n=26 live trade_events < 200 floor; 2026-11-30 audit) |
+# | Runner lock: 2.0x ATR x qty | runner_trigger | _tick (was $200 flat) | UNMEASURED (n=26 live trade_events < 200 floor; 2026-11-30 audit) |
+# | Midday chop window | 35 min in 11:15-12:45 MT | _tick | CONFIRMED bleed window (n=402 lunch -0.193R / 37.1%W vs n=869 non-lunch -0.044R / 41.7%W; 2026-11-30) |
+# | DAY_PAUSE 3-loss | in alert_evaluator.py | evaluate_risk_vetoes | UNMEASURED risk cap (n=24 taken pairs, n=1 post-3-loss; raw stream n=920 -0.072R; kept as loss cap) |
+# | Lunch-gate score 88 | in alert_evaluator.py | evaluate_risk_vetoes | CONFIRMED (+0.253R sep: score>=88 n=120 -0.016R / 42.5%W vs <88 n=282 -0.269R / 34.8%W; 2026-11-30) |
+# | RVOL 1.8x bypass | in alert_evaluator.py | evaluate_risk_vetoes | UNMEASURED (n=0 in TV intraday alert payloads; 2026-11-30 audit) |
 #
 # To validate: run each replay script, record pass/fail rate, update this table.
 # ============================================================================

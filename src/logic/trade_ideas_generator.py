@@ -18,7 +18,8 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
 
     if is_open:
         pos_data = position or target.get("position") or {}
-        qty = int(pos_data.get("quantity") or 1)
+        qty_f = float(pos_data.get("quantity") or 1.0)
+        qty = max(1, int(round(qty_f)))
         raw_entry = pos_data.get("average_price") or target.get("entry_price")
         if not raw_entry:
             return []
@@ -33,9 +34,44 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
         t1 = float(target.get("target_1") or pos_data.get("target") or 0.0)
         t2 = float(target.get("target_2") or 0.0)
         opt_plan = target.get("options_summary") or target.get("options_structure") or ""
+        wt_pct = float(pos_data.get("portfolio_weight_pct") or 0.0)
+        try:
+            cc_entry = float(pos_data.get("cc_lot_avg_price") or entry)
+            if cc_entry <= 0:
+                cc_entry = entry
+        except (ValueError, TypeError):
+            cc_entry = entry
+        is_core_cc = sym in ("GOOGL", "GOOG", "AMZN") or wt_pct >= 10.0 or (cc_entry > 0 and spot >= cc_entry * 1.60)
+        pmcc_lots = int(pos_data.get("pmcc_lots") or 0)
+        pmcc_legs = list(pos_data.get("pmcc_legs") or [])
+        try:
+            from src.tracking.position_targets import deliverable_cc_lots_for_position
 
-        # 1. Scale-Out & Profit Taking Idea (only if valid target and stop exist)
-        if t1 > 0 and stop > 0:
+            _li = deliverable_cc_lots_for_position(sym, pos_data)
+            contracts_cc = int(_li["available_lots"])
+            deliv_cc = int(_li["deliverable_lots"])
+            pmcc_lots = int(_li.get("pmcc_lots") or pmcc_lots)
+            pmcc_legs = list(_li.get("pmcc_legs") or pmcc_legs)
+        except Exception:
+            if "available_cc_lots" in pos_data:
+                contracts_cc = int(pos_data.get("available_cc_lots") or 0)
+                deliv_cc = int(pos_data.get("deliverable_cc_lots") or contracts_cc)
+            elif pos_data.get("accounts"):
+                deliv_cc = sum(int(float(a.get("quantity") if a.get("quantity") is not None else (a.get("shares") or 0)) // 100) for a in pos_data["accounts"])
+                contracts_cc = deliv_cc
+            else:
+                deliv_cc = int(qty_f // 100)
+                contracts_cc = deliv_cc
+        cc_accts_str = ", ".join(
+            f"{a.get('account')}"
+            for a in (pos_data.get("accounts") or [])
+            if float(a.get("quantity") if a.get("quantity") is not None else (a.get("shares") or 0)) >= 100
+        )
+
+        # 1. Scale-Out & Profit Taking Idea (only when the target is actually profitable vs basis;
+        # skip share trims on core compounders and +60% taxable winners where assignment tax dominates)
+        t1_is_profit = (t1 > entry) if "LONG" in side else (t1 < entry)
+        if t1 > 0 and stop > 0 and t1_is_profit and not is_core_cc:
             scale_qty = max(1, qty // 2) if qty >= 2 else qty
             rem_qty = qty - scale_qty
             if "LONG" in side:
@@ -47,14 +83,14 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                 if qty >= 2:
                     scale_desc = (
                         f"Set GTC Limit Sell for {scale_qty} share{'s' if scale_qty > 1 else ''} at Target 1 (${t1:.2f}) "
-                        f"to lock in +${t1_gain:.2f} profit (+{t1_pct:.2f}%). "
+                        f"to lock in {t1_gain:+,.2f} profit ({t1_pct:+.2f}%). "
                         f"Upon fill, immediately advance protective stop on remaining {rem_qty} share{'s' if rem_qty > 1 else ''} "
                         f"to breakeven (${entry:.2f})"
-                        + (f" to run risk-free into Target 2 (${t2:.2f}, +{t2_pct:.2f}% / +${t2_gain:.2f})." if t2 > 0 else ".")
+                        + (f" to run risk-free into Target 2 (${t2:.2f}, {t2_pct:+.2f}% / {t2_gain:+,.2f})." if t2 > 0 else ".")
                     )
                 else:
                     scale_desc = (
-                        f"Target 1 sits at ${t1:.2f} (+{t1_pct:.2f}%). "
+                        f"Target 1 sits at ${t1:.2f} ({t1_pct:+.2f}%). "
                         f"Consider taking profits or trailing stop close to spot upon testing this primary resistance zone."
                     )
             else:
@@ -63,7 +99,7 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                 t1_pct = ((entry - t1) / entry * 100) if entry > 0 else 0.0
                 scale_desc = (
                     f"Cover {scale_qty} share{'s' if scale_qty > 1 else ''} at Target 1 (${t1:.2f}) "
-                    f"to bank +${t1_gain:.2f} (+{t1_pct:.2f}%). Advance stop on remainder to entry (${entry:.2f})."
+                    f"to bank {t1_gain:+,.2f} ({t1_pct:+.2f}%). Advance stop on remainder to entry (${entry:.2f})."
                 )
 
             ideas.append({
@@ -73,15 +109,15 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                 "color": "emerald",
                 "title": f"Scale Profit at Target 1 (${t1:.2f})",
                 "action": scale_desc,
-                "metrics": f"T1: ${t1:.2f} (+{t1_pct:.2f}%) | Stop: ${stop:.2f}",
-                "rationale": f"T1: ${t1:.2f} (+{t1_pct:.2f}%) | Stop: ${stop:.2f}"
+                "metrics": f"T1: ${t1:.2f} ({t1_pct:+.2f}%) | Stop: ${stop:.2f}",
+                "rationale": f"T1: ${t1:.2f} ({t1_pct:+.2f}%) | Stop: ${stop:.2f}"
             })
 
         # 2. Capital Defense / Stop Floor (only if valid stop exists)
         if stop > 0:
-            risk_per_sh = abs(entry - stop)
-            tot_risk = risk_per_sh * qty
-            risk_pct = (risk_per_sh / entry * 100) if entry > 0 else 0.0
+            risk_per_sh = abs((spot if spot > 0 else entry) - stop)
+            tot_risk = risk_per_sh * qty_f
+            risk_pct = (risk_per_sh / (spot if spot > 0 else entry) * 100) if (spot or entry) > 0 else 0.0
 
             ideas.append({
                 "id": "capital_defense",
@@ -90,57 +126,79 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                 "color": "rose",
                 "title": f"Tactical Stop Defense at ${stop:.2f}",
                 "action": (
-                    f"Maintain protective stop at ${stop:.2f} (-{risk_pct:.2f}% from entry). "
-                    f"Total max capital at risk across {qty} share{'s' if qty > 1 else ''} is capped at ${tot_risk:.2f} (${risk_per_sh:.2f}/share). "
-                    f"Exit position if a 1D candle closes below ${stop:.2f}."
+                    f"Maintain protective stop at ${stop:.2f} (-{risk_pct:.2f}% from {'live spot' if spot > 0 else 'entry'}). "
+                    f"Downside distance across {qty_f:g} share{'s' if qty_f > 1 else ''} is ${tot_risk:,.2f} (${risk_per_sh:.2f}/share). "
+                    f"Exit or hedge position if a 1D candle closes below ${stop:.2f}."
                 ),
-                "metrics": f"Risk Floor: ${stop:.2f} (-{risk_pct:.2f}%) | Max Risk: ${tot_risk:.2f}",
-                "rationale": f"Risk Floor: ${stop:.2f} (-{risk_pct:.2f}%) | Max Risk: ${tot_risk:.2f}"
+                "metrics": f"Risk Floor: ${stop:.2f} (-{risk_pct:.2f}%) | Buffer: ${tot_risk:,.2f}",
+                "rationale": f"Risk Floor: ${stop:.2f} (-{risk_pct:.2f}%) | Buffer: ${tot_risk:,.2f}"
             })
 
         # 3. Options Monetization & Yield Idea
-        contracts_cc = int(qty // 100)
-        is_core_cc = sym in ("GOOGL", "GOOG", "AMZN")
         pj_cc = target.get("parsed_json") if isinstance(target.get("parsed_json"), dict) else {}
         cc_menu = ((pj_cc.get("options_menu") or {}).get("covered_call") or {}) if pj_cc else {}
-        ref_px = spot if spot > 0 else entry
-        min_cc_k = max(ref_px * (1.06 if is_core_cc else 1.04), t1 if t1 > ref_px else 0.0, t2 if t2 > ref_px else 0.0)
-        strike_desc = f"~${min_cc_k:.2f}+" if min_cc_k > 0 else f"above ${entry:.2f}"
+        ref_px = spot if spot > 0 else cc_entry
+        min_cc_k = max(ref_px * (1.06 if is_core_cc else 1.04), t1 if t1 > ref_px else 0.0, t2 if (is_core_cc and t2 > ref_px) else 0.0, cc_entry if cc_entry > ref_px else 0.0)
+        strike_desc = f"~${min_cc_k:.2f}+" if min_cc_k > 0 else f"above ${cc_entry:.2f}"
+        acct_sfx = f" · {cc_accts_str}" if cc_accts_str else ""
         if contracts_cc >= 1:
             if cc_menu.get("structure") == "COVERED_CALL" and cc_menu.get("summary"):
-                opt_title = f"Covered Call Ticket ({contracts_cc}x Lot{'s' if contracts_cc > 1 else ''})"
+                try:
+                    _credit_total = float(cc_menu.get("credit_total") or 0)
+                except (TypeError, ValueError):
+                    _credit_total = 0.0
+                opt_title = f"Covered Call Ticket ({contracts_cc}x Lot{'s' if contracts_cc > 1 else ''}{acct_sfx})"
                 opt_action = str(cc_menu["summary"])
-                opt_metrics = f"Strike ${cc_menu.get('short_strike')} · Exp {cc_menu.get('expiration')} · Touch ~{cc_menu.get('touch_pct')}%"
+                opt_metrics = f"{contracts_cc}x Strike ${cc_menu.get('short_strike')} · Exp {cc_menu.get('expiration')} · Credit ${_credit_total:.0f} · Touch ~{cc_menu.get('touch_pct')}%"
             else:
-                delta_cap = "≤0.15Δ (≤20% touch, core compounder call-away guard)" if is_core_cc else "≤0.25Δ (≤30% touch)"
-                opt_title = f"Covered Call Income ({contracts_cc}x Deliverable Lot{'s' if contracts_cc > 1 else ''})"
+                delta_cap = "≤0.15Δ (≤20% touch, core/tax-gain call-away guard)" if is_core_cc else "≤0.25Δ (≤30% touch)"
+                opt_title = f"Covered Call Income ({contracts_cc}x Deliverable Lot{'s' if contracts_cc > 1 else ''}{acct_sfx})"
                 opt_action = (
-                    f"Holding {qty} shares unlocks {contracts_cc}x covered call contract{'s' if contracts_cc > 1 else ''}. "
+                    f"Holding {qty_f:g} shares ({contracts_cc}x deliverable 100-sh lot{'s' if contracts_cc > 1 else ''}{acct_sfx}). "
                     f"Sell {contracts_cc}x 21–45 DTE OTM Call at {strike_desc} ({delta_cap}, skip earnings expiries) "
-                    f"to harvest theta while preserving upside."
+                    f"to harvest theta while preserving upside and cost basis (${cc_entry:.2f})."
                 )
                 opt_metrics = f"{contracts_cc}x OTM Call {strike_desc} · {delta_cap}"
             opt_badge = f"COVERED CALL ({contracts_cc}x)"
+        elif deliv_cc >= 1:
+            opt_title = f"Covered Call Already Active ({deliv_cc}x Covered{acct_sfx})"
+            opt_action = f"All {deliv_cc}x deliverable 100-share lot(s){acct_sfx} already have an open short call. Monitor/roll existing short call rather than opening uncovered contracts."
+            opt_metrics = f"{deliv_cc}x Lot Already Covered · Roll Only"
+            opt_badge = "CC ACTIVE"
+        elif pmcc_lots >= 1:
+            max_be = max((float(lg.get("breakeven") or 0.0) for lg in pmcc_legs), default=0.0)
+            pmcc_floor = max(ref_px * 1.04, t1 if t1 > ref_px else 0.0, max_be)
+            opt_title = f"PMCC Short-Call Income ({pmcc_lots}x LEAPS-Backed)"
+            opt_action = (
+                f"Holding {pmcc_lots}x unencumbered 180+ DTE LEAPS call(s). Sell {pmcc_lots}x 21–45 DTE OTM Call at ~${pmcc_floor:.2f}+ "
+                f"(above LEAPS breakeven ${max_be:.2f} so assignment never locks in a net debit loss)."
+            )
+            opt_metrics = f"{pmcc_lots}x PMCC Short Call >= ${pmcc_floor:.2f} · LEAPS BE ${max_be:.2f}"
+            opt_badge = f"PMCC ({pmcc_lots}x)"
         else:
             opt_title = "Options Monetization / Defined Spread"
             t1_target_str = f"targeting ${t1:.2f}" if t1 > 0 else "targeting resistance"
             opt_action = (
-                f"Holding {qty} share{'s' if qty > 1 else ''} (odd-lot). Standard covered calls require 100 shares. "
-                f"To monetize or leverage this move without 100 shares: (1) Consider a defined-risk Bull Call Spread ({opt_plan or f'Call Spread {t1_target_str}'}), "
-                f"or (2) accumulate to 100 shares for regular covered call income."
+                f"Holding {qty_f:g} share{'s' if qty_f > 1 else ''} (<100 shares in any single account). Standard covered calls require 100 shares in one account. "
+                f"To monetize without 100 shares: (1) Consider a defined-risk Bull Call Spread ({opt_plan or f'Call Spread {t1_target_str}'}), "
+                f"or (2) accumulate to 100 shares in one account for covered call income."
             )
             opt_badge = "ODD-LOT PLAY"
 
-        ideas.append({
+        cc_card = {
             "id": "options_yield",
             "category": "OPTIONS YIELD",
             "badge": opt_badge,
             "color": "cyan",
             "title": opt_title,
             "action": opt_action,
-            "metrics": opt_metrics if contracts_cc >= 1 else (opt_plan or "Yield Strategy"),
-            "rationale": opt_metrics if contracts_cc >= 1 else (opt_plan or "Yield Strategy")
-        })
+            "metrics": opt_metrics if (contracts_cc >= 1 or deliv_cc >= 1 or pmcc_lots >= 1) else (opt_plan or "Yield Strategy"),
+            "rationale": opt_metrics if (contracts_cc >= 1 or deliv_cc >= 1 or pmcc_lots >= 1) else (opt_plan or "Yield Strategy")
+        }
+        if contracts_cc >= 1 or pmcc_lots >= 1:
+            ideas.insert(0, cc_card)
+        else:
+            ideas.append(cc_card)
 
         # 4. Retest / Scale-in on Pullback (only if real entry zone and stop exist)
         ez_low = float(target.get("entry_zone_low") or 0.0)

@@ -4,7 +4,7 @@
 2. **Price: report the bar close AND the pre-fetched live quote (section 1a).** If the live price has moved past an initial level, re-derive the tactical plan from the live price.
 3. **Multi-Perspective Synthesis Over Mechanical Vetoes:**
    - Code 20 (REVERSAL BUY) is the sole active indicator reversal trigger (Codes 1 and 2 are retired).
-   - Codes 8 and 10 are **Staging & Base-Building States**. While mechanical momentum has not auto-fired yet, **you MAY present an UNMEASURED Floor Defense take-or-pass (Plan A), Bull Put Credit Spread (Plan B), or Deep ITM LEAPS** when price is defended by an indisputable floor (Pin Bars, Put Wall, 20 EMA, Gap Retest) and powered by verified Fundamental Catalysts (Pillar 3). Place the stop beneath the defended floor and at least 0.7 ATR from entry; if that leaves R:R below 2, it is not a trade at this price.
+   - Codes 8 and 10 are **Staging & Base-Building States**. While mechanical momentum has not auto-fired yet, **you MAY present an UNMEASURED Floor Defense take-or-pass (Plan A), Bull Put Credit Spread (Plan B), or Deep ITM LEAPS** when price is defended by an indisputable floor (Pin Bars, Put Wall, 20 EMA, Gap Retest) and powered by verified Fundamental Catalysts (Pillar 3). Place the stop beneath the defended floor and at least 1.25 ATR from entry; if that leaves R:R below 2, it is not a trade at this price.
    - Codes 11–18 forbid fresh direct entries due to exhaustion/parabolic danger.
 4. **Do not recompute what is already computed.** Win Prob, Expected Value, and Data Window fields are deterministic ground truths. Quote them literally.
 5. **Name the Pillars in your Calibration Disclosure:**

@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Deep Research Dossier | Stock Trading Cockpit</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=123"/>
   
   <!-- Typography Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -11,13 +12,13 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700;800&family=Outfit:wght@400;600;700;800;900&display=swap" rel="stylesheet">
   
   <!-- Markdown Parser (Local Vendor) -->
-  <script src="/static/vendor/marked.min.js"></script>
+  <script defer src="/static/vendor/marked.min.js?v=123"></script>
 
   <!-- Base Cockpit Stylesheet -->
-  <link rel="stylesheet" href="/static/css/base.css?v=89">
-  <link rel="stylesheet" href="/static/css/components.css?v=89">
-  <link rel="stylesheet" href="/static/css/layout.css?v=88">
-  <link rel="stylesheet" href="/static/css/research_report.css?v=8">
+  <link rel="stylesheet" href="/static/css/base.css?v=123">
+  <link rel="stylesheet" href="/static/css/components.css?v=123">
+  <link rel="stylesheet" href="/static/css/layout.css?v=123">
+  <link rel="stylesheet" href="/static/css/research_report.css?v=123">
   
   <style>
     :root {
@@ -1761,6 +1762,7 @@
     }
   </style>
 
+  <script defer src="/static/js/shell.js?v=123"></script>
 </head>
 <body>
 
@@ -1855,6 +1857,7 @@
           <option value="LITE">Lite</option>
           <option value="MID" selected>Mid</option>
           <option value="FULL">Full</option>
+          <option value="CLOUD">Cloud</option>
         </select>
         <button class="run-cmd-btn" id="btn-run-deep" onclick="triggerDeepResearch()" title="Execute Deep Research for selected tier">
           ⚡ <span class="hide-lbl-md">Run Deep</span>
@@ -2057,6 +2060,7 @@
             <option value="LITE">Lite — Fast Single Synthesis (Model A)</option>
             <option value="MID" selected>Mid — Dual Synthesis &amp; Consensus (Model A + Model B)</option>
             <option value="FULL">Full — Senior PM Arbitration + Bull/Bear Clash + Dual Models</option>
+            <option value="CLOUD">Cloud — Same depth as Mid, every LLM call on the external model</option>
           </select>
         </div>
 
@@ -2479,13 +2483,17 @@
         || String((wl.shares_plan || {}).entry_type || sp.entry_type || '').toUpperCase() === 'NO_ENTRY';
       const isGateRejected = Boolean(wl.level_gate_rejected) || String(wl.verdict || '').toUpperCase().includes('CASH_SKIP');
       const hasActionableOpt = Boolean(op.summary || op.structure) && (wl.options_actionable !== 0 || !isGateRejected);
+      const ccMenu = (wl.options_menu || {}).covered_call || {};
+      const hasCoveredCall = ccMenu.structure === 'COVERED_CALL' && Boolean(ccMenu.summary);
       const optText = hasActionableOpt
         ? (op.summary || op.structure)
-        : (isManageNoEntry
-          ? 'Manage Existing Position — No New Entry'
-          : (isGateRejected
-            ? (op.summary ? `Stand Aside / No Equity Order · LT Watch: ${op.summary}` : 'Stand Aside / No Order')
-            : (isShortWl ? 'Defined-Risk Puts Only' : 'Cash/Shares Accumulation')));
+        : (hasCoveredCall
+          ? `Covered Call: ${ccMenu.summary}`
+          : (isManageNoEntry
+            ? 'Manage Existing Position — No New Entry'
+            : (isGateRejected
+              ? (op.summary ? `Stand Aside / No Equity Order · LT Watch: ${op.summary}` : 'Stand Aside / No Order')
+              : (isShortWl ? 'Defined-Risk Puts Only' : 'Cash/Shares Accumulation'))));
 
       // On-page cards
       document.getElementById('tactical-entry').innerText = entryText;
@@ -4894,10 +4902,11 @@
       try {
         const tierEl = document.getElementById('research-tier-select');
         const selectedTier = tierEl ? tierEl.value : 'MID';
+        const runMode = selectedTier === 'CLOUD' ? 'deep_only' : 'full';
         const res = await fetch('/api/research/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ticker: sym, mode: 'full', force: true, tier: selectedTier })
+          body: JSON.stringify({ ticker: sym, mode: runMode, force: true, tier: selectedTier })
         });
         const data = await res.json();
         const jobId = data.job_id;
@@ -5485,6 +5494,12 @@
                   if (!streamContent && bodyEl) {
                     bodyEl.innerHTML = `<span style="opacity:0.6; font-style:italic;">💭 Analyzing market telemetry & quantitative models...</span>`;
                   }
+                } else if (data.replace_content) {
+                  streamContent = data.replace_content;
+                  if (bodyEl) {
+                    bodyEl.innerHTML = parseMarkdown(streamContent);
+                  }
+                  msgs.scrollTop = msgs.scrollHeight;
                 } else if (data.token) {
                   streamContent += data.token;
                   if (bodyEl) {
@@ -5707,12 +5722,12 @@
     });
   </script>
   <!-- Open Source TradingView Lightweight Charts (Apache 2.0) -->
-  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+  <script defer src="/static/vendor/lightweight-charts.standalone.production.js?v=123"></script>
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
-  <script src="/static/js/trade_level_graph.js?v=12"></script>
-  <script src="/static/js/research_report.js?v=14"></script>
+  <script defer src="/static/js/trade_level_graph.js?v=123"></script>
+  <script defer src="/static/js/research_report.js?v=123"></script>
   <!-- Universal TradingView Live Chart Hover Engine -->
-  <script src="/static/js/tv_hover.js?v=5"></script>
+  <script defer src="/static/js/tv_hover.js?v=123"></script>
   <!-- Floating Edge Tab to Expand/Unhide Copilot when Collapsed -->
   <div class="floating-copilot-trigger" id="floating-copilot-trigger" onclick="toggleCopilot(event)" title="Click to open Rev Copilot chat sidebar">
     <span style="font-size:13px;">💬</span>

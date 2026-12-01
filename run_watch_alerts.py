@@ -758,7 +758,7 @@ _CREDIT_OPTION_STRUCTS = {
     "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "CASH_SECURED_PUT",
     "COVERED_CALL", "PUT_CREDIT_SPREAD", "CALL_CREDIT_SPREAD",
 }
-_OPTION_MENU_TIERS = ("tactical_spread", "leaps", "income_or_csp", "covered_call")
+_OPTION_MENU_TIERS = ("tactical_spread", "leaps", "income_or_csp", "covered_call", "weekly_covered_call")
 
 
 def _parse_watch_raw(t: Dict[str, Any]) -> Dict[str, Any]:
@@ -935,6 +935,143 @@ def _evaluate_vehicle_opportunities(t: Dict[str, Any], live_price: float, now_et
                                         dedupe_key=f"optopp:{ticker}:{tier}:{today}")
             except Exception:
                 pass
+
+
+def _evaluate_open_short_calls(
+    prices: Dict[str, float],
+    now_et,
+    positions: Optional[List[Dict[str, Any]]] = None,
+    ticker_filter: Optional[str] = None,
+    live_chain_quotes: bool = False,
+) -> List[Dict[str, Any]]:
+    """Monitor open Schwab covered calls for +75% BTC profit harvest and pre-ITM (98.5% strike) roll defense."""
+    from datetime import date as _date
+
+    tf_u = str(ticker_filter or "").strip().upper() or None
+    if positions is None:
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return []
+        try:
+            from src.tracking.schwab_portfolio_manager import get_portfolio_positions
+
+            positions = get_portfolio_positions() or []
+            live_chain_quotes = True
+        except Exception:
+            return []
+    if not positions:
+        return []
+
+    today_d = now_et.date() if hasattr(now_et, "date") else _date.today()
+    today_s = today_d.isoformat()
+    eq_sh_by_acct: Dict[Tuple[str, str], float] = {}
+    long_call_exps: set = set()
+    short_calls: List[Dict[str, Any]] = []
+    index_roots = {"SPX", "SPXW", "NDX", "NDXP", "RUT", "RUTW", "VIX", "VIXW", "DJX", "XSP"}
+
+    for p in positions:
+        at = str(p.get("asset_type") or "").upper()
+        acct = str(p.get("account_number_masked") or p.get("account_id") or "")
+        qty = _f(p.get("quantity"))
+        sym_u = str(p.get("underlying_symbol") or str(p.get("symbol") or "").split()[0]).strip().upper()
+        if tf_u and sym_u != tf_u:
+            continue
+        if at in ("EQUITY", "COLLECTIVE_INVESTMENT") and qty > 0 and sym_u:
+            eq_sh_by_acct[(sym_u, acct)] = eq_sh_by_acct.get((sym_u, acct), 0.0) + qty
+        elif at == "OPTION" and str(p.get("option_type") or "").upper() == "CALL" and sym_u not in index_roots:
+            exp_s = str(p.get("option_expiration") or p.get("expiration_date") or "")[:10]
+            if qty > 0 and exp_s:
+                long_call_exps.add((sym_u, acct, exp_s))
+            elif qty < 0 and exp_s:
+                short_calls.append(p)
+
+    if not short_calls:
+        return []
+
+    local_prices = dict(prices or {})
+    if live_chain_quotes:
+        missing_syms = sorted({
+            str(p.get("underlying_symbol") or str(p.get("symbol") or "").split()[0]).strip().upper()
+            for p in short_calls
+        } - {k for k, v in local_prices.items() if v and float(v) > 0})
+        if missing_syms:
+            try:
+                from src.clients.quote_router import quote_router
+
+                qb = quote_router.get_watchlist_quotes_batch(missing_syms)
+                for k, qd in (qb or {}).items():
+                    if qd and qd.last_price > 0:
+                        local_prices[k] = float(qd.last_price)
+            except Exception:
+                pass
+
+    fired: List[Dict[str, Any]] = []
+    for p in short_calls:
+        acct = str(p.get("account_number_masked") or p.get("account_id") or "")
+        sym_u = str(p.get("underlying_symbol") or str(p.get("symbol") or "").split()[0]).strip().upper()
+        exp_s = str(p.get("option_expiration") or p.get("expiration_date") or "")[:10]
+        if (sym_u, acct, exp_s) in long_call_exps or eq_sh_by_acct.get((sym_u, acct), 0.0) < 100.0:
+            continue
+        try:
+            dte = (_date.fromisoformat(exp_s) - today_d).days
+        except ValueError:
+            continue
+        if dte < 0:
+            continue
+        opt_sym = str(p.get("symbol") or f"{sym_u} {exp_s}").strip()
+        strike = _f(p.get("option_strike") or p.get("strike_price"))
+        entry_px = _f(p.get("average_price"))
+        mark = _f(p.get("current_price"))
+        if live_chain_quotes and strike > 0:
+            net_m, _ = _net_structure_mid(sym_u, exp_s, "COVERED_CALL", None, strike)
+            if net_m is not None and abs(float(net_m)) > 0:
+                mark = round(abs(float(net_m)), 4)
+        contracts = int(round(abs(_f(p.get("quantity")))))
+        spot = _f(local_prices.get(sym_u))
+        if spot <= 0 and eq_sh_by_acct.get((sym_u, acct), 0.0) > 0:
+            for ep in positions:
+                if str(ep.get("symbol") or "").upper() == sym_u and _f(ep.get("current_price")) > 0:
+                    spot = _f(ep.get("current_price"))
+                    break
+
+        if entry_px >= 0.15 and mark > 0:
+            captured = (entry_px - mark) / entry_px
+            if captured >= 0.75 or (mark <= 0.10 and dte >= 5 and captured >= 0.50):
+                net_gain = (entry_px - mark) * 100.0 * contracts
+                trig = f"CC_PROFIT_HARVEST_{exp_s}_{strike:g}"
+                msg = (
+                    f"[{sym_u}] BTC HARVEST ({acct}): {contracts}x {exp_s} ${strike:g}C decayed to ${mark:.2f} "
+                    f"vs ${entry_px:.2f} entry ({captured * 100:.0f}% max profit, +${net_gain:,.0f}, {dte}d left) "
+                    f"— buy-to-close to free upside & re-arm for next rally"
+                )
+                if _emit_level_alert(sym_u, trig, msg, spot or mark):
+                    fired.append({"ticker": sym_u, "kind": "CC_PROFIT_HARVEST", "contract": opt_sym, "message": msg})
+                    try:
+                        from src.tracking import notify as _notify, notification_center
+                        _notify.notify("INCOME", f"{sym_u} CC +{captured * 100:.0f}% — BTC harvest", msg,
+                                       dedupe_key=f"cc_btc:{opt_sym}:{today_s}")
+                        notification_center.add("INCOME", "SUCCESS", f"{sym_u} CC +{captured * 100:.0f}% — BTC harvest",
+                                                msg, ticker=sym_u, dedupe_key=f"cc_btc:{opt_sym}:{today_s}")
+                    except Exception:
+                        pass
+
+        if strike > 0 and spot >= strike * 0.985 and dte >= 1:
+            dist_pct = (spot / strike - 1.0) * 100.0
+            trig = f"CC_ROLL_DEFENSE_{exp_s}_{strike:g}"
+            msg = (
+                f"[{sym_u}] CC ROLL DEFENSE ({acct}): spot ${spot:.2f} is {dist_pct:+.1f}% vs ${strike:g}C "
+                f"({contracts}x {exp_s}, {dte}d left) — evaluate rolling up & out for net credit before deep-ITM lock-in / tax assignment"
+            )
+            if _emit_level_alert(sym_u, trig, msg, spot):
+                fired.append({"ticker": sym_u, "kind": "CC_ROLL_DEFENSE", "contract": opt_sym, "message": msg})
+                try:
+                    from src.tracking import notify as _notify, notification_center
+                    _notify.notify("RISK", f"{sym_u} approaching ${strike:g}C — roll check", msg,
+                                   dedupe_key=f"cc_roll:{opt_sym}:{today_s}")
+                    notification_center.add("RISK", "WARN", f"{sym_u} approaching ${strike:g}C — roll check",
+                                            msg, ticker=sym_u, dedupe_key=f"cc_roll:{opt_sym}:{today_s}")
+                except Exception:
+                    pass
+    return fired
 
 
 _FLOW_CHECK_TTL_SEC = 600  # one unusual-flow pass per 10 min (each check is a full 90d chain fetch)
@@ -1598,6 +1735,11 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         _BARS_STATS_CACHE_TS = _now
     # 1. Automatically sync all active PASS suggestions (last 21 days) into watch_targets
     try:
+        if not getattr(evaluate_watch_cycle, "_identity_universe_synced", False):
+            from src.tracking.watch_manager import backfill_watch_target_identity, ensure_universe_prepopulated
+            backfill_watch_target_identity()
+            ensure_universe_prepopulated()
+            evaluate_watch_cycle._identity_universe_synced = True
         sync_active_suggestions_to_watch_targets(lookback_days=21)
     except Exception as e_sync:
         logger.debug(f"Sync active suggestions to watch targets exception: {e_sync}")
@@ -1617,6 +1759,10 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         # empty-targets exit so dossiers keep being armed on days when no stored row is active.
         coverage = _collect_armed_coverage({str(t["ticker"]).upper() for t in targets if t.get("ticker")})
     if not targets and not coverage:
+        try:
+            _evaluate_open_short_calls({}, get_eastern_now(), ticker_filter=tf_u)
+        except Exception as e_sc0:
+            logger.debug(f"open short-call lifecycle monitor failed: {e_sc0}")
         logger.info(f"No active watch targets{f' for {tf_u}' if tf_u else ''} in SQLite DB.")
         return []
 
@@ -2032,7 +2178,6 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                 is_expired = False
                 if setup_date_str:
                     try:
-                        from datetime import datetime, timedelta
                         s_dt = datetime.strptime(setup_date_str[:10], "%Y-%m-%d").date()
                         t_dt = get_eastern_now().date()
                         days_diff = (t_dt - s_dt).days
@@ -2175,6 +2320,12 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                 _evaluate_vehicle_opportunities(t, lp, now_et8)
         except Exception as e_veh:
             logger.debug(f"[{t.get('ticker')}] vehicle opportunity eval failed: {e_veh}")
+
+    # A9: active short-call / covered-call lifecycle monitor (+75% BTC harvest & pre-ITM roll defense).
+    try:
+        _evaluate_open_short_calls(prices, now_et8, ticker_filter=tf_u)
+    except Exception as e_sc:
+        logger.debug(f"open short-call lifecycle monitor failed: {e_sc}")
 
     # 4. Mirror to Google Sheets WATCH-TRIGGERS tab
     if sync_sheets and updated_targets:

@@ -88,9 +88,18 @@ window.AppApi = {
     return await res.json();
   },
 
+  _watchTargetsEtag: null,
+
   async getWatchTargets() {
-    const res = await fetch('/api/watch-targets');
+    const headers = {};
+    if (this._watchTargetsEtag) {
+      headers['If-None-Match'] = this._watchTargetsEtag;
+    }
+    const res = await fetch('/api/watch-targets', { headers });
+    if (res.status === 304) return { notModified: true };
     if (!res.ok) throw new Error(`Failed to fetch watch targets: ${res.status}`);
+    const etag = res.headers.get('ETag');
+    if (etag) this._watchTargetsEtag = etag;
     return await res.json();
   },
 

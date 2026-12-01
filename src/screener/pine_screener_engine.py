@@ -565,8 +565,10 @@ def evaluate_pine_screener_model(
     swing_hi = float(high.iloc[-10:].max())
     range_hi = float(high.iloc[-min(60, n):].max())
     range_lo = float(low.iloc[-min(60, n):].min())
+    from src.tracking.rr_config import STOP_ATR_MIN
+
     is_short = side.upper() == "SHORT"
-    risk_floor = max(0.7 * atr14, 0.01)
+    risk_floor = max(STOP_ATR_MIN * atr14, 0.01)
     if is_short:
         if curr_close >= swing_hi:
             proxy_rr = None

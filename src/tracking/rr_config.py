@@ -7,7 +7,7 @@ different account sizes and risk budgets reasonably want a different bar.
 
 What is NOT configurable, and why:
 
-  * the stop-ATR noise floor (0.7 ATR) -- that is the corpus median, not a preference. Loosening it
+  * the stop-ATR noise floor (1.25 ATR) -- 10y IS/OOS validated noise floor, not a preference. Loosening it
     promotes rows whose R:R is an artifact of a denominator inside daily noise;
   * MAX_PLAUSIBLE_R (20) in intraday_stats -- a unit-error guard, not a dial;
   * the PB funnel requirement on the ENTRY push -- the one gate that actually measured positive.

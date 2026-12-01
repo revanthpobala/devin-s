@@ -338,7 +338,7 @@ def entry_body(o: Onset, open_px: Optional[float] = None) -> str:
         f"- R:R @ market: **{_num(o.rr_at_market, '.1f')}**"
         + (f" · lane: {o.lane}" if o.lane else ""),
         f"- Stop width: **{_num(o.stop_width_atr)} ATR**"
-        + ("  ⚠️ inside noise (<0.7 ATR) — the R:R is an artifact" if o.stop_tight
+        + (f"  ⚠️ inside noise (<{STOP_ATR_MIN:g} ATR) — the R:R is an artifact" if o.stop_tight
            else "  (no ATR at signal — width unmeasured)" if o.stop_width_atr is None else ""),
         f"- Risk per share: {_num(o.risk_pct, '.1f')}% of price (cap {o.risk_cap_pct:.0f}%)",
         f"- Lane prior: {prior}",

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.clients.llm_client import query_local_llm
+from src.clients.llm_client import cloud_mode, query_local_llm
 
 MAX_LIMIT_ATR_BELOW_SPOT = 2.0
 
@@ -122,7 +123,7 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         "are the binding geometry and the code overwrites whatever you write with them. Copy them into shares_plan. "
         "You may add target_2 only beyond the Pine target. Never tighten the stop: a stop inside one normal day's range is the "
         "measured reason most of these trades stop out. When there is no valid Pine plan, draw the levels yourself from the "
-        "reports' structure (setup_lane LLM_DISCRETIONARY): stop beyond structure and at least 0.7 ATR from entry, target_1 "
+        "reports' structure (setup_lane LLM_DISCRETIONARY): stop beyond structure and at least 1.25 ATR from entry, target_1 "
         "at a real nearby structural shelf (1.5R-2.5R; cap <= 2.0R on RSI2/OVERSOLD bounce lanes), R:R at entry >= floor, "
         "and state the explicit 'Scale 50% @ +1.5R -> Move Stop to BE' milestone.\n\n"
         "SHORT PARITY (Stage 3/4 breakdowns & HARD_FUNDAMENTAL bear catalysts). When the engine's chosen side is SHORT "
@@ -133,7 +134,7 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         "say where it becomes one: 2-3 conditional plans in `scenarios`. PULLBACK: a technical pullback into real "
         "support (Pine zone, MA50/MA200, VAL/POC, AVWAP support) with the trend and fundamentals intact. BREAKOUT: a "
         "close over real resistance. POST_EARNINGS: re-entry after the print when earnings fall inside the window. "
-        "Each needs a trigger, a stop beyond structure at least 0.7 ATR below the trigger, a target at a real level with "
+        "Each needs a trigger, a stop beyond structure at least 1.25 ATR below the trigger, a target at a real level with "
         "R:R at the trigger >= 2, a window_end date, and 2-4 confirm checks the arrival re-research must pass. The code "
         "computes touch odds, prices the options tiers at the trigger, arms the trigger and re-researches on arrival.\n\n"
         "EARNINGS IS NOT A BLACKOUT. When earnings fall inside 21 trading days you MUST set earnings_stance to one of "
@@ -307,6 +308,7 @@ def run_arbitration(
     lane_prior_ev: float | None = None,
     prior_plan_outcome_block: str = "",
     debate_block: str = "",
+    force_remote: bool = False,
 ) -> str:
     """Run Pass 2-JUDGE locally, write ``{ticker}_arbitration.md``, extract watch_levels.
 
@@ -447,7 +449,7 @@ def run_arbitration(
                 4. If USER ACTIVE BROKER POSITION is present, issue an explicit 'Active Holding Playbook' covering profit scale-out at Target 1, advancing stop to breakeven, and covered call yield tactics.
                 """
 
-    use_or_judge = os.getenv("FORCE_LOCAL_JUDGE", "0").lower() not in ("1", "true", "yes")
+    use_or_judge = force_remote or cloud_mode() or os.getenv("FORCE_LOCAL_JUDGE", "0").lower() not in ("1", "true", "yes")
     judge_response = query_local_llm(
         system_prompt=judge_sys_prompt,
         user_prompt=judge_user_prompt,
@@ -523,7 +525,6 @@ def run_arbitration(
         _apply_options_cleanup(watch_data, dw_dict, spot_num, safe)
         try:
             from src.clients.earnings_client import resolve_next_earnings_date
-            from src.logic.options_menu import attach_options_menu
             from src.logic.report_level_extractor import _dw_lookup
 
             _em = _dw_lookup(dw_dict, "Exp Move % (21b)", "exp_move_pct", "Exp Move Pct 21b")
@@ -531,31 +532,31 @@ def run_arbitration(
                 _earn = str(resolve_next_earnings_date(ticker)[0] or "") or None
             except Exception:
                 _earn = None
-            attach_options_menu(watch_data, ticker, spot_num, float(_em or 0), _earn)
         except Exception as e_menu:
             _em, _earn = None, None
-            logger.warning(f"[{ticker}] options menu skipped: {e_menu}")
-        try:
-            from src.logic.level_validation import _compute_atr14_from_bars
-            from src.logic.report_level_extractor import _dw_lookup
-            from src.logic.scenario_plans import attach_scenarios, scenario_markdown
-
+            logger.warning(f"[{ticker}] earnings/em lookup skipped: {e_menu}")
+        if str(kind or "").upper() != "MANAGE":
             try:
-                _sc_atr = float(atr14_val)
-            except (TypeError, ValueError):
-                _sc_atr = _compute_atr14_from_bars(ticker, date_str) or 0.0
-            _was_skip = "CASH_SKIP" in str(watch_data.get("verdict", "")).upper()
-            _scen = attach_scenarios(watch_data, ticker, spot_num, _sc_atr, float(_em or 0), _earn,
-                                     today=date.fromisoformat(date_str[:10]),
-                                     allow_unskip=triage_lane != "RSI2",
-                                     pine_stop=float(_dw_lookup(dw_dict, "Long Stop Loss", "long_stop_loss") or 0))
-            if _scen:
-                clean_judge += "\n\n" + scenario_markdown(_scen, spot_num)
-            if _was_skip and discretionary and "CASH_SKIP" not in str(watch_data.get("verdict", "")).upper():
-                triage_lane = "LLM_DISCRETIONARY"
-                watch_data["setup_lane"] = triage_lane
-        except Exception as e_sc:
-            logger.warning(f"[{ticker}] scenarios skipped: {e_sc}")
+                from src.logic.level_validation import _compute_atr14_from_bars
+                from src.logic.report_level_extractor import _dw_lookup
+                from src.logic.scenario_plans import attach_scenarios, scenario_markdown
+
+                try:
+                    _sc_atr = float(atr14_val)
+                except (TypeError, ValueError):
+                    _sc_atr = _compute_atr14_from_bars(ticker, date_str) or 0.0
+                _was_skip = "CASH_SKIP" in str(watch_data.get("verdict", "")).upper()
+                _scen = attach_scenarios(watch_data, ticker, spot_num, _sc_atr, float(_em or 0), _earn,
+                                         today=date.fromisoformat(date_str[:10]),
+                                         allow_unskip=triage_lane != "RSI2",
+                                         pine_stop=float(_dw_lookup(dw_dict, "Long Stop Loss", "long_stop_loss") or 0))
+                if _scen:
+                    clean_judge += "\n\n" + scenario_markdown(_scen, spot_num)
+                if _was_skip and discretionary and "CASH_SKIP" not in str(watch_data.get("verdict", "")).upper():
+                    triage_lane = "LLM_DISCRETIONARY"
+                    watch_data["setup_lane"] = triage_lane
+            except Exception as e_sc:
+                logger.warning(f"[{ticker}] scenarios skipped: {e_sc}")
 
         if str(watch_data.get("side") or "LONG").upper() == "LONG" and "CASH_SKIP" not in str(watch_data.get("verdict", "")).upper():
             try:
@@ -732,6 +733,18 @@ def run_arbitration(
                 f"[{ticker}] C1 trigger kept: ${_sp['breakout_level']} with rebuilt targets "
                 f"T1 ${_sp['target_1']} / T2 ${_sp['target_2']}"
             )
+
+        try:
+            from src.logic.options_menu import attach_options_menu
+
+            if not watch_data.get("atr14") and atr14_val not in (None, "", "N/A"):
+                try:
+                    watch_data["atr14"] = float(atr14_val)
+                except (TypeError, ValueError):
+                    pass
+            attach_options_menu(watch_data, ticker, spot_num, float(_em or 0), _earn, kind=kind)
+        except Exception as e_menu2:
+            logger.warning(f"[{ticker}] options menu skipped: {e_menu2}")
 
         # STALK is only a label for armed levels: a judge plan that arms nothing has
         # no cross to alert on and is rejected at write time like any other.

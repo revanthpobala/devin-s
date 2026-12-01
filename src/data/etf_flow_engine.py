@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from src import config
 
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 
 # The Big 4 Macro ETFs — strictly enforced universe to protect system and network I/O
 ETF_SYMBOLS: Tuple[str, ...] = ("SPY", "QQQ", "IWM", "SMH")
+
+_ET = ZoneInfo("America/New_York")
+
+
+def _now_et(fmt: str) -> str:
+    return datetime.now(_ET).strftime(fmt)
 
 # Three-speed cache TTLs (seconds): fast 15s quotes/regime, 60s options flow, 120s GEX chains
 FLOW_CACHE_TTL_SEC: float = 15.0
@@ -1364,27 +1371,27 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
     bullets = []
     is_bear_flow, is_bull_flow = _classify_flow_bias(pc, put_pct)
 
-    # 1. Flow Bias & Sentiment
+    # 1. Flow Bias & Sentiment (heuristic, unmeasured)
     if is_bear_flow:
         bullets.append({
-            "title": "Institutional Bias & Sentiment",
-            "tag": "HEAVY BEARISH PUT FLOW",
+            "title": "Flow Bias & Sentiment (Heuristic)",
+            "tag": "PUT-HEAVY · UNMEASURED",
             "tone": "red",
-            "text": f"Aggressive put domination with a {pc:.2f} Put/Call volume ratio. Puts account for {put_pct}% of total traded premium (${put_prem/1e6:.1f}M Puts vs ${call_prem/1e6:.1f}M Calls on {put_vol:,} vs {call_vol:,} contracts)."
+            "text": f"P/C {pc:.2f} with {put_pct}% of session premium in puts (${put_prem/1e6:.1f}M Puts vs ${call_prem/1e6:.1f}M Calls on {put_vol:,} vs {call_vol:,} contracts). Heuristic read — no measured edge."
         })
     elif is_bull_flow:
         bullets.append({
-            "title": "Institutional Bias & Sentiment",
-            "tag": "BULLISH CALL ACCUMULATION",
+            "title": "Flow Bias & Sentiment (Heuristic)",
+            "tag": "CALL-HEAVY · UNMEASURED",
             "tone": "green",
-            "text": f"Bullish call accumulation with a {pc:.2f} Put/Call volume ratio. Calls account for {call_pct}% of total traded premium (${call_prem/1e6:.1f}M Calls vs ${put_prem/1e6:.1f}M Puts on {call_vol:,} vs {put_vol:,} contracts)."
+            "text": f"P/C {pc:.2f} with {call_pct}% of session premium in calls (${call_prem/1e6:.1f}M Calls vs ${put_prem/1e6:.1f}M Puts on {call_vol:,} vs {put_vol:,} contracts). Heuristic read — no measured edge."
         })
     else:
         bullets.append({
-            "title": "Institutional Bias & Sentiment",
-            "tag": "BALANCED / TWO-WAY FLOW",
+            "title": "Flow Bias & Sentiment (Heuristic)",
+            "tag": "BALANCED · UNMEASURED",
             "tone": "amber",
-            "text": f"Balanced options flow with a {pc:.2f} Put/Call ratio. Premium split: {call_pct}% Calls (${call_prem/1e6:.1f}M) vs {put_pct}% Puts (${put_prem/1e6:.1f}M)."
+            "text": f"P/C {pc:.2f}. Premium split: {call_pct}% Calls (${call_prem/1e6:.1f}M) vs {put_pct}% Puts (${put_prem/1e6:.1f}M). Heuristic read — no measured edge."
         })
 
     # 2. Whale clusters
@@ -1394,25 +1401,27 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
             s_val = float(w.get("strike") or 0.0)
             p_val = float(w.get("premium") or 0.0)
             voi_val = float(w.get("vol_to_oi") or 1.0)
+            oi_val = float(w.get("open_interest") or 0.0)
+            voi_txt = f"{voi_val:.1f}x vol/OI" if oi_val > 0 else "session volume (OI 0)"
             cp = str(w.get("c_p") or w.get("type") or "").strip()
             side = str(w.get("side") or "Mid").strip()
-            whale_strs.append(f"${s_val:.0f} {cp} (${p_val/1e6:.1f}M · {voi_val:.1f}x OI · {side})")
+            whale_strs.append(f"${s_val:.0f} {cp} (${p_val/1e6:.1f}M session notional · {voi_txt} · last print {side})")
 
         ask_calls = sum(1 for w in top_whales if str(w.get("c_p") or w.get("type") or "").strip().lower() == "call" and str(w.get("side") or "") in ("Ask", "Above"))
         ask_puts = sum(1 for w in top_whales if str(w.get("c_p") or w.get("type") or "").strip().lower() == "put" and str(w.get("side") or "") in ("Ask", "Above"))
         if ask_calls > ask_puts:
-            aggr_note = "lifting the Ask on Calls (aggressive upside buyer flow)"
+            aggr_note = "the largest last prints were at the Ask on Calls"
         elif ask_puts > ask_calls:
-            aggr_note = "lifting the Ask on Puts (aggressive downside put buying / institutional hedging)"
+            aggr_note = "the largest last prints were at the Ask on Puts"
         elif ask_calls > 0:
-            aggr_note = "active Ask-side execution across both Calls and Puts"
+            aggr_note = "the largest last prints were Ask-side across Calls and Puts"
         else:
-            aggr_note = "order flow trading primarily at Mid/Bid (passive execution)"
+            aggr_note = "the largest last prints were at Mid/Bid"
         bullets.append({
-            "title": "Dominant Whale Clusters",
-            "tag": f"{len(top_whales)} MAJOR WHALE BLOCKS",
+            "title": "Largest Session-Notional Contracts",
+            "tag": f"{len(top_whales)} LARGEST SESSION-NOTIONAL",
             "tone": "orange",
-            "text": f"Smart money heavily concentrated in: {', '.join(whale_strs)}. Major prints are {aggr_note}."
+            "text": f"Largest cumulative session notional (descriptive, unmeasured — not 'smart money'): {', '.join(whale_strs)}. Side is the last print's location vs the current quote; {aggr_note}."
         })
 
     # 3. Dealer Gamma (GEX) Mechanics
@@ -1432,35 +1441,35 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
             "title": "Dealer GEX & Volatility Regime",
             "tag": f"{regime} ({'ABOVE' if above_flip else 'BELOW'} FLIP)",
             "tone": "purple" if regime == "SHORT_GAMMA" else "cyan",
-            "text": f"Spot (${spot:.2f}) is trading {abs(dist_pct):.2f}% {'above' if above_flip else 'below'} the ${flip:.2f} 0-1 DTE Gamma Flip in {regime}. {gex_mech}"
+            "text": f"Spot (${spot:.2f}) is trading {abs(dist_pct):.2f}% {'above' if above_flip else 'below'} the ${flip:.2f} 0-1 DTE Gamma Flip in {regime}. {gex_mech} Dealer sign is assumed, not observed; walls are reference levels, not support/resistance."
         })
     else:
         bullets.append({
             "title": "Dealer GEX & Volatility Regime",
             "tag": regime,
             "tone": "purple",
-            "text": f"0-1 DTE dealer gamma posture is {regime}. Dealer delta-hedging aligns with current intraday trajectory."
+            "text": f"0-1 DTE dealer gamma posture is {regime}. Dealer sign is assumed, not observed; this is descriptive context, not a trade gate."
         })
 
-    # 4. Actionable Playbook (All 4 Dealer x Flow Quadrants)
+    # 4. Tape context (All 4 Dealer x Flow Quadrants) — descriptive only, never a signal
     lead_strike = float(top_whales[0].get("strike") or 0.0) if top_whales else 0.0
     strike_lead = f"${lead_strike:.0f}" if lead_strike > 0 else "underlying"
 
     if regime == "SHORT_GAMMA" and is_bear_flow:
-        action_text = f"Downside momentum accelerator active. Watch largest put strike clusters ({strike_lead}) as downward magnets or breakdown triggers before any structural bounce."
+        action_text = f"Put-heavy tape in -GEX (unmeasured). Largest put session notional sits at {strike_lead}; -GEX can amplify moves in either direction. Reference only — not a directional signal."
     elif regime == "SHORT_GAMMA" and is_bull_flow:
-        flip_ctx = f"Spot above ${flip:.2f} Gamma Flip" if above_flip and flip else (f"Reclaiming ${flip:.2f} Gamma Flip" if flip else "Short-gamma call pressure")
-        action_text = f"Upside short-gamma momentum watch. {flip_ctx} in -GEX forces dealer delta buying on rallies; watch call strikes ({strike_lead}) for continuation."
+        flip_ctx = f"Spot above ${flip:.2f} Gamma Flip" if above_flip and flip else (f"Spot below ${flip:.2f} Gamma Flip" if flip else "Short-gamma tape")
+        action_text = f"Call-heavy tape in -GEX (unmeasured). {flip_ctx}; -GEX can amplify moves in either direction. Reference only — not a directional signal."
     elif regime == "LONG_GAMMA" and is_bull_flow:
-        action_text = f"Upside trend continuation favored. Dealer positive gamma cushions pullbacks; call sweeps ({strike_lead}) suggest target expansion toward major Call Walls."
+        action_text = f"Call-heavy tape in +GEX (unmeasured). Largest call session notional sits at {strike_lead}; positive dealer gamma dampens moves. Reference only — not a directional signal."
     elif regime == "LONG_GAMMA" and is_bear_flow:
-        action_text = f"Hedging flow into dealer support. Heavy put volume is absorbed by positive dealer gamma (+GEX); watch Put Walls for dip-buyer stabilization rather than runaway cascade."
+        action_text = f"Put-heavy tape in +GEX (unmeasured). Largest put session notional sits at {strike_lead}; positive dealer gamma dampens moves. Reference only — not a directional signal."
     else:
-        action_text = "Two-way range-bound conditions. Trade defined-risk structures (0DTE Iron Condors in +GEX or directional breaks outside Opening Range) between Call/Put walls."
+        action_text = "Two-way tape (unmeasured). No flow imbalance and no measured edge; walls are reference levels, not trade levels."
 
     bullets.append({
-        "title": "Tactical Intelligence & Key Levels",
-        "tag": "ACTIONABLE PLAYBOOK",
+        "title": "Tape Context & Reference Levels",
+        "tag": "DESCRIPTIVE CONTEXT — NOT A SIGNAL",
         "tone": "cyan",
         "text": action_text
     })
@@ -1476,11 +1485,21 @@ def generate_options_flow_ai_summary(ticker: str, flow_data: Dict[str, Any]) -> 
         pc=pc,
         put_pct=put_pct,
     )
+    try:
+        as_of_et = str(flow_data.get("as_of") or "")[:8]
+        if len(as_of_et) == 8:
+            zero_dte["time_et"] = as_of_et
+        if zero_dte.get("verdict") in ("TAKE_CALLS", "TAKE_PUTS", "TAKE_CONDOR"):
+            from src.tracking.forward_log import record_forward_observation
+
+            record_forward_observation("OPTIONS_FLOW_0DTE", sym, zero_dte)
+    except Exception as e_zd:
+        logger.debug(f"0DTE forward log failed for {sym}: {e_zd}")
 
     return {
         "status": "ok",
         "ticker": sym,
-        "provider": "Institutional Flow Engine (Unusual Whales Model)",
+        "provider": "Deterministic Flow Engine (descriptive, unmeasured)",
         "timestamp": datetime.now(timezone.utc).strftime("%I:%M:%S %p UTC"),
         "bullets": bullets,
         "zero_dte_setup": zero_dte,
@@ -1628,6 +1647,12 @@ def extract_0dte_action_setup(
                 "expiry": cp_h,
                 "strike": round(spot, 0) if spot > 0 else 0,
                 "contract_price": co.get("mid_credit"),
+                "entry_px": round(spot, 2),
+                "stop_px": 0.0,
+                "target_px": 0.0,
+                "option": co,
+                "date": _now_et("%Y-%m-%d"),
+                "time_et": _now_et("%H:%M:%S"),
                 "entry": f"${float(co['mid_credit']):.2f} net credit (Spot ${spot:.2f})",
                 "stop": f"<${co['put_short_strike']:g} or >${co['call_short_strike']:g} (5m close)",
                 "target1": f"50% credit (${float(co['take_profit_debit']):.2f}) · BE ${float(co['lower_breakeven']):.2f}-${float(co['upper_breakeven']):.2f}",
@@ -1685,8 +1710,10 @@ def extract_0dte_action_setup(
         chosen_price = float(best["price"]) if best.get("price") else None
         chosen_prem_m = float(best.get("premium") or 0.0) / 1e6
         chosen_voi = float(best.get("vol_to_oi") or 1.0)
+        chosen_oi = float(best.get("open_interest") or 0.0)
         chosen_side = str(best.get("side") or "Mid")
-        whale_context = f"${chosen_prem_m:.1f}M printed on {chosen_side} ({chosen_voi:.1f}x OI)"
+        voi_txt = f"{chosen_voi:.1f}x session volume/OI" if chosen_oi > 0 else "session volume (OI 0)"
+        whale_context = f"${chosen_prem_m:.1f}M cumulative session notional at the ${chosen_strike:.0f} strike (last print {chosen_side}; {voi_txt})"
     else:
         chosen_strike = round(spot, 0) if spot > 0 else 0
         chosen_price = None
@@ -1698,20 +1725,20 @@ def extract_0dte_action_setup(
         entry_str = f"${spot:.2f} (reference spot)" if spot > 0 else "Reference"
         used_flip = bool(flip and flip > spot and (flip - spot) / spot <= 0.015)
         if used_flip:
-            stop_px, stop_str = float(flip), f"${flip:.2f} (assumed Gamma Flip)"
+            stop_px, stop_str = float(flip), f"${flip:.2f} (Gamma Flip reference · dealer sign assumed)"
         else:
             stop_px = spot + max(1.5, spot * 0.004)
             stop_str = f"${stop_px:.2f} (5m close invalidation)" if spot > 0 else "--"
 
         if pw and pw < spot and (spot - pw) / spot <= 0.03:
-            t1_px, t1_str = float(pw), f"${pw:.2f} (Put Wall)"
+            t1_px, t1_str = float(pw), f"${pw:.2f} (Put Wall reference)"
         else:
             t1_px = spot - max(2.5, spot * 0.006)
             t1_str = f"${t1_px:.2f} (reference extension)" if spot > 0 else "--"
 
-        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): put activity concentrated in {whale_context}."
-        kill_lvl = f"${stop_px:.2f} ({'assumed Gamma Flip' if used_flip else '5m invalidation'})" if spot > 0 else "entry resistance"
-        kill_text = f"Spot 5m candle closes back above {kill_lvl} on volume."
+        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): put activity concentrated in {whale_context}. Reference only — not a trade signal."
+        kill_lvl = f"${stop_px:.2f} ({'Gamma Flip reference' if used_flip else '5m invalidation'})" if spot > 0 else "entry resistance"
+        kill_text = f"Spot 5m candle closes back above {kill_lvl} on volume. This invalidates the tape read; it is not a trade stop."
         conviction = 4
 
     else:
@@ -1720,20 +1747,20 @@ def extract_0dte_action_setup(
         entry_str = f"${spot:.2f} (reference spot)" if spot > 0 else "Reference"
         used_flip = bool(flip and flip < spot and (spot - flip) / spot <= 0.015)
         if used_flip:
-            stop_px, stop_str = float(flip), f"${flip:.2f} (assumed Gamma Flip)"
+            stop_px, stop_str = float(flip), f"${flip:.2f} (Gamma Flip reference · dealer sign assumed)"
         else:
             stop_px = spot - max(1.5, spot * 0.004)
             stop_str = f"${stop_px:.2f} (5m close invalidation)" if spot > 0 else "--"
 
         if cw and cw > spot and (cw - spot) / spot <= 0.03:
-            t1_px, t1_str = float(cw), f"${cw:.2f} (Call Wall)"
+            t1_px, t1_str = float(cw), f"${cw:.2f} (Call Wall reference)"
         else:
             t1_px = spot + max(2.5, spot * 0.006)
             t1_str = f"${t1_px:.2f} (reference extension)" if spot > 0 else "--"
 
-        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): call activity concentrated in {whale_context}."
-        kill_lvl = f"${stop_px:.2f} ({'assumed Gamma Flip' if used_flip else '5m invalidation'})" if spot > 0 else "entry support"
-        kill_text = f"Spot 5m candle closes back below {kill_lvl} on volume."
+        why_text = f"Descriptive tape read (unmeasured, 0-1 DTE GEX {regime}): call activity concentrated in {whale_context}. Reference only — not a trade signal."
+        kill_lvl = f"${stop_px:.2f} ({'Gamma Flip reference' if used_flip else '5m invalidation'})" if spot > 0 else "entry support"
+        kill_text = f"Spot 5m candle closes back below {kill_lvl} on volume. This invalidates the tape read; it is not a trade stop."
         conviction = 4
 
     if is_or_forming:
@@ -1758,6 +1785,11 @@ def extract_0dte_action_setup(
         "expiry": expiry_label,
         "strike": chosen_strike,
         "contract_price": chosen_price,
+        "entry_px": round(spot, 2),
+        "stop_px": round(stop_px, 2),
+        "target_px": round(t1_px, 2),
+        "date": _now_et("%Y-%m-%d"),
+        "time_et": _now_et("%H:%M:%S"),
         "premium_at_risk_usd": quality.get("premium_usd"),
         "time_value": quality.get("time_value"),
         "intrinsic_at_stop": quality.get("intrinsic_at_stop"),

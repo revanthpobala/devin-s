@@ -352,7 +352,7 @@ def run_job(job: str, day: str, session: str) -> Any:
         try:
             from src.tracking.forward_log import score_forward_lanes
 
-            res["forward_lanes"] = score_forward_lanes(write_output=False)
+            res["forward_lanes"] = score_forward_lanes(write_output=True)
         except Exception as e_fl:
             logger.warning("forward lane replay failed: %s", e_fl)
             res["forward_lanes"] = {"error": str(e_fl)}

@@ -364,6 +364,11 @@ def sync_schwab_positions(client=None) -> Dict[str, Any]:
 
             conn.commit()
 
+    global _HELD_EQUITY_CACHE, _ANALYSIS_CACHE, _ANALYSIS_CACHE_TIME
+    _HELD_EQUITY_CACHE = (0.0, "", {})
+    _ANALYSIS_CACHE = None
+    _ANALYSIS_CACHE_TIME = 0.0
+
     logger.info(
         f"✅ [SchwabPortfolio] Synced {len(accounts_data)} accounts, {len(all_positions)} positions. "
         f"Total Value: ${total_portfolio_liq:,.2f} | Day P/L: ${total_day_pnl:+,.2f} ({total_day_pct:+.2f}%)"
@@ -480,52 +485,181 @@ _HELD_EQUITY_CACHE: tuple[float, str, Dict[str, Dict[str, Any]]] = (0.0, "", {})
 _HELD_EQUITY_TTL_S = 15.0
 
 
-def get_held_equity_map() -> Dict[str, Dict[str, Any]]:
+def get_held_equity_map(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
     """Fast local SQLite lookup of non-zero Schwab EQUITY holdings keyed by uppercase symbol."""
     global _HELD_EQUITY_CACHE
     default_db = config.BASE_DIR / "data" / "schwab_portfolio.db"
-    if os.getenv("PYTEST_CURRENT_TEST") and Path(DB_PATH) == default_db:
-        return {}
-    if not Path(DB_PATH).exists():
+    is_test_default = bool(os.getenv("PYTEST_CURRENT_TEST") and Path(DB_PATH) == default_db)
+    if is_test_default:
         return {}
     db_key = str(DB_PATH)
     now = time.time()
-    if _HELD_EQUITY_CACHE[1] == db_key and (now - _HELD_EQUITY_CACHE[0]) < _HELD_EQUITY_TTL_S:
+    if not force_refresh and _HELD_EQUITY_CACHE[1] == db_key and (now - _HELD_EQUITY_CACHE[0]) < _HELD_EQUITY_TTL_S:
         return _HELD_EQUITY_CACHE[2]
     out: Dict[str, Dict[str, Any]] = {}
+    tot_liq = 0.0
+    eq_rows: List[Dict[str, Any]] = []
+    opt_legs_by_sym_acct: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
+    short_call_legs_by_sym: Dict[str, List[Dict[str, Any]]] = {}
     try:
-        with _db_lock:
-            with get_db_connection() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT UPPER(COALESCE(NULLIF(underlying_symbol, ''), symbol)) AS sym,
-                           SUM(quantity) AS qty,
-                           SUM(cost_basis) AS cost,
-                           SUM(market_value) AS mkt_val,
-                           SUM(unrealized_profit_loss) AS pnl
-                    FROM schwab_positions
-                    WHERE asset_type = 'EQUITY' AND ABS(COALESCE(quantity, 0)) > 1e-6
-                    GROUP BY UPPER(COALESCE(NULLIF(underlying_symbol, ''), symbol))
-                    """
-                ).fetchall()
-        for r in rows:
-            sym = str(r["sym"] or "").strip()
-            qty = float(r["qty"] or 0.0)
-            if not sym or abs(qty) <= 1e-6:
-                continue
-            cost = float(r["cost"] or 0.0)
-            avg_px = round(cost / abs(qty), 2) if cost > 0 else 0.0
-            pnl = round(float(r["pnl"] or 0.0), 2)
-            pnl_pct = round((pnl / cost) * 100.0, 2) if cost > 0 else 0.0
-            out[sym] = {
-                "quantity": round(qty, 4),
-                "avg_price": avg_px,
-                "market_value": round(float(r["mkt_val"] or 0.0), 2),
-                "unrealized_pnl": pnl,
-                "unrealized_pnl_pct": pnl_pct,
-            }
+        if Path(DB_PATH).exists():
+            with _db_lock:
+                with get_db_connection() as conn:
+                    liq_r = conn.execute("SELECT SUM(liquidation_value) AS tot FROM schwab_accounts").fetchone()
+                    tot_liq = float(liq_r["tot"] or 0.0) if liq_r else 0.0
+                    db_rows = conn.execute(
+                        """
+                        SELECT account_number_masked, account_type, symbol, underlying_symbol, asset_type,
+                               quantity, average_price, current_price, cost_basis, market_value,
+                               unrealized_profit_loss, option_strike, option_type, option_expiration
+                        FROM schwab_positions
+                        WHERE ABS(COALESCE(quantity, 0)) > 1e-6
+                        """
+                    ).fetchall()
+                    eq_rows = [dict(r) for r in db_rows]
     except Exception as e:
-        logger.debug(f"get_held_equity_map skipped: {e}")
+        logger.debug(f"get_held_equity_map SQLite read skipped: {e}")
+
+    if not eq_rows and not is_test_default and Path(DB_PATH) == default_db:
+        snap = config.BASE_DIR / "data" / "schwab_positions_last.json"
+        if snap.exists():
+            try:
+                pdata = json.loads(snap.read_text(encoding="utf-8")) or {}
+                accts = pdata.get("accounts") or []
+                tot_liq = float(pdata.get("total_liquidation_value") or sum(float(a.get("liquidation_value") or 0.0) for a in accts))
+                for a in accts:
+                    acct_m = mask_account_number(a.get("account_number_masked") or a.get("account_number"))
+                    acct_t = str(a.get("account_type") or "").upper()
+                    for p in (a.get("positions") or []):
+                        q = float(p.get("quantity") or 0.0)
+                        if abs(q) <= 1e-6:
+                            continue
+                        avg_c = float(p.get("average_price") or 0.0)
+                        mv = float(p.get("market_value") or 0.0)
+                        cost_b = float(p.get("cost_basis") or (abs(q) * avg_c))
+                        det = parse_option_details(str(p.get("symbol") or ""), str(p.get("description") or ""), p.get("option_type")) if p.get("asset_type") == "OPTION" else {}
+                        eq_rows.append({
+                            "account_number_masked": acct_m,
+                            "account_type": acct_t,
+                            "symbol": p.get("symbol") or "",
+                            "underlying_symbol": p.get("underlying_symbol") or (str(p.get("symbol") or "").split()[0] if p.get("asset_type") == "OPTION" else ""),
+                            "asset_type": p.get("asset_type") or "EQUITY",
+                            "quantity": q,
+                            "average_price": avg_c,
+                            "current_price": float(p.get("current_price") or 0.0),
+                            "cost_basis": cost_b,
+                            "market_value": mv,
+                            "unrealized_profit_loss": float(p.get("unrealized_profit_loss") if p.get("unrealized_profit_loss") is not None else (mv - cost_b)),
+                            "option_strike": p.get("option_strike") or det.get("strike"),
+                            "option_type": p.get("option_type") or det.get("option_type"),
+                            "option_expiration": p.get("option_expiration") or det.get("expiration"),
+                        })
+            except Exception as se:
+                logger.debug(f"get_held_equity_map snapshot fallback skipped: {se}")
+
+    from src.tracking.position_targets import pair_call_legs
+
+    for r in eq_rows:
+        if str(r.get("asset_type") or "").upper() != "OPTION":
+            continue
+        if str(r.get("option_type") or "").upper() != "CALL":
+            continue
+        q = float(r.get("quantity") or 0.0)
+        sym = str(r.get("underlying_symbol") or str(r.get("symbol") or "").split()[0]).strip().upper()
+        acct = str(r.get("account_number_masked") or "")
+        if not sym or abs(q) < 1e-6:
+            continue
+        opt_legs_by_sym_acct.setdefault((sym, acct), []).append(r)
+        if q < 0:
+            short_call_legs_by_sym.setdefault(sym, []).append({
+                "symbol": str(r.get("symbol") or "").strip(),
+                "account": acct,
+                "quantity": q,
+                "strike": r.get("option_strike"),
+                "expiration": r.get("option_expiration"),
+                "mark": float(r.get("current_price") or 0.0),
+            })
+    paired_by_sym_acct = {k: pair_call_legs(v) for k, v in opt_legs_by_sym_acct.items()}
+    uncovered_sc_by_sym_acct = {k: v[0] for k, v in paired_by_sym_acct.items()}
+    pmcc_legs_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    for (s_k, _), (_, p_legs) in paired_by_sym_acct.items():
+        if p_legs:
+            pmcc_legs_by_sym.setdefault(s_k, []).extend(p_legs)
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for r in eq_rows:
+        at = str(r.get("asset_type") or "").upper()
+        if at not in ("EQUITY", "COLLECTIVE_INVESTMENT"):
+            continue
+        sym = str(r.get("underlying_symbol") or r.get("symbol") or "").strip().upper()
+        q = float(r.get("quantity") or 0.0)
+        if sym and q > 1e-6:
+            grouped.setdefault(sym, []).append(r)
+
+    for sym, srows in grouped.items():
+        qty = sum(float(r.get("quantity") or 0.0) for r in srows)
+        cost = sum(float(r.get("cost_basis") or (float(r.get("quantity") or 0.0) * float(r.get("average_price") or 0.0))) for r in srows)
+        mkt_val = sum(float(r.get("market_value") or 0.0) for r in srows)
+        pnl = round(sum(float(r.get("unrealized_profit_loss") or 0.0) for r in srows), 2)
+        avg_px = round(cost / qty, 2) if cost > 0 and qty > 0 else 0.0
+        pnl_pct = round((pnl / cost) * 100.0, 2) if cost > 0 else 0.0
+        accts_list = []
+        deliv_lots = 0
+        avail_lots = 0
+        cc_cost_num = 0.0
+        cc_sh_den = 0.0
+        for r in sorted(srows, key=lambda x: float(x.get("quantity") or 0.0), reverse=True):
+            aq = float(r.get("quantity") or 0.0)
+            a_avg = float(r.get("average_price") or 0.0)
+            if a_avg <= 0 and aq > 0 and float(r.get("cost_basis") or 0.0) > 0:
+                a_avg = float(r.get("cost_basis") or 0.0) / aq
+            acct = str(r.get("account_number_masked") or "")
+            lots = int(aq // 100) if aq >= 100 else 0
+            sc_n = uncovered_sc_by_sym_acct.get((sym, acct), 0)
+            av_n = max(0, lots - sc_n)
+            deliv_lots += lots
+            avail_lots += av_n
+            if lots > 0:
+                cc_cost_num += aq * a_avg
+                cc_sh_den += aq
+            accts_list.append({
+                "account": acct,
+                "account_type": str(r.get("account_type") or ""),
+                "quantity": round(aq, 4),
+                "average_price": round(a_avg, 2),
+                "market_value": round(float(r.get("market_value") or 0.0), 2),
+                "cc_lots": lots,
+                "open_short_calls": sc_n,
+                "available_cc_lots": av_n,
+            })
+        open_sc_total = sum(v for (s, _), v in uncovered_sc_by_sym_acct.items() if s == sym)
+        out[sym] = {
+            "quantity": round(qty, 4),
+            "avg_price": avg_px,
+            "cc_lot_avg_price": round(cc_cost_num / cc_sh_den, 2) if cc_sh_den > 0 else avg_px,
+            "market_value": round(mkt_val, 2),
+            "unrealized_pnl": pnl,
+            "unrealized_pnl_pct": pnl_pct,
+            "portfolio_weight_pct": round((mkt_val / tot_liq) * 100.0, 2) if tot_liq > 0 else 0.0,
+            "asset_type": str(srows[0].get("asset_type") or "EQUITY").upper(),
+            "deliverable_cc_lots": deliv_lots,
+            "open_short_calls": open_sc_total,
+            "available_cc_lots": avail_lots,
+            "pmcc_lots": len(pmcc_legs_by_sym.get(sym, [])),
+            "pmcc_legs": pmcc_legs_by_sym.get(sym, []),
+            "accounts": accts_list,
+            "short_call_legs": short_call_legs_by_sym.get(sym, []),
+        }
+    for sym, p_legs in pmcc_legs_by_sym.items():
+        if sym not in out and p_legs:
+            out[sym] = {
+                "quantity": 0.0, "avg_price": 0.0, "cc_lot_avg_price": 0.0,
+                "market_value": 0.0, "unrealized_pnl": 0.0, "unrealized_pnl_pct": 0.0,
+                "portfolio_weight_pct": 0.0, "asset_type": "OPTION",
+                "deliverable_cc_lots": 0, "open_short_calls": 0, "available_cc_lots": 0,
+                "pmcc_lots": len(p_legs), "pmcc_legs": p_legs,
+                "accounts": [], "short_call_legs": short_call_legs_by_sym.get(sym, []),
+            }
     _HELD_EQUITY_CACHE = (now, db_key, out)
     return out
 
@@ -570,6 +704,54 @@ def _build_trade_evaluations(
                        for p in opts if (_dte(p) is not None and _dte(p) <= 14)),
                       key=lambda x: x["dte"])
 
+    pm_summary: Dict[str, Any] = {}
+    try:
+        from src.tracking import cc_postmortem
+
+        pm_summary = cc_postmortem.summary() or {}
+    except Exception:
+        pm_summary = {}
+
+    held_map = get_held_equity_map() or {}
+    cc_eligible_rows = []
+    rounding_notes = []
+    for sym, hinfo in sorted(held_map.items(), key=lambda kv: -float(kv[1].get("market_value") or 0.0)):
+        dl = int(hinfo.get("deliverable_cc_lots") or 0)
+        av = int(hinfo.get("available_cc_lots") or 0)
+        pmcc_l = int(hinfo.get("pmcc_lots") or 0)
+        if dl >= 1 or pmcc_l >= 1:
+            acct_lbls = [f"{a.get('account')} ({int(a.get('cc_lots') or 0)}x)" for a in (hinfo.get("accounts") or []) if int(a.get("cc_lots") or 0) >= 1]
+            cc_eligible_rows.append({
+                "symbol": sym,
+                "deliverable_lots": dl,
+                "available_lots": av,
+                "pmcc_lots": pmcc_l,
+                "open_short_calls": int(hinfo.get("open_short_calls") or 0),
+                "accounts": ", ".join(acct_lbls),
+                "market_value": float(hinfo.get("market_value") or 0.0),
+            })
+        for a in (hinfo.get("accounts") or []):
+            aq = float(a.get("quantity") or 0.0)
+            rem = aq - (int(aq // 100) * 100)
+            if 65.0 <= rem < 100.0:
+                rounding_notes.append(f"<b>{sym}</b> in {a.get('account')}: {aq:.2f} sh (+{100.0 - rem:.2f} sh on pullback rounds to {(int(aq // 100) + 1) * 100} sh = {int(aq // 100) + 1}x CC lots)")
+
+    tot_avail_cc = sum(r["available_lots"] for r in cc_eligible_rows)
+    tot_deliv_cc = sum(r["deliverable_lots"] for r in cc_eligible_rows)
+    directives: List[str] = []
+    if cc_eligible_rows:
+        lot_tags = ", ".join(f"<b>{r['symbol']}</b> ({r['available_lots']}/{r['deliverable_lots']}x in {r['accounts'] or 'LEAPS'})" for r in cc_eligible_rows)
+        directives.append(f"<b>Covered-Call Capacity:</b> {tot_avail_cc} of {tot_deliv_cc} deliverable 100-share lot(s) currently uncovered and ready for OTM income ({lot_tags}).")
+    if rounding_notes:
+        directives.append(f"<b>Lot-Rounding Watch:</b> {'; '.join(rounding_notes[:3])}.")
+    if top2_conc >= 35.0:
+        directives.append(f"<b>Core Concentration:</b> Top 2 equity holdings represent {top2_conc:.1f}% of net liquidation (GOOGL {googl_pct:.1f}%, AMZN {amzn_pct:.1f}%) — monetize resistance via <=0.22Δ OTM calls or collars rather than taxable share trims.")
+    if near_dte:
+        nd_txt = ", ".join(f"{n['symbol']} ({n['dte']}d)" for n in near_dte[:4])
+        directives.append(f"<b><=14 DTE Option Watch:</b> {nd_txt} — evaluate +75% BTC harvest or pre-ITM roll.")
+    if reserves > 0:
+        directives.append(f"<b>Dry Powder Reserve:</b> ${reserves:,.0f} liquid (${cash_val:,.0f} cash + ${swvxx_val:,.0f} SWVXX) staged for >=2.0R pullback zones.")
+
     return {
         "latest_option_execution": ({
             "date": latest_opt.get("date"),
@@ -583,6 +765,18 @@ def _build_trade_evaluations(
             "premium_market_value": round(sum(float(p.get("market_value") or 0) for p in short_calls), 2),
             "unrealized_pnl": round(sum(float(p.get("unrealized_profit_loss") or 0) for p in short_calls), 2),
             "filled_sell_to_open_orders": len(cc_audit),
+            "total_deliverable_lots": tot_deliv_cc,
+            "total_available_lots": tot_avail_cc,
+            "deliverable_lots": cc_eligible_rows,
+            "postmortem": {
+                "n": int((pm_summary.get("all") or {}).get("n") or 0),
+                "live_open": int(pm_summary.get("open") or 0),
+                "expired_otm_pct": (pm_summary.get("all") or {}).get("expired_otm_pct"),
+                "bought_back_pct": (pm_summary.get("all") or {}).get("bought_back_pct"),
+                "called_away_pct": (pm_summary.get("all") or {}).get("called_away_pct"),
+                "leg_dollars": (pm_summary.get("all") or {}).get("leg_dollars"),
+                "verdict": pm_summary.get("verdict") or "",
+            },
         },
         "csp_book": {
             "open_short_puts": len(short_puts),
@@ -609,6 +803,7 @@ def _build_trade_evaluations(
             "cash": round(cash_val, 2),
             "swvxx_money_market": round(swvxx_val, 2),
         },
+        "tactical_pm_directives": directives,
     }
 
 
@@ -864,11 +1059,22 @@ def get_portfolio_analysis(force_refresh: bool = False, allow_sync: bool = True)
                 }
                 recent_trades.append(trade_entry)
 
-                # Classify into strategy audits
-                if is_opt and any("SELL_TO_OPEN" in l.get("instruction", "") for l in legs):
-                    covered_calls_audit.append(trade_entry)
-                elif is_opt and len(legs) >= 2:
+                # Classify into strategy audits (spreads open a BUY_TO_OPEN wing; 2-leg BUY_TO_CLOSE + SELL_TO_OPEN is a CC roll)
+                opt_legs_o = [l for l in legs if l.get("instrument", {}).get("assetType") == "OPTION"]
+                is_spread_o = len(opt_legs_o) >= 2 and any("BUY_TO_OPEN" in str(l.get("instruction") or "") for l in opt_legs_o)
+                if is_opt and is_spread_o:
                     spreads_audit.append(trade_entry)
+                elif is_opt and opt_legs_o:
+                    sto_calls = [
+                        l for l in opt_legs_o
+                        if "SELL_TO_OPEN" in str(l.get("instruction") or "")
+                        and parse_option_details(str((l.get("instrument") or {}).get("symbol") or ""), str((l.get("instrument") or {}).get("description") or ""), (l.get("instrument") or {}).get("putCall")).get("option_type") == "CALL"
+                        and ((l.get("instrument") or {}).get("underlyingSymbol") or str((l.get("instrument") or {}).get("symbol") or "").split()[0]).upper() not in ("SPX", "SPXW", "NDX", "NDXP", "RUT", "RUTW", "VIX", "VIXW", "DJX", "XSP")
+                    ]
+                    if sto_calls:
+                        covered_calls_audit.append(trade_entry)
+                    elif len(opt_legs_o) >= 2:
+                        spreads_audit.append(trade_entry)
                 elif is_mf:
                     dca_audit.append(trade_entry)
     except Exception as e:

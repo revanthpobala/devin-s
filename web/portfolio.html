@@ -1,23 +1,22 @@
 <!DOCTYPE html>
-<!DOCTYPE html>
-
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>REV TERMINAL — Portfolio &amp; Positions</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=123"/>
 <!-- Typography Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Outfit:wght@400;600;700;800&amp;display=swap" rel="stylesheet"/>
 <!-- Markdown Parser & Canvas Capture -->
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+<script defer src="/static/vendor/marked.min.js?v=123"></script>
 <!-- Modular Stylesheets -->
-<link href="/static/css/base.css?v=89" rel="stylesheet"/>
-<link href="/static/css/layout.css?v=88" rel="stylesheet"/>
-<link href="/static/css/components.css?v=89" rel="stylesheet"/>
-<link href="/static/css/modals.css?v=88" rel="stylesheet"/>
+<link href="/static/css/base.css?v=123" rel="stylesheet"/>
+<link href="/static/css/layout.css?v=123" rel="stylesheet"/>
+<link href="/static/css/components.css?v=123" rel="stylesheet"/>
+<link href="/static/css/modals.css?v=123" rel="stylesheet"/>
+  <script defer src="/static/js/shell.js?v=123"></script>
 </head>
 <body>
 <!-- Top Navigation Ribbon -->
@@ -71,77 +70,6 @@
 <button class="btn secondary" id="btn-settings" onclick="AppSettings.open()" title="Settings, services &amp; diagnostics">⚙️</button>
 </div>
 </header>
-<!-- Settings / System Modal -->
-<div class="modal-overlay" id="settings-modal" onclick="if(event.target===this) AppSettings.close()" style="display:none;">
-<div class="modal-content" style="max-width:620px; width:92vw; max-height:86vh; overflow-y:auto;">
-<div class="modal-header" style="display:flex; justify-content:space-between; align-items:center; padding:14px 18px; border-bottom:1px solid var(--border);">
-<div style="display:flex; align-items:center; gap:9px;">
-<span style="font-size:17px;">⚙️</span>
-<span style="font-family:var(--font-display); font-size:15px; font-weight:800; letter-spacing:0.5px;">SETTINGS &amp; SYSTEM STATUS</span>
-</div>
-<button class="btn secondary" onclick="AppSettings.close()" style="padding:3px 10px; font-size:11px;">✕ Close</button>
-</div>
-<div style="padding:16px 18px; display:flex; flex-direction:column; gap:16px;">
-<!-- Status -->
-<div>
-<div style="font-size:9.5px; font-weight:900; letter-spacing:0.8px; color:var(--text-dim); margin-bottom:8px;">STATUS</div>
-<div style="display:flex; flex-wrap:wrap; gap:6px;">
-<button class="pill sys-pill" id="pill-market" title="Open system status &amp; settings"><span class="dot"></span><span id="txt-market">Checking…</span></button>
-<button class="pill sys-pill" id="pill-llm" title="Open system status &amp; settings"><span class="dot"></span><span id="txt-llm">LLM</span></button>
-<button class="pill sys-pill" id="pill-schwab" title="Open system status &amp; settings"><span class="dot"></span><span id="txt-schwab">Schwab</span></button>
-<button class="pill sys-pill" id="pill-tracker" title="Open system status &amp; settings"><span class="dot"></span><span id="txt-tracker">Ingestor</span></button>
-<button class="pill sys-pill" id="pill-tasty" title="Tastytrade cloud quote alerts"><span class="dot"></span><span id="txt-tasty">TT</span></button>
-</div>
-</div>
-<!-- Services -->
-<div>
-<div style="font-size:9.5px; font-weight:900; letter-spacing:0.8px; color:var(--text-dim); margin-bottom:8px;">SERVICES</div>
-<div style="display:flex; flex-direction:column; gap:8px;">
-<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:9px 12px;">
-<div>
-<div style="font-size:12px; font-weight:800;">Market Ingestor</div>
-<div style="font-size:10.5px; color:var(--text-muted);">Gmail poller for TradingView alerts. Runs during market hours only.</div>
-</div>
-<button class="btn" id="btn-toggle-tracker" onclick="AppStatus.toggleTracker()" style="padding:6px 14px; font-size:11px; white-space:nowrap;">▶ Start</button>
-</div>
-<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:9px 12px;">
-<div>
-<div style="font-size:12px; font-weight:800;">Sync Alerts</div>
-<div style="font-size:10.5px; color:var(--text-muted);">Pull the latest alert inbox and watch targets now.</div>
-</div>
-<button class="btn secondary" onclick="AppStatus.syncAlerts()" style="padding:6px 14px; font-size:11px; white-space:nowrap;">🔄 Sync</button>
-</div>
-<div onclick="AppStatus.showSchwabInfo()" style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:9px 12px; cursor:pointer;" title="Schwab OAuth status &amp; renewal instructions">
-<div>
-<div style="font-size:12px; font-weight:800;">Schwab API</div>
-<div style="font-size:10.5px; color:var(--text-muted);">Broker connection, quotes &amp; portfolio sync. Click for OAuth details.</div>
-</div>
-<span class="pill" id="pill-schwab-modal" style="font-size:10px;"><span class="dot"></span><span id="txt-schwab-modal">Schwab API</span></span>
-</div>
-</div>
-</div>
-<!-- Appearance -->
-<div>
-<div style="font-size:9.5px; font-weight:900; letter-spacing:0.8px; color:var(--text-dim); margin-bottom:8px;">APPEARANCE</div>
-<div style="display:flex; gap:8px; flex-wrap:wrap;">
-<button class="btn secondary" id="btn-theme-toggle" onclick="App.toggleTheme()" style="padding:7px 14px; font-size:11.5px;">☀️ Light</button>
-</div>
-</div>
-<!-- Live status mirrors (same IDs are updated in place by the status poller) -->
-<div>
-<div style="font-size:9.5px; font-weight:900; letter-spacing:0.8px; color:var(--text-dim); margin-bottom:8px;">LIVE STATUS</div>
-<div id="settings-status-grid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:7px; font-size:11px;">
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">MARKET</div><div id="st-market" style="font-weight:700;">–</div></div>
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">LLM SERVER</div><div id="st-llm" style="font-weight:700;">–</div></div>
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">TASTYTRADE</div><div id="st-tasty" style="font-weight:700;">–</div></div>
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">SCHWAB</div><div id="st-schwab" style="font-weight:700;">–</div></div>
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">INGESTOR</div><div id="st-tracker" style="font-weight:700;">–</div></div>
-<div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:7px; padding:8px 10px;"><div style="font-size:9px; color:var(--text-dim); font-weight:800; letter-spacing:0.5px;">CLOCK</div><div id="st-clock" style="font-weight:700; font-family:var(--font-mono);">–</div></div>
-</div>
-</div>
-</div>
-</div>
-</div>
 <div id="schwab-expiry-banner" style="display:none; background:rgba(245,158,11,0.15); border:1px solid rgba(245,158,11,0.5); color:#d97706; padding:10px 20px; margin:10px 24px 0 24px; border-radius:8px; font-weight:700; font-size:13px; display:none; align-items:center; justify-content:space-between;">
 <div id="schwab-expiry-banner-text">⚠️ <strong>Schwab Token Expiring Soon:</strong> Please re-authenticate via <code>python setup_schwab.py</code></div>
 <button class="btn secondary" onclick="AppStatus.showSchwabInfo()" style="padding:3px 10px; font-size:11.5px; border-color:rgba(245,158,11,0.5);">View Details</button>
@@ -1544,25 +1472,25 @@
 </div>
 </div>
 <!-- Modular Scripts -->
-<script src="/static/js/state.js?v=88"></script>
-<script src="/static/js/utils.js?v=89"></script>
-<script src="/static/js/api.js?v=89"></script>
-<script src="/static/js/status.js?v=91"></script>
+<script defer src="/static/js/state.js?v=123"></script>
+<script defer src="/static/js/utils.js?v=123"></script>
+<script defer src="/static/js/api.js?v=123"></script>
+<script defer src="/static/js/status.js?v=123"></script>
 <!-- Open Source TradingView Lightweight Charts (Apache 2.0) -->
-<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<script defer src="/static/vendor/lightweight-charts.standalone.production.js?v=123"></script>
 <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
-<script src="/static/js/trade_level_graph.js?v=5"></script>
-<script src="/static/js/swing.js?v=92"></script>
-<script src="/static/js/watchlist.js?v=112"></script>
-<script src="/static/js/trades.js?v=94"></script>
-<script src="/static/js/intraday.js?v=89"></script>
-<script src="/static/js/portfolio.js?v=88"></script>
-<script src="/static/js/logs.js?v=88"></script>
-<script src="/static/js/alerts.js?v=90"></script>
-<script src="/static/js/chat.js?v=92"></script>
-<script src="/static/js/desk.js?v=135"></script>
-<script src="/static/js/tv_hover.js?v=88"></script>
-<script src="/static/js/app.js?v=90"></script>
-<script src="/static/js/notifications.js?v=3"></script>
+<script defer src="/static/js/trade_level_graph.js?v=123"></script>
+<script defer src="/static/js/swing.js?v=123"></script>
+<script defer src="/static/js/watchlist.js?v=123"></script>
+<script defer src="/static/js/trades.js?v=123"></script>
+<script defer src="/static/js/intraday.js?v=123"></script>
+<script defer src="/static/js/portfolio.js?v=123"></script>
+<script defer src="/static/js/logs.js?v=123"></script>
+<script defer src="/static/js/alerts.js?v=123"></script>
+<script defer src="/static/js/chat.js?v=123"></script>
+<script defer src="/static/js/desk.js?v=123"></script>
+<script defer src="/static/js/tv_hover.js?v=123"></script>
+<script defer src="/static/js/app.js?v=123"></script>
+<script defer src="/static/js/notifications.js?v=123"></script>
 </body>
 </html>

@@ -631,7 +631,7 @@ window.AppDesk = {
         <div style="padding:48px 20px; text-align:center; color:#94a3b8; font-family:var(--font-mono, monospace);">
           <div style="font-size:32px; margin-bottom:12px; display:inline-block; animation:pulse 1.5s infinite;">🔥</div>
           <div style="font-size:15px; font-weight:800; color:#f8fafc;">Querying Schwab Option Chains for $${sym}...</div>
-          <div style="font-size:12px; margin-top:6px; color:#64748b;">Loading true session volumes, open interest &amp; institutional whales</div>
+          <div style="font-size:12px; margin-top:6px; color:#64748b;">Loading session volumes, prior-session open interest &amp; the surfaced tape</div>
         </div>
       `;
     }
@@ -710,7 +710,7 @@ window.AppDesk = {
         <div style="padding:48px 20px; text-align:center; color:#94a3b8; font-family:var(--font-mono, monospace);">
           <div style="font-size:32px; margin-bottom:12px; display:inline-block; animation:pulse 1.5s infinite;">🔥</div>
           <div style="font-size:16px; font-weight:800; color:#f8fafc;">Querying Schwab Option Chains for $${sym}...</div>
-          <div style="font-size:12px; margin-top:6px; color:#64748b;">Loading true session volumes, open interest &amp; institutional whales</div>
+          <div style="font-size:12px; margin-top:6px; color:#64748b;">Loading session volumes, prior-session open interest &amp; the surfaced tape</div>
         </div>
       `;
     }
@@ -890,7 +890,7 @@ window.AppDesk = {
     this._indexPricesTimer = setInterval(() => {
       const hasBar = document.getElementById('of-indexes-bar');
       const modal = document.getElementById('options-flow-modal');
-      const isModalOpen = modal && modal.style.display !== 'none';
+      const isModalOpen = modal && getComputedStyle(modal).display !== 'none';
       if (hasBar || isModalOpen) {
         this.loadIndexPrices(false);
       } else {
@@ -910,6 +910,9 @@ window.AppDesk = {
 
     const sym = data.ticker || this._currentOptionsFlowTicker || 'SPY';
     const spot = data.underlying_price ? `$${Number(data.underlying_price).toFixed(2)}` : '--';
+    const zdLog = (data.verification && data.verification.zero_dte_card) || {};
+    const zdN = zdLog.observations != null ? Number(zdLog.observations) : 0;
+    const zdReq = zdLog.required || 200;
 
     const spotEl = document.getElementById('of-page-spot');
     const spotChgEl = document.getElementById('of-page-spot-chg');
@@ -984,48 +987,54 @@ window.AppDesk = {
     let bullets = (data.ai_summary && data.ai_summary.bullets) ? data.ai_summary.bullets : [];
     if (!bullets.length) {
       const pcNum = Number(putToCall);
-      const isPutHeavy = ((pcNum >= 1.20 && putPct >= 52) || putPct >= 58) && callPct < 58;
-      const isCallHeavy = !isPutHeavy && (((pcNum <= 0.82 && callPct >= 52) || callPct >= 58) && putPct < 58);
+      const isPutHeavy = ((pcNum >= 1.20 && putPct >= 52) || (putPct >= 58 && pcNum >= 0.95)) && callPct < 58;
+      const isCallHeavy = !isPutHeavy && (((pcNum <= 0.82 && callPct >= 52) || (callPct >= 58 && pcNum <= 1.05)) && putPct < 58);
       bullets.push({
-        title: 'Institutional Bias & Sentiment',
-        tag: isPutHeavy ? 'HEAVY BEARISH PUT FLOW' : (isCallHeavy ? 'BULLISH CALL ACCUMULATION' : 'BALANCED / TWO-WAY FLOW'),
+        title: 'Flow Bias & Sentiment (Heuristic)',
+        tag: (isPutHeavy ? 'PUT-HEAVY' : (isCallHeavy ? 'CALL-HEAVY' : 'BALANCED')) + ' · UNMEASURED',
         tone: isPutHeavy ? 'red' : (isCallHeavy ? 'green' : 'amber'),
         text: isPutHeavy
-          ? `Aggressive put domination with a ${putToCall} Put/Call volume ratio. Puts account for ${putPct}% of total traded premium ($${putPremM}M Puts vs $${callPremM}M Calls on ${putVol} vs ${callVol} contracts).`
+          ? `P/C ${putToCall} with ${putPct}% of session premium in puts ($${putPremM}M Puts vs $${callPremM}M Calls on ${putVol} vs ${callVol} contracts). Heuristic read — no measured edge.`
           : (isCallHeavy
-            ? `Bullish call accumulation with a ${putToCall} Put/Call volume ratio. Calls account for ${callPct}% of total traded premium ($${callPremM}M Calls vs $${putPremM}M Puts on ${callVol} vs ${putVol} contracts).`
-            : `Balanced options flow with a ${putToCall} Put/Call ratio. Premium split: ${callPct}% Calls ($${callPremM}M) vs ${putPct}% Puts ($${putPremM}M).`)
+            ? `P/C ${putToCall} with ${callPct}% of session premium in calls ($${callPremM}M Calls vs $${putPremM}M Puts on ${callVol} vs ${putVol} contracts). Heuristic read — no measured edge.`
+            : `P/C ${putToCall}. Premium split: ${callPct}% Calls ($${callPremM}M) vs ${putPct}% Puts ($${putPremM}M). Heuristic read — no measured edge.`)
       });
       if (allList.length > 0) {
-        const topAnoms = allList.slice(0, 3).map(a => `$${Number(a.strike).toFixed(0)} ${a.c_p || a.type} ($${((a.premium||0)/1e6).toFixed(1)}M · ${a.vol_to_oi || 1}x OI · ${a.side || 'Mid'})`);
+        const topAnoms = allList.slice(0, 3).map(a => {
+          const voi = Number(a.open_interest || 0) > 0 ? `${a.vol_to_oi || 1}x vol/OI` : 'session volume (OI 0)';
+          return `$${Number(a.strike).toFixed(0)} ${a.c_p || a.type} ($${((a.premium||0)/1e6).toFixed(1)}M session notional · ${voi} · last print ${a.side || 'Mid'})`;
+        });
         bullets.push({
-          title: 'Dominant Whale Clusters',
-          tag: `${Math.min(4, allList.length)} MAJOR WHALE BLOCKS`,
+          title: 'Largest Session-Notional Contracts',
+          tag: `${Math.min(4, allList.length)} LARGEST SESSION-NOTIONAL`,
           tone: 'orange',
-          text: `Smart money concentrated in: ${topAnoms.join(', ')}.`
+          text: `Largest cumulative session notional (descriptive, unmeasured — not 'smart money'): ${topAnoms.join(', ')}.`
         });
       }
       bullets.push({
         title: 'Dealer GEX & Mechanics',
-        tag: 'DEALER GAMMA POSITIONING',
+        tag: 'DESCRIPTIVE · DEALER SIGN ASSUMED',
         tone: 'purple',
-        text: `Options open interest reflects institutional positioning at key strike walls. Dealer delta hedging reacts to price movement around key strikes.`
+        text: `Options open interest is prior-session. Dealer sign is assumed, not observed; wall strikes are reference levels, not support/resistance claims.`
       });
       bullets.push({
-        title: 'Tactical Playbook & Key Levels',
-        tag: 'ACTIONABLE PLAYBOOK',
+        title: 'Tape Context & Reference Levels',
+        tag: 'DESCRIPTIVE CONTEXT — NOT A SIGNAL',
         tone: 'cyan',
         text: isPutHeavy
-          ? `Downside momentum accelerator active. Watch largest put strike clusters as downward magnets or breakdown triggers before any structural bounce.`
-          : (isCallHeavy ? `Upside trend continuation favored. Watch call strike clusters for expansion targets.` : `Range-bound conditions. Trade defensively between major Call and Put walls.`)
+          ? `Put-heavy tape (unmeasured). Largest put session notional is a reference level, not a downside target.`
+          : (isCallHeavy ? `Call-heavy tape (unmeasured). Largest call session notional is a reference level, not an upside target.` : `Two-way tape (unmeasured). No flow imbalance and no measured edge; walls are reference levels, not trade levels.`)
       });
     }
 
     const bulletIcons = {
+      'Flow Bias & Sentiment (Heuristic)': '🎯',
       'Institutional Bias & Sentiment': '🎯',
+      'Largest Session-Notional Contracts': '🐋',
       'Dominant Whale Clusters': '🐋',
       'Dealer GEX & Volatility Regime': '⚡',
       'Dealer GEX & Mechanics': '⚡',
+      'Tape Context & Reference Levels': '♟️',
       'Tactical Intelligence & Key Levels': '♟️',
       'Tactical Playbook & Key Levels': '♟️'
     };
@@ -1090,11 +1099,14 @@ window.AppDesk = {
         ? `$${(pVal / 1e6).toFixed(2)}M`
         : `$${(pVal / 1000).toFixed(1)}k`;
 
-      const typeBadge = a.order_type === 'Whale'
-        ? '<span class="pill orange" style="font-size:9px; padding:2px 6px; font-weight:900;">WHALE</span>'
-        : (a.order_type === 'Sweep'
+      const orderType = String(a.order_type || 'Split');
+      const typeBadge = orderType === 'Whale'
+        ? '<span class="pill orange" style="font-size:9px; padding:2px 6px; font-weight:900;" title="Cumulative session notional >= $1M, not a single block">≥$1M</span>'
+        : (orderType === 'Sweep'
           ? '<span class="pill amber" style="font-size:9px; padding:2px 6px; font-weight:800;">SWEEP</span>'
-          : '<span class="pill cyan" style="font-size:9px; padding:2px 6px; font-weight:800;">BLOCK</span>');
+          : (orderType === 'Block'
+            ? '<span class="pill cyan" style="font-size:9px; padding:2px 6px; font-weight:800;">BLOCK</span>'
+            : '<span class="pill" style="font-size:9px; padding:2px 6px; font-weight:800; color:var(--text-muted); background:var(--bg-subtle); border:1px solid var(--border);">SPLIT</span>'));
 
       const bsBadge = a.b_s === 'BUY'
         ? '<span style="color:#10b981; font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">BUY</span>'
@@ -1103,6 +1115,7 @@ window.AppDesk = {
           : '<span style="color:var(--text-dim); font-weight:900; font-family:\'JetBrains Mono\',monospace; font-size:11px;">MID</span>');
 
       const sideColor = a.side === 'Ask' || a.side === 'Above' ? '#10b981' : (a.side === 'Bid' || a.side === 'Below' ? '#f43f5e' : 'var(--text-muted)');
+      const voiStr = Number(a.open_interest || 0) > 0 ? `${a.vol_to_oi || 0}x` : 'OI 0';
 
       return `
         <tr style="${rowStyle}">
@@ -1118,7 +1131,7 @@ window.AppDesk = {
           <td style="padding:7px 10px; font-family:'JetBrains Mono',monospace; font-weight:800; font-size:12px; color:var(--text-main);">${Number(a.volume || 0).toLocaleString()}</td>
           <td style="padding:7px 10px; font-family:'JetBrains Mono',monospace; font-size:11.5px; color:var(--text-muted);">${Number(a.open_interest || 0).toLocaleString()}</td>
           <td style="padding:7px 10px; font-family:'JetBrains Mono',monospace; font-weight:800; font-size:11.5px;">
-            ${isPurple ? `<span style="color:#c084fc; font-weight:900;">🟣 ${a.vol_to_oi || 0}x</span>` : `<span style="color:var(--text-dim);">${a.vol_to_oi || 0}x</span>`}
+            ${isPurple ? `<span style="color:#c084fc; font-weight:900;">🟣 ${voiStr}</span>` : `<span style="color:var(--text-dim);">${voiStr}</span>`}
           </td>
           <td style="padding:7px 12px; font-family:'JetBrains Mono',monospace; font-weight:900; font-size:13px; color:${isCall ? '#10b981' : '#f43f5e'}; text-align:right;">
             ${premStr}
@@ -1136,8 +1149,8 @@ window.AppDesk = {
 
       const numSpot = Number(data.underlying_price || 0);
       const pcVal = Number(putToCall);
-      const isBear = ((pcVal >= 1.20 && putPct >= 52) || putPct >= 58) && callPct < 58;
-      const isBull = !isBear && (((pcVal <= 0.82 && callPct >= 52) || callPct >= 58) && putPct < 58);
+      const isBear = ((pcVal >= 1.20 && putPct >= 52) || (putPct >= 58 && pcVal >= 0.95)) && callPct < 58;
+      const isBull = !isBear && (((pcVal <= 0.82 && callPct >= 52) || (callPct >= 58 && pcVal <= 1.05)) && putPct < 58);
       const targetSide = isBear ? 'Put' : (isBull ? 'Call' : null);
 
       if (targetSide && numSpot > 0) {
@@ -1152,12 +1165,15 @@ window.AppDesk = {
         const bestPremM = best ? ((best.premium || 0) / 1e6).toFixed(1) : '0.0';
         const bestSide = best ? (best.side || 'Mid') : 'ATM';
         const bestVoi = best ? (best.vol_to_oi || 1) : 1;
+        const bestOi = best ? Number(best.open_interest || 0) : 0;
+        const bestVoiTxt = bestOi > 0 ? `${bestVoi}x session volume/OI` : 'session volume (OI 0)';
 
         if (isBear) {
           zSetup = {
             verdict: 'TAKE_PUTS',
             verdict_label: 'PUT FLOW BIAS (CONTEXT)',
             conviction: 4,
+            measured: false,
             play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}P reference`,
             side: 'PUT',
             expiry: expLabel,
@@ -1166,14 +1182,15 @@ window.AppDesk = {
             stop: `$${(numSpot + Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
             target1: `$${(numSpot - Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-          why: `Descriptive put flow (${putToCall} P/C, ${putPct}% Puts; context only): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
-            kill_it_if: 'Spot 5m candle closes back above entry resistance on volume.'
+          why: `Descriptive put flow (${putToCall} P/C, ${putPct}% Puts; context only): $${bestPremM}M cumulative session notional at the $${chosenStrike.toFixed(0)} strike (last print ${bestSide}; ${bestVoiTxt}). Reference only — not a trade signal.`,
+            kill_it_if: 'Spot 5m candle closes back above the reference spot on volume. This invalidates the tape read; it is not a trade stop.'
           };
         } else {
           zSetup = {
             verdict: 'TAKE_CALLS',
             verdict_label: 'CALL FLOW BIAS (CONTEXT)',
             conviction: 4,
+            measured: false,
             play: `${sym} ${expLabel} $${chosenStrike.toFixed(0)}C reference`,
             side: 'CALL',
             expiry: expLabel,
@@ -1182,8 +1199,8 @@ window.AppDesk = {
             stop: `$${(numSpot - Math.max(1.5, numSpot * 0.004)).toFixed(2)} (5m close invalidation)`,
             target1: `$${(numSpot + Math.max(2.5, numSpot * 0.006)).toFixed(2)} (reference extension)`,
             time_box: 'Flat before 3:45 PM ET EOD',
-            why: `Descriptive call flow (${putToCall} P/C, ${callPct}% Calls; context only): $${bestPremM}M printed on ${bestSide} (${bestVoi}x OI).`,
-            kill_it_if: 'Spot 5m candle closes back below entry support on volume.'
+            why: `Descriptive call flow (${putToCall} P/C, ${callPct}% Calls; context only): $${bestPremM}M cumulative session notional at the $${chosenStrike.toFixed(0)} strike (last print ${bestSide}; ${bestVoiTxt}). Reference only — not a trade signal.`,
+            kill_it_if: 'Spot 5m candle closes back below the reference spot on volume. This invalidates the tape read; it is not a trade stop.'
           };
         }
       } else {
@@ -1191,6 +1208,7 @@ window.AppDesk = {
           verdict: 'STAND_ASIDE',
           verdict_label: 'STAND ASIDE (BALANCED)',
           conviction: 3,
+          measured: false,
           play: `${sym} ${expLabel} — NO FLOW IMBALANCE`,
           side: 'NEUTRAL',
           expiry: expLabel,
@@ -1208,9 +1226,11 @@ window.AppDesk = {
     const escFlow = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     let zeroDteHtml = '';
     if (zSetup && zSetup.verdict_label) {
-      const isPut = zSetup.verdict === 'TAKE_PUTS';
-      const isCall = zSetup.verdict === 'TAKE_CALLS';
-      const isCondor = zSetup.verdict === 'TAKE_CONDOR';
+      // Fail closed: only an explicit measured=true may render as a trade ticket.
+      const isContext = zSetup.measured !== true;
+      const isPut = !isContext && zSetup.verdict === 'TAKE_PUTS';
+      const isCall = !isContext && zSetup.verdict === 'TAKE_CALLS';
+      const isCondor = !isContext && zSetup.verdict === 'TAKE_CONDOR';
       const isDark = Boolean(document.documentElement && document.documentElement.getAttribute && document.documentElement.getAttribute('data-theme') === 'dark');
       const cardBg = isDark
         ? (isPut
@@ -1235,37 +1255,42 @@ window.AppDesk = {
         : (isPut ? '#b91c1c' : (isCall ? '#047857' : (isCondor ? '#0e7490' : '#b45309')));
 
       zeroDteHtml = `
-        <!-- 0DTE Tactical Action Play (gems/revanth-0dte) -->
+        <!-- 0DTE flow context (gems/revanth-0dte): unmeasured cards are reference levels, never a ticket -->
         <div style="background:${cardBg}; border:1px solid ${cardBorder}; border-radius:10px; padding:16px 20px; box-shadow:var(--shadow-card);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:10px;">
             <div style="display:flex; align-items:center; gap:10px;">
               <span style="font-size:24px;">⚡</span>
               <div>
-                <div style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">0DTE TACTICAL ACTION PLAY · REVANTH-0DTE GEM</div>
-                <div style="display:flex; align-items:center; gap:10px; margin-top:3px;">
+                <div style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">${isContext ? '0DTE FLOW CONTEXT · REVANTH-0DTE GEM' : '0DTE TACTICAL ACTION PLAY · REVANTH-0DTE GEM'}</div>
+                <div style="display:flex; align-items:center; gap:10px; margin-top:3px; flex-wrap:wrap;">
                   <span style="font-family:'JetBrains Mono',monospace; font-size:17px; font-weight:900; color:${playColor};">${escFlow(zSetup.play || '')}</span>
                   <span style="font-size:11px; font-weight:900; padding:2px 9px; border-radius:5px; color:${badgeColor}; background:${badgeBg}; border:1px solid ${badgeColor};">${escFlow(zSetup.verdict_label || '')}</span>
+                  ${isContext ? '<span style="font-size:10px; font-weight:900; padding:2px 8px; border-radius:5px; color:#b45309; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.45);">NOT A TRADE · CONTEXT ONLY</span>' : ''}
                 </div>
               </div>
             </div>
-            <div style="display:flex; align-items:center; gap:14px; font-family:'JetBrains Mono',monospace; font-size:11.5px;">
-              <span>Conviction: <b style="color:var(--text-main); font-size:13px;">${zSetup.conviction || 7}/10</b></span>
+            <div style="display:flex; align-items:center; gap:14px; font-family:'JetBrains Mono',monospace; font-size:11.5px; flex-wrap:wrap;">
+              ${isContext
+                ? `<span style="color:#d97706; font-weight:800;">Forward-logged · ${zdN}/${zdReq} · not yet measured</span>`
+                : `<span>Conviction: <b style="color:var(--text-main); font-size:13px;">${zSetup.conviction || 7}/10</b></span>`}
               <span style="color:var(--border);">|</span>
               <span style="color:#f59e0b; font-weight:700;">⏱️ ${escFlow(zSetup.time_box || 'Flat by 3:45 PM ET EOD')}</span>
+              <span style="color:var(--border);">|</span>
+              <span style="color:var(--text-dim);">as of ${escFlow(data.as_of || data.cached_at || '—')} ET</span>
             </div>
           </div>
 
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-bottom:12px; font-family:'JetBrains Mono',monospace;">
             <div>
-              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">ENTRY ZONE</div>
+              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">${isContext ? 'REFERENCE SPOT' : 'ENTRY ZONE'}</div>
               <div style="font-weight:900; color:var(--text-main); font-size:13px; margin-top:2px;">${escFlow(zSetup.entry || '--')}</div>
             </div>
             <div>
-              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">STOP LOSS</div>
+              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">${isContext ? 'INVALIDATION REF' : 'STOP LOSS'}</div>
               <div style="font-weight:900; color:#dc2626; font-size:13px; margin-top:2px;">${escFlow(zSetup.stop || '--')}</div>
             </div>
             <div>
-              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">TARGET 1</div>
+              <div style="color:var(--text-muted); font-size:9.5px; font-weight:700; text-transform:uppercase;">${isContext ? 'GAMMA WALL REF' : 'TARGET 1'}</div>
               <div style="font-weight:900; color:#059669; font-size:13px; margin-top:2px;">${escFlow(zSetup.target1 || '--')}</div>
             </div>
             <div>
@@ -1276,7 +1301,7 @@ window.AppDesk = {
 
           <div style="display:flex; flex-direction:column; gap:6px; font-size:12px; line-height:1.5;">
             <div><b style="color:var(--cyan); font-size:11.5px;">WHY (Card &amp; Tape):</b> <span style="color:var(--text-muted);">${escFlow(zSetup.why || '')}</span></div>
-            <div><b style="color:#dc2626; font-size:11.5px;">KILL IT IF:</b> <span style="color:var(--text-muted);">${escFlow(zSetup.kill_it_if || '')}</span></div>
+            <div><b style="color:#dc2626; font-size:11.5px;">${isContext ? 'INVALIDATION IF' : 'KILL IT IF'}:</b> <span style="color:var(--text-muted);">${escFlow(zSetup.kill_it_if || '')}</span></div>
           </div>
         </div>
       `;
@@ -1302,6 +1327,7 @@ window.AppDesk = {
             <div style="display:flex; align-items:center; gap:10px;">
               <span style="font-size:10px; font-weight:900; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">🧭 5-FACTOR INDEX DIRECTION COMPASS</span>
               <span style="font-size:13px; font-weight:900; padding:2px 10px; border-radius:5px; color:${vCol}; border:1px solid ${vCol}; font-family:'JetBrains Mono',monospace;">${escFlow(v)} (${dc.score >= 0 ? '+' : ''}${dc.score})</span>
+              <span style="font-size:9.5px; font-weight:800; padding:2px 7px; border-radius:4px; color:#b45309; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35);">DESCRIPTIVE · UNMEASURED</span>
             </div>
             <span style="font-size:10.5px; color:var(--text-muted);">Price Structure · 25Δ IV Skew · VIX/SMH Lead · 0DTE GEX · Kalshi Odds</span>
           </div>
@@ -1309,22 +1335,42 @@ window.AppDesk = {
         </div>`;
     })() : '';
 
+    const ver = data.verification || {};
+    const gexVal = (ver.gex_walls && ver.gex_walls.validation) || {};
+    const gexLong = gexVal.LONG_GAMMA || {};
+    const verChip = (label) => `<span class="pill amber" style="font-size:9.5px; font-weight:800; padding:2px 8px;">${escFlow(label)}</span>`;
+    const verificationHtml = `
+      <div class="card" style="padding:10px 16px; border:1px solid var(--border); box-shadow:var(--shadow-card); background:var(--bg-card);">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:10px; color:var(--text-muted);">
+          <span style="font-weight:900; letter-spacing:0.7px; text-transform:uppercase;">VERIFICATION &amp; PROVENANCE</span>
+          ${verChip(`FLOW BIAS: ${(ver.flow_bias && ver.flow_bias.badge) || 'CONTEXT'}`)}
+          ${verChip(`GEX WALLS: ${(ver.gex_walls && ver.gex_walls.badge) || 'CONTEXT'} · next-day containment ${gexLong.wall_containment_pct != null ? gexLong.wall_containment_pct + '%' : '—'} (n=${gexLong.n != null ? gexLong.n : '—'})`)}
+          ${verChip(`0DTE CARD: ${(ver.zero_dte_card && ver.zero_dte_card.badge) || 'UNMEASURED'}`)}
+          <span style="font-family:'JetBrains Mono',monospace;">Source: ${escFlow(ver.source || 'Schwab option chain')} · as of ${escFlow(ver.as_of_et || data.as_of || '—')} ET · ${escFlow(ver.chain_days || data.days_out || '—')}-day chain · scorecard ${escFlow(ver.scorecard_scored_at || '—')}</span>
+        </div>
+        <div style="font-size:10px; color:var(--text-dim); margin-top:4px; line-height:1.5;">
+          ${escFlow(ver.oi_note || 'Open interest is prior-session; volume and premium are cumulative session totals')} · ${escFlow(ver.side_note || "Side is the last print's location vs the current quote, not the direction of the session's volume")} · Flow bias, GEX walls and the 0DTE card are descriptive/unmeasured, not trade signals.
+        </div>
+      </div>`;
+
     bodyEl.innerHTML = `
       ${compassHtml}
+      ${verificationHtml}
       <!-- Top Analytics Banner (Cumulative Chain Positioning) -->
       <div class="card" style="padding:14px 18px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; background:var(--bg-card); border:1px solid var(--border); box-shadow:var(--shadow-card);">
         <!-- Sentiment & True Description -->
         <div style="display:flex; flex-direction:column; gap:4px; min-width:200px;">
-          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">CUMULATIVE CHAIN POSITIONING</div>
+          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">SURFACED TAPE POSITIONING</div>
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:18px; font-weight:900; color:${sentColor};">${sentStr.toUpperCase()}</span>
             <span style="font-size:12px; color:var(--text-main); font-weight:600;">· ${sentLabel}</span>
           </div>
+          <div style="font-size:9.5px; color:var(--text-dim);">P/C + premium-share heuristic · unmeasured · not a signal</div>
         </div>
 
         <!-- Put to Call Ratio -->
         <div style="display:flex; flex-direction:column; gap:4px; min-width:140px;">
-          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">PUT / CALL VOLUME RATIO</div>
+          <div style="font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">PUT / CALL TAPE VOLUME RATIO</div>
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:20px; font-weight:900; font-family:'JetBrains Mono',monospace; color:${isBearish ? '#dc2626' : (isBullish ? '#059669' : 'var(--text-main)')};">${putToCall}</span>
             <span style="font-size:11px; color:var(--text-muted);">${isBearish ? '🔴 Heavy Puts' : (isBullish ? '🟢 Heavy Calls' : 'Balanced')}</span>
@@ -1334,7 +1380,7 @@ window.AppDesk = {
         <!-- Traded Premium Distribution & Visual Bar -->
         <div style="display:flex; flex-direction:column; gap:4px; min-width:240px; flex:1;">
           <div style="display:flex; justify-content:space-between; font-size:10px; font-weight:800; letter-spacing:0.8px; color:var(--text-muted); text-transform:uppercase;">
-            <span>TRADED SESSION PREMIUM</span>
+            <span>SESSION NOTIONAL (LAST PRICE)</span>
             <span style="font-family:'JetBrains Mono',monospace; color:var(--text-main);">$${((Number(data.total_call_premium || 0) + Number(data.total_put_premium || 0))/1e6).toFixed(1)}M Total</span>
           </div>
           <div style="display:flex; align-items:center; justify-content:space-between; font-size:11.5px; font-family:'JetBrains Mono',monospace; font-weight:800;">
@@ -1349,8 +1395,8 @@ window.AppDesk = {
 
         <!-- Legend Pills -->
         <div style="display:flex; align-items:center; gap:8px;">
-          <span class="pill purple" style="font-size:10px; font-weight:800; padding:3px 8px;">🟣 Vol &gt; OI Unusual</span>
-          <span class="pill orange" style="font-size:10px; font-weight:800; padding:3px 8px;">🟠 $1M+ Whale</span>
+          <span class="pill purple" style="font-size:10px; font-weight:800; padding:3px 8px;">🟣 Vol &gt; OI (session)</span>
+          <span class="pill orange" style="font-size:10px; font-weight:800; padding:3px 8px;">🟠 $1M+ Session Notional</span>
         </div>
       </div>
 
@@ -1362,11 +1408,11 @@ window.AppDesk = {
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:18px;">🧠</span>
             <div>
-              <span style="font-size:13px; font-weight:900; letter-spacing:0.6px; color:var(--cyan);">AI FLOW INTELLIGENCE &amp; WHALE DIGEST</span>
-              <span style="font-size:10px; color:var(--text-muted); margin-left:8px;">INSTITUTIONAL QUANT INTELLIGENCE &amp; WHALE DIGEST</span>
+              <span style="font-size:13px; font-weight:900; letter-spacing:0.6px; color:var(--cyan);">FLOW INTELLIGENCE &amp; WHALE DIGEST</span>
+              <span style="font-size:10px; color:var(--text-muted); margin-left:8px;">DETERMINISTIC TAPE READ · DESCRIPTIVE ONLY</span>
             </div>
           </div>
-          <span class="pill cyan" style="font-size:9.5px; font-weight:800; padding:2px 8px;">QUANT ENGINE</span>
+          <span class="pill cyan" style="font-size:9.5px; font-weight:800; padding:2px 8px;">DETERMINISTIC</span>
         </div>
 
         <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap:10px;">
@@ -1378,7 +1424,7 @@ window.AppDesk = {
       <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <button class="btn secondary ${filter === 'ALL' ? 'active' : ''}" onclick="AppDesk.setOptionsFlowFilter('ALL')" style="padding:4px 10px; font-size:11px; font-weight:800; border-radius:6px;">
-            ALL (${allList.length})
+            SURFACED (${allList.length})
           </button>
           <button class="btn secondary ${filter === 'CALL' ? 'active' : ''}" onclick="AppDesk.setOptionsFlowFilter('CALL')" style="padding:4px 10px; font-size:11px; font-weight:800; border-radius:6px; color:#10b981;">
             CALLS (${callsCount})
@@ -1390,19 +1436,19 @@ window.AppDesk = {
             ⚡ SWEEPS (${sweepCount})
           </button>
           <button class="btn secondary ${filter === 'BLOCK' ? 'active' : ''}" onclick="AppDesk.setOptionsFlowFilter('BLOCK')" style="padding:4px 10px; font-size:11px; font-weight:800; border-radius:6px; color:#06b6d4;">
-            🧱 BLOCKS (${blockCount})
+            🧱 BLOCKS + ≥$1M (${blockCount})
           </button>
           <button class="btn secondary ${filter === 'PURPLE' ? 'active' : ''}" onclick="AppDesk.setOptionsFlowFilter('PURPLE')" style="padding:4px 10px; font-size:11px; font-weight:800; border-radius:6px; color:#c084fc;">
             🟣 VOL &gt; OI (${purpleCount})
           </button>
           <button class="btn secondary ${filter === 'WHALE' ? 'active' : ''}" onclick="AppDesk.setOptionsFlowFilter('WHALE')" style="padding:4px 10px; font-size:11px; font-weight:800; border-radius:6px; color:#fb923c;">
-            🟠 $1M+ WHALES (${whaleCount})
+            🟠 $1M+ NOTIONAL (${whaleCount})
           </button>
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
           <input id="of-tape-search-input" type="text" placeholder="Filter strike/expiry..." value="${this._optionsFlowSearchText || ''}" oninput="AppDesk.setOptionsFlowSearch(this.value)" style="padding:3px 8px; font-size:11px; background:var(--bg-input); border:1px solid var(--border); border-radius:5px; color:var(--text-main); width:150px; font-family:'JetBrains Mono',monospace;" />
           <div style="font-size:11px; font-family:'JetBrains Mono',monospace; color:var(--text-muted); white-space:nowrap;">
-            Spot: <b style="color:var(--text-main);">${spot}</b> · Updated ${data.cached_at || 'Live'}
+            Spot: <b style="color:var(--text-main);">${spot}</b> · as of ${data.as_of || data.cached_at || '—'} ET
           </div>
         </div>
       </div>
@@ -1412,25 +1458,29 @@ window.AppDesk = {
         <table style="width:100%; border-collapse:collapse; font-size:12px; text-align:left;">
           <thead style="position:sticky; top:0; background:var(--bg-subtle); border-bottom:1px solid var(--border); z-index:2;">
             <tr style="color:var(--text-muted); font-size:10.5px; font-weight:800; letter-spacing:0.6px; text-transform:uppercase;">
-              <th style="padding:8px 10px;">TIME</th>
+              <th style="padding:8px 10px;">LAST TRADE</th>
               <th style="padding:8px 10px;">EXPIRY</th>
               <th style="padding:8px 10px;">STRIKE</th>
               <th style="padding:8px 8px;">C/P</th>
-              <th style="padding:8px 10px;">SPOT</th>
+              <th style="padding:8px 10px;">CHAIN SPOT</th>
               <th style="padding:8px 10px;">SIDE</th>
               <th style="padding:8px 10px;">PRICE</th>
               <th style="padding:8px 8px;">B/S</th>
               <th style="padding:8px 8px;">TYPE</th>
               <th style="padding:8px 10px;">VOLUME</th>
-              <th style="padding:8px 10px;">OPEN INT</th>
-              <th style="padding:8px 10px;">VOL / OI</th>
-              <th style="padding:8px 12px; text-align:right;">SESSION PREM</th>
+              <th style="padding:8px 10px;">PRIOR OI</th>
+              <th style="padding:8px 10px;">VOL / PRIOR OI</th>
+              <th style="padding:8px 12px; text-align:right;">SESSION NOTIONAL</th>
             </tr>
           </thead>
           <tbody>
             ${rows || '<tr><td colspan="13" style="text-align:center; padding:36px; color:var(--text-muted); font-size:13px; font-weight:600;">No records matching this filter.</td></tr>'}
           </tbody>
         </table>
+      </div>
+
+      <div style="font-size:10px; color:var(--text-dim); line-height:1.6; padding:2px 4px 8px;">
+        <b>Provenance:</b> Schwab option chain (60s cache) · GEX 0-1 DTE (120s cache) · as of ${data.as_of || data.cached_at || '—'} ET · Open interest is prior-session · Volume and notional are cumulative session totals valued at the last price, not tick-by-tick premium · ${escFlow(ver.tape_note || 'Totals and P/C cover the surfaced tape (dust under 50 contracts and $25k excluded), not the entire chain')} · Side is the last print's location vs the current quote, not the direction of the session's volume · Flow bias, GEX walls and the 0DTE card are descriptive/unmeasured, not trade signals.
       </div>
     `;
   },
@@ -3015,8 +3065,9 @@ window.AppDesk = {
         ${rows.map(r => `<div style="display:flex; align-items:center; gap:6px; font-size:10.5px; font-family:var(--font-mono); margin-bottom:3px;">
           <b style="color:var(--cyan-glow); min-width:44px;">${r.ticker}</b>
           <span style="color:var(--text-main);">${fmt(r)}</span>
+          ${r.date ? `<span style="color:var(--text-dim); font-size:9px;" title="plan date">${r.date.slice(5)}</span>` : ''}
           <button class="btn secondary" style="margin-left:auto; padding:0 5px; font-size:9.5px; font-weight:700; color:var(--blue);"
-                  onclick="if(window.AppChat) AppChat.openChatWithPrompt('Evaluate $${r.ticker} against its plan (spot $${r.spot}, zone $${r.zone ? r.zone[0] : 0}-$${r.zone ? r.zone[1] : 0}, stop $${r.stop}): enter now, wait for the zone, or take the defined-risk option?', '${r.ticker}')">💬</button>
+                  onclick="if(window.AppChat) AppChat.openChatWithPrompt(${r.held ? `'Evaluate my held $${r.ticker} position and standalone plan (spot $${r.spot}${(r.zone && r.zone[1] > 0) ? `, pullback zone $${r.zone[0]}-$${r.zone[1]}` : ''}, stop $${r.stop}): hold core / add on pullback, or monetize via covered call / collar?'` : `'Evaluate $${r.ticker} against its plan (spot $${r.spot}${(r.zone && r.zone[1] > 0) ? `, zone $${r.zone[0]}-$${r.zone[1]}` : ''}, stop $${r.stop}): enter now, wait for pullback, or take the defined-risk option?'`}, '${r.ticker}')">💬</button>
         </div>`).join('')}
       </div>`;
     host.innerHTML = `
@@ -3039,8 +3090,10 @@ window.AppDesk = {
           ${bucket('🎣 Bottom-Fish Franchises (-20%+)', { fg: '#a855f7', border: 'rgba(168,85,247,0.45)' }, brief.bottom_fish,
                    r => `$${r.spot} (${r.dd_52w_pct}%) · CSP / >20SMA`)}
           ${bucket('⚡ Quick Trades (0DTE-5d Rent Only)', { fg: '#f59e0b', border: 'rgba(245,158,11,0.45)' },
-                   (brief.quick_trades && brief.quick_trades.length) ? brief.quick_trades : brief.shopping_list,
+                   brief.quick_trades,
                    r => `$${r.spot} · ${r.vehicle || 'wait >20SMA'}`)}
+          ${bucket('⏳ Wait (Stage-4 Tape)', { fg: '#94a3b8', border: 'rgba(148,163,184,0.45)' }, brief.shopping_list,
+                   r => `$${r.spot} · wait >20EMA`)}
         </div>
       </div>`;
   },
@@ -3796,8 +3849,7 @@ window.AppDesk = {
 
                 <td style="padding:8px 10px; max-width:340px;">
                   <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(opp.vehicle_label || '–')}</div>
-                  ${note ? `<div style="font-size:10px; margin-top:2px; color:${noteTone}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(note)}</div>` : ''}
-                  ${(opp.beta_hedge && opp.beta_hedge.active) ? `<div style="margin-top:3px;"><span class="pill" style="font-size:9px; padding:1px 5px; font-weight:800; color:#c084fc; background:rgba(168,85,247,0.14); border:1px solid rgba(168,85,247,0.45);" title="${esc(opp.beta_hedge.note || '')}">🛡️ Hedge: ${esc(opp.beta_hedge.hedge_ticker || 'QQQ')} Put Spread (1:1)</span></div>` : ''}
+                  ${note ? `<div style="font-size:10px; margin-top:2px; color:${noteTone}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(note)}</div>` : ''}${(opp.beta_hedge && opp.beta_hedge.active) ? `\n                  <div style="margin-top:3px;"><span class="pill" style="font-size:9px; padding:1px 5px; font-weight:800; color:#c084fc; background:rgba(168,85,247,0.14); border:1px solid rgba(168,85,247,0.45);" title="${esc(opp.beta_hedge.note || '')}">🛡️ Hedge: ${esc(opp.beta_hedge.hedge_ticker || 'QQQ')} Put Spread (1:1)</span></div>` : ''}
                 </td>
 
                 <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
@@ -4585,7 +4637,7 @@ window.AppDesk = {
                 </div>
                 <div style="flex:1; min-width:240px;">
                   <h4 style="margin-top:0; color:var(--text-muted); font-size:11px; text-transform:uppercase; letter-spacing:0.5px;">Chart Snapshot</h4>
-                  <img src="/api/charts/${dateStr}/${sym}/90d" style="width:100%; border-radius:4px; border:1px solid var(--border); max-height:300px; object-fit:contain;" onerror="this.style.display='none'">
+                  <img loading="lazy" src="/api/charts/${dateStr}/${sym}/90d" style="width:100%; border-radius:4px; border:1px solid var(--border); max-height:300px; object-fit:contain;" onerror="this.style.display='none'">
                 </div>
               </div>
             </td>

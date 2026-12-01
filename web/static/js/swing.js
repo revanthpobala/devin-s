@@ -35,6 +35,11 @@ window.AppSwing = {
   onTierSelectChange(val) {
     const modeSelect = document.getElementById('mode-select');
     if (!modeSelect) return;
+    if (val === 'CLOUD') {
+      // Cloud runs the deep-research phase only; all LLM calls go to the external model.
+      modeSelect.value = 'deep_only';
+      return;
+    }
     if (modeSelect.value === 'lite_only' || modeSelect.value === 'mid_only' || modeSelect.value === 'deep_full') {
       if (val === 'LITE') modeSelect.value = 'lite_only';
       else if (val === 'MID') modeSelect.value = 'mid_only';
@@ -69,7 +74,10 @@ window.AppSwing = {
       ? tierOverride
       : (tierSelect ? tierSelect.value : 'MID');
 
-    if (mode === 'lite_only') {
+    if (tier === 'CLOUD') {
+      // Cloud is a provider switch, not a local triage pass: never run local LLM stages.
+      mode = 'deep_only';
+    } else if (mode === 'lite_only') {
       mode = 'deep_only';
       tier = 'LITE';
     } else if (mode === 'mid_only') {
@@ -93,7 +101,7 @@ window.AppSwing = {
 
       for (const t of tickers) {
         if (window.AppUtils && AppUtils.showToast && tickers.length === 1) {
-          const tierLabel = tier === 'FULL' ? 'Full Deep' : (tier === 'LITE' ? 'Lite' : 'Mid');
+          const tierLabel = tier === 'CLOUD' ? 'Cloud' : (tier === 'FULL' ? 'Full Deep' : (tier === 'LITE' ? 'Lite' : 'Mid'));
           AppUtils.showToast(`🚀 Launching ${tierLabel} [${mode}] research for $${t}...`, 'info');
         }
 
@@ -120,7 +128,8 @@ window.AppSwing = {
             const slotMsg = (lastRes.active_slots !== undefined && lastRes.max_slots !== undefined)
               ? ` (${lastRes.active_slots}/${lastRes.max_slots})`
               : '';
-            AppUtils.showToast(`⏳ Hardware slots busy${slotMsg}. $${t} queued for research!`, 'info');
+            const busyLabel = tier === 'CLOUD' ? 'Cloud slots busy' : 'Hardware slots busy';
+            AppUtils.showToast(`⏳ ${busyLabel}${slotMsg}. $${t} queued for research!`, 'info');
           }
         } else if (lastRes && lastRes.status === 'running') {
           if (window.AppUtils && AppUtils.showToast) {
@@ -128,7 +137,7 @@ window.AppSwing = {
           }
         } else if (lastRes && lastRes.status === 'skipped') {
           const skipMsg = lastRes.message || `${t} already researched for ${lastRes.target_date || targetDate || 'today'}`;
-          const tierLabel = tier === 'FULL' ? 'Full Deep' : (tier === 'LITE' ? 'Lite' : 'Mid');
+          const tierLabel = tier === 'CLOUD' ? 'Cloud' : (tier === 'FULL' ? 'Full Deep' : (tier === 'LITE' ? 'Lite' : 'Mid'));
           const shouldForce = confirm(
             `⚡ ${t} already has a research report for ${lastRes.target_date || targetDate || 'today'}.\n\n` +
             `Do you want to FORCE a fresh ${tierLabel} Research pass now with live market data?`
@@ -982,6 +991,7 @@ window.AppSwing = {
   },
 
   startContinuousScreenerPolling() {
+    if (!document.getElementById('schwab-screener-container') && !document.getElementById('screener-continuous-status-text')) return;
     if (this._continuousPollingTimer) clearInterval(this._continuousPollingTimer);
     this.pollContinuousScreenerStatus();
     this._continuousPollingTimer = setInterval(() => this.pollContinuousScreenerStatus(), 8000);
@@ -1022,7 +1032,7 @@ window.AppSwing = {
   toggleResearchQueue() {
     const container = document.getElementById('research-queue-container');
     if (container) {
-      container.style.display = container.style.display === 'none' ? '' : 'none';
+      container.style.display = container.style.display === 'none' ? 'flex' : 'none';
     }
   },
 
@@ -2613,7 +2623,7 @@ window.AppSwing = {
         </div>
 
         <!-- 3-Tiered Options Vehicle Menu (Tactical Spread vs Secular LEAPS vs Floor Income) -->
-        ${(wl.options_menu && (wl.options_menu.tactical_spread || wl.options_menu.leaps || wl.options_menu.income_or_csp)) ? `
+        ${(wl.options_menu && (wl.options_menu.tactical_spread || wl.options_menu.leaps || wl.options_menu.income_or_csp || wl.options_menu.covered_call)) ? `
         <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:20px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
             <span style="font-size:13px; font-weight:800; color:var(--cyan-glow); text-transform:uppercase; letter-spacing:0.5px;">
@@ -2636,8 +2646,8 @@ window.AppSwing = {
             </div>
             <!-- Tier 3: Income / CSP -->
             <div style="background:var(--bg-surface); border:1px solid var(--border); border-radius:6px; padding:12px;">
-              <div style="font-size:10.5px; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:4px;">3. Income / Floor Support Harvest</div>
-              <div style="font-size:12px; font-weight:700; color:var(--text-main); font-family:'JetBrains Mono',monospace;">${wl.options_menu.income_or_csp?.summary || 'Covered Call / CSP at Put Wall'}</div>
+              <div style="font-size:10.5px; font-weight:800; color:var(--amber); text-transform:uppercase; margin-bottom:4px;">3. Income / Covered Call Harvest</div>
+              <div style="font-size:12px; font-weight:700; color:var(--text-main); font-family:'JetBrains Mono',monospace;">${(wl.options_menu.covered_call?.structure === 'COVERED_CALL' ? wl.options_menu.covered_call.summary : null) || wl.options_menu.income_or_csp?.summary || 'Covered Call / CSP at Put Wall'}</div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Yield harvest on existing shares/LEAPS, or cash-secured put at floor.</div>
             </div>
           </div>

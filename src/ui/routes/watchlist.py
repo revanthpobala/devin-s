@@ -4,6 +4,8 @@ Watchlist targets, price polling, trigger alerts, and Tastytrade cloud quote ale
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import logging
 import subprocess
@@ -13,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from src import config
@@ -27,6 +29,64 @@ router = APIRouter(tags=["watchlist"])
 
 _WATCH_TARGETS_CACHE: Dict[str, Any] = {}
 _WATCH_TARGETS_CACHE_TTL = 10.0  # 10 seconds
+_RESEARCH_TS_CACHE: Dict[tuple, tuple] = {}
+_RESEARCH_TS_CACHE_TTL = 120.0  # 2 minutes
+_DECISION_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def _report_decision(rep_root: Path, d_str: str, sym: str) -> Dict[str, Any]:
+    """Read reports/<date>/<SYM>_report.json decision {code,label,why}, cached by mtime+size."""
+    p = rep_root / str(d_str or "")[:10] / f"{sym}_report.json"
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    hit = _DECISION_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        dec = obj.get("decision") or {}
+        out = {
+            "label": dec.get("label"),
+            "code": dec.get("code"),
+            "why": dec.get("why") or [],
+        }
+    except Exception:
+        out = {}
+    _DECISION_CACHE[key] = out
+    if len(_DECISION_CACHE) > 600:
+        _DECISION_CACHE.clear()
+    return out
+
+
+def _resolve_research_timestamp(rep_root: Path, raw_root: Path, d_str: str, sym: str) -> Optional[str]:
+    """Resolve and briefly cache dossier mtime so /api/watch-targets avoids repeated disk stats."""
+    key = (d_str, sym)
+    now_ts = time.time()
+    cached = _RESEARCH_TS_CACHE.get(key)
+    if cached and (now_ts - cached[0] < _RESEARCH_TS_CACHE_TTL):
+        return cached[1]
+
+    target_mtime = None
+    rep_dir = rep_root / d_str
+    for cand_name in [f"{sym}_arbitration.md", f"{sym}_summary.md", f"{sym}_independent.md"]:
+        cand = rep_dir / cand_name
+        if cand.exists():
+            target_mtime = datetime.fromtimestamp(cand.stat().st_mtime).isoformat()
+            break
+
+    if not target_mtime and raw_root.exists():
+        raw_dir = raw_root / d_str / sym
+        for cand_name in [f"{sym}_arbitration.md", f"{sym}_independent_thesis.md", f"{sym}_gemini_thesis.md"]:
+            cand = raw_dir / cand_name
+            if cand.exists():
+                target_mtime = datetime.fromtimestamp(cand.stat().st_mtime).isoformat()
+                break
+
+    _RESEARCH_TS_CACHE[key] = (now_ts, target_mtime)
+    return target_mtime
 
 
 class CreateAlertRequest(BaseModel):
@@ -65,7 +125,40 @@ class CreateWatchTargetRequest(BaseModel):
     create_cloud_alert: bool = True
 
 
+def _build_wire_cache(res: Dict[str, Any]) -> tuple:
+    """Pre-serialize and pre-compress watch-targets payload for fast ETag/gzip responses."""
+    raw_bytes = json.dumps(res, separators=(",", ":"), default=str).encode("utf-8")
+    etag = f'"{hashlib.sha1(raw_bytes).hexdigest()}"'
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) >= 1000 else None
+    return (etag, raw_bytes, gz_bytes)
+
+
 @router.get("/api/watch-targets")
+def get_watch_targets_endpoint(request: Request, refresh: bool = False):
+    """HTTP wrapper serving cached JSON/gzip bytes with ETag 304 support."""
+    res = get_watch_targets(refresh=refresh)
+    if res.get("error"):
+        return res
+    wire = _WATCH_TARGETS_CACHE.get("all_targets_wire")
+    if not wire:
+        wire = _build_wire_cache(res)
+        _WATCH_TARGETS_CACHE["all_targets_wire"] = wire
+
+    etag, raw_bytes, gz_bytes = wire
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match and etag in [t.strip() for t in if_none_match.split(",")]:
+        return Response(status_code=304, headers={"ETag": etag})
+
+    accept_enc = request.headers.get("accept-encoding", "").lower()
+    if gz_bytes is not None and "gzip" in accept_enc:
+        return Response(
+            content=gz_bytes,
+            media_type="application/json",
+            headers={"ETag": etag, "Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=raw_bytes, media_type="application/json", headers={"ETag": etag})
+
+
 def get_watch_targets(refresh: bool = False):
     """Fetch active stalking targets and enrich with tactical trade ideas and real-time Schwab quotes."""
     now_ts = time.time()
@@ -155,6 +248,8 @@ def get_watch_targets(refresh: bool = False):
                     item["thesis"] = pj.get("thesis")
                 if pj.get("horizon_1m_conflict"):
                     item["horizon_1m_conflict"] = True
+                if not item.get("verdict") and pj.get("judge_verdict"):
+                    item["verdict"] = pj.get("judge_verdict")
                 if not item.get("entry_max") and pj.get("shares_plan", {}).get("entry_max"):
                     item["entry_max"] = pj["shares_plan"]["entry_max"]
 
@@ -192,25 +287,14 @@ def get_watch_targets(refresh: bool = False):
                     item["armed_kinds"] = []
 
                 d_str = item.get("date", "")
-                target_mtime = None
-
-                rep_dir = rep_root / d_str
-                for cand_name in [f"{sym}_arbitration.md", f"{sym}_summary.md", f"{sym}_independent.md"]:
-                    cand = rep_dir / cand_name
-                    if cand.exists():
-                        target_mtime = datetime.fromtimestamp(cand.stat().st_mtime).isoformat()
-                        break
-
-                if not target_mtime and raw_root.exists():
-                    raw_dir = raw_root / d_str / sym
-                    for cand_name in [f"{sym}_arbitration.md", f"{sym}_independent_thesis.md", f"{sym}_gemini_thesis.md"]:
-                        cand = raw_dir / cand_name
-                        if cand.exists():
-                            target_mtime = datetime.fromtimestamp(cand.stat().st_mtime).isoformat()
-                            break
-
+                dec = _report_decision(rep_root, d_str, sym)
+                if dec:
+                    item["decision_label"] = dec.get("label")
+                    item["decision_code"] = dec.get("code")
+                    item["decision_why"] = dec.get("why")
+                target_mtime = _resolve_research_timestamp(rep_root, raw_root, d_str, sym)
                 item["research_timestamp"] = target_mtime or item.get("updated_at") or d_str
-                broker_pos = schwab_held.get(sym)
+                broker_pos = schwab_held.get(sym) or (schwab_held.get("GOOGL") if sym == "GOOG" else None)
                 is_broker_held = bool(broker_pos)
                 is_manual_taken = bool(item.get("user_taken") or item.get("taken"))
                 item["broker_held"] = is_broker_held
@@ -223,11 +307,24 @@ def get_watch_targets(refresh: bool = False):
                 if is_broker_held and not is_manual_taken:
                     item["quantity"] = broker_pos["quantity"]
                 item["agent"] = agent_by_id.get(item.get("id")) or agent_by_sym.get(sym)
-                pos_for_ideas = (
-                    {"has_position": True, "quantity": broker_pos["quantity"], "average_price": broker_pos["avg_price"], "side": item.get("side") or "LONG"}
+                cc_lots_fallback = int(float((broker_pos or {}).get("quantity") or 0) // 100)
+                item["_pos_for_ideas"] = (
+                    {
+                        "has_position": True,
+                        "quantity": broker_pos["quantity"],
+                        "average_price": broker_pos["avg_price"],
+                        "cc_lot_avg_price": broker_pos.get("cc_lot_avg_price") or broker_pos["avg_price"],
+                        "portfolio_weight_pct": broker_pos.get("portfolio_weight_pct", 0.0),
+                        "deliverable_cc_lots": broker_pos.get("deliverable_cc_lots", cc_lots_fallback),
+                        "available_cc_lots": broker_pos.get("available_cc_lots", cc_lots_fallback),
+                        "pmcc_lots": broker_pos.get("pmcc_lots", 0),
+                        "pmcc_legs": broker_pos.get("pmcc_legs", []),
+                        "options": broker_pos.get("options", []),
+                        "accounts": broker_pos.get("accounts", []),
+                        "side": "LONG",
+                    }
                     if broker_pos else None
                 )
-                item["trade_ideas"] = generate_trade_ideas_for_target(item, position=pos_for_ideas)
                 targets.append(item)
 
             # Only fetch live quotes for symbols that have actual research/setups (prevents blocking 983 HTTP batch queries)
@@ -268,6 +365,16 @@ def get_watch_targets(refresh: bool = False):
                 live_px = item.get("last_price")
                 status = (item.get("status") or "STALKING").upper()
                 dist_pct = item.get("distance_to_entry_pct")
+                if entry_low is not None and entry_high is not None and entry_low > 0 and entry_high > 0 and live_px and live_px > 0:
+                    if side == "LONG":
+                        dist_pct = round(((live_px - entry_high) / entry_high) * 100.0, 2) if live_px > entry_high else (
+                            round(((live_px - entry_low) / entry_low) * 100.0, 2) if live_px < entry_low else 0.0
+                        )
+                    else:
+                        dist_pct = round(((entry_low - live_px) / entry_low) * 100.0, 2) if live_px < entry_low else (
+                            round(((live_px - entry_high) / entry_high) * 100.0, 2) if live_px > entry_high else 0.0
+                        )
+                    item["distance_to_entry_pct"] = dist_pct
                 opt_act = bool(item.get("options_actionable"))
 
                 raw = item.get("parsed_json") or {}
@@ -439,6 +546,12 @@ def get_watch_targets(refresh: bool = False):
                 item["is_actionable"] = is_actionable
                 if is_actionable:
                     actionable_count += 1
+                pos_for_ideas = item.pop("_pos_for_ideas", None)
+                if pos_for_ideas and live_px and live_px > 0:
+                    pos_for_ideas["current_price"] = live_px
+                item["trade_ideas"] = generate_trade_ideas_for_target(item, position=pos_for_ideas)
+                item.pop("raw_json", None)
+                item.pop("parsed_json", None)
 
             total_resolved = len(won_r) + len(lost_r)
             win_rate = round((len(won_r) / total_resolved) * 100.0, 1) if total_resolved > 0 else 0.0
@@ -461,6 +574,7 @@ def get_watch_targets(refresh: bool = False):
 
             res = {"targets": targets, "count": len(targets), "performance": performance_summary}
             _WATCH_TARGETS_CACHE["all_targets"] = (now_ts, res)
+            _WATCH_TARGETS_CACHE["all_targets_wire"] = _build_wire_cache(res)
             return res
     except Exception as e:
         logger.error(f"Error fetching watch targets: {e}")
@@ -470,10 +584,11 @@ def get_watch_targets(refresh: bool = False):
 @router.post("/api/watch-targets/sync-universe")
 def sync_universe():
     """Explicitly pre-populate or refresh universe constituents and existing research."""
-    from src.tracking.watch_manager import ensure_universe_prepopulated
+    from src.tracking.watch_manager import backfill_watch_target_identity, ensure_universe_prepopulated
+    identity = backfill_watch_target_identity()
     total = ensure_universe_prepopulated()
     _WATCH_TARGETS_CACHE.clear()
-    return {"status": "ok", "total_constituents": total}
+    return {"status": "ok", "total_constituents": total, "identity_backfill": identity}
 
 
 @router.post("/api/watch-targets/delete")

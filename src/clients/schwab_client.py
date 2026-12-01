@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any
 
 import httpx
-import schwab
+try:
+    import schwab
+except ImportError:
+    schwab = None  # type: ignore[assignment]
 from dotenv import load_dotenv
 
 import threading
@@ -73,6 +76,8 @@ def get_schwab_client(force_new: bool = False):
 
     if not SCHWAB_API_CLIENT_ID or not SCHWAB_API_CLIENT_SECRET:
         raise ValueError("SCHWAB_API_CLIENT_ID or SCHWAB_API_CLIENT_SECRET is missing in .env")
+    if schwab is None:
+        raise RuntimeError("schwab package is not installed")
         
     try:
         _SCHWAB_CLIENT = schwab.auth.client_from_token_file(
@@ -632,30 +637,41 @@ def get_unusual_options_flow(
         ai_digest = generate_options_flow_ai_summary(sym, data)
         bullets = ai_digest.get("bullets", [])
         if bullets:
-            output.append("\n#### 🧠 AI Flow Intelligence:")
+            output.append("\n#### 🧠 Flow Intelligence (deterministic, descriptive):")
             for b in bullets:
                 output.append(f"- **{b.get('title', 'Insight')}:** {b.get('text', '')}")
 
-        # 0DTE Tactical Decision Setup (gems/revanth-0dte)
+        # 0DTE Tactical Decision Setup (gems/revanth-0dte) — measured only, otherwise context
         zero_dte = ai_digest.get("zero_dte_setup")
         if zero_dte and zero_dte.get("verdict_label"):
-            output.append(f"\n#### ⚡ 0DTE TACTICAL ACTION PLAY (gems/revanth-0dte.md):")
-            output.append(f"**{sym} — {zero_dte.get('verdict_label')}** | Conviction: **{zero_dte.get('conviction', 7)}/10** | Expiry: **{zero_dte.get('expiry', '0DTE')}**")
-            output.append(f"• **THE PLAY:** `{zero_dte.get('play', '')}`")
-            output.append(f"• **ENTRY:** `{zero_dte.get('entry', '--')}`  |  **STOP:** `{zero_dte.get('stop', '--')}`  |  **TARGET 1:** `{zero_dte.get('target1', '--')}`")
-            output.append(f"• **TIME-BOX:** {zero_dte.get('time_box', 'Flat before 3:45 PM ET EOD')}")
-            output.append(f"• **WHY (Card & Tape):** {zero_dte.get('why', '')}")
-            output.append(f"• **KILL IT IF:** {zero_dte.get('kill_it_if', '')}")
+            measured = zero_dte.get("measured") is True
+            if measured:
+                output.append(f"\n#### ⚡ 0DTE TACTICAL ACTION PLAY (gems/revanth-0dte.md):")
+                output.append(f"**{sym} — {zero_dte.get('verdict_label')}** | Conviction: **{zero_dte.get('conviction', 7)}/10** | Expiry: **{zero_dte.get('expiry', '0DTE')}**")
+                output.append(f"• **THE PLAY:** `{zero_dte.get('play', '')}`")
+                output.append(f"• **ENTRY:** `{zero_dte.get('entry', '--')}`  |  **STOP:** `{zero_dte.get('stop', '--')}`  |  **TARGET 1:** `{zero_dte.get('target1', '--')}`")
+                output.append(f"• **TIME-BOX:** {zero_dte.get('time_box', 'Flat before 3:45 PM ET EOD')}")
+                output.append(f"• **WHY (Card & Tape):** {zero_dte.get('why', '')}")
+                output.append(f"• **KILL IT IF:** {zero_dte.get('kill_it_if', '')}")
+            else:
+                output.append(f"\n#### ⚡ 0DTE FLOW CONTEXT — UNMEASURED, NOT A TRADE (gems/revanth-0dte.md):")
+                output.append(f"**{sym} — {zero_dte.get('verdict_label')}** | Expiry: **{zero_dte.get('expiry', '0DTE')}**")
+                output.append(f"• **REFERENCE CONTRACT:** `{zero_dte.get('play', '')}`")
+                output.append(f"• **REFERENCE SPOT:** `{zero_dte.get('entry', '--')}`  |  **INVALIDATION REF:** `{zero_dte.get('stop', '--')}`  |  **GAMMA WALL REF:** `{zero_dte.get('target1', '--')}`")
+                output.append(f"• **TIME-BOX:** {zero_dte.get('time_box', 'Flat before 3:45 PM ET EOD')}")
+                output.append(f"• **WHY (descriptive):** {zero_dte.get('why', '')}")
+                output.append(f"• **INVALIDATION IF:** {zero_dte.get('kill_it_if', '')}")
+                output.append("• **NOT A TRADE:** flow bias and GEX walls are context-only; never use them to take, size or veto a trade.")
     except Exception as e_ai:
         logger.debug(f"AI summary generation failed in tool output: {e_ai}")
 
     # Whale Tape Table
-    hdr_scope = "Filtered Institutional Prints" if active_filters else f"Top Institutional Whale Blocks & Sweeps (Next {data.get('days_out', 90)} Days)"
+    hdr_scope = "Filtered Prints" if active_filters else f"Largest Session-Notional Contracts (next {data.get('days_out', 90)} days)"
     output.append(f"\n#### 🐋 {hdr_scope}:")
     if not filtered:
         output.append("_No prints matched your exact filter combination — widen `min_dte`/`max_dte`, lower `min_vol_oi`/`min_premium_usd`, or set `aggressor_side='ALL'`._")
     else:
-        output.append("| Time | Type | Strike | Expiry (DTE) | Side | Price | Flow | Class | Delta | IV | Volume | OI | Vol/OI | Traded Prem |")
+        output.append("| Time | Type | Strike | Expiry (DTE) | Side | Price | Flow | Class | Delta | IV | Volume | OI | Vol/OI | Session Prem |")
         output.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
         for a in filtered[:cap_n]:
             t_type = a.get("c_p") or a.get("type", "CALL")
@@ -664,7 +680,7 @@ def get_unusual_options_flow(
             side = a.get("side", "Mid")
             px = f"${float(a.get('price', 0)):.2f}"
             bs = a.get("b_s", "BUY")
-            otype = a.get("order_type", "Sweep")
+            otype = "≥$1M" if a.get("order_type") == "Whale" else a.get("order_type", "Sweep")
             dlt = f"{float(a.get('delta', 0)):+.2f}"
             iv_p = f"{float(a.get('iv', 0)):.0f}%" if float(a.get("iv") or 0) > 0 else "--"
             vol = f"{int(a.get('volume', 0)):,}"
@@ -673,6 +689,7 @@ def get_unusual_options_flow(
             prem = a.get("premium", 0)
             prem_str = f"${prem/1e6:.2f}M" if prem >= 1e6 else f"${prem/1000:.0f}k"
             output.append(f"| {a.get('time', '--')} | {t_type} | {strike} | {exp} | {side} | {px} | **{bs}** | {otype} | {dlt} | {iv_p} | {vol} | {oi} | {v_oi} | **{prem_str}** |")
+        output.append("\n_Side is the last print's location vs the current quote, not the direction of the session's volume; volume and premium are cumulative session totals. Class `≥$1M` means cumulative session notional, not a single block._")
 
     output.append(f"\n[⚡ Open Dedicated Options Flow Page in New Tab](/options-flow/{sym})")
     return "\n".join(output)
@@ -1020,15 +1037,15 @@ def get_unusual_options_flow_data(
     elif is_bear:
         sentiment = "BEARISH_SWEEPS"
         flow_sentiment = "Bearish"
-        sentiment_label = f"Heavy Put Activity (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M vs Calls ${call_prem/1e6:.1f}M)"
+        sentiment_label = f"Heavy Put Activity (P/C {put_to_call:.2f} · Puts ${put_prem/1e6:.1f}M notional vs Calls ${call_prem/1e6:.1f}M notional)"
     elif is_bull:
         sentiment = "BULLISH_SWEEPS"
         flow_sentiment = "Bullish"
-        sentiment_label = f"Bullish Call Activity (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
+        sentiment_label = f"Bullish Call Activity (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M notional vs Puts ${put_prem/1e6:.1f}M notional)"
     else:
         sentiment = "MIXED"
         flow_sentiment = "Neutral"
-        sentiment_label = f"Balanced / Two-Way Chain (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M vs Puts ${put_prem/1e6:.1f}M)"
+        sentiment_label = f"Balanced / Two-Way Chain (P/C {put_to_call:.2f} · Calls ${call_prem/1e6:.1f}M notional vs Puts ${put_prem/1e6:.1f}M notional)"
 
     expiry_breakdown = []
     for ed, es in sorted(expiry_stats.items(), key=lambda kv: kv[0]):
@@ -1082,7 +1099,7 @@ def get_unusual_options_flow_data(
         "sentiment_label": sentiment_label,
         "anomalies": anomalies[:250],
         "expiry_breakdown": expiry_breakdown,
-        "cached_at": datetime.now().strftime("%I:%M:%S %p")
+        "cached_at": datetime.now(et_tz).strftime("%I:%M:%S %p")
     }
 
     _OPTIONS_FLOW_CACHE[cache_id] = (now_ts, result)

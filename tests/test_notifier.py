@@ -128,6 +128,168 @@ def test_forward_log_dedupes_same_day_polls_and_scores_short_and_neg_ev(tmp_path
     assert sc["lanes"]["INDEX_SWING_UNMEASURED"]["avg_r"] == 2.0
 
 
+def test_forward_log_preserves_corrupt_ledger_instead_of_truncating(tmp_path, monkeypatch):
+    """A partial/concurrent read must never be treated as an empty ledger."""
+    from src.tracking import forward_log as fl
+
+    f_path = tmp_path / "fwd_corrupt.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    f_path.write_text('{"COIL": [{"ticker": "AA', encoding="utf-8")
+    before = f_path.read_text(encoding="utf-8")
+    fl.record_forward_observation("COIL", "MSFT", {"price": 2.0})
+    assert f_path.read_text(encoding="utf-8") == before
+
+
+def test_forward_log_concurrent_writes_keep_every_observation(tmp_path, monkeypatch):
+    import json
+    import threading
+
+    from src.tracking import forward_log as fl
+
+    f_path = tmp_path / "fwd_concurrent.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+
+    def _write(i):
+        fl.record_forward_observation("COIL", f"T{i}", {"price": i, "date": "2026-11-30"})
+
+    threads = [threading.Thread(target=_write, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    data = json.loads(f_path.read_text(encoding="utf-8"))
+    assert len({o["ticker"] for o in data["COIL"]}) == 20
+
+
+def test_forward_log_condor_scores_actual_credit_not_fabricated_r(tmp_path, monkeypatch):
+    """A condor's R must come from credit/max_loss, not a flat +0.5/-1.0 guess."""
+    import pandas as pd
+
+    from src.tracking import execution_validator as ev, forward_log as fl
+
+    f_path = tmp_path / "fwd_condor.json"
+    s_path = tmp_path / "fwd_condor_score.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl, "get_scorecard_path", lambda: s_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(ev, "prefetch_bars_batch", lambda *a, **k: None)
+
+    fl.record_forward_observation("INDEX_0DTE_CONDOR", "SPY", {
+        "date": "2026-11-30",
+        "horizon": "0DTE",
+        "option": {
+            "put_long_strike": 724.0, "put_short_strike": 727.0,
+            "call_short_strike": 735.0, "call_long_strike": 738.0,
+            "mid_credit": 0.66, "max_loss": 234.0,
+        },
+    })
+    df = pd.DataFrame(
+        [{"open": 731.0, "high": 733.0, "low": 730.0, "close": 731.0},
+         {"open": 731.0, "high": 734.0, "low": 729.0, "close": 732.0}],
+        index=["2026-11-30", "2026-12-01"],
+    )
+    monkeypatch.setattr(ev, "get_bars_since_date", lambda sym, dt, allow_network=False: df if sym == "SPY" else None)
+    monkeypatch.setitem(ev._BARS_CACHE, "SPY", (9e9, df))
+
+    sc = fl.score_forward_lanes(write_output=False)
+    lane = sc["lanes"]["INDEX_0DTE_CONDOR"]
+    assert lane["scored_n"] == 1
+    assert lane["avg_r"] == 0.28  # 0.66 credit * 100 / 234 max loss
+
+
+def test_flow_0dte_scores_on_5m_bars(tmp_path, monkeypatch):
+    """The 0DTE card is graded on 5m closes/targets, not daily bars."""
+    from src.tracking import candle_service as cs, execution_validator as ev, forward_log as fl
+
+    f_path = tmp_path / "fwd_0dte.json"
+    s_path = tmp_path / "fwd_0dte_score.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl, "get_scorecard_path", lambda: s_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(ev, "prefetch_bars_batch", lambda *a, **k: None)
+    fl._M5_BARS_CACHE.clear()
+
+    fl.record_forward_observation("OPTIONS_FLOW_0DTE", "SPY", {
+        "date": "2026-11-30", "time_et": "13:41:00", "side": "CALL",
+        "verdict": "TAKE_CALLS", "entry_px": 100.0, "stop_px": 99.0, "target_px": 102.0,
+    })
+    fl.record_forward_observation("OPTIONS_FLOW_0DTE", "QQQ", {
+        "date": "2026-11-30", "time_et": "10:00:00", "side": "PUT",
+        "verdict": "TAKE_PUTS", "entry_px": 100.0, "stop_px": 101.0, "target_px": 98.0,
+    })
+
+    call_bars = [
+        {"date": "2026-11-30", "ts": "2026-11-30 13:45", "open": 100, "high": 101, "low": 99.8, "close": 100.5},
+        {"date": "2026-11-30", "ts": "2026-11-30 13:50", "open": 100.5, "high": 102.2, "low": 100.4, "close": 102.0},
+        {"date": "2026-11-30", "ts": "2026-11-30 15:40", "open": 102, "high": 102.5, "low": 101.8, "close": 102.2},
+    ]
+    put_bars = [
+        {"date": "2026-11-30", "ts": "2026-11-30 10:05", "open": 100, "high": 100.6, "low": 99.9, "close": 100.4},
+        {"date": "2026-11-30", "ts": "2026-11-30 10:10", "open": 100.4, "high": 101.2, "low": 100.3, "close": 101.1},
+        {"date": "2026-11-30", "ts": "2026-11-30 15:40", "open": 101.1, "high": 101.3, "low": 100.8, "close": 101.0},
+    ]
+    monkeypatch.setattr(cs, "get_m5_candles", lambda sym, lookback_bars=400: call_bars if sym == "SPY" else put_bars)
+
+    sc = fl.score_forward_lanes(write_output=False)
+    lane = sc["lanes"]["OPTIONS_FLOW_0DTE"]
+    assert lane["scored_n"] == 2
+    assert lane["avg_r"] == 0.5  # CALL +2.0R target, PUT -1.0R stop
+
+
+def test_score_forward_lanes_read_only_does_not_sanitize(tmp_path, monkeypatch):
+    from src.tracking import forward_log as fl
+
+    f_path = tmp_path / "fwd_ro.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(
+        fl, "sanitize_forward_log_ledger",
+        lambda: (_ for _ in ()).throw(AssertionError("read-only scoring must not write")),
+    )
+    out = fl.score_forward_lanes(write_output=False)
+    assert "lanes" in out
+
+
+def test_score_forward_lanes_preserves_good_lane_stats_when_ledger_resets(tmp_path, monkeypatch):
+    import json
+
+    import pandas as pd
+
+    from src.tracking import execution_validator as ev, forward_log as fl
+
+    f_path = tmp_path / "fwd_reset.json"
+    s_path = tmp_path / "fwd_reset_score.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl, "get_scorecard_path", lambda: s_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(ev, "prefetch_bars_batch", lambda *a, **k: None)
+
+    good = {"scored_at": "2026-11-27T20:50:40", "lanes": {"COIL": {
+        "observations": 687, "scored_n": 403, "wins": 183, "losses": 220,
+        "win_rate_pct": 45.4, "avg_r": -0.313, "profit_factor": 0.4,
+        "status": "MEASURED_NEGATIVE",
+    }}, "gex_validation": {}}
+    s_path.write_text(json.dumps(good), encoding="utf-8")
+
+    fl.record_forward_observation("COIL", "AAPL", {"price": 100.0, "date": "2026-11-30"})
+    df = pd.DataFrame(
+        [{"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5},
+         {"open": 100.5, "high": 101.0, "low": 100.0, "close": 100.8}],
+        index=["2026-11-30", "2026-12-01"],
+    )
+    monkeypatch.setattr(ev, "get_bars_since_date", lambda sym, dt, allow_network=False: df if sym == "AAPL" else None)
+    monkeypatch.setitem(ev._BARS_CACHE, "AAPL", (9e9, df))
+
+    out = fl.score_forward_lanes(write_output=True)
+    data = json.loads(s_path.read_text(encoding="utf-8"))
+    coil = data["lanes"]["COIL"]
+    assert out["lanes"]["COIL"]["scored_n"] == 403
+    assert coil["scored_n"] == 403
+    assert coil["stale_from"] == "2026-11-27T20:50:40"
+    assert coil["current_ledger"]["scored_n"] == 0
+
+
 def test_notifications_api(store, monkeypatch):
     from fastapi.testclient import TestClient
     from src.ui.routes import notifications
@@ -452,10 +614,11 @@ def test_rsi2_order_flags_earnings_inside_hold():
     assert ev["title"].startswith("BUY") and "Earnings" not in ev["body"]
 
 
-def test_check_positions_fallback_and_market_hours(monkeypatch):
+def test_check_positions_fallback_and_market_hours(monkeypatch, tmp_path):
     import run_notifier
     from src.tracking import notification_center as nc
 
+    monkeypatch.setattr(nc, "db_path", lambda: tmp_path / "notifications.db")
     emitted = []
     monkeypatch.setattr(run_notifier, "_emit", lambda ev: emitted.append(ev))
 

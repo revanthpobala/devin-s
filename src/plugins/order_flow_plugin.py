@@ -10,6 +10,8 @@ Computes:
 5. Anchored VWAP distances and options gamma walls (Call/Put Walls).
 """
 
+from __future__ import annotations
+
 import logging
 from typing import Any, Dict
 import numpy as np

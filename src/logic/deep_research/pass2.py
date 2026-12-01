@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from src import config
-from src.clients.llm_client import query_local_llm
+from src.clients.llm_client import cloud_mode, query_local_llm
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +35,14 @@ def _detect_provider(use_remote: bool) -> tuple[bool, str]:
     if not use_remote:
         return False, "local-gpu (llama-cpp-server)"
     has_key = bool(
-        os.getenv("META_AI_API_KEY") or os.getenv("OPENROUTER_KEY") or os.getenv("OPENROUTER_API_KEY")
+        os.getenv("META_AI_API_KEY")
+        or os.getenv("OPENROUTER_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("CHAT_OPEN_ROUTER_API_KEY")
+        or os.getenv("CHAT_OPENROUTER_API_KEY")
     )
     if not has_key:
-        return False, "local-gpu (no remote key)"
+        return False, "cloud tier (no remote key)" if cloud_mode() else "local-gpu (no remote key)"
     meta_key = os.getenv("META_AI_API_KEY")
     if meta_key:
         model = os.getenv("META_LLM", "muse-spark-1.2-contributor")
@@ -50,7 +54,7 @@ def _detect_provider(use_remote: bool) -> tuple[bool, str]:
             or "openrouter/free"
         )
         model = candidate_model.lstrip("=").strip() if candidate_model else "openrouter/free"
-    return True, f"remote API ({model})"
+    return True, f"cloud tier ({model})" if cloud_mode() else f"remote API ({model})"
 
 
 def _wrap_up_burst_model() -> Optional[str]:
@@ -135,6 +139,13 @@ def _call_model(
         except Exception as e:
             logger.warning(f"[{ticker}] Remote API inference for {label} failed ({e}) — falling back to Local GPU!")
             resp = None
+
+    if not resp and cloud_mode():
+        logger.error(
+            f"[{ticker}] Cloud tier: external {label} returned empty — local fallback is disabled "
+            f"for CLOUD runs. Check the remote provider key/model."
+        )
+        return ""
 
     if not resp:
         # Serialize multimodal (mmproj Vision) requests on llama-server — concurrent image encodes

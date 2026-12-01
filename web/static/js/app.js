@@ -131,28 +131,15 @@ window.App = {
   },
 
   toggleTheme() {
-    const current = document.documentElement.getAttribute('data-theme') || 'light';
-    const next = current === 'light' ? 'dark' : 'light';
-    this.setTheme(next);
+    if (window.AppShell) window.AppShell.toggleTheme();
   },
 
   setTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('cockpit_theme', theme);
-    } catch (e) {}
-    const btn = document.getElementById('btn-theme-toggle');
-    if (btn) {
-      btn.innerHTML = theme === 'light' ? '☀️ Light' : '🌙 Dark';
-    }
+    if (window.AppShell) window.AppShell.setTheme(theme);
   },
 
   initTheme() {
-    let saved = 'light';
-    try {
-      saved = localStorage.getItem('cockpit_theme') || 'light';
-    } catch (e) {}
-    this.setTheme(saved);
+    if (window.AppShell) window.AppShell.initTheme();
   },
 
   init() {
@@ -184,51 +171,77 @@ window.App = {
     }
     this.switchDesk(activeDesk);
 
-    // 3. Fast Poll Loop (2.5s) for Live Status, Logs, and Positions
+    // 3. Fast Poll Loop (2.5s) for Live Status, Logs, and Active Desk Positions
     setInterval(() => {
+      if (document.hidden) return;
+      const desk = window.AppState && window.AppState.currentDesk;
       if (window.AppStatus) window.AppStatus.updateStatus();
-      if (window.AppLogs) window.AppLogs.loadLogs();
-      if (window.AppIntraday) {
+      if (window.AppLogs && (desk === 'logs' || (desk !== 'today' && desk !== 'journal' && desk !== 'record' && desk !== 'rulelab'))) {
+        window.AppLogs.loadLogs();
+      }
+      if (window.AppIntraday && (desk === 'intraday' || desk === 'portfolio')) {
         window.AppIntraday.loadIntradayPositions();
       }
-      if (window.AppState.currentDesk === 'logs' && window.AppLogs) {
+      if (desk === 'logs' && window.AppLogs) {
         window.AppLogs.loadDedicatedLogs();
-      } else if (window.AppState.currentDesk === 'alerts' && window.AppAlerts) {
+      } else if (desk === 'alerts' && window.AppAlerts) {
         window.AppAlerts.loadAlerts();
       }
     }, 2500);
 
-    // 4. Slow Poll Loop (6s) for Watch Targets & Tastytrade Cloud Alerts
+    // 4. Slow Poll Loop (6s) gated to the visible desk
+    let slowTick = 0;
     setInterval(() => {
-      if (window.AppWatchlist) {
+      if (document.hidden) return;
+      slowTick += 1;
+      const desk = window.AppState && window.AppState.currentDesk;
+      if (window.AppWatchlist && (desk === 'watchlist' || desk === 'swing' || desk === 'trades')) {
         window.AppWatchlist.loadWatchlist();
       }
-      if (window.AppState.currentDesk === 'trades' && window.AppTrades) {
+      if (desk === 'trades' && window.AppTrades) {
         window.AppTrades.loadSuggestedTrades();
       }
-      if (window.AppSwing) {
+      if (window.AppSwing && (desk === 'swing' || desk === 'watchlist') && (slowTick % 5 === 1)) {
         window.AppSwing.loadTastytradeAlerts();
       }
-      if (window.AppState.currentDesk === 'today' && window.AppDesk) {
+      if (desk === 'today' && window.AppDesk) {
         window.AppDesk.loadToday(true);
       }
     }, 6000);
 
     // 5. 1-Minute (60s) Auto-Refresh for Live Ticker Prices, Radar & Calibration Scoreboard
     setTimeout(() => {
-      if (window.AppWatchlist) {
+      if (document.hidden) return;
+      const desk = window.AppState && window.AppState.currentDesk;
+      if (window.AppWatchlist && (desk === 'watchlist' || desk === 'swing')) {
         window.AppWatchlist.pollRealtimeSilently();
       }
     }, 3000);
 
     setInterval(() => {
-      if (window.AppWatchlist) {
+      if (document.hidden) return;
+      const desk = window.AppState && window.AppState.currentDesk;
+      if (window.AppWatchlist && (desk === 'watchlist' || desk === 'swing')) {
         window.AppWatchlist.pollRealtimeSilently();
       }
-      if (window.AppSwing) {
+      if (window.AppSwing && (desk === 'trades' || desk === 'swing')) {
         window.AppSwing.loadCalibrationScoreboard();
       }
     }, 60000);
+
+    // Refresh immediately when returning to a hidden tab
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      const desk = window.AppState && window.AppState.currentDesk;
+      if (window.AppStatus) window.AppStatus.updateStatus();
+      if (desk === 'today' && window.AppDesk) {
+        window.AppDesk.loadToday(true);
+      } else if ((desk === 'watchlist' || desk === 'swing') && window.AppWatchlist) {
+        window.AppWatchlist.loadWatchlist();
+      } else if (desk === 'trades' && window.AppTrades) {
+        window.AppTrades.loadSuggestedTrades();
+      }
+    });
 
     // 6. Default REV CHAT focus is ALWAYS broad market on a fresh page load.
     //    A ticker may only be focused by an explicit action (deep link below, opening a dossier,
@@ -299,70 +312,6 @@ window.App = {
     } catch (e) {
       console.warn('[DeepLink] Error parsing deep link:', e);
     }
-  }
-};
-
-// ============================================================================
-// Settings & System Status modal — one home for services, appearance, and diagnostics.
-// The top ribbon stays compact: status is visible at a glance, actions live here.
-// ============================================================================
-window.AppSettings = {
-  _clockTimer: null,
-
-  open() {
-    const m = document.getElementById('settings-modal');
-    if (!m) return;
-    m.style.display = 'flex';
-    this._mirrorStatus();
-    this._startClock();
-  },
-
-  close() {
-    const m = document.getElementById('settings-modal');
-    if (m) m.style.display = 'none';
-    this._stopClock();
-  },
-
-  toggle() {
-    const m = document.getElementById('settings-modal');
-    if (m && m.style.display !== 'none') this.close();
-    else this.open();
-  },
-
-  _startClock() {
-    if (this._clockTimer) return;
-    const tick = () => {
-      const el = document.getElementById('st-clock');
-      if (el) {
-        const now = new Date();
-        el.innerText = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      }
-    };
-    tick();
-    this._clockTimer = setInterval(tick, 1000);
-  },
-
-  _stopClock() {
-    if (this._clockTimer) {
-      clearInterval(this._clockTimer);
-      this._clockTimer = null;
-    }
-  },
-
-  // Mirror the ribbon pills into the modal's status grid so one place shows everything.
-  _mirrorStatus() {
-    const map = [
-      ['txt-market', 'st-market'],
-      ['txt-llm', 'st-llm'],
-      ['txt-tasty', 'st-tasty'],
-      ['txt-schwab-modal', 'st-schwab'],
-      ['txt-tracker', 'st-tracker'],
-    ];
-    map.forEach(([from, to]) => {
-      const a = document.getElementById(from);
-      const b = document.getElementById(to);
-      if (a && b) b.innerText = a.innerText;
-    });
   }
 };
 

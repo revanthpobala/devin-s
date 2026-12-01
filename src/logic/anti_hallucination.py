@@ -277,6 +277,11 @@ def audit_llm_response(text: str, context: Optional[Dict[str, Any]] = None) -> D
     if not t_ok:
         warnings.extend(t_warnings)
 
+    # 5. Covered-Call Per-Account Contract Cap Check
+    _, cc_violations = sanitize_covered_call_sizing(text, held_map=(context or {}).get("held_map"))
+    if cc_violations:
+        violations.extend(cc_violations)
+
     status = "FAIL" if violations else ("WARN" if warnings else "PASS")
 
     return {
@@ -286,3 +291,134 @@ def audit_llm_response(text: str, context: Optional[Dict[str, Any]] = None) -> D
         "warnings": warnings,
         "metrics_checked": metrics_checked,
     }
+
+
+def sanitize_covered_call_sizing(
+    text: str,
+    held_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, List[str]]:
+    """Clamp covered-call contract counts and total dollar credits to per-account deliverable Schwab lots."""
+    if not text or not re.search(r"(?i)(?:covered[\s-]+call|\bsell\b[^\n]{0,40}\bcall|\b\d+(?:\.\d+)?C\b)", text):
+        return text, []
+    if held_map is None:
+        try:
+            from src.tracking.schwab_portfolio_manager import get_held_equity_map
+
+            held_map = get_held_equity_map() or {}
+        except Exception:
+            held_map = {}
+    if not held_map:
+        return text, []
+
+    multi_syms = sorted((k for k in held_map if len(k) >= 2), key=len, reverse=True)
+    one_syms = sorted((k for k in held_map if len(k) == 1), key=len, reverse=True)
+    pat_parts = [r"\b(?:" + "|".join(re.escape(s) for s in multi_syms) + r")\b"] if multi_syms else []
+    if one_syms:
+        o_alt = "|".join(re.escape(s) for s in one_syms)
+        pat_parts.append(r"(?:\$(" + o_alt + r")\b|\*\*(" + o_alt + r")\*\*|\b(" + o_alt + r")(?=\s+202\d-\d{2}-\d{2}\b|\s+—))")
+    sym_re = re.compile("|".join(pat_parts)) if pat_parts else re.compile(r"(?!x)x")
+    hdr_re = re.compile(r"^\s*(?:#{1,4}\s*|\*\*\s*)?(?:\d+\.\s*)?(?:\*\*\s*)?\$?(" + "|".join(re.escape(s) for s in sorted(held_map, key=len, reverse=True)) + r")\b")
+    spread_or_buy_re = re.compile(
+        r"(?i)(?:\b(?:spread|vertical|condor|strangle|straddle|collar|butterfly|pmcc)\b"
+        r"|\b(?:buy|long)\s+(?:\*\*)?\d+\s*(?:contracts?\b|x\b)"
+        r"|\b\d{2,5}(?:\.\d+)?[CP]\s*/\s*\$?\d{2,5})"
+    )
+    violations: List[str] = []
+    out_lines: List[str] = []
+    active_sym: Optional[str] = None
+
+    def _extract_line_syms(ln: str) -> List[str]:
+        found = []
+        for m in sym_re.finditer(ln):
+            tok = next((g for g in m.groups() if g), m.group(0)).lstrip("$*").rstrip("*")
+            if tok in held_map and tok not in found:
+                found.append(tok)
+        return found
+
+    def _fix_credit_on_line(ln: str, cap: int) -> str:
+        m_mid = re.search(r"(?:mid|@|credit)\s*\$?(\d+\.\d{1,2})\b", ln, re.IGNORECASE)
+        if not m_mid or cap <= 0:
+            return ln
+        mid_v = float(m_mid.group(1))
+        true_cred = round(cap * 100.0 * mid_v)
+        if true_cred <= 0:
+            return ln
+
+        def _repl_cred(mc: re.Match) -> str:
+            pfx, raw_num, sfx = mc.group(1), mc.group(2), mc.group(3)
+            val = float(raw_num.replace(",", ""))
+            has_cred_word = bool(re.search(r"(?i)credit|premium", sfx))
+            has_arrow = bool(re.search(r"→|->", pfx))
+            if not (has_cred_word or has_arrow):
+                return mc.group(0)
+            if val >= max(150.0, true_cred * 1.35) and abs(val - true_cred) > max(15.0, true_cred * 0.08):
+                return f"{pfx}${true_cred:,}{sfx}"
+            return mc.group(0)
+
+        return re.sub(
+            r"((?:→|->|=)\s*~?|~\s*)\$(\d{1,3}(?:,\d{3})+|\d{3,6})(\s*(?:total\s+)?(?:credit|premium)\b|,|\b)",
+            _repl_cred,
+            ln,
+            flags=re.IGNORECASE,
+        )
+
+    for ln in text.splitlines():
+        hm = hdr_re.search(ln)
+        if hm:
+            active_sym = hm.group(1)
+        line_syms = _extract_line_syms(ln)
+        sym = line_syms[0] if len(line_syms) == 1 else (line_syms[0] if line_syms else active_sym)
+        is_call_line = bool(re.search(r"(?i)(?:\bcall\b|\bcovered\b|\b\d{2,5}(?:\.\d+)?C\b)", ln))
+        if not sym or sym not in held_map or not is_call_line or spread_or_buy_re.search(ln):
+            out_lines.append(ln)
+            continue
+
+        info = held_map[sym]
+        cap = int(info.get("available_cc_lots") if "available_cc_lots" in info else int(float(info.get("quantity") or 0) // 100))
+        new_ln = ln
+        line_was_clamped = False
+
+        def _clamp_sell(m: re.Match) -> str:
+            nonlocal line_was_clamped
+            pre, n_s, unit = m.group(1), m.group(2), m.group(3)
+            n = int(n_s)
+            if n <= max(1, cap) and cap >= 1:
+                return m.group(0)
+            line_was_clamped = True
+            if cap <= 0:
+                violations.append(f"{sym}: blocked uncovered short call ({n} contracts suggested with 0 available 100-share lots).")
+                return f"{pre}0 contracts [⚠️ UNCOVERED — <100 uncovered shares per account] "
+            violations.append(f"{sym}: clamped hallucinated {n} covered-call contracts down to {cap} deliverable lot(s).")
+            u_clean = ("contract" if cap == 1 else "contracts") if "contract" in unit.lower() else "x"
+            return f"{pre}{cap}{' ' if 'contract' in u_clean else ''}{u_clean}"
+
+        new_ln = re.sub(
+            r"((?:sell|write)\s+(?:\*\*)?)(\d+)\s*(contracts?\b|x\b)",
+            _clamp_sell,
+            new_ln,
+            flags=re.IGNORECASE,
+        )
+
+        def _clamp_x(m: re.Match) -> str:
+            nonlocal line_was_clamped
+            if re.search(r"(?i)\b(?:buy|long)\b", ln):
+                return m.group(0)
+            pre, n_s = m.group(1), m.group(2)
+            n = int(n_s)
+            if cap >= 1 and n > cap:
+                line_was_clamped = True
+                violations.append(f"{sym}: clamped '{m.group(0)}' down to x{cap} deliverable lot(s).")
+                return f"{pre}x{cap}"
+            if cap <= 0 and n >= 1:
+                line_was_clamped = True
+                violations.append(f"{sym}: blocked '{m.group(0)}' with 0 deliverable 100-share lots.")
+                return f"{pre}x0 [⚠️ UNCOVERED]"
+            return m.group(0)
+
+        new_ln = re.sub(r"(\b\d{2,5}(?:\.\d+)?C(?:\*\*)?\s+)x(\d+)\b", _clamp_x, new_ln)
+        if cap >= 1 and (line_was_clamped or re.search(r"(?i)(?:mid|@)\s*\$?\d+\.\d{1,2}[^\n]{0,40}(?:→|->)", new_ln)):
+            new_ln = _fix_credit_on_line(new_ln, cap)
+        out_lines.append(new_ln)
+
+    return "\n".join(out_lines), violations
+

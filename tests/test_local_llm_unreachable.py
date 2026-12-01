@@ -96,35 +96,58 @@ def test_vision_requests_are_serialized_across_processes(tmp_path, monkeypatch):
     import subprocess
     import sys
     import textwrap
-    import time
+    import threading
 
     lock_path = str(tmp_path / "vision.lock")
+    trace_path = tmp_path / "trace.log"
     monkeypatch.setattr(lc, "_VISION_LOCK_PATH", lock_path)
     repo_root = str(__import__("pathlib").Path(__file__).resolve().parents[1])
     holder = textwrap.dedent(
         """
-        import sys, time
+        import sys
+        from pathlib import Path
         from src.clients import llm_client as lc
         lc._VISION_LOCK_PATH = sys.argv[1]
+        trace = Path(sys.argv[2])
         with lc._local_vision_lock():
+            trace.write_text("CHILD_HELD\\n", encoding="utf-8")
             print("HELD", flush=True)
-            time.sleep(1.5)
+            sys.stdin.readline()
+            with trace.open("a", encoding="utf-8") as f:
+                f.write("CHILD_RELEASING\\n")
         """
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", holder, lock_path],
-        stdout=subprocess.PIPE, text=True, cwd=repo_root,
+        [sys.executable, "-c", holder, lock_path, str(trace_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=repo_root,
     )
+    acquired_event = threading.Event()
+
+    def _acquire_in_parent():
+        with lc._local_vision_lock():
+            with trace_path.open("a", encoding="utf-8") as f:
+                f.write("PARENT_ACQUIRED\n")
+            acquired_event.set()
+
+    t = threading.Thread(target=_acquire_in_parent)
     try:
         assert proc.stdout.readline().strip() == "HELD"
-        t0 = time.time()
-        with lc._local_vision_lock():
-            elapsed = time.time() - t0
+        t.start()
+        assert not acquired_event.wait(timeout=0.15), "parent entered vision lock while child still held it"
+        proc.stdin.write("GO\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        t.join(timeout=10)
     finally:
         proc.wait(timeout=30)
         proc.stdout.close()
 
-    assert elapsed > 0.5, f"second vision request was not serialized (waited {elapsed:.2f}s)"
+    assert acquired_event.is_set()
+    assert trace_path.read_text(encoding="utf-8").splitlines() == [
+        "CHILD_HELD",
+        "CHILD_RELEASING",
+        "PARENT_ACQUIRED",
+    ]
 
 
 def test_heavy_tool_summarizer_uses_external_openrouter_with_focus(monkeypatch):

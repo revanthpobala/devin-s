@@ -219,6 +219,7 @@ def rehydrate_active_jobs():
 
 MAX_CONCURRENT_FULL = int(os.getenv("MAX_CONCURRENT_FULL", "1"))
 MAX_CONCURRENT_MID = int(os.getenv("MAX_CONCURRENT_MID", "1"))
+MAX_CONCURRENT_CLOUD = int(os.getenv("MAX_CONCURRENT_CLOUD", "3"))
 MAX_CONCURRENT_LOCAL = int(os.getenv("MAX_CONCURRENT_LOCAL", "3"))
 LLM_SLOTS = int(os.getenv("LLM_LOCAL_CONCURRENCY", "3"))
 DEEP_SLOTS_PER_JOB = int(os.getenv("DEEP_SLOTS_PER_JOB", "2"))
@@ -337,8 +338,47 @@ def get_active_mid_research_count() -> int:
     return count
 
 
+def get_active_cloud_research_count() -> int:
+    """Accurately count active CLOUD deep research jobs (external inference, no GPU slot)."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    count = 0
+    with get_db() as conn:
+        c = conn.cursor()
+        try:
+            running_rows = c.execute(
+                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+            ).fetchall()
+        except Exception:
+            try:
+                c.execute("ALTER TABLE active_research_jobs ADD COLUMN tier TEXT DEFAULT 'MID'")
+                conn.commit()
+                running_rows = c.execute(
+                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                ).fetchall()
+            except Exception:
+                running_rows = []
+        for r in running_rows:
+            tier_val = str((r["tier"] if "tier" in r.keys() else "MID") or "MID").upper()
+            if tier_val != "CLOUD":
+                continue
+            jid = r["job_id"]
+            thread = ACTIVE_RESEARCH_WORKERS.get(jid)
+            if thread is not None and thread.is_alive():
+                count += 1
+            elif jid in ACTIVE_RESEARCH_SUBPROCS and ACTIVE_RESEARCH_SUBPROCS[jid].poll() is None:
+                count += 1
+            elif is_research_process_alive(r["pid"], r["ticker"], jid):
+                count += 1
+            elif find_live_research_pid(r["ticker"], jid):
+                count += 1
+    return count
+
+
 def get_active_deep_research_count() -> int:
-    """Accurately count total active deep research jobs across both FULL and MID slots."""
+    """Accurately count total active local deep research jobs across FULL and MID slots."""
     return get_active_full_research_count() + get_active_mid_research_count()
 
 
@@ -782,7 +822,48 @@ def dispatch_next_queued_job():
             except Exception:
                 pass
 
-            # 1. Dispatch Deep Research queue FIRST across open slots (MAX_CONCURRENT_DEEP = 2)
+            # 1a. Dispatch CLOUD jobs first — external inference, no local GPU slot.
+            active_cloud = get_active_cloud_research_count()
+            cloud_slots_available = MAX_CONCURRENT_CLOUD - active_cloud
+            if cloud_slots_available > 0:
+                queued_cloud = c.execute(
+                    "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier "
+                    "FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only' "
+                    "AND UPPER(COALESCE(tier, 'MID')) = 'CLOUD'"
+                ).fetchall()
+                sorted_cloud = _score_and_sort_queued_jobs(queued_cloud)
+                dispatched_cloud = 0
+                for job in sorted_cloud:
+                    if dispatched_cloud >= cloud_slots_available:
+                        break
+                    jid = job["job_id"]
+                    tkr = job["ticker"]
+                    m = job["mode"]
+                    dt = job["target_date"]
+                    if c.execute(
+                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode != 'local_only'",
+                        (str(tkr or "").upper(),),
+                    ).fetchone():
+                        continue
+                    c.execute(
+                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'STARTING', stage_detail = ?, started_at = ? WHERE job_id = ? AND status = 'QUEUED'",
+                        ("Starting Cloud Research", datetime.now(timezone.utc).isoformat(), jid)
+                    )
+                    conn.commit()
+                    if c.rowcount != 1:
+                        continue
+                    dispatched_cloud += 1
+
+                    worker_thread = threading.Thread(
+                        target=run_research_worker,
+                        args=(jid, tkr, m, dt, True, "CLOUD"),
+                        daemon=True
+                    )
+                    ACTIVE_RESEARCH_WORKERS[jid] = worker_thread
+                    worker_thread.start()
+                    append_log(f"☁️ [Cloud Slot] Dispatched {tkr} [CLOUD] (Job ID: {jid}).")
+
+            # 1. Dispatch local Deep Research queue next across open GPU slots.
             active_deep = get_active_deep_research_count()
             active_local = get_active_local_research_count()
             deep_slots_available = min(
@@ -791,7 +872,9 @@ def dispatch_next_queued_job():
             )
             if deep_slots_available > 0:
                 queued_deep = c.execute(
-                    "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only'"
+                    "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier "
+                    "FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only' "
+                    "AND UPPER(COALESCE(tier, 'MID')) != 'CLOUD'"
                 ).fetchall()
                 sorted_deep = _score_and_sort_queued_jobs(queued_deep)
                 dispatched_deep = 0
@@ -828,7 +911,8 @@ def dispatch_next_queued_job():
 
             # Check if there are still queued deep research jobs waiting for slots
             remaining_deep_queued = c.execute(
-                "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only'"
+                "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only' "
+                "AND UPPER(COALESCE(tier, 'MID')) != 'CLOUD'"
             ).fetchone()[0]
 
             # 2. Dispatch Local Research queue SECOND: always gets unused slots (1 slot when 2 Deep are running, 3 slots when Deep is empty)
@@ -905,6 +989,10 @@ def run_research_worker(
     init_db()
     ticker_u = ticker.strip().upper()
     tier_u = str(tier or "MID").upper()
+    if tier_u == "CLOUD" and mode in ("full", "scrape_deep"):
+        # CLOUD routes every LLM call externally; never start the local-LLM triage phase,
+        # even for jobs queued before the UI started forcing deep_only.
+        mode = "deep_only"
     if not re.match(r"^[A-Z0-9]{1,6}(?:[./][A-Z0-9]{1,2})?$", ticker_u):
         logger.warning(f"Rejecting invalid or traversal ticker in research worker: {ticker_u}")
         with get_db() as conn:
@@ -951,7 +1039,7 @@ def run_research_worker(
     # while debate + two model passes + arbitration run sequentially with long generation gaps.
     IDLE_TIMEOUT_SEC = int(os.getenv("RESEARCH_IDLE_TIMEOUT_SEC", "2700"))  # 45 min hard cap
 
-    def _run_subproc(cmd: list[str], phase_label: str) -> None:
+    def _run_subproc(cmd: list[str], phase_label: str, extra_env: dict | None = None) -> None:
         """Run a subprocess, stream output to log, track sub-stages, raise with tail on failure.
         Uses a reader thread + Event so we can detect hangs on Windows (no select on pipes)."""
         import time as _time
@@ -967,6 +1055,8 @@ def run_research_worker(
             env["DEEP_RESEARCH_VISION"] = "1"
         if force:
             env["FORCE_REDO_MODELS"] = "1"
+        if extra_env:
+            env.update(extra_env)
         current_subproc = subprocess.Popen(
             cmd,
             cwd=str(config.BASE_DIR),
@@ -1198,7 +1288,7 @@ def run_research_worker(
 
         # Step 2: Deep Research (Model A & Model B Parallel + PM Arbitration)
         date_to_use = date.strip() if (date and date.strip()) else None
-        if not date_to_use:
+        if not date_to_use and tier_u != "CLOUD" and not force:
             from src.data.datawindow_loader import find_datawindow_paths
             for cand_p in find_datawindow_paths(ticker_u):
                 if cand_p.exists():
@@ -1225,9 +1315,13 @@ def run_research_worker(
             cmd.extend(["--ticker", ticker_u, "--job-id", job_id, "--tier", tier_u])
             if force:
                 cmd.extend(["--force", ticker_u])
-                if mode in ("full", "scrape_deep"):
-                    cmd.append("--skip-local")
-            _run_subproc(cmd, f"Deep research phase [{tier_u}]")
+            if tier_u == "CLOUD" or (force and mode in ("full", "scrape_deep")):
+                cmd.append("--skip-local")
+            _run_subproc(
+                cmd,
+                f"Deep research phase [{tier_u}]",
+                {"DEEP_RESEARCH_CLOUD": "1"} if tier_u == "CLOUD" else None,
+            )
 
             # Verify reports exist before declaring success (unless pipeline intentionally skipped a CUT candidate)
             rep_chk_date = date_to_use or datetime.now().strftime("%Y-%m-%d")

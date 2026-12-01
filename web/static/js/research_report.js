@@ -139,6 +139,8 @@ window.ResearchDecision = (() => {
         <div class="rd-cmp-head"><span>💼 Lane 1 · Based on Shares You Hold${wp.is_core_compounder ? ' (Core Compounder)' : ''}</span>
           <span class="rd-pill ${wp.held ? 'ok' : ''}">${h(wp.verdict || 'NO POSITION')}</span></div>
         <div class="rd-note">${fmtTokens(h(wp.summary || ''))}</div>
+        ${wp.covered_call_ticket ? `<div class="rd-note" style="margin-top:6px;font-family:var(--font-mono);color:var(--cyan);"><b>Covered Call (${wp.cc_ticket_lots || wp.deliverable_cc_lots || 1}x):</b> ${h(wp.covered_call_ticket)}</div>` : ''}
+        ${wp.weekly_covered_call_ticket ? `<div class="rd-note" style="margin-top:4px;font-family:var(--font-mono);color:var(--emerald);"><b>Weekly Theta Scalp (${wp.cc_ticket_lots || wp.deliverable_cc_lots || 1}x):</b> ${h(wp.weekly_covered_call_ticket)}</div>` : ''}
         ${acctChips ? `<div class="rd-pills" style="margin-top:6px;">${acctChips}</div>` : ''}
       </div>
       <div class="rd-cmp-box rd-cmp-cyan">
@@ -768,7 +770,7 @@ window.ResearchDecision = (() => {
     if (p.recommended_shares) parts.push(`<div class="rd-note" style="margin-top:8px;"><b>Shares:</b> ${esc(p.recommended_shares)} at the risk budget${p.entry_max ? ` · entry max ${money(p.entry_max)}` : ''}</div>`);
     const menu = rep.options_menu || {};
     [['Tactical spread (30-50 DTE)', 'tactical_spread'], ['LEAPS (6-12 months)', 'leaps'], ['Income / CSP (20-50 DTE)', 'income_or_csp'],
-     ['Covered call (30-60 DTE)', 'covered_call']]
+     ['Covered call (14-60 DTE)', 'covered_call'], ['Weekly covered call (5-13 DTE)', 'weekly_covered_call']]
       .map(([t, k]) => ({ t, m: menu[k] || {} }))
       .filter(x => x.m && x.m.structure && x.m.structure !== 'NONE')
       .forEach(x => parts.push(`<div class="rd-tier"><div class="rd-tier-t">${x.t}</div>
