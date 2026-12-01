@@ -30,25 +30,35 @@ def mock_router(monkeypatch):
     return router
 
 
-def test_index_routing_direct_to_yahoo(mock_router):
-    """Broad indices (VIX, SPX, NDX, RUT) must route to Yahoo REST, never Schwab/Alpaca."""
-    with patch.object(mock_router, "_fetch_yahoo_direct") as mock_yahoo, \
-         patch("src.clients.schwab_client.get_realtime_quote") as mock_schwab:
-        
-        mock_yahoo.return_value = QuoteData(
-            symbol="VIX",
-            last_price=15.25,
-            source="YAHOO_DIRECT",
-            timestamp=time.time(),
-        )
+def test_index_routing_schwab_tastytrade_then_yahoo(mock_router):
+    """Broad indices (VIX, SPX, NDX, RUT) prefer Schwab -> Tastytrade DXLink -> Yahoo REST."""
+    fake_schwab = {"symbol": "SPX", "last_price": 7400.5, "net_change": 15.0, "net_percent_change": 0.20}
+    with patch("src.clients.schwab_client.get_realtime_quote", return_value=fake_schwab) as mock_schwab, \
+         patch.object(mock_router, "_fetch_tastytrade_quote") as mock_tt, \
+         patch.object(mock_router, "_fetch_yahoo_direct") as mock_yahoo:
+        q = mock_router.get_index_quote("SPX")
+        assert q is not None and q.last_price == 7400.5 and q.source == "SCHWAB"
+        mock_schwab.assert_called_once_with("SPX")
+        mock_tt.assert_not_called()
+        mock_yahoo.assert_not_called()
 
+    # When Schwab returns None, fall through to Tastytrade DXLink before Yahoo
+    fake_tt = QuoteData(symbol="NDX", last_price=27440.0, source="TASTYTRADE", timestamp=time.time())
+    with patch("src.clients.schwab_client.get_realtime_quote", return_value=None), \
+         patch.object(mock_router, "_fetch_tastytrade_quote", return_value=fake_tt) as mock_tt, \
+         patch.object(mock_router, "_fetch_yahoo_direct") as mock_yahoo:
+        q = mock_router.get_index_quote("NDX")
+        assert q is not None and q.last_price == 27440.0 and q.source == "TASTYTRADE"
+        mock_tt.assert_called_once_with("NDX")
+        mock_yahoo.assert_not_called()
+
+    # When both brokers return None, fall back to Yahoo Direct REST
+    fake_yahoo = QuoteData(symbol="VIX", last_price=15.25, source="YAHOO_DIRECT", timestamp=time.time())
+    with patch("src.clients.schwab_client.get_realtime_quote", return_value=None), \
+         patch.object(mock_router, "_fetch_tastytrade_quote", return_value=None), \
+         patch.object(mock_router, "_fetch_yahoo_direct", return_value=fake_yahoo) as mock_yahoo:
         q = mock_router.get_index_quote("VIX")
-        assert q is not None
-        assert q.last_price == 15.25
-        assert q.source == "YAHOO_DIRECT"
-
-        # Verify Schwab was NEVER called for VIX
-        mock_schwab.assert_not_called()
+        assert q is not None and q.last_price == 15.25 and q.source == "YAHOO_DIRECT"
         mock_yahoo.assert_called_once_with("VIX", is_index=True)
 
 

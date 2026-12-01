@@ -96,9 +96,15 @@ def _pick_wall(
 def compute_gex(contracts: List[dict], spot: float, max_dte: int, now_et: Optional[datetime] = None) -> Optional[dict]:
     """contracts: dicts with side ('C'/'P'), strike, oi, iv (decimal), dte (int)."""
     now_et = now_et or datetime.now(_ET)
-    # 0DTE equity/ETF options stop trading by 16:15 ET; exclude expired 0DTE contracts after settlement
+    # 0DTE equity/ETF options stop trading by 16:15 ET; AM-settled index options (monthly SPX/NDX)
+    # settle at 09:30 ET SOQ, so exclude dead 0DTE AM contracts after 09:30 ET.
     min_dte = 1 if (now_et.hour, now_et.minute) >= (16, 15) else 0
-    cs = [c for c in contracts if c["oi"] > 0 and c["iv"] >= MIN_IV and min_dte <= c["dte"] <= max_dte]
+    after_am_settle = (now_et.hour, now_et.minute) >= (9, 30)
+    cs = [
+        c for c in contracts
+        if c["oi"] > 0 and c["iv"] >= MIN_IV and min_dte <= c["dte"] <= max_dte
+        and not (c["dte"] == 0 and c.get("am_settled") and after_am_settle)
+    ]
     if not cs or spot <= 0:
         return None
     by_strike: Dict[float, Dict[str, float]] = {}
@@ -163,8 +169,14 @@ def _schwab_contracts(ticker: str, force_refresh: bool = False) -> Optional[tupl
                         "oi": int(c.get("openInterest") or 0),
                         "iv": iv if iv > 0 else 0.0,
                         "dte": int(c.get("daysToExpiration") or 0),
+                        "am_settled": str(c.get("settlementType") or "").upper() == "A",
                     })
     return (out, spot) if out and spot > 0 else None
+
+
+def _tastytrade_contracts(ticker: str) -> Optional[tuple]:
+    from src.clients.tastytrade_client import get_tastytrade_client
+    return get_tastytrade_client().get_option_chain_gex_contracts(ticker, max_dte=SWING_MAX_DTE)
 
 
 _YF_INDEX_SYMBOLS = {"SPX": "^SPX", "NDX": "^NDX"}
@@ -222,10 +234,13 @@ def fetch_gex(ticker: str, force_refresh: bool = False) -> dict:
         hit = _CACHE.get(sym)
         if hit and not force_refresh and now - hit[0] < _CACHE_TTL:
             return hit[1]
-    for name, fn in (("schwab", lambda s: _schwab_contracts(s, force_refresh=force_refresh)),
-                     ("yfinance", _yfinance_contracts)):
-        # Keep recent Schwab GEX over downgrading to delayed yfinance IVs on a single transient timeout
-        if name == "yfinance" and hit and not force_refresh and hit[1].get("source") == "schwab" and now - hit[0] < 3 * _CACHE_TTL:
+    for name, fn in (
+        ("schwab", lambda s: _schwab_contracts(s, force_refresh=force_refresh)),
+        ("tastytrade", _tastytrade_contracts),
+        ("yfinance", _yfinance_contracts),
+    ):
+        # Keep recent broker GEX (Schwab/Tastytrade) over downgrading to delayed yfinance IVs on a single transient timeout
+        if name == "yfinance" and hit and not force_refresh and hit[1].get("source") in ("schwab", "tastytrade") and now - hit[0] < 3 * _CACHE_TTL:
             return hit[1]
         try:
             got = fn(sym)

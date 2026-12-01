@@ -797,6 +797,8 @@ def test_cash_index_gex_sidecar_in_matrix():
     live = {s: {"spot": 700.0, "bid": 699.9, "ask": 700.1, "spread": 0.2, "change_pct_1d": 1.0,
                 "volume": 1000, "flow_pressure": "NEUTRAL", "quote_location": 0.5, "source": "SCHWAB"}
             for s in etf_flow_engine.ETF_SYMBOLS}
+    live["SPX"] = {"spot": 6865.5, "change_pct_1d": 0.82, "source": "SCHWAB"}
+    live["NDX"] = {"spot": 25280.0, "change_pct_1d": 1.15, "source": "TASTYTRADE"}
     gex = {s: {"status": "ok", "spot": 700.0,
                "swing": {"regime": "LONG_GAMMA", "gamma_flip": 690.0, "call_wall": 720.0, "put_wall": 680.0}}
            for s in etf_flow_engine.ETF_SYMBOLS}
@@ -815,11 +817,12 @@ def test_cash_index_gex_sidecar_in_matrix():
 
     assert "SPX" not in mat["etfs"] and "NDX" not in mat["etfs"]
     spx = mat["index_gex"]["SPX"]
-    assert spx["spot"] == 6850.0
+    # Live 15s quote spot/change overrides the 120s option-chain spot
+    assert spx["spot"] == 6865.5 and spx["change_pct_1d"] == 0.82 and spx["source"] == "SCHWAB"
     assert spx["gex"]["regime"] == "LONG_GAMMA" and spx["gex"]["gamma_flip"] == 6800.0
     assert spx["gex"]["call_wall"] == 6900.0 and spx["gex"]["put_wall"] == 6700.0
     assert spx["intraday_gex"]["regime"] == "SHORT_GAMMA" and spx["intraday_gex"]["gamma_flip"] == 6840.0
-    assert mat["index_gex"]["NDX"]["gex"]["regime"] == "SHORT_GAMMA"
+    assert mat["index_gex"]["NDX"]["gex"]["regime"] == "SHORT_GAMMA" and mat["index_gex"]["NDX"]["source"] == "TASTYTRADE"
 
     summary = etf_flow_engine.get_etf_regime_summary(mat)
     assert "SPX (cash index)" in summary and "6840.00" in summary

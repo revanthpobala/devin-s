@@ -40,8 +40,8 @@ class TastytradeVolatilityPlugin(BaseAnalyticsPlugin):
         )
 
     def run(self, ticker: str, df: pd.DataFrame, dw: Dict[str, Any]) -> Dict[str, Any]:
-        safe_ticker = ticker.strip().upper()
-        if safe_ticker in ("SPX", "VIX", "NDX", "RUT", "DJI"):
+        safe_ticker = ticker.strip().upper().lstrip("^$")
+        if not safe_ticker:
             return {}
 
         try:

@@ -2419,6 +2419,7 @@ window.AppDesk = {
                 </div>`;
             }
             const xspot = Number(ix.spot || 0);
+            const xChg = ix.change_pct_1d != null ? Number(ix.change_pct_1d) : null;
             const xg = ix.gex || {};
             const xig = ix.intraday_gex || {};
             const xHasIg = xig.regime && xig.regime !== 'UNKNOWN';
@@ -2440,7 +2441,10 @@ window.AppDesk = {
                     <span style="font-size:9.5px; color:var(--text-muted); font-weight:700;">${cashNames[sym]}</span>
                     ${ix.gex_stale ? '<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid var(--amber); color:var(--amber); padding:0 5px;">STALE</span>' : ''}
                   </div>
-                  <span style="font-family:var(--font-mono); font-size:14px; font-weight:900; color:var(--text-main);">${xspot > 0 ? xspot.toFixed(2) : '—'}</span>
+                  <div style="display:flex; align-items:baseline; gap:6px; font-family:var(--font-mono);">
+                    <span style="font-size:14px; font-weight:900; color:var(--text-main);">${xspot > 0 ? xspot.toFixed(2) : '—'}</span>
+                    ${xChg != null ? `<span style="font-size:11px; font-weight:800; color:${xChg >= 0 ? 'var(--green)' : 'var(--rose-light)'};">${xChg >= 0 ? '+' : ''}${xChg.toFixed(2)}%</span>` : ''}
+                  </div>
                 </div>
                 ${xHasIg ? `
                 <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:10.5px;">

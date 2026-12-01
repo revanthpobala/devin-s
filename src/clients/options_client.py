@@ -456,12 +456,15 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
         return None
     try:
         from src.clients.schwab_client import get_schwab_client
+        import sys as _sys
+        _to_schwab = getattr(_sys.modules.get("src.clients.schwab_client"), "to_schwab_symbol", lambda s: s.replace(".", "/"))
 
         direction = str(intent.get("direction", "BOTH")).upper()
         strike_low = float(intent.get("strike_low", 0))
         strike_high = float(intent.get("strike_high", 1e9))
         today = _et_today()
         client = get_schwab_client()
+        schwab_sym = _to_schwab(ticker)
         min_d = max(int(intent.get("min_dte", 14)), 0)
         max_d = max(int(intent.get("max_dte", 120)), min_d)
         s_count = 60 if min_d == max_d else 40
@@ -476,7 +479,7 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
             }
             if min_d >= 1:
                 kw["from_date"] = today + timedelta(days=min_d)
-            return client.get_option_chain(ticker.replace(".", "/"), **kw)
+            return client.get_option_chain(schwab_sym, **kw)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
             r = ex.submit(_call_schwab_chain).result(timeout=2.5)
@@ -498,7 +501,13 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
                     strike = float(strike_s)
                     if not contracts or strike < strike_low or strike > strike_high:
                         continue
-                    c = contracts[0]
+                    # On monthly OPEX Friday Schwab returns [AM SPX, PM SPXW] at the same strike;
+                    # prefer PM-settled SPXW/NDXP so we never quote a dead AM contract during RTH.
+                    c = next(
+                        (x for x in contracts if str(x.get("settlementType") or "").upper() == "P"
+                         or str(x.get("symbol") or "").upper().startswith(("SPXW", "NDXP"))),
+                        contracts[0],
+                    )
                     bid, ask = _safe_float(c.get("bid")), _safe_float(c.get("ask"))
                     if bid is None and ask is None:
                         continue
@@ -523,8 +532,11 @@ def _fetch_tastytrade_chain(ticker: str, intent: dict) -> Optional[str]:
         from src.clients.tastytrade_client import get_tastytrade_client
 
         direction = str(intent.get("direction", "BOTH")).upper()
+        tt_sym = ticker.upper().strip().lstrip("^$").replace(".", "/")
+        if tt_sym.endswith("/X"):
+            tt_sym = tt_sym[:-2]
         res = get_tastytrade_client().get_option_chain_quotes(
-            ticker.replace(".", "/"), min_dte=int(intent.get("min_dte", 14)), max_dte=int(intent.get("max_dte", 120)),
+            tt_sym, min_dte=int(intent.get("min_dte", 14)), max_dte=int(intent.get("max_dte", 120)),
             strike_low=float(intent.get("strike_low", 0)), strike_high=float(intent.get("strike_high", 1e9)),
             expiration=intent.get("expiration"))
         grid, all_expiries = {}, set()

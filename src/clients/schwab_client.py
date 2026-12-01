@@ -185,12 +185,45 @@ def get_schwab_token_status() -> dict:
 _QUOTE_CACHE = {}
 _QUOTE_CACHE_TTL = 3.0  # seconds
 
+# Schwab Trader API addresses cash indexes with a $ prefix (post-TDA format, no .X suffix).
+SCHWAB_INDEX_SYMBOLS = {
+    "SPX": "$SPX",
+    "NDX": "$NDX",
+    "VIX": "$VIX",
+    "RUT": "$RUT",
+    "DJI": "$DJI",
+    "COMP": "$COMPX",
+    "TNX": "$TNX",
+}
+_SCHWAB_INDEX_REV = {v: k for k, v in SCHWAB_INDEX_SYMBOLS.items()}
+
+
+def to_schwab_symbol(symbol: str) -> str:
+    s = str(symbol or "").upper().strip().replace(".", "/")
+    if not s:
+        return ""
+    if s.startswith("^"):
+        s = s[1:]
+    if s.startswith("$"):
+        return s[:-2] if s.endswith(".X") else s
+    return SCHWAB_INDEX_SYMBOLS.get(s, s)
+
+
+def _canonical_quote_key(symbol: str) -> str:
+    s = str(symbol or "").upper().strip().replace(".", "/")
+    if s.startswith("^"):
+        s = s[1:]
+    if s.startswith("$"):
+        s = s[:-2] if s.endswith(".X") else s
+        return _SCHWAB_INDEX_REV.get(s, s.lstrip("$"))
+    return s
+
 
 def _cached_quotes_any_age(symbols) -> dict[str, dict]:
     """Last known quote per symbol regardless of TTL, flagged stale -- a link blip must not zero the desk."""
     out: dict[str, dict] = {}
     for x in symbols:
-        s = str(x).upper().strip().replace(".", "/")
+        s = _canonical_quote_key(x)
         hit = _QUOTE_CACHE.get(s)
         if hit and hit[1]:
             out[s] = {**hit[1], "stale": True, "stale_age_sec": round(time.time() - hit[0], 1)}
@@ -199,8 +232,8 @@ def _cached_quotes_any_age(symbols) -> dict[str, dict]:
 
 def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
     """
-    Fetch live real-time equity/ETF quotes from Schwab API for multiple symbols in a single batch request.
-    Returns dict mapping symbol -> quote_info dict.
+    Fetch live real-time equity/ETF/index quotes from Schwab API for multiple symbols in a single batch request.
+    Cash indices (SPX, NDX, VIX, RUT, DJI, COMP, TNX) are mapped to $SPX etc. and returned under canonical keys.
     """
     global _SCHWAB_AUTH_COOLDOWN_UNTIL, _SCHWAB_429_COOLDOWN_UNTIL
     if not symbols:
@@ -213,17 +246,20 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
 
     results = {}
     to_fetch = []
+    req_to_canon: Dict[str, str] = {}
 
-    INDEX_TICKERS = {"VIX", "SPX", "NDX", "RUT", "DJI", "COMP", "TNX"}
     for s in symbols:
-        s_u = str(s).upper().strip().replace(".", "/")
-        if not s_u or s_u.startswith("^") or s_u.startswith("$") or s_u in INDEX_TICKERS:
+        canon = _canonical_quote_key(s)
+        if not canon:
             continue
-        cached = _QUOTE_CACHE.get(s_u)
+        cached = _QUOTE_CACHE.get(canon)
         if cached and (now_ts - cached[0] < _QUOTE_CACHE_TTL):
-            results[s_u] = cached[1]
+            results[canon] = cached[1]
         else:
-            to_fetch.append(s_u)
+            schwab_s = to_schwab_symbol(canon)
+            if schwab_s not in req_to_canon:
+                req_to_canon[schwab_s] = canon
+                to_fetch.append(schwab_s)
 
     if not to_fetch:
         return results
@@ -331,8 +367,10 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                             "source": "SCHWAB",
                             "fundamental": fund,
                         }
-                        _QUOTE_CACHE[sym_key] = (now_ts, q_dict)
-                        results[sym_key] = q_dict
+                        out_key = req_to_canon.get(sym_key) or _canonical_quote_key(sym_key)
+                        q_dict["symbol"] = out_key
+                        _QUOTE_CACHE[out_key] = (now_ts, q_dict)
+                        results[out_key] = q_dict
             elif resp is not None:
                 logger.warning(f"Schwab batch quotes HTTP {resp.status_code} for {chunk}: {resp.text[:150]}")
     except Exception as e:
@@ -343,15 +381,15 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
 
 def get_realtime_quote(symbol: str) -> Optional[dict]:
     """
-    Fetch live real-time equity/ETF quote from Schwab API for a single symbol.
+    Fetch live real-time equity/ETF/index quote from Schwab API for a single symbol.
     Returns dict with last_price, bid, ask, net_change, net_percent_change,
     high, low, open, close, volume, or None on failure.
     """
-    sym = str(symbol).upper().strip().replace(".", "/")
-    if not sym or sym.startswith("^") or sym.startswith("$"):
+    canon = _canonical_quote_key(symbol)
+    if not canon:
         return None
-    res = get_realtime_quotes_batch([sym])
-    return res.get(sym)
+    res = get_realtime_quotes_batch([canon])
+    return res.get(canon)
 
 
 def get_quote_fundamentals(symbol: str) -> Optional[dict]:
@@ -374,9 +412,10 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
     Returns list of candle dicts: [{"open": float, "high": float, "low": float, "close": float, "volume": int, "datetime": int}, ...]
     Falls back to yfinance if Schwab API call encounters issues.
     """
-    sym = str(symbol).upper().strip().replace(".", "/")
-    if not sym or sym.startswith("^") or sym.startswith("$"):
+    canon = _canonical_quote_key(symbol)
+    if not canon:
         return []
+    schwab_sym = to_schwab_symbol(canon)
 
     try:
         import concurrent.futures
@@ -384,8 +423,8 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
         start_dt = datetime.now() - timedelta(days=2)
         def _fetch_schwab():
             if frequency == 1:
-                return client.get_price_history_every_minute(sym, start_datetime=start_dt)
-            return client.get_price_history_every_five_minutes(sym, start_datetime=start_dt)
+                return client.get_price_history_every_minute(schwab_sym, start_datetime=start_dt)
+            return client.get_price_history_every_five_minutes(schwab_sym, start_datetime=start_dt)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             resp = ex.submit(_fetch_schwab).result(timeout=6.0)
@@ -396,13 +435,13 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
             if candles:
                 return candles[-lookback_bars:]
     except Exception as e_schwab:
-        logger.debug(f"Schwab get_intraday_candles error for {sym}: {e_schwab}")
+        logger.debug(f"Schwab get_intraday_candles error for {schwab_sym}: {e_schwab}")
 
     # Fallback to yfinance with 5s timeout
     try:
         import concurrent.futures
         import yfinance as yf
-        yf_sym = sym.replace("/", "-")
+        yf_sym = f"^{canon}" if canon in SCHWAB_INDEX_SYMBOLS else canon.replace("/", "-")
         interval = "1m" if frequency == 1 else "5m"
         def _fetch_yf():
             return yf.download(yf_sym, period="2d", interval=interval, progress=False)
@@ -708,9 +747,7 @@ _CHAIN_FETCH_SEQ = 0
 _CHAIN_RAW_TTL_RTH = 60.0
 _CHAIN_RAW_TTL_CLOSED = 900.0  # chains are static outside RTH; don't spam re-downloads
 
-# Cash indexes trade no shares: the chains endpoint addresses them with a $ prefix
-# (post-TDA format, e.g. "$SPX" not "$SPX.X"). Canonical symbol -> Schwab chain symbol.
-CHAIN_INDEX_SYMBOLS = {"SPX": "$SPX", "NDX": "$NDX"}
+CHAIN_INDEX_SYMBOLS = SCHWAB_INDEX_SYMBOLS
 
 
 def _market_hours_now() -> bool:
@@ -732,8 +769,7 @@ def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: i
     failure; callers check data['status']. Concurrent callers (including force_refresh)
     for the same key coalesce onto a single in-flight request."""
     global _CHAIN_FETCH_SEQ
-    schwab_sym = sym.upper().strip().replace(".", "/").lstrip("^")
-    schwab_sym = CHAIN_INDEX_SYMBOLS.get(schwab_sym, schwab_sym)
+    schwab_sym = to_schwab_symbol(sym)
     key = f"{schwab_sym}:{strike_count}:{days_out}"
     ttl = _CHAIN_RAW_TTL_RTH if _market_hours_now() else _CHAIN_RAW_TTL_CLOSED
     hit = _CHAIN_RAW_CACHE.get(key)
@@ -753,7 +789,9 @@ def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: i
         to_date = (datetime.now() + timedelta(days=days_out)).date()
         import concurrent.futures
         last_err = "no attempt"
-        ladder = (strike_count, 50) if strike_count > 50 else (strike_count,)
+        is_heavy_index = schwab_sym in ("$SPX", "$NDX")
+        call_timeout = 10.0 if is_heavy_index else 6.0
+        ladder = (strike_count, 50, 30) if is_heavy_index else ((strike_count, 50) if strike_count > 50 else (strike_count,))
         for s in dict.fromkeys(ladder):
             # ponytail: explicit shutdown(wait=False) — `with ThreadPoolExecutor` calls
             # shutdown(wait=True) on exit, blocking 60s+ on a hung socket despite timeout.
@@ -765,10 +803,10 @@ def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: i
                     contract_type=client.Options.ContractType.ALL,
                     strike_count=s,
                     to_date=to_date,
-                ).result(timeout=6.0)
+                ).result(timeout=call_timeout)
             except concurrent.futures.TimeoutError:
                 last_err = f"TimeoutError(strike_count={s})"
-                continue  # oversized ETF chain payload timed out: step down to 50 strikes once
+                continue  # oversized ETF/index chain payload timed out: step down strike_count
             except Exception as e:
                 last_err = f"{type(e).__name__}: {e}".rstrip(": ")
                 break
@@ -782,7 +820,11 @@ def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: i
                         seq_done = _CHAIN_FETCH_SEQ
                     _CHAIN_RAW_CACHE[key] = (time.time(), data, seq_done, client)
                 return data
-            last_err = f"HTTP {r.status_code} {(r.text or '')[:200]}"
+            body_preview = (r.text or "")[:200]
+            last_err = f"HTTP {r.status_code} {body_preview}"
+            # Only step down strike_count on oversized-body / server errors; stop on auth/not-found.
+            if r.status_code < 500 and "buffer" not in body_preview.lower() and "overflow" not in body_preview.lower():
+                break
     raise RuntimeError(f"Schwab option chain fetch failed for {schwab_sym}: {last_err}")
 
 
@@ -800,7 +842,7 @@ def get_unusual_options_flow_data(
     schwab_sym = sym.replace(".", "/")  # Handle share classes like BRK.B -> BRK/B
     now_ts = datetime.now().timestamp()
 
-    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA", "SMH"}
+    is_index_etf = schwab_sym in {"SPY", "QQQ", "IWM", "DIA", "SMH", "SPX", "NDX", "$SPX", "$NDX"}
     default_days = 45 if is_index_etf else 90
     days_out = max(default_days, min(int(days_out_override), 400)) if days_out_override else default_days
     s_count = max(40, min(int(strike_count_override), 120)) if strike_count_override else 80

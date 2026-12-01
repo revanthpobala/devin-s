@@ -10,10 +10,10 @@ const flow = {
   master_regime: "EXPANSION_BULLISH", master_summary: "test", active_trades: [],
   etfs: { SPY: mkEtf(700), QQQ: mkEtf(600), IWM: mkEtf(220), SMH: mkEtf(250) },
   index_gex: {
-    SPX: { symbol: "SPX", spot: 7399.22, gex_stale: false,
+    SPX: { symbol: "SPX", spot: 7399.22, change_pct_1d: 0.77, gex_stale: false,
            gex: { regime: "LONG_GAMMA", gamma_flip: 7397.06, call_wall: 7400, put_wall: 7000 },
            intraday_gex: { regime: "LONG_GAMMA", gamma_flip: 7337.08, call_wall: 7400, put_wall: 7340 } },
-    NDX: { symbol: "NDX", spot: 26800, gex_stale: true,
+    NDX: { symbol: "NDX", spot: 26800, change_pct_1d: -0.45, gex_stale: true,
            gex: { regime: "SHORT_GAMMA", gamma_flip: 26700, call_wall: 27000, put_wall: 26500 },
            intraday_gex: { regime: "UNKNOWN" } },
   },
@@ -22,6 +22,8 @@ const flow = {
 const html = h.AppDesk.renderEtfFlowTab(flow);
 assert.ok(html.includes("CASH INDEX GAMMA"), "strip header missing");
 assert.ok(html.includes("7399.22"), "SPX spot missing");
+assert.ok(html.includes("+0.77%"), "SPX pct change missing");
+assert.ok(html.includes("-0.45%"), "NDX pct change missing");
 assert.ok(html.includes("STALE"), "NDX stale pill missing");
 assert.ok(html.includes("SHORT_GAMMA"), "NDX regime missing");
 assert.ok(!html.includes("chain unavailable"), "no unavailable shell when both present");

@@ -234,17 +234,24 @@ class QuoteRouter:
         return clean.replace(".", "-")
 
     def _format_for_schwab(self, symbol: str) -> str:
+        from src.clients import schwab_client as _sc
+        fn = getattr(_sc, "to_schwab_symbol", None)
+        if fn:
+            return fn(symbol)
+        s = str(symbol or "").strip().upper().lstrip("^")
+        return s.replace(".", "/")
+
+    def _format_for_dxlink(self, symbol: str) -> str:
         s = str(symbol or "").strip().upper()
-        if s.startswith("^"):
+        if s.startswith("^") or s.startswith("$"):
             s = s[1:]
+        if s.endswith(".X"):
+            s = s[:-2]
         if s in ("BRK.B", "BRK/B", "BRK-B"):
             return "BRK/B"
         if s in ("BRK.A", "BRK/A", "BRK-A"):
             return "BRK/A"
         return s.replace(".", "/")
-
-    def _format_for_dxlink(self, symbol: str) -> str:
-        return self._format_for_schwab(symbol)
 
     def _format_for_alpaca(self, symbol: str) -> str:
         s = str(symbol or "").strip().upper()
@@ -565,13 +572,13 @@ class QuoteRouter:
         return results
 
     # =========================================================================
-    # 2. BROAD MARKET INDEX CHANNEL (YAHOO DIRECT REST EXCLUSIVELY)
+    # 2. BROAD MARKET INDEX CHANNEL (SCHWAB -> TASTYTRADE DXLINK -> YAHOO)
     # =========================================================================
     def get_index_quote(self, symbol: str) -> Optional[QuoteData]:
         """
-        Fetch broad market indices (VIX, SPX, NDX, RUT, etc.) via direct Yahoo REST.
-        Bypasses Schwab 404s and Alpaca rejections entirely.
-        Shared 15s cache across all threads.
+        Fetch broad market indices (VIX, SPX, NDX, RUT, etc.).
+        Hierarchy: Schwab ($SPX/$NDX/$VIX) -> Tastytrade DXLink (SPX/NDX/VIX) -> Yahoo Direct REST -> yfinance.
+        Shared 30s cache across all threads.
         """
         clean_sym = self._clean_symbol(symbol)
         now = time.time()
@@ -588,14 +595,57 @@ class QuoteRouter:
                 if cached and (now - cached[0] < self.ttl_index):
                     return cached[1]
 
-            # Broad market indices route directly to Yahoo Direct REST (bypassing Schwab)
+            # 1. Schwab live index quote ($SPX / $NDX / $VIX) unless screener holds Schwab
+            try:
+                from src.tracking.screener_gate import is_screener_busy
+                screener_active = is_screener_busy()
+            except Exception:
+                screener_active = False
+
+            if self.schwab_breaker.is_available() and not screener_active:
+                try:
+                    from src.clients.schwab_client import get_realtime_quote as schwab_get_rt
+                    sq = schwab_get_rt(clean_sym)
+                    if sq and sq.get("last_price") and float(sq["last_price"]) > 0:
+                        qd = QuoteData(
+                            symbol=clean_sym,
+                            last_price=float(sq["last_price"]),
+                            bid=float(sq.get("bid") or 0.0),
+                            ask=float(sq.get("ask") or 0.0),
+                            open=float(sq.get("open") or 0.0),
+                            high=float(sq.get("high") or 0.0),
+                            low=float(sq.get("low") or 0.0),
+                            close=float(sq.get("close") or 0.0),
+                            volume=int(sq.get("volume") or 0),
+                            net_change=float(sq.get("net_change") or 0.0),
+                            net_percent_change=float(sq.get("net_percent_change") or 0.0),
+                            source="SCHWAB",
+                            timestamp=now,
+                            is_extended_hours=bool(sq.get("is_extended_hours", False)),
+                        )
+                        with self._cache_lock:
+                            self._cache_index[clean_sym] = (now, qd)
+                        self.schwab_breaker.record_success()
+                        return qd
+                except Exception as e:
+                    logger.debug(f"[IndexChannel:{clean_sym}] Schwab index quote failed: {e}")
+
+            # 2. Tastytrade DXLink live index quote (SPX / NDX / VIX)
+            if self.tastytrade_breaker.is_available():
+                qd_tt = self._fetch_tastytrade_quote(clean_sym)
+                if qd_tt and qd_tt.last_price > 0:
+                    with self._cache_lock:
+                        self._cache_index[clean_sym] = (now, qd_tt)
+                    return qd_tt
+
+            # 3. Yahoo Direct REST fallback
             qd = self._fetch_yahoo_direct(clean_sym, is_index=True)
             if qd:
                 with self._cache_lock:
                     self._cache_index[clean_sym] = (now, qd)
                 return qd
 
-            # Fallback to yfinance fast_info
+            # 4. yfinance fast_info last resort
             qd_yf = self._fetch_yfinance_fast(f"^{clean_sym}")
             if qd_yf:
                 with self._cache_lock:
@@ -914,8 +964,8 @@ class QuoteRouter:
             f"- Volume: {vol_str}",
         ]
 
-        # Enrich with Tastytrade IV Rank & 30d HV if available
-        if q.iv_rank is None and not self._is_index(clean_sym):
+        # Enrich with Tastytrade IV Rank & 30d HV if available (works for equities, ETFs, and SPX/NDX/VIX)
+        if q.iv_rank is None:
             tt_metrics = self.enrich_with_tastytrade_metrics([clean_sym])
             if clean_sym in tt_metrics:
                 m = tt_metrics[clean_sym]
@@ -1152,8 +1202,8 @@ class QuoteRouter:
         return None
 
     def _tastytrade_quotes_batch(self, symbols: List[str]) -> Dict[str, QuoteData]:
-        """One DXLink websocket for many symbols (shared client, cached quote token, 8s cap)."""
-        syms = [s for s in dict.fromkeys(symbols) if s and not self._is_index(s)]
+        """One DXLink websocket for many symbols (equities, ETFs, and cash indices SPX/NDX/VIX)."""
+        syms = [s for s in dict.fromkeys(symbols) if s]
         if not syms or not self.tastytrade_breaker.is_available():
             return {}
         out: Dict[str, QuoteData] = {}

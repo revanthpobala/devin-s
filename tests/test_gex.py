@@ -109,3 +109,23 @@ def test_ledger_written_once_per_bucket(tmp_path, monkeypatch):
     gex._record_ledger("XYZ", res)
     gex._record_ledger("XYZ", res)
     assert len((tmp_path / "l.jsonl").read_text().splitlines()) == 1
+
+
+def test_am_settled_0dte_excluded_after_0930_et():
+    am_dead = {**_c("P", 7400, 50000, 0), "am_settled": True}
+    pm_live = {**_c("C", 7400, 5000, 0), "am_settled": False}
+    pre_open = datetime(2026, 10, 16, 9, 15, tzinfo=ZoneInfo("America/New_York"))
+    rth = datetime(2026, 10, 16, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    assert gex.compute_gex([am_dead, pm_live], 7400.0, 1, pre_open)["contracts"] == 2
+    r_rth = gex.compute_gex([am_dead, pm_live], 7400.0, 1, rth)
+    assert r_rth["contracts"] == 1 and r_rth["regime"] == "LONG_GAMMA"
+
+
+def test_fetch_gex_prefers_tastytrade_before_yfinance(monkeypatch):
+    monkeypatch.setenv("GEX_NO_LEDGER", "1")
+    monkeypatch.setattr(gex, "_CACHE", {})
+    monkeypatch.setattr(gex, "_schwab_contracts", lambda *a, **k: None)
+    monkeypatch.setattr(gex, "_tastytrade_contracts", lambda s: ([_c("C", 7400, 2000, 1)], 7400.0))
+    monkeypatch.setattr(gex, "_yfinance_contracts", lambda s: (_ for _ in ()).throw(AssertionError("yfinance should not run")))
+    res = gex.fetch_gex("SPX", force_refresh=True)
+    assert res["status"] == "ok" and res["source"] == "tastytrade"

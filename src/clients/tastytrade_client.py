@@ -491,11 +491,24 @@ class TastytradeClient:
                         raw[sym].setdefault(etype, {}).update({n: row[n] for n in names[1:]})
 
         start_time = time.time()
+        all_px_at: List[Optional[float]] = [None]
+
+        def _has_px(s_):
+            q_, t_ = raw[s_].get("Quote") or {}, raw[s_].get("Trade") or {}
+            return bool(_f(t_.get("price")) or _f(q_.get("bidPrice")) or _f(q_.get("askPrice")))
 
         def _done():
-            have_any = sum(1 for s_ in syms if raw[s_].get("Quote") or raw[s_].get("Trade"))
+            have_any = sum(1 for s_ in syms if _has_px(s_))
             if have_any >= len(syms):
-                return True
+                # Allow a short grace window after prices arrive for Summary (prevDayClosePrice/OHLC)
+                # that lands right behind Trade on DXLink (especially for cash indices SPX/NDX/VIX).
+                have_sum = sum(1 for s_ in syms if _f((raw[s_].get("Summary") or {}).get("prevDayClosePrice")))
+                if have_sum >= len(syms):
+                    return True
+                if all_px_at[0] is None:
+                    all_px_at[0] = time.time()
+                if (time.time() - all_px_at[0]) >= 0.45:
+                    return True
             if len(syms) >= 10 and have_any >= len(syms) * 0.90 and (time.time() - start_time) >= 2.0:
                 return True
             return False
@@ -608,6 +621,160 @@ class TastytradeClient:
                     row[key] = {"bid": d["bid"], "ask": d["ask"], "mid": d["mid"], "vol": d.get("volume") or 0}
             rows.append(row)
         return {"spot": spot, "rows": rows}
+
+    def get_option_chain_gex_contracts(
+        self, symbol: str, max_dte: int = 45, timeout: float = 5.0
+    ) -> Optional[tuple]:
+        """Fetch live option OI + IV via Tastytrade nested chain + single DXLink socket.
+        Returns (contracts, spot) in gex.compute_gex format, or None if unavailable."""
+        import asyncio
+        import math
+
+        import websockets
+
+        sym = str(symbol or "").upper().strip().lstrip("^$")
+        if sym.endswith(".X"):
+            sym = sym[:-2]
+        headers = self.get_auth_headers()
+        if not sym or not headers:
+            return None
+        r = requests.get(f"{BASE_URL}/option-chains/{sym}/nested", headers=headers, timeout=12)
+        if r.status_code != 200:
+            return None
+        items = (r.json().get("data") or {}).get("items") or []
+        if not items:
+            return None
+
+        q_spot = self.get_realtime_quote(sym) or {}
+        spot = float(q_spot.get("last_price") or 0.0)
+        if spot <= 0:
+            return None
+
+        exps = []
+        for it in items:
+            for e in it.get("expirations", []):
+                dte = int(e.get("days-to-expiration", -1))
+                if 0 <= dte <= max_dte:
+                    exps.append((dte, str(e.get("settlement-type") or "").upper() == "AM", e))
+        if not exps:
+            return None
+
+        # Keep all 0-1 DTE + nearest regular monthlies + nearest 2 weeklies (<=~600 syms, <1s on DXLink).
+        # ponytail: caps expiries at 8 for SPX/NDX (31 daily expiries); widen if full-term OI skew is needed.
+        intra = [x for x in exps if x[0] <= 1]
+        regulars = sorted([x for x in exps if x[0] > 1 and x[2].get("expiration-type") == "Regular"], key=lambda x: x[0])[:3]
+        weeklies = sorted([x for x in exps if x[0] > 1 and x[2].get("expiration-type") != "Regular"], key=lambda x: x[0])[:3]
+        picked = intra + regulars + weeklies
+
+        meta: Dict[str, Dict[str, Any]] = {}
+        lo, hi = spot * 0.90, spot * 1.10
+        for dte, is_am, e in picked:
+            ks = [k for k in e.get("strikes", []) if lo <= float(k["strike-price"]) <= hi]
+            ks = sorted(ks, key=lambda k: abs(float(k["strike-price"]) - spot))[:50]
+            for k in ks:
+                strike = float(k["strike-price"])
+                for side, field in (("C", "call-streamer-symbol"), ("P", "put-streamer-symbol")):
+                    ss = k.get(field)
+                    if ss:
+                        meta[str(ss).upper()] = {
+                            "raw_sym": ss, "side": side, "strike": strike, "dte": dte, "am_settled": is_am
+                        }
+        if not meta:
+            return None
+
+        tok = self._get_quote_token()
+        if not tok:
+            return None
+
+        fields = {"Summary": ["eventSymbol", "openInterest"], "Greeks": ["eventSymbol", "volatility"]}
+        raw_ev: Dict[str, Dict[str, Any]] = {}
+        syms_list = [m["raw_sym"] for m in meta.values()]
+
+        def _num(v):
+            try:
+                f = float(v)
+                return None if (math.isnan(f) or math.isinf(f)) else f
+            except (TypeError, ValueError):
+                return None
+
+        async def _run():
+            async with websockets.connect(tok["dxlink-url"], open_timeout=8) as ws:
+                async def _send(msg):
+                    await ws.send(json.dumps(msg))
+
+                await _send({"type": "SETUP", "channel": 0, "version": "0.1-DXF-JS/0.3.0",
+                             "keepaliveTimeout": 60, "acceptKeepaliveTimeout": 60})
+                deadline = asyncio.get_event_loop().time() + timeout
+                sent_auth = sent_ch = False
+                while True:
+                    have_both = sum(1 for v in raw_ev.values() if "Summary" in v and "Greeks" in v)
+                    if have_both >= len(syms_list) * 0.90:
+                        break
+                    left = deadline - asyncio.get_event_loop().time()
+                    if left <= 0:
+                        break
+                    try:
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=left))
+                    except asyncio.TimeoutError:
+                        break
+                    mt = msg.get("type")
+                    if mt == "AUTH_STATE" and msg.get("state") == "UNAUTHORIZED" and not sent_auth:
+                        sent_auth = True
+                        await _send({"type": "AUTH", "channel": 0, "token": tok["token"]})
+                    elif mt == "AUTH_STATE" and msg.get("state") == "AUTHORIZED" and not sent_ch:
+                        sent_ch = True
+                        await _send({"type": "CHANNEL_REQUEST", "channel": 1, "service": "FEED",
+                                     "parameters": {"contract": "AUTO"}})
+                    elif mt == "CHANNEL_OPENED":
+                        await _send({"type": "FEED_SETUP", "channel": 1, "acceptAggregationPeriod": 0.1,
+                                     "acceptDataFormat": "COMPACT", "acceptEventFields": fields})
+                        await _send({"type": "FEED_SUBSCRIPTION", "channel": 1,
+                                     "add": [{"type": t, "symbol": s} for s in syms_list for t in ("Summary", "Greeks")]})
+                    elif mt == "KEEPALIVE":
+                        await _send({"type": "KEEPALIVE", "channel": 0})
+                    elif mt == "FEED_DATA":
+                        data = msg.get("data") or []
+                        i = 0
+                        while i < len(data) - 1:
+                            et, vals = data[i], data[i + 1]
+                            i += 2
+                            ns = fields.get(et)
+                            if ns and isinstance(vals, list):
+                                for k in range(0, len(vals) - len(ns) + 1, len(ns)):
+                                    row = dict(zip(ns, vals[k:k + len(ns)]))
+                                    key_s = str(row.get("eventSymbol") or "").upper()
+                                    if key_s in meta:
+                                        raw_ev.setdefault(key_s, {})[et] = row[ns[1]]
+
+        try:
+            try:
+                asyncio.get_running_loop()
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(asyncio.run, _run()).result(timeout=timeout + 6)
+            except RuntimeError:
+                asyncio.run(_run())
+        except Exception as e:
+            logger.debug(f"[{sym}] Tastytrade DXLink GEX stream error: {e}")
+            with self._lock:
+                self._quote_token = None
+            return None
+
+        out = []
+        for k_up, m in meta.items():
+            ev = raw_ev.get(k_up) or {}
+            oi = _num(ev.get("Summary"))
+            iv = _num(ev.get("Greeks"))
+            if oi is not None and iv is not None and oi > 0 and iv > 0:
+                out.append({
+                    "side": m["side"],
+                    "strike": m["strike"],
+                    "oi": int(oi),
+                    "iv": float(iv),
+                    "dte": m["dte"],
+                    "am_settled": m["am_settled"],
+                })
+        return (out, spot) if out else None
 
 
 _CLIENT: Optional[TastytradeClient] = None

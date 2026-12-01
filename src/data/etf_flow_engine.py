@@ -710,17 +710,18 @@ def get_regime_config(regime_code: str) -> Dict[str, Any]:
 
 
 def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
-    """Fetch high-precision real-time quotes for the Big 4 ETFs."""
+    """Fetch high-precision real-time quotes for the Big 4 ETFs + cash-index sidecar (SPX/NDX)."""
     out: Dict[str, Dict[str, Any]] = {}
-    
+    all_syms = ETF_SYMBOLS + CASH_INDEX_GEX_SYMBOLS
+
     schwab_batch_ok = False
-    # 1. Primary: Direct Schwab realtime quote batch (4 symbols, ~100ms)
+    # 1. Primary: Single Schwab realtime quote batch (SPY/QQQ/IWM/SMH + $SPX/$NDX, ~100ms)
     try:
         from src.clients.schwab_client import get_realtime_quotes_batch
-        sq_batch = get_realtime_quotes_batch(list(ETF_SYMBOLS))
+        sq_batch = get_realtime_quotes_batch(list(all_syms))
         if sq_batch:
             schwab_batch_ok = True
-            for sym in ETF_SYMBOLS:
+            for sym in all_syms:
                 sq = sq_batch.get(sym, {})
                 px = float(sq.get("last_price") or 0.0)
                 if px > 0:
@@ -741,18 +742,19 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
                         "flow_pressure": pressure,
                         "is_extended_hours": bool(sq.get("is_extended_hours")),
                     }
-            if len(out) == len(ETF_SYMBOLS):
+            if len(out) == len(all_syms):
                 return out
     except Exception as e:
         logger.debug(f"Direct Schwab ETF batch quote fallback: {e}")
 
-    # 2. Fallback: QuoteRouter hierarchy (skip re-hitting Schwab 4x sequentially if batch just timed out)
+    # 2. Fallback: QuoteRouter hierarchy (Tastytrade DXLink -> Alpaca -> Yahoo -> yfinance;
+    # skip re-hitting Schwab sequentially if batch just timed out).
     from src.clients.quote_router import get_quote_router
     router = get_quote_router()
-    for sym in ETF_SYMBOLS:
+    for sym in all_syms:
         if sym in out:
             continue
-        qd = router.get_watchlist_quote(sym, prefer_schwab=schwab_batch_ok)
+        qd = router.get_index_quote(sym) if sym in CASH_INDEX_GEX_SYMBOLS else router.get_watchlist_quote(sym, prefer_schwab=schwab_batch_ok)
         if qd and qd.last_price > 0:
             bid = qd.bid if qd.bid > 0 else qd.last_price
             ask = qd.ask if qd.ask > 0 else qd.last_price
@@ -774,7 +776,7 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
                 "flow_pressure": pressure,
                 "is_extended_hours": bool(getattr(qd, "is_extended_hours", False)),
             }
-        else:
+        elif sym in ETF_SYMBOLS:
             out[sym] = {
                 "symbol": sym,
                 "spot": 0.0,
@@ -885,13 +887,15 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             prev_gex = dict(_GEX_STORE)
             prev_opt = dict(_OPTIONS_FLOW_STORE)
             prev_etfs = dict((_CACHED_MATRIX or {}).get("etfs") or {})
-        prev_index_recs: Dict[str, Any] = {}
-        if not prev_etfs:
-            # Cold start: seed last-good per-symbol rows from the disk matrix (any age)
-            # so a first-poll provider blip doesn't blank GEX/flow cards.
+            prev_index_recs = dict((_CACHED_MATRIX or {}).get("index_gex") or {})
+        if not prev_etfs or not prev_index_recs:
+            # Cold start (or warm cache missing index_gex): seed last-good rows from disk
+            # so a transient provider blip doesn't blank GEX/flow cards.
             _disk_seed = _load_disk_cache(max_age=86400.0) or {}
-            prev_etfs = dict(_disk_seed.get("etfs") or {})
-            prev_index_recs = dict(_disk_seed.get("index_gex") or {})
+            if not prev_etfs:
+                prev_etfs = dict(_disk_seed.get("etfs") or {})
+            if not prev_index_recs:
+                prev_index_recs = dict(_disk_seed.get("index_gex") or {})
 
         # Run needed network fetches concurrently outside _LOCK
         futs: Dict[str, concurrent.futures.Future] = {}
@@ -940,16 +944,16 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
         if need_flow:
             fresh_quotes = futs["quotes"].result() or {}
             quotes: Dict[str, Any] = {}
-            for sym in ETF_SYMBOLS:
+            for sym in ETF_SYMBOLS + CASH_INDEX_GEX_SYMBOLS:
                 fq = fresh_quotes.get(sym) or {}
-                pq = prev_etfs.get(sym) or {}
+                pq = (prev_etfs.get(sym) if sym in ETF_SYMBOLS else prev_index_recs.get(sym)) or {}
                 if float(fq.get("spot") or 0.0) > 0 or float(pq.get("spot") or 0.0) <= 0:
                     quotes[sym] = fq
                 else:
                     quotes[sym] = {**pq, "stale_quote": True}
             has_any_quote = any(float((fresh_quotes.get(s) or {}).get("spot") or 0.0) > 0 for s in ETF_SYMBOLS)
         else:
-            quotes = prev_etfs
+            quotes = {**prev_index_recs, **prev_etfs}
             has_any_quote = False
 
         prev_matrix = _CACHED_MATRIX
@@ -1043,9 +1047,8 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                 },
             }
 
-        # Cash-index gamma sidecar records (SPX/NDX): same gex/intraday_gex record shape as the
-        # ETF rows so _gex_from_record rehydration and the desk tape render them identically.
-        # No quotes/options_flow/index_setup — cash indexes print no volume and no flow tape.
+        # Cash-index gamma sidecar records (SPX/NDX): live 15s spot/change from Schwab/Tastytrade
+        # paired with 0-1DTE + 45DTE gamma walls/flip. No options_flow or OR/VWAP structure (no volume).
         index_gex: Dict[str, Any] = {}
         for sym in CASH_INDEX_GEX_SYMBOLS:
             g = merged_gex.get(sym)
@@ -1055,9 +1058,14 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             xi_reg, xi_flip, xi_cw, xi_pw, xi_net = _resolve_gex_profile(g, prefer_intraday=True, strict_scope=True)
             if x_regime == "UNKNOWN" and xi_reg == "UNKNOWN":
                 continue
+            q = quotes.get(sym) or {}
+            live_spot = float(q.get("spot") or 0.0)
             index_gex[sym] = {
                 "symbol": sym,
-                "spot": float(g.get("spot") or 0.0),
+                "spot": live_spot if live_spot > 0 else float(g.get("spot") or 0.0),
+                "change_pct_1d": _chg_if_valid(q),
+                "source": q.get("source") or str(g.get("source") or "UNKNOWN").upper(),
+                "stale_quote": bool(q.get("stale_quote")),
                 "gex_stale": bool(g.get("stale")),
                 "gex": {
                     "regime": x_regime,
