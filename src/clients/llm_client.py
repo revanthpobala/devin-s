@@ -893,7 +893,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_macro_etf_flow",
-            "description": "Fetches the Big 4 Macro ETF Flow & Dealer Gamma Exposure matrix across SPY, QQQ, IWM, and SMH (gamma flips, call/put walls, intermarket spreads, options flow regimes) plus the Index Trade Structure per ETF: session VWAP, 15m Opening Range, prior-day high/low, RVOL, expected-move guard, timing gate, and the intraday (0-2DTE) + swing (14-45DTE) plan state with entry/stop/target and MEASURED/UNMEASURED verdicts. Use when the user asks about macro market regime, index options flow, index trade plans, VWAP/opening-range levels, whether an index setup is armed/blocked/triggered, semiconductor drag, or market-wide positioning.",
+            "description": "Fetches the Big 4 Macro ETF Flow & Dealer Gamma Exposure matrix across SPY, QQQ, IWM, and SMH (gamma flips, call/put walls, intermarket spreads, options flow regimes) plus the SPX/NDX cash-index gamma sidecar (the deepest dealer books: 0-1DTE and 45DTE flips and walls — levels only, no volume/structure) plus the Index Trade Structure per ETF: session VWAP, 15m Opening Range, prior-day high/low, RVOL, expected-move guard, timing gate, and the intraday (0-2DTE) + swing (14-45DTE) plan state with entry/stop/target and MEASURED/UNMEASURED verdicts. Use when the user asks about macro market regime, index options flow, index trade plans, VWAP/opening-range levels, whether an index setup is armed/blocked/triggered, semiconductor drag, or market-wide positioning.",
             "parameters": {
                 "type": "object",
                 "properties": {},

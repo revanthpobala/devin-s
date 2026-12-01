@@ -708,6 +708,10 @@ _CHAIN_FETCH_SEQ = 0
 _CHAIN_RAW_TTL_RTH = 60.0
 _CHAIN_RAW_TTL_CLOSED = 900.0  # chains are static outside RTH; don't spam re-downloads
 
+# Cash indexes trade no shares: the chains endpoint addresses them with a $ prefix
+# (post-TDA format, e.g. "$SPX" not "$SPX.X"). Canonical symbol -> Schwab chain symbol.
+CHAIN_INDEX_SYMBOLS = {"SPX": "$SPX", "NDX": "$NDX"}
+
 
 def _market_hours_now() -> bool:
     try:
@@ -728,7 +732,8 @@ def fetch_schwab_option_chain_raw(sym: str, strike_count: int = 100, days_out: i
     failure; callers check data['status']. Concurrent callers (including force_refresh)
     for the same key coalesce onto a single in-flight request."""
     global _CHAIN_FETCH_SEQ
-    schwab_sym = sym.upper().strip().replace(".", "/")
+    schwab_sym = sym.upper().strip().replace(".", "/").lstrip("^")
+    schwab_sym = CHAIN_INDEX_SYMBOLS.get(schwab_sym, schwab_sym)
     key = f"{schwab_sym}:{strike_count}:{days_out}"
     ttl = _CHAIN_RAW_TTL_RTH if _market_hours_now() else _CHAIN_RAW_TTL_CLOSED
     hit = _CHAIN_RAW_CACHE.get(key)

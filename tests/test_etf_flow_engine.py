@@ -791,3 +791,46 @@ def test_options_flow_no_internal_contradictions():
     assert "BLOCKED" in z_closed["verdict_label"]
 
 
+def test_cash_index_gex_sidecar_in_matrix():
+    """SPX/NDX ride the GEX poll as a sidecar: index_gex records in the matrix (both scopes),
+    never ETF membership, and stale retention when a later poll fails to refresh them."""
+    live = {s: {"spot": 700.0, "bid": 699.9, "ask": 700.1, "spread": 0.2, "change_pct_1d": 1.0,
+                "volume": 1000, "flow_pressure": "NEUTRAL", "quote_location": 0.5, "source": "SCHWAB"}
+            for s in etf_flow_engine.ETF_SYMBOLS}
+    gex = {s: {"status": "ok", "spot": 700.0,
+               "swing": {"regime": "LONG_GAMMA", "gamma_flip": 690.0, "call_wall": 720.0, "put_wall": 680.0}}
+           for s in etf_flow_engine.ETF_SYMBOLS}
+    gex["SPX"] = {"status": "ok", "spot": 6850.0,
+                  "swing": {"regime": "LONG_GAMMA", "gamma_flip": 6800.0, "call_wall": 6900.0, "put_wall": 6700.0},
+                  "intraday": {"regime": "SHORT_GAMMA", "gamma_flip": 6840.0, "call_wall": 6875.0, "put_wall": 6825.0}}
+    gex["NDX"] = {"status": "ok", "spot": 25200.0,
+                  "swing": {"regime": "SHORT_GAMMA", "gamma_flip": 25000.0, "call_wall": 25500.0, "put_wall": 24800.0}}
+    with patch.object(etf_flow_engine, "fetch_etf_quotes", return_value=live), \
+         patch.object(etf_flow_engine, "fetch_etf_gex_batch", return_value=gex), \
+         patch.object(etf_flow_engine, "fetch_etf_options_flow", return_value={}), \
+         patch.object(etf_flow_engine, "_market_open_now", return_value=True), \
+         patch.object(etf_flow_engine, "_load_disk_cache", return_value=None), \
+         patch.object(etf_flow_engine, "_save_disk_cache"):
+        mat = etf_flow_engine.poll_cycle(force_flow=True, force_gex=True)
+
+    assert "SPX" not in mat["etfs"] and "NDX" not in mat["etfs"]
+    spx = mat["index_gex"]["SPX"]
+    assert spx["spot"] == 6850.0
+    assert spx["gex"]["regime"] == "LONG_GAMMA" and spx["gex"]["gamma_flip"] == 6800.0
+    assert spx["gex"]["call_wall"] == 6900.0 and spx["gex"]["put_wall"] == 6700.0
+    assert spx["intraday_gex"]["regime"] == "SHORT_GAMMA" and spx["intraday_gex"]["gamma_flip"] == 6840.0
+    assert mat["index_gex"]["NDX"]["gex"]["regime"] == "SHORT_GAMMA"
+
+    summary = etf_flow_engine.get_etf_regime_summary(mat)
+    assert "SPX (cash index)" in summary and "6840.00" in summary
+
+    # Later poll drops SPX/NDX entirely (chain timeout): last-good carries them, flagged stale.
+    with patch.object(etf_flow_engine, "fetch_etf_gex_batch", return_value={}), \
+         patch.object(etf_flow_engine, "fetch_etf_quotes", return_value=live), \
+         patch.object(etf_flow_engine, "fetch_etf_options_flow", return_value={}), \
+         patch.object(etf_flow_engine, "_market_open_now", return_value=True), \
+         patch.object(etf_flow_engine, "_load_disk_cache", return_value=None), \
+         patch.object(etf_flow_engine, "_save_disk_cache"):
+        mat2 = etf_flow_engine.poll_cycle(force_flow=True, force_gex=True)
+    assert mat2["index_gex"]["SPX"]["gex"]["gamma_flip"] == 6800.0
+    assert mat2["index_gex"]["SPX"]["gex_stale"] is True

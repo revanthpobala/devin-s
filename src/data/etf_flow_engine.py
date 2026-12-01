@@ -36,6 +36,13 @@ logger = logging.getLogger(__name__)
 # The Big 4 Macro ETFs — strictly enforced universe to protect system and network I/O
 ETF_SYMBOLS: Tuple[str, ...] = ("SPY", "QQQ", "IWM", "SMH")
 
+# Cash-index gamma sidecar: GEX-only polling (never quotes/flow/trade-engine membership —
+# cash indexes print no volume, so VWAP/RVOL structure cannot exist for them). SPX/NDX are
+# where index dealer gamma actually concentrates, and their chains are the deepest 0DTE
+# books in the world; the flip/walls contextualize the ETF tiles and append to the same
+# gex_ledger for later scoring.
+CASH_INDEX_GEX_SYMBOLS: Tuple[str, ...] = ("SPX", "NDX")
+
 _ET = ZoneInfo("America/New_York")
 
 
@@ -798,8 +805,8 @@ def fetch_etf_gex_batch(force: bool = False) -> Dict[str, Any]:
             return sym, None
 
     out: Dict[str, Any] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        futures = {executor.submit(_fetch_one_gex, sym): sym for sym in ETF_SYMBOLS}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {executor.submit(_fetch_one_gex, sym): sym for sym in ETF_SYMBOLS + CASH_INDEX_GEX_SYMBOLS}
         for future in concurrent.futures.as_completed(futures):
             sym, res = future.result()
             out[sym] = res
@@ -878,10 +885,13 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             prev_gex = dict(_GEX_STORE)
             prev_opt = dict(_OPTIONS_FLOW_STORE)
             prev_etfs = dict((_CACHED_MATRIX or {}).get("etfs") or {})
+        prev_index_recs: Dict[str, Any] = {}
         if not prev_etfs:
             # Cold start: seed last-good per-symbol rows from the disk matrix (any age)
             # so a first-poll provider blip doesn't blank GEX/flow cards.
-            prev_etfs = dict(((_load_disk_cache(max_age=86400.0) or {}).get("etfs") or {}))
+            _disk_seed = _load_disk_cache(max_age=86400.0) or {}
+            prev_etfs = dict(_disk_seed.get("etfs") or {})
+            prev_index_recs = dict(_disk_seed.get("index_gex") or {})
 
         # Run needed network fetches concurrently outside _LOCK
         futs: Dict[str, concurrent.futures.Future] = {}
@@ -900,10 +910,10 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
         if need_gex:
             fresh_gex = futs["gex"].result() or {}
             merged_gex = {}
-            for sym in ETF_SYMBOLS:
+            for sym in ETF_SYMBOLS + CASH_INDEX_GEX_SYMBOLS:
                 v = fresh_gex.get(sym)
                 if v is None:
-                    v = prev_gex.get(sym) or _gex_from_record(prev_etfs.get(sym))
+                    v = prev_gex.get(sym) or _gex_from_record(prev_etfs.get(sym) or prev_index_recs.get(sym))
                     if v is not None:
                         v = {**v, "stale": True}
                 merged_gex[sym] = v
@@ -1033,6 +1043,38 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                 },
             }
 
+        # Cash-index gamma sidecar records (SPX/NDX): same gex/intraday_gex record shape as the
+        # ETF rows so _gex_from_record rehydration and the desk tape render them identically.
+        # No quotes/options_flow/index_setup — cash indexes print no volume and no flow tape.
+        index_gex: Dict[str, Any] = {}
+        for sym in CASH_INDEX_GEX_SYMBOLS:
+            g = merged_gex.get(sym)
+            if not g:
+                continue
+            x_regime, x_flip, x_cw, x_pw, x_net = _resolve_gex_profile(g, strict_scope=False)
+            xi_reg, xi_flip, xi_cw, xi_pw, xi_net = _resolve_gex_profile(g, prefer_intraday=True, strict_scope=True)
+            if x_regime == "UNKNOWN" and xi_reg == "UNKNOWN":
+                continue
+            index_gex[sym] = {
+                "symbol": sym,
+                "spot": float(g.get("spot") or 0.0),
+                "gex_stale": bool(g.get("stale")),
+                "gex": {
+                    "regime": x_regime,
+                    "net_gex_usd_per_1pct": x_net,
+                    "gamma_flip": x_flip,
+                    "call_wall": x_cw,
+                    "put_wall": x_pw,
+                },
+                "intraday_gex": {
+                    "regime": xi_reg,
+                    "net_gex_usd_per_1pct": xi_net,
+                    "gamma_flip": xi_flip,
+                    "call_wall": xi_cw,
+                    "put_wall": xi_pw,
+                },
+            }
+
         # Index trade structure (VWAP / OR / PDH-PDL / EM guard / timing gates / swing rules).
         # 30s structural cache inside; trigger dispatch is deduped per (symbol, rule, side, day).
         try:
@@ -1116,6 +1158,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
             "semi_lead_spread": semi_lead,
             "breadth_lead_spread": breadth_lead,
             "etfs": etf_records,
+            "index_gex": index_gex,
             "flow_ttl_sec": FLOW_CACHE_TTL_SEC,
             "gex_ttl_sec": GEX_CACHE_TTL_SEC,
         }
@@ -1173,13 +1216,14 @@ def get_etf_matrix(force_refresh: bool = False) -> Dict[str, Any]:
                     mtime = time.time()
                 _LAST_FLOW_POLL = mtime
                 disk_etfs = disk_data.get("etfs") or {}
-                for sym in ETF_SYMBOLS:
-                    rec = disk_etfs.get(sym) or {}
+                disk_gex_recs = {**(disk_data.get("index_gex") or {}), **disk_etfs}
+                for sym in ETF_SYMBOLS + CASH_INDEX_GEX_SYMBOLS:
+                    rec = disk_gex_recs.get(sym) or {}
                     if sym not in _GEX_STORE:
                         gx_r = _gex_from_record(rec)
                         if gx_r:
                             _GEX_STORE[sym] = gx_r
-                    if sym not in _OPTIONS_FLOW_STORE and rec.get("options_flow"):
+                    if sym in ETF_SYMBOLS and sym not in _OPTIONS_FLOW_STORE and rec.get("options_flow"):
                         _OPTIONS_FLOW_STORE[sym] = rec["options_flow"]
                 if _GEX_STORE and _LAST_GEX_ATTEMPT <= 0:
                     _LAST_GEX_ATTEMPT = mtime
@@ -1331,6 +1375,33 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
                 lines.append(
                     f"   Swing Condor (14-45DTE): {scp['state']}{sc_legs} [{scp.get('verdict', 'UNMEASURED')}] {scp.get('why', '')}"
                 )
+
+    # Cash-index gamma sidecar: SPX/NDX carry the deepest dealer-gamma books in the world
+    # (no volume/flow tape exists for a cash index, so there is no structure block).
+    def _gex_scope_str(g: Dict[str, Any]) -> str:
+        regime = g.get("regime", "UNKNOWN")
+        flip = g.get("gamma_flip")
+        flip_str = f"${float(flip):.2f}" if flip is not None else "None"
+        cw, pw = g.get("call_wall"), g.get("put_wall")
+        cw_str = f"${float(cw):.1f}" if cw is not None else "None"
+        pw_str = f"${float(pw):.1f}" if pw is not None else "None"
+        return f"{regime} (Flip: {flip_str}) | Call Wall: {cw_str} | Put Wall: {pw_str}"
+
+    for sym in CASH_INDEX_GEX_SYMBOLS:
+        ix = (mat.get("index_gex") or {}).get(sym) or {}
+        if not ix:
+            continue
+        spot = float(ix.get("spot") or 0.0)
+        stale_tag = " [stale]" if ix.get("gex_stale") else ""
+        parts = []
+        ig = ix.get("intraday_gex") or {}
+        if ig.get("regime") and ig.get("regime") != "UNKNOWN":
+            parts.append(f"0-1DTE: {_gex_scope_str(ig)}")
+        g = ix.get("gex") or {}
+        if g.get("regime") and g.get("regime") != "UNKNOWN":
+            parts.append(f"45DTE: {_gex_scope_str(g)}")
+        if parts:
+            lines.append(f"• {sym} (cash index): ${spot:.2f}{stale_tag} | " + " | ".join(parts))
 
     return "\n".join(lines)
 

@@ -167,9 +167,12 @@ def _schwab_contracts(ticker: str, force_refresh: bool = False) -> Optional[tupl
     return (out, spot) if out and spot > 0 else None
 
 
+_YF_INDEX_SYMBOLS = {"SPX": "^SPX", "NDX": "^NDX"}
+
+
 def _yfinance_contracts(ticker: str) -> Optional[tuple]:
     import yfinance as yf
-    t = yf.Ticker(ticker)
+    t = yf.Ticker(_YF_INDEX_SYMBOLS.get(ticker.upper(), ticker))
     spot = float(t.fast_info["last_price"])
     today = date.today()
     out = []
