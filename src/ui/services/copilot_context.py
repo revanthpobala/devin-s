@@ -398,7 +398,7 @@ def _detect_ticker_metadata(question: str, explicit_ticker: str = None, history:
         "PAIR", "PAIRS", "SWAP", "SWAPS", "ALPHA", "BETA", "SENSE", "REASON",
         "CASH", "PAY", "JOB", "GROW", "FUND", "LOT", "COST", "RUN", "CARE", "CARD", "FAST", "TRIP",
         "HELP", "SAVE", "DEBT", "RATE", "REST", "FEEL", "TALK", "READ", "RICH", "POOR", "DEAL",
-        "FINE", "BACK", "STAY", "WAIT", "JUMP", "SEND", "WISH", "MEET", "GAIN", "LOSS"
+        "FINE", "BACK", "STAY", "WAIT", "JUMP", "SEND", "WISH", "MEET", "GAIN", "LOSS", "HERE"
     }
 
     # 5a. First check standalone known ticker tokens (e.g. WMT, AAPL, NVDA, GOOGL)

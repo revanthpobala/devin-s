@@ -7,6 +7,7 @@ instead of model synthesis.
 
 from __future__ import annotations
 
+import re
 from typing import Dict, Optional
 
 WATCHLIST_ACTION_PHRASES = (
@@ -22,11 +23,14 @@ WATCHLIST_ACTION_PHRASES = (
 WATCHLIST_STATUSES = ("IN_ZONE", "STALKING", "IN_TRADE", "TARGET_HIT", "INVALIDATED", "LONG_TERM_WATCH", "SKIPPED_NO_PLAN")
 WATCHLIST_LANES = ("RR_SETUP_STRONG", "RR_SETUP", "RR_NO_PB", "CODE20", "OVERSOLD", "COIL", "MOMENTUM_BREAKOUT", "LONG_TERM_COMPOUNDER", "WATCH_SHADOW")
 WATCHLIST_VERDICTS = ("ENTER", "ARMED", "STALK", "WATCH", "HOLD", "TRIM", "SKIP")
+_DIRECT_WATCHLIST_QUESTION_RE = re.compile(
+    r"^what(?:'s|\s+is)\s+(?:on|in)\s+(?:my\s+|the\s+)?watch ?list\b"
+)
 
 
 def watchlist_query(question: str) -> Optional[Dict[str, str]]:
     """Parse a Watchlist action/decision list request; None for general market questions."""
-    q = " ".join(str(question or "").lower().split())
+    q = " ".join(str(question or "").lower().replace("’", "'").split())
     if not q:
         return None
     has_watchlist = ("watchlist" in q or "watch list" in q)
@@ -36,12 +40,19 @@ def watchlist_query(question: str) -> Optional[Dict[str, str]]:
     verdict = None
     if action is None:
         verdict = next((v for v in WATCHLIST_VERDICTS if v.lower() in q.split()), None)
-    list_words = ("stocks", "names", "list", "watchlist", "watch list", "which", "show me")
-    has_list_word = any(w in q for w in list_words)
+    list_words = ("stock", "stocks", "name", "names", "list", "show me")
+    has_list_word = any(re.search(rf"\b{re.escape(w)}\b", q) for w in list_words)
+    has_filter_question = bool(
+        re.match(r"^(?:what(?:'s|\s+is)|which)\b", q)
+        and has_watchlist
+        and (action or status or verdict or lane)
+    )
+    has_watchlist_shorthand = q.rstrip("?") in ("watchlist", "watch list", "my watchlist", "the watchlist")
+    has_direct_watchlist_question = bool(_DIRECT_WATCHLIST_QUESTION_RE.search(q)) or has_filter_question or has_watchlist_shorthand
     has_lane_intent = bool(lane) and any(w in q for w in ("armed", "stalking", "hold", "enter", "watch"))
     if not (has_watchlist or action or has_lane_intent):
         return None
-    if not (has_list_word or has_lane_intent):
+    if not (has_list_word or has_lane_intent or has_direct_watchlist_question):
         return None
     return {
         "action": action or "ALL",

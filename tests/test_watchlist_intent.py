@@ -39,3 +39,25 @@ def test_watchlist_list_intent():
     q = watchlist_query("only the watchlist list")
     assert q is not None
     assert q["action"] == "ALL"
+
+
+def test_direct_watchlist_question_intent():
+    q = watchlist_query("what's on my watchlist?")
+    assert q is not None
+    assert q["action"] == "ALL"
+    assert watchlist_query("what’s on my watchlist?") is not None
+
+    shorthand = watchlist_query("watchlist?")
+    assert shorthand is not None
+    assert shorthand["action"] == "ALL"
+
+
+def test_watchlist_status_question_intent():
+    q = watchlist_query("what's STALKING in the watchlist?")
+    assert q is not None
+    assert q["status"] == "STALKING"
+
+
+def test_casual_watchlist_mentions_are_not_routed():
+    assert watchlist_query("Feeling stupid that I missed IREN, CBRS which were on my watchlist") is None
+    assert watchlist_query("I missed CBRS on my watchlist") is None

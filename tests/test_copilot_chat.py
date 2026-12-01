@@ -137,6 +137,20 @@ def test_copilot_python_math_execution():
     assert res["duration_ms"] >= 0
 
 
+def test_conversational_here_is_not_ticker():
+    meta = _detect_ticker_metadata("Any good stocks to buy here?")
+    assert meta["primary_ticker"] == "GENERAL"
+
+    explicit = _detect_ticker_metadata("What about $HERE?")
+    assert explicit["primary_ticker"] == "HERE"
+    assert explicit["is_explicit"] is True
+
+
+def test_missed_watchlist_names_keep_both_tickers():
+    meta = _detect_ticker_metadata("Feeling stupid that I missed IREN, CBRS which were on my watchlist")
+    assert meta["tickers"][:2] == ["IREN", "CBRS"]
+
+
 def test_ticker_verification_and_confirmation():
     # 1. Inferred ticker from conversational text
     meta_inferred = _detect_ticker_metadata("ui path is na example. check the latest quote")
