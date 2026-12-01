@@ -1114,7 +1114,7 @@ def intake_daily_measured_scan(req: Optional[IntakeScanRequest] = None):
     from pathlib import Path
     from src import config
     from src.logic.actionable_gate import is_actionable, gate_inputs_from_datawindow
-    from src.data.csv_adapter import parse_csv_datawindow
+    from src.data.csv_adapter import csv_to_datawindow
 
     date_str = (req.date if req and req.date else None) or get_eastern_date_str()
     if req and req.folder_path:
@@ -1180,7 +1180,7 @@ def intake_daily_measured_scan(req: Optional[IntakeScanRequest] = None):
             continue
         processed_tickers.add(ticker)
         try:
-            dw_dict = parse_csv_datawindow(cf)
+            dw_dict, _, _, _ = csv_to_datawindow(str(cf), ticker=ticker)
             if dw_dict:
                 gate_in = gate_inputs_from_datawindow(dw_dict)
                 price = gate_in.get("price") or dw_dict.get("Close") or dw_dict.get("close")
