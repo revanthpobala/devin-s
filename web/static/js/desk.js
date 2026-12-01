@@ -2398,6 +2398,72 @@ window.AppDesk = {
       `;
     }).join('');
 
+    // Cash-index gamma strip (SPX/NDX): the deepest dealer-gamma books in the world.
+    // GEX-only sidecar — cash indexes print no volume, so no flow tape or OR/VWAP structure exists.
+    const indexGex = flowObj.index_gex || {};
+    const cashNames = { SPX: 'S&P 500 Cash Index', NDX: 'Nasdaq 100 Cash Index' };
+    const cashStripHtml = (flowObj.index_gex && Object.keys(indexGex).length) ? `
+      <div style="background:var(--bg-card); border:1px solid rgba(124,58,237,0.35); border-radius:10px; padding:12px 14px; box-shadow:var(--shadow-card);">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+          <span style="font-size:14px;">🏛️</span>
+          <span style="font-size:11px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">CASH INDEX GAMMA (SPX · NDX) — deepest dealer book, descriptive only</span>
+          <span style="font-size:9.5px; color:var(--text-dim); font-family:var(--font-mono);">no volume tape exists for a cash index — levels only, no OR/VWAP structure</span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px;">
+          ${['SPX', 'NDX'].map(sym => {
+            const ix = indexGex[sym] || null;
+            if (!ix) {
+              return `
+                <div style="background:var(--bg-main); border:1px dashed var(--border); border-radius:8px; padding:10px 12px; font-size:10.5px; color:var(--text-dim); font-family:var(--font-mono);">
+                  <b style="color:var(--cyan);">${sym}</b> ${cashNames[sym]} — chain unavailable
+                </div>`;
+            }
+            const xspot = Number(ix.spot || 0);
+            const xg = ix.gex || {};
+            const xig = ix.intraday_gex || {};
+            const xHasIg = xig.regime && xig.regime !== 'UNKNOWN';
+            const xGRegime = xg.regime || 'UNKNOWN';
+            const xIgRegime = xig.regime || 'UNKNOWN';
+            const xflip = xg.gamma_flip != null ? Number(xg.gamma_flip) : null;
+            const xcw = xg.call_wall != null ? Number(xg.call_wall) : null;
+            const xpwn = xg.put_wall != null ? Number(xg.put_wall) : null;
+            const xiflip = xig.gamma_flip != null ? Number(xig.gamma_flip) : null;
+            const xicw = xig.call_wall != null ? Number(xig.call_wall) : null;
+            const xipw = xig.put_wall != null ? Number(xig.put_wall) : null;
+            const xDist = (xflip && xspot > 0) ? ((xspot - xflip) / xflip) * 100 : null;
+            const xPillCls = (r) => r === 'LONG_GAMMA' ? 'green' : (r === 'SHORT_GAMMA' ? 'red' : '');
+            return `
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:6px;">
+                <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:6px;">
+                  <div style="display:flex; align-items:baseline; gap:7px;">
+                    <span style="font-family:var(--font-mono); font-size:13px; font-weight:900; color:var(--cyan);">${sym}</span>
+                    <span style="font-size:9.5px; color:var(--text-muted); font-weight:700;">${cashNames[sym]}</span>
+                    ${ix.gex_stale ? '<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid var(--amber); color:var(--amber); padding:0 5px;">STALE</span>' : ''}
+                  </div>
+                  <span style="font-family:var(--font-mono); font-size:14px; font-weight:900; color:var(--text-main);">${xspot > 0 ? xspot.toFixed(2) : '—'}</span>
+                </div>
+                ${xHasIg ? `
+                <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:10.5px;">
+                  <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--cyan);">0-1 DTE</span>
+                  <span class="pill ${xPillCls(xIgRegime)}" style="font-size:9px; font-weight:800;">${xIgRegime}</span>
+                  <span>Flip: <b>${xiflip != null ? xiflip.toFixed(0) : 'None'}</b></span>
+                  <span>P: <b style="color:var(--green);">${xipw != null ? xipw.toFixed(0) : '–'}</b> · C: <b style="color:var(--rose-light);">${xicw != null ? xicw.toFixed(0) : '–'}</b></span>
+                </div>` : ''}
+                <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:10.5px;">
+                  <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">45 DTE</span>
+                  <span class="pill ${xPillCls(xGRegime)}" style="font-size:9px; font-weight:800;">${xGRegime}</span>
+                  <span>Flip: <b>${xflip != null ? xflip.toFixed(0) : 'None'}</b></span>
+                  <span>P: <b style="color:var(--green);">${xpwn != null ? xpwn.toFixed(0) : '–'}</b> · C: <b style="color:var(--rose-light);">${xcw != null ? xcw.toFixed(0) : '–'}</b></span>
+                </div>
+                ${xDist != null ? `
+                <div style="font-size:10px; font-family:var(--font-mono); font-weight:800; color:${xDist >= 0 ? 'var(--green)' : 'var(--rose-light)'};">
+                  ${xDist >= 0 ? '▲ +' : '▼ '}${xDist.toFixed(2)}% ${xDist >= 0 ? 'above' : 'below'} 45DTE flip${(xpwn != null && xcw != null && xpwn < xcw) ? ` · box ${xpwn.toFixed(0)}–${xcw.toFixed(0)}` : ''}
+                </div>` : ''}
+              </div>`;
+          }).join('')}
+        </div>
+      </div>` : '';
+
     return `
       <div style="display:flex; flex-direction:column; gap:16px;">
         <!-- Master Regime Hero Card -->
@@ -2509,6 +2575,8 @@ window.AppDesk = {
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:14px;">
           ${cardsHtml}
         </div>
+
+        ${cashStripHtml}
 
         <!-- Institutional Cheat Sheet -->
         <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:14px 18px; font-size:11.5px; color:var(--text-muted); line-height:1.6;">
