@@ -22,7 +22,11 @@ MAX_BAR_GAP_DAYS = 4.0
 
 
 def is_young_stock(ticker: Optional[str], nrows: int) -> bool:
-    """Check if ticker has fewer than MIN_ROWS (260) total historical bars in market existence (recent IPO / listing)."""
+    """Check if ticker has fewer than MIN_ROWS (260) total historical bars in market existence (recent IPO / listing).
+
+    Also requires the CSV to hold ~all of those bars: a materially shorter export is a
+    partial chart load, not a young stock, and must still trip the row-depth guard.
+    """
     if not ticker:
         return False
     t_clean = str(ticker).upper().strip()
@@ -34,8 +38,11 @@ def is_young_stock(ticker: Optional[str], nrows: int) -> bool:
         # 2y (~500 bars) is decision-equivalent to period="max" for the MIN_ROWS=260 test,
         # without downloading a decade of history to answer a yes/no question.
         hist = yf.Ticker(yf_sym).history(period="2y")
-        if 0 < len(hist) < MIN_ROWS:
-            return True
+        n_avail = len(hist)
+        if 0 < n_avail < MIN_ROWS:
+            # Tolerate a couple of bars of source lag (or 10% on longer histories),
+            # but reject a materially truncated export of a young stock.
+            return nrows >= n_avail - max(2, n_avail // 10)
     except Exception:
         pass
     return False

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 import pandas as pd
-from src.data.csv_adapter import csv_to_datawindow
+from src.data.csv_adapter import csv_to_datawindow, is_young_stock
 
 
 def _make_dummy_df(nrows=280):
@@ -208,6 +208,32 @@ class TestCSVAdapter(unittest.TestCase):
                 snapshot, hist_df, realvol_10d, ret_10d = csv_to_datawindow(csv_path, json_path, ticker="ANT")
                 self.assertEqual(len(hist_df), 7)
                 self.assertIsNotNone(snapshot)
+
+    def test_young_stock_requires_complete_export(self):
+        """A short market history only counts when the CSV holds ~all of its bars."""
+        def _hist(n):
+            return pd.DataFrame(
+                {"Close": [100.0] * n},
+                index=pd.date_range("2026-09-01", periods=n, freq="B"),
+            )
+
+        with patch("yfinance.Ticker") as ticker:
+            ticker.return_value.history.return_value = _hist(7)
+            self.assertTrue(is_young_stock("ANT", 7))
+
+            # One bar of source lag must not reject a fresh listing.
+            ticker.return_value.history.return_value = _hist(8)
+            self.assertTrue(is_young_stock("ANT", 7))
+
+            ticker.return_value.history.return_value = _hist(60)
+            self.assertTrue(is_young_stock("XYZ", 55))
+            self.assertFalse(is_young_stock("XYZ", 7))
+
+            ticker.return_value.history.return_value = _hist(113)
+            self.assertFalse(is_young_stock("XYZ", 40))
+
+            ticker.return_value.history.return_value = _hist(300)
+            self.assertFalse(is_young_stock("AAPL", 7))
 
     def test_mature_stock_rejected_with_less_than_260_rows(self):
         """A mature stock with 113 rows should raise ValueError: expected at least 260."""
