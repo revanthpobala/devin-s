@@ -196,6 +196,19 @@ class TestCSVAdapter(unittest.TestCase):
                 self.assertEqual(len(hist_df), 113)
                 self.assertIsNotNone(snapshot)
 
+    def test_brand_new_ipo_allowed_with_single_digit_rows(self):
+        """A brand-new IPO with only 7 bars (e.g. ANT) should parse instead of crashing the scrape."""
+        df = _make_dummy_df(nrows=7)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "ANT_datawindow.csv")
+            json_path = os.path.join(tmpdir, "ANT_datawindow.json")
+            df.to_csv(csv_path, index=False)
+
+            with patch("src.data.csv_adapter.is_young_stock", return_value=True):
+                snapshot, hist_df, realvol_10d, ret_10d = csv_to_datawindow(csv_path, json_path, ticker="ANT")
+                self.assertEqual(len(hist_df), 7)
+                self.assertIsNotNone(snapshot)
+
     def test_mature_stock_rejected_with_less_than_260_rows(self):
         """A mature stock with 113 rows should raise ValueError: expected at least 260."""
         df = _make_dummy_df(nrows=113)

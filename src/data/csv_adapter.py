@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 
 MIN_COLS = 60
 MIN_ROWS = 260
-MIN_ROWS_YOUNG = 40
 MAX_BAR_GAP_DAYS = 4.0
 
 
@@ -48,7 +47,7 @@ def verify_csv_integrity(df: pd.DataFrame, ticker: Optional[str] = None) -> Tupl
     if ncols < MIN_COLS:
         raise ValueError(f"CSV has {ncols} columns, expected at least {MIN_COLS}")
     if nrows < MIN_ROWS:
-        if nrows >= MIN_ROWS_YOUNG and is_young_stock(ticker, nrows):
+        if nrows > 0 and is_young_stock(ticker, nrows):
             logger.info(
                 f"[{ticker or 'UNKNOWN'}] Young stock / recent IPO verified: CSV has {nrows} rows "
                 f"(total market history < {MIN_ROWS} bars). Proceeding with available bars."
