@@ -754,7 +754,11 @@ def fetch_etf_quotes() -> Dict[str, Dict[str, Any]]:
     for sym in all_syms:
         if sym in out:
             continue
-        qd = router.get_index_quote(sym) if sym in CASH_INDEX_GEX_SYMBOLS else router.get_watchlist_quote(sym, prefer_schwab=schwab_batch_ok)
+        qd = (
+            router.get_index_quote(sym, prefer_schwab=schwab_batch_ok)
+            if sym in CASH_INDEX_GEX_SYMBOLS
+            else router.get_watchlist_quote(sym, prefer_schwab=schwab_batch_ok)
+        )
         if qd and qd.last_price > 0:
             bid = qd.bid if qd.bid > 0 else qd.last_price
             ask = qd.ask if qd.ask > 0 else qd.last_price
@@ -1400,7 +1404,8 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
         if not ix:
             continue
         spot = float(ix.get("spot") or 0.0)
-        stale_tag = " [stale]" if ix.get("gex_stale") else ""
+        chg_str = f" ({float(ix['change_pct_1d']):+.2f}%)" if ix.get("change_pct_1d") is not None else ""
+        stale_tag = " [stale]" if (ix.get("gex_stale") or ix.get("stale_quote")) else ""
         parts = []
         ig = ix.get("intraday_gex") or {}
         if ig.get("regime") and ig.get("regime") != "UNKNOWN":
@@ -1409,7 +1414,7 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
         if g.get("regime") and g.get("regime") != "UNKNOWN":
             parts.append(f"45DTE: {_gex_scope_str(g)}")
         if parts:
-            lines.append(f"• {sym} (cash index): ${spot:.2f}{stale_tag} | " + " | ".join(parts))
+            lines.append(f"• {sym} (cash index): ${spot:.2f}{chg_str}{stale_tag} | " + " | ".join(parts))
 
     return "\n".join(lines)
 

@@ -574,7 +574,7 @@ class QuoteRouter:
     # =========================================================================
     # 2. BROAD MARKET INDEX CHANNEL (SCHWAB -> TASTYTRADE DXLINK -> YAHOO)
     # =========================================================================
-    def get_index_quote(self, symbol: str) -> Optional[QuoteData]:
+    def get_index_quote(self, symbol: str, prefer_schwab: bool = True) -> Optional[QuoteData]:
         """
         Fetch broad market indices (VIX, SPX, NDX, RUT, etc.).
         Hierarchy: Schwab ($SPX/$NDX/$VIX) -> Tastytrade DXLink (SPX/NDX/VIX) -> Yahoo Direct REST -> yfinance.
@@ -595,40 +595,41 @@ class QuoteRouter:
                 if cached and (now - cached[0] < self.ttl_index):
                     return cached[1]
 
-            # 1. Schwab live index quote ($SPX / $NDX / $VIX) unless screener holds Schwab
-            try:
-                from src.tracking.screener_gate import is_screener_busy
-                screener_active = is_screener_busy()
-            except Exception:
-                screener_active = False
-
-            if self.schwab_breaker.is_available() and not screener_active:
+            # 1. Schwab live index quote ($SPX / $NDX / $VIX) unless caller skipped it or screener holds Schwab
+            if prefer_schwab and self.schwab_breaker.is_available():
                 try:
-                    from src.clients.schwab_client import get_realtime_quote as schwab_get_rt
-                    sq = schwab_get_rt(clean_sym)
-                    if sq and sq.get("last_price") and float(sq["last_price"]) > 0:
-                        qd = QuoteData(
-                            symbol=clean_sym,
-                            last_price=float(sq["last_price"]),
-                            bid=float(sq.get("bid") or 0.0),
-                            ask=float(sq.get("ask") or 0.0),
-                            open=float(sq.get("open") or 0.0),
-                            high=float(sq.get("high") or 0.0),
-                            low=float(sq.get("low") or 0.0),
-                            close=float(sq.get("close") or 0.0),
-                            volume=int(sq.get("volume") or 0),
-                            net_change=float(sq.get("net_change") or 0.0),
-                            net_percent_change=float(sq.get("net_percent_change") or 0.0),
-                            source="SCHWAB",
-                            timestamp=now,
-                            is_extended_hours=bool(sq.get("is_extended_hours", False)),
-                        )
-                        with self._cache_lock:
-                            self._cache_index[clean_sym] = (now, qd)
-                        self.schwab_breaker.record_success()
-                        return qd
-                except Exception as e:
-                    logger.debug(f"[IndexChannel:{clean_sym}] Schwab index quote failed: {e}")
+                    from src.tracking.screener_gate import is_screener_busy
+                    screener_active = is_screener_busy()
+                except Exception:
+                    screener_active = False
+
+                if not screener_active:
+                    try:
+                        from src.clients.schwab_client import get_realtime_quote as schwab_get_rt
+                        sq = schwab_get_rt(clean_sym)
+                        if sq and sq.get("last_price") and float(sq["last_price"]) > 0:
+                            qd = QuoteData(
+                                symbol=clean_sym,
+                                last_price=float(sq["last_price"]),
+                                bid=float(sq.get("bid") or 0.0),
+                                ask=float(sq.get("ask") or 0.0),
+                                open=float(sq.get("open") or 0.0),
+                                high=float(sq.get("high") or 0.0),
+                                low=float(sq.get("low") or 0.0),
+                                close=float(sq.get("close") or 0.0),
+                                volume=int(sq.get("volume") or 0),
+                                net_change=float(sq.get("net_change") or 0.0),
+                                net_percent_change=float(sq.get("net_percent_change") or 0.0),
+                                source="SCHWAB",
+                                timestamp=now,
+                                is_extended_hours=bool(sq.get("is_extended_hours", False)),
+                            )
+                            with self._cache_lock:
+                                self._cache_index[clean_sym] = (now, qd)
+                            self.schwab_breaker.record_success()
+                            return qd
+                    except Exception as e:
+                        logger.debug(f"[IndexChannel:{clean_sym}] Schwab index quote failed: {e}")
 
             # 2. Tastytrade DXLink live index quote (SPX / NDX / VIX)
             if self.tastytrade_breaker.is_available():

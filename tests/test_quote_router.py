@@ -61,6 +61,20 @@ def test_index_routing_schwab_tastytrade_then_yahoo(mock_router):
         assert q is not None and q.last_price == 15.25 and q.source == "YAHOO_DIRECT"
         mock_yahoo.assert_called_once_with("VIX", is_index=True)
 
+    # prefer_schwab=False skips Schwab (avoids re-timing out after a batch timeout) and goes straight to Tastytrade
+    fake_rut = QuoteData(symbol="RUT", last_price=2400.0, source="TASTYTRADE", timestamp=time.time())
+    with patch("src.clients.schwab_client.get_realtime_quote") as mock_schwab, \
+         patch.object(mock_router, "_fetch_tastytrade_quote", return_value=fake_rut) as mock_tt:
+        q = mock_router.get_index_quote("RUT", prefer_schwab=False)
+        assert q is not None and q.source == "TASTYTRADE"
+        mock_schwab.assert_not_called()
+        mock_tt.assert_called_once_with("RUT")
+
+    # Legacy $SPX.X suffix strips cleanly before '.'->'/' conversion
+    from src.clients.schwab_client import _canonical_quote_key, to_schwab_symbol
+    assert to_schwab_symbol("$SPX.X") == "$SPX" and _canonical_quote_key("$SPX.X") == "SPX"
+    assert to_schwab_symbol("BRK.B") == "BRK/B" and _canonical_quote_key("BRK.B") == "BRK/B"
+
 
 def test_execution_channel_routes_to_schwab(mock_router):
     """Intraday execution requests must route to Schwab API."""

@@ -199,24 +199,25 @@ _SCHWAB_INDEX_REV = {v: k for k, v in SCHWAB_INDEX_SYMBOLS.items()}
 
 
 def to_schwab_symbol(symbol: str) -> str:
-    s = str(symbol or "").upper().strip().replace(".", "/")
+    s = str(symbol or "").upper().strip()
     if not s:
         return ""
     if s.startswith("^"):
         s = s[1:]
     if s.startswith("$"):
         return s[:-2] if s.endswith(".X") else s
+    s = s.replace(".", "/")
     return SCHWAB_INDEX_SYMBOLS.get(s, s)
 
 
 def _canonical_quote_key(symbol: str) -> str:
-    s = str(symbol or "").upper().strip().replace(".", "/")
+    s = str(symbol or "").upper().strip()
     if s.startswith("^"):
         s = s[1:]
     if s.startswith("$"):
         s = s[:-2] if s.endswith(".X") else s
         return _SCHWAB_INDEX_REV.get(s, s.lstrip("$"))
-    return s
+    return s.replace(".", "/")
 
 
 def _cached_quotes_any_age(symbols) -> dict[str, dict]:

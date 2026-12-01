@@ -653,7 +653,8 @@ class TastytradeClient:
         exps = []
         for it in items:
             for e in it.get("expirations", []):
-                dte = int(e.get("days-to-expiration", -1))
+                raw_dte = e.get("days-to-expiration")
+                dte = int(raw_dte) if raw_dte is not None else -1
                 if 0 <= dte <= max_dte:
                     exps.append((dte, str(e.get("settlement-type") or "").upper() == "AM", e))
         if not exps:
