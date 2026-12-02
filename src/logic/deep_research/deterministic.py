@@ -1751,7 +1751,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                             xe_f.append(f"ex_earnings: target_1 {xt1} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
         if xe_f:
             withheld += xe_f
-            res["ex_earnings_unavailable"] = xe_f[0].split(": ", 1)[-1]
+            res["ex_earnings_unavailable"] = re.sub(r"^ex_earnings:? ", "", xe_f[0])
         else:
             withheld += xe_notes
             res["ex_earnings"] = xres
@@ -3473,7 +3473,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         res, fails = _check(obj)
         rw1 = _retry_withheld(res)
         if first and (rw1 or fails):
-            xe_rej = [w for w in res.get("withheld") or [] if w.startswith("ex_earnings")]
+            xe_rej = [w for w in res.get("withheld") or [] if w.startswith("ex_earnings") and "snapped" not in w]
             note = "\n".join(f"- {x}" for x in [*fails, *rw1, *xe_rej])
             # The writer cannot compute the 0.7 ATR floor from prose, so hand it the exact numbers: the
             # stop width is a code-owned number and a retry that only restates the violation never lands.

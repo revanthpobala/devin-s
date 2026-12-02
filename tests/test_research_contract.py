@@ -207,6 +207,23 @@ def test_ex_earnings_lane_snaps_slightly_tight_stop_and_reports_unavailable_reas
     assert res["ex_earnings_unavailable"] == "the writer did not produce the lane"
 
 
+def test_ex_earnings_lane_short_side_snap():
+    dw = {"close": 100.0, "Short Entry Zone Bot": 103.0, "Short Entry Zone Top": 105.0, "Short Stop Loss": 107.2,
+          "Short Target": 90.0, "bar_date": "2026-11-02"}
+    obj = {"side": "SHORT", "verdict": "WATCH (EVENT RISK)", "veto": "EVENT_RISK", "veto_fact": "earnings on 2026-11-05 [S0]",
+           "entry": {"kind": "NONE"}, "stop": None, "target_1": None, "target_2": None, "scenarios": [],
+           "earnings_stance": "EXIT_BEFORE", "earnings_rationale": "", "thesis": ["t"], "case_against": ["c"],
+           "ex_earnings": {"verdict": "ARMED", "entry": {"kind": "ZONE", "low": "PINE_SHORT_ZONE_LOW", "high": "PINE_SHORT_ZONE_HIGH"},
+                           "stop": "PINE_SHORT_STOP", "target_1": "PINE_SHORT_TARGET", "target_2": None, "read": "absent the print the fade holds"}}
+    res, fails = c.check(obj, side="SHORT", reg=c.registry(dw, ATR), atr=ATR, em_pct=10.0, forming=False, state="NO_TRADE",
+                         rsi2_ready=False, earnings_days=3, earnings_date="2026-11-05", block_days=7, today=TODAY,
+                         sections=SECTIONS, dw=dw)
+    assert fails == []
+    xe = res["ex_earnings"]
+    assert xe["levels"]["stop"]["level"] == "ATR_CEILING_STOP" and xe["levels"]["stop"]["price"] == 107.5
+    assert xe["rr_at_entry"] == round(13 / 4.5, 2)
+
+
 def test_ex_earnings_lane_bad_content_quarantines_without_hard_fail():
     # inverted geometry: lane drops into withheld, never a hard fail, never a retry trigger
     bad = _xe_lane(stop="PINE_TARGET", target_1="PINE_STOP")
