@@ -154,11 +154,12 @@ window.ResearchDecision = (() => {
   }
 
   function exEarningsCard(rep) {
+    const unesc = (t) => String(t == null ? '' : t).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     const xe = rep.ex_earnings;
     if ((!xe || !xe.verdict) && rep.ex_earnings_unavailable) {
       return `<div class="rd-cmp-box rd-cmp-cyan" style="margin-bottom:4px;">
         <div class="rd-cmp-head"><span>⚖️ Ex-earnings lane · what happens once there is no print</span><span class="rd-pill">UNAVAILABLE</span></div>
-        <div class="rd-note" style="margin-top:6px;color:var(--text-muted);">No bindable no-earnings plan: ${fmtTokens(rep.ex_earnings_unavailable)}</div>
+        <div class="rd-note" style="margin-top:6px;color:var(--text-muted);">No bindable no-earnings plan: ${fmtTokens(unesc(rep.ex_earnings_unavailable))}</div>
       </div>`;
     }
     if (!xe || !xe.verdict) return '';
@@ -177,7 +178,7 @@ window.ResearchDecision = (() => {
       <div class="rd-cmp-head"><span>⚖️ Ex-earnings lane · what happens once there is no print</span>
         <span class="rd-pill ${active ? 'ok' : ''}">${h(xe.verdict)}${active ? ' · NOW ACTIVE — print is done' : ''}</span></div>
       ${lvlBits.length ? `<div class="rd-note" style="margin-top:6px;font-family:var(--font-mono);">${lvlBits.join(' · ')}</div>` : ''}
-      ${xe.read ? `<div class="rd-note" style="margin-top:6px;">${fmtTokens(xe.read)}</div>` : ''}
+      ${xe.read ? `<div class="rd-note" style="margin-top:6px;">${fmtTokens(unesc(xe.read))}</div>` : ''}
       ${active
         ? `<div class="rd-note" style="margin-top:6px;color:var(--text-muted);"><em>Levels are pre-print geometry as of the report close — the gap has already moved the tape. Re-run research for post-print levels before acting.</em></div>`
         : `<div class="rd-note" style="margin-top:6px;color:var(--text-muted);"><em>Counterfactual: the plan the veto is hiding. Brokers position for the print — this is the tape once that positioning unwinds.</em></div>`}

@@ -45,12 +45,15 @@ def test_stop_tighter_than_pine_stop_fails():
     assert _stop_msgs(reasons)
 
 
-def test_no_pine_stop_uses_point_seven_atr():
+def test_no_pine_stop_uses_atr_noise_floor():
+    from src.tracking.trade_rules import STOP_ATR_MIN
+
     dw = _dw()
     dw.pop("Long Stop Loss")
-    ok, reasons = _run(_plan(tactical_stop=96.7), dw)  # fill 98 - 0.7*2 = 96.6
+    limit = 98.0 - STOP_ATR_MIN * 2.0  # fill 98, ATR 2: the regime noise floor below the fill
+    ok, reasons = _run(_plan(tactical_stop=round(limit + 0.2, 2)), dw)
     assert _stop_msgs(reasons)
-    ok, reasons = _run(_plan(tactical_stop=96.5), dw)
+    ok, reasons = _run(_plan(tactical_stop=round(limit, 2)), dw)
     assert not _stop_msgs(reasons)
 
 
