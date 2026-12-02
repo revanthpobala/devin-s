@@ -415,15 +415,14 @@ def _compute_atr14_from_bars(ticker: str, date_str: str) -> float:
 
 
 
-AFTER_CLOSE_PRINT_DONE_ET = (16, 30)
+from src.clients.earnings_client import AFTER_CLOSE_PRINT_DONE_ET
 
 
 def earnings_days_for(ticker: str, date_str: Optional[str] = None, dw: Optional[Dict[str, Any]] = None,
                       now_et: Optional[Any] = None, allow_network: bool = True) -> Optional[int]:
     """Trading days to the next earnings from date_str (today if absent); None when unknown or when a print dated
-    today is already out (Data Window carries the EPS, or it is past 16:30 ET and any after-close report has landed)."""
+    today is already out (Data Window carries the EPS, or past BTO 09:30 ET / AMC 16:30 ET cutoff)."""
     from datetime import date, datetime
-    from zoneinfo import ZoneInfo
 
     signal_d = None
     if date_str:
@@ -433,17 +432,19 @@ def earnings_days_for(ticker: str, date_str: Optional[str] = None, dw: Optional[
             signal_d = None
     if signal_d is None:
         signal_d = date.today()
-    from src.clients.earnings_client import get_next_earnings_days
+    from src.clients.earnings_client import (
+        cached_earnings_time_of_day,
+        get_next_earnings_days,
+        is_same_day_earnings_done,
+    )
 
     days = get_next_earnings_days(ticker, as_of_date=signal_d, allow_network=allow_network)
     dw_days = _dw_num(dw or {}, "earnings_days", "days_to_earnings", "bars_to_earnings")
     if dw_days > 0 and (days is None or dw_days < days):
         days = int(dw_days)
-    if days == 0 and earnings_reported_on(dw, signal_d.isoformat()):
-        return None
     if days == 0:
-        now = now_et or datetime.now(ZoneInfo("America/New_York"))
-        if signal_d == now.date() and (now.hour, now.minute) >= AFTER_CLOSE_PRINT_DONE_ET:
+        tod = cached_earnings_time_of_day(ticker, for_date=signal_d)
+        if is_same_day_earnings_done(signal_d, time_of_day=tod, dw=dw, now_et=now_et, as_of_date=signal_d):
             return None
     return days
 

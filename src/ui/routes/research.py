@@ -1280,7 +1280,7 @@ def get_report_bundle(date: str, ticker: str):
                     break
             if not s_cand.exists():
                 for c_p in w_d.glob(f"{ticker_u}_*.md"):
-                    if c_p.is_file() and not c_p.name.endswith(("_arbitration.md", "_independent.md", "_debate.md")):
+                    if c_p.is_file() and not c_p.name.endswith(("_arbitration.md", "_independent.md", "_independent_thesis.md", "_debate.md", "_news_research.md")):
                         s_cand = c_p
                         break
         if s_cand and s_cand.exists():
@@ -1323,7 +1323,7 @@ def get_report_bundle(date: str, ticker: str):
                 t_sub = triage_root / d_str
                 if t_sub.exists():
                     for tc in t_sub.glob(f"**/{ticker_u}_*.md"):
-                        if tc.is_file() and not tc.name.endswith("_debate.md"):
+                        if tc.is_file() and not tc.name.endswith(("_arbitration.md", "_independent.md", "_independent_thesis.md", "_debate.md", "_news_research.md")):
                             try:
                                 s_md = tc.read_text(encoding="utf-8")
                                 break
@@ -1705,7 +1705,7 @@ def get_report_bundle(date: str, ticker: str):
 
         held_map = get_held_equity_map() or {}
         held_eq = held_map.get(ticker_u) or (held_map.get("GOOGL") if ticker_u == "GOOG" else None)
-        if held_eq and float(held_eq.get("quantity") or 0.0) > 0:
+        if held_eq and (float(held_eq.get("quantity") or 0.0) > 0 or int(held_eq.get("pmcc_lots") or 0) >= 1):
             user_position = {
                 "has_position": True,
                 "source": "SCHWAB",
@@ -1722,6 +1722,8 @@ def get_report_bundle(date: str, ticker: str):
                 "deliverable_cc_lots": held_eq.get("deliverable_cc_lots", 0),
                 "open_short_calls": held_eq.get("open_short_calls", 0),
                 "available_cc_lots": held_eq.get("available_cc_lots", 0),
+                "pmcc_lots": held_eq.get("pmcc_lots", 0),
+                "pmcc_legs": held_eq.get("pmcc_legs", []),
                 "accounts": held_eq.get("accounts", []),
                 "short_call_legs": held_eq.get("short_call_legs", []),
             }
@@ -2285,6 +2287,64 @@ def trigger_idle_gpu_backfill(max_enqueue: int = 2):
     return {"success": True, "enqueued": added, "count": len(added)}
 
 
+def _clear_completed_earnings_binary(ticker: str, rep: dict, now_et=None) -> None:
+    """Clear stale pre-earnings binary fields on a frozen report once that print has landed."""
+    em = rep.get("earnings")
+    if not isinstance(em, dict) or not em.get("date"):
+        return
+    try:
+        from src.clients.earnings_client import (
+            _to_date,
+            cached_earnings_time_of_day,
+            is_same_day_earnings_done,
+        )
+
+        ed = _to_date(em.get("date"))
+        if ed is None:
+            return
+        tod = cached_earnings_time_of_day(ticker, for_date=ed)
+        if tod is None:
+            blob = f"{em.get('rationale') or ''} {rep.get('veto_fact') or ''}".lower()
+            if any(k in blob for k in ("before open", "before the open", "pre-market", "premarket", " bto", " bmo")):
+                tod = "BTO"
+        if not is_same_day_earnings_done(ed, time_of_day=tod, now_et=now_et):
+            return
+        ed_iso = ed.isoformat()
+        em["reported_date"] = ed_iso
+        em["date"] = None
+        em["days"] = None
+        em["stance"] = "NONE"
+        em["rationale"] = f"Earnings ({ed_iso}) already reported — pre-earnings binary cleared; re-run research for post-print levels."
+        vf = str(rep.get("veto_fact") or "").lower()
+        # High-precision attribution only: a non-earnings binary (Investor Day, FDA,
+        # merger) can share the earnings date, so a bare date match is not enough.
+        # When in doubt the veto stays — conservative direction for a risk gate.
+        earnings_driven_veto = "earning" in vf
+        if str(rep.get("veto") or "").upper() == "EVENT_RISK" and earnings_driven_veto:
+            rep["veto"] = "NONE"
+            rep["veto_fact"] = f"Pre-earnings EVENT_RISK veto ({ed_iso}) cleared — earnings are done; re-run research for post-print levels."
+            dec = rep.get("decision")
+            if isinstance(dec, dict) and isinstance(dec.get("why"), list):
+                kept = [w for w in dec["why"] if not str(w).lower().startswith("event risk:")]
+                dec["why"] = kept or [rep["veto_fact"]]
+        if isinstance(rep.get("catalysts"), list):
+            rep["catalysts"] = [
+                c for c in rep["catalysts"]
+                if not (
+                    isinstance(c, dict)
+                    and str(c.get("date") or "")[:10] == ed_iso
+                    and "earning" in str(c.get("event") or "").lower()
+                )
+            ]
+        # The print is done, so the counterfactual no-earnings lane is the world now:
+        # flag it as the operative lane for the UI and API consumers.
+        xe = rep.get("ex_earnings")
+        if isinstance(xe, dict):
+            xe["now_active"] = True
+    except Exception:
+        pass
+
+
 @router.get("/api/research/{ticker}/report-json")
 def get_report_json(ticker: str, date: Optional[str] = None):
     """The structured contract report object that feeds the Decision tab ({T}_report.json)."""
@@ -2325,6 +2385,7 @@ def get_report_json(ticker: str, date: Optional[str] = None):
             pass
         if not live_px:
             live_px = float((rep.get("as_of") or {}).get("live") or (rep.get("as_of") or {}).get("close") or 0.0)
+        _clear_completed_earnings_binary(ticker_u, rep)
         rep["dual_lens"] = _build_dual_lens_decision(ticker_u, live_px or None, wl)
         return rep
     except Exception as e:

@@ -608,6 +608,10 @@ daily highs/lows) and write the reasoning. Output one JSON object and nothing el
                 "target": "<LEVEL>", "window_end": "YYYY-MM-DD", "confirm": ["check"], "thesis": "one line"}}],
  "earnings_stance": "NONE|EXIT_BEFORE|HOLD_THROUGH|EARNINGS_PLAY",
  "earnings_rationale": "one line",
+ "ex_earnings": {{"verdict": "ENTER|ARMED|WATCH|CASH_SKIP",
+                "entry": {{"kind": "ZONE|LIMIT|BREAKOUT|NONE", "low": "<LEVEL or null>", "high": "<LEVEL or null>", "trigger": "<LEVEL or null>"}},
+                "stop": "<LEVEL>", "target_1": "<LEVEL>", "target_2": "<LEVEL or null>",
+                "read": "what this tape does if there were NO earnings event — the counterfactual trade the binary is hiding, 1-2 lines"}} or null,
  "why_now": "why this setup matters now rather than later, 1-2 lines",
  "edge": "what the market may be overlooking — the variant perception, 1-2 lines",
  "technicals": ["the technical read from the Data Window and Quant facts: trend, key levels, volume, momentum, 3-5 lines"],
@@ -666,6 +670,12 @@ HARD RULES (code asserts every one; a violation in a level or plan field discard
    outside the block window and veto is NONE. ARMED needs a resting entry beyond CLOSE, a BREAKOUT trigger, or a scenario.
 6. Earnings within {block} trading days: veto EVENT_RISK and verdict WATCH (EVENT RISK) or CASH_SKIP.
    Earnings within {stance_days} trading days: earnings_stance must not be NONE.
+   When earnings are within {block} trading days ex_earnings is REQUIRED: the plan you would bind if there
+   were NO earnings event at all — the trade the binary veto is hiding. The main contract must answer
+   "what do I do about the event"; ex_earnings answers "what happens once there is no event", because
+   brokers and market makers position for the print and that positioning unwinds after it. Same
+   ladder-NAME and geometry rules as the main plan (rules 3-4) against the same close; verdict is never
+   WATCH (EVENT RISK). When earnings are outside the block window, write null.
    Narrative lists (fundamentals, thesis, case_against, news_synthesis, concurrence, conflicts) are always required in full, even for
    CASH_SKIP. Describe Report A/B disagreements in words or by [L:NAME] cite; do not copy numbers from the reports.
 7. HARD_FUNDAMENTAL (guidance cut, fraud, accounting, pending deal, delisting) forces CASH_SKIP and no scenarios.
@@ -1020,6 +1030,9 @@ def _prose_fields(obj: Dict[str, Any]) -> List[Tuple[str, str]]:
         if isinstance(s, dict):
             out.append((f"scenarios[{i}].thesis", s.get("thesis")))
             out += [(f"scenarios[{i}].confirm[{j}]", c) for j, c in enumerate(s.get("confirm") or [])]
+    xe = obj.get("ex_earnings")
+    if isinstance(xe, dict):
+        out.append(("ex_earnings.read", xe.get("read")))
     return [(k, str(v)) for k, v in out if v]
 
 
@@ -1043,7 +1056,7 @@ def _drop_repeated_case(obj: Dict[str, Any], withheld: List[str]) -> None:
 
 
 def _withholdable(k: str) -> bool:
-    if k == "earnings_rationale" or k in SOFT_SCALAR_KEYS:
+    if k in ("earnings_rationale", "ex_earnings.read") or k in SOFT_SCALAR_KEYS:
         return True
     if k.startswith(tuple(f"{x}[" for x in (*LIST_KEYS, *SOFT_LIST_KEYS))):
         return True
@@ -1099,6 +1112,8 @@ def _scrub_bad(obj: Dict[str, Any], bad: set) -> None:
     for k, v in (obj.get("horizons") or {}).items():
         if isinstance(v, dict) and f"horizons.{k}.why" in bad:
             v["why"] = ""
+    if isinstance(obj.get("ex_earnings"), dict) and "ex_earnings.read" in bad:
+        obj["ex_earnings"]["read"] = ""
 
 
 _NOT_PRICE = re.compile(r"\s*(?:days?|weeks?|months?|bars?|sessions?|trading|[sd]?ma|ema|sma|hours?|times|x)\b", re.I)
@@ -1630,6 +1645,62 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     res["transmission_withheld"] = tx_drops
     res["horizons"] = _check_horizons(obj, withheld)
     res["style"] = _check_style(obj, fails)
+
+    # Counterfactual no-earnings lane: the plan the writer would bind if there were no binary.
+    # Missing inside the block window is a hard fail so the retry asks for it (the runner strips
+    # the residual failure post-retry rather than killing the report); content failures quarantine
+    # the lane into `withheld`, the same economics as scenarios.
+    xe = obj.get("ex_earnings")
+    xe_needed = earnings_days is not None and 0 <= earnings_days <= block_days and not manage
+    if isinstance(xe, dict):
+        xe_f: List[str] = []
+        XE_VERDICTS = ("ENTER", "ARMED", "WATCH", "CASH_SKIP")
+        xv = str(xe.get("verdict") or "").strip().upper()
+        if xv not in XE_VERDICTS:
+            xe_f.append(f"ex_earnings: verdict {xe.get('verdict')!r} not in {XE_VERDICTS}")
+        xentry = xe.get("entry") if isinstance(xe.get("entry"), dict) else {}
+        xkind = str(xentry.get("kind") or "NONE").upper()
+        if xkind not in ("ZONE", "LIMIT", "BREAKOUT", "NONE"):
+            xe_f.append(f"ex_earnings: entry.kind {xentry.get('kind')!r} not in (ZONE, LIMIT, BREAKOUT, NONE)")
+        if xv == "CASH_SKIP" and xkind != "NONE":
+            xe_f.append(f"ex_earnings: CASH_SKIP with entry kind {xkind}")
+        XL: Dict[str, Any] = {}
+        xhas = xkind != "NONE" and xv != "CASH_SKIP" and not xe_f
+        if xkind in ("ZONE", "LIMIT"):
+            XL["entry_low"] = _level(reg, xentry.get("low") if xkind == "ZONE" else (xentry.get("low") or xentry.get("high")),
+                                     "ex_earnings entry.low", xe_f, xhas)
+            XL["entry_high"] = _level(reg, xentry.get("high") or (xentry.get("low") if xkind == "LIMIT" else None),
+                                      "ex_earnings entry.high", xe_f, xhas)
+        elif xkind == "BREAKOUT":
+            XL["trigger"] = _level(reg, xentry.get("trigger"), "ex_earnings entry.trigger", xe_f, xhas)
+        XL["stop"] = _level(reg, xe.get("stop"), "ex_earnings stop", xe_f, xhas)
+        XL["target_1"] = _level(reg, xe.get("target_1"), "ex_earnings target_1", xe_f, xhas)
+        XL["target_2"] = _level(reg, xe.get("target_2"), "ex_earnings target_2", xe_f, False)
+        xp = {k: (v or {}).get("price") for k, v in XL.items()}
+        xfl = xp.get("entry_low") or xp.get("trigger") or xp.get("entry_high")
+        xfh = xp.get("entry_high") or xp.get("trigger")
+        xres: Dict[str, Any] = {"verdict": xv, "read": str(xe.get("read") or ""), "levels": XL}
+        if xhas and xp.get("stop") and xp.get("target_1") and xfl and xfh:
+            if side == SIDE_SHORT:
+                if not xp["target_1"] < xfl <= xfh < xp["stop"]:
+                    xe_f.append(f"ex_earnings: inverted short geometry: target_1 {xp['target_1']} / entry {xfl}-{xfh} / stop {xp['stop']}")
+                elif xfl < xp["stop"]:
+                    xres["rr_at_entry"] = round((xfl - xp["target_1"]) / (xp["stop"] - xfl), 2)
+                if xp.get("target_2") and not xp["target_2"] < xp["target_1"]:
+                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not below target_1 {xp['target_1']}")
+            else:
+                if not xp["stop"] < xfl <= xfh < xp["target_1"]:
+                    xe_f.append(f"ex_earnings: inverted geometry: stop {xp['stop']} / entry {xfl}-{xfh} / target_1 {xp['target_1']}")
+                elif xfh > xp["stop"]:
+                    xres["rr_at_entry"] = round((xp["target_1"] - xfh) / (xfh - xp["stop"]), 2)
+                if xp.get("target_2") and not xp["target_2"] > xp["target_1"]:
+                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not above target_1 {xp['target_1']}")
+        if xe_f:
+            withheld += xe_f
+        else:
+            res["ex_earnings"] = xres
+    elif xe_needed:
+        fails.append("ex_earnings: missing the counterfactual no-earnings lane required when earnings are inside the block window")
     return res, main_fails
 
 
@@ -2229,6 +2300,23 @@ def _decision(watch: Dict[str, Any], res: Dict[str, Any], facts: Dict[str, Any],
         rat = h((watch.get("_obj") or {}).get("earnings_rationale") or "")
         out.append("- **Earnings:** " + " — ".join(x for x in
                    (str(stance).replace("_", " ").lower() if stance else "", ecal, rat) if x))
+    xe = res.get("ex_earnings") or {}
+    if xe:
+        xl = xe.get("levels") or {}
+        xp = lambda k: (xl.get(k) or {}).get("price")
+        xe_bits = [f"**{xe.get('verdict') or '—'}**"]
+        if xp("entry_low") and xp("entry_high"):
+            xe_bits.append(f"zone ${xp('entry_low'):.2f}–${xp('entry_high'):.2f}")
+        elif xp("trigger"):
+            xe_bits.append(f"breakout trigger ${xp('trigger'):.2f}")
+        if xp("stop"):
+            xe_bits.append(f"stop ${xp('stop'):.2f}")
+        if xp("target_1"):
+            xe_bits.append(f"T1 ${xp('target_1'):.2f}" + (f" · T2 ${xp('target_2'):.2f}" if xp("target_2") else ""))
+        if xe.get("rr_at_entry"):
+            xe_bits.append(f"R:R {xe['rr_at_entry']:.2f} at the entry")
+        out.append("- **Ex-earnings lane (what happens once there is no print):** " + " · ".join(xe_bits)
+                   + (f" — {h(xe['read'])}" if xe.get("read") else ""))
     st = res.get("style") or {}
     if st.get("best_fit"):
         out.append(f"- **Style:** {str(st['best_fit']).replace('_', ' ').title()}"
@@ -2979,6 +3067,7 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
     q = quant or {}
     esc = lambda t: html.escape(str(t or ""), quote=False)
     lv = res.get("levels") or {}
+    xe_res = res.get("ex_earnings") or {}
     dec = decision_label(watch, res, facts)
     qb = q.get("horizon_base") or {}
     live = _f(facts.get("live"))
@@ -3037,6 +3126,11 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
         "earnings": {"date": facts.get("earnings_date"), "days": facts.get("earnings_days"),
                      "stance": res.get("stance"), "rationale": esc(o.get("earnings_rationale")),
                      "median_move": q.get("earnings_move_median")},
+        "ex_earnings": ({"verdict": xe_res.get("verdict"), "read": esc(xe_res.get("read")),
+                         "levels": {k: {"name": v["level"], "price": v["price"], "source": v["source"], "kind": "computed"}
+                                    for k, v in (xe_res.get("levels") or {}).items() if v},
+                         "rr_at_entry": xe_res.get("rr_at_entry")}
+                        if xe_res else None),
         "transmission": [{"event": esc(ch.get("event")), "status": ch.get("status"),
                           "channel": ch.get("channel"), "direction": ch.get("direction"),
                           "horizon": ch.get("horizon"), "exposure": esc(ch.get("exposure")),
@@ -3311,6 +3405,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 if not (
                     w.startswith("stop snapped ")
                     or w.startswith("ENTER downgraded to ARMED")
+                    or w.startswith("ex_earnings")
                     or (w.startswith("scenarios[") and ": normalized (" in w)
                     or (had_snap and "cites engine R:R at market" in w)
                 )
@@ -3366,6 +3461,12 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
             )
             if obj2 and not lazy_downgrade and (len(fails2) * 10 + len(_retry_withheld(res2))) < (len(fails) * 10 + len(rw1)):
                 obj, res, fails = obj2, res2, fails2
+    # A missing ex-earnings lane is retry-worthy but never report-fatal: strip the residual
+    # failure post-retry so the document passes without the lane rather than dying for it.
+    xe_res_fails = [f for f in fails if f.startswith("ex_earnings")]
+    if xe_res_fails:
+        fails = [f for f in fails if not f.startswith("ex_earnings")]
+        res.setdefault("withheld", []).extend(xe_res_fails)
     if ((position or {}).get("has_position") or _has_position(position_block)) and not manage:
         logger.error(f"[{ticker}] position block shows shares but kind={kind}: failing the document — "
                      "held names must run in MANAGE, not publish an entry plan")

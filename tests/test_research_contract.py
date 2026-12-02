@@ -119,12 +119,59 @@ def test_enter_above_zone_downgrades_to_armed():
     assert any("downgraded to ARMED" in w for w in res["withheld"])
 
 
+def _xe_lane(**kw):
+    xe = {"verdict": "ARMED", "entry": {"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "PINE_ZONE_HIGH"},
+          "stop": "PINE_STOP", "target_1": "PINE_TARGET", "target_2": "VP_VAH",
+          "read": "absent the print the repair thesis holds above MA200"}
+    xe.update(kw)
+    return xe
+
+
 def test_earnings_inside_block_requires_event_risk_and_stance():
     _, fails = _check(_obj(), earnings_days=3)
     assert any("block 7" in f for f in fails) and any("earnings_stance NONE" in f for f in fails)
     _, fails = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
-                           earnings_stance="EXIT_BEFORE"), earnings_days=3)
+                           earnings_stance="EXIT_BEFORE", ex_earnings=_xe_lane()), earnings_days=3)
     assert fails == []
+
+
+def test_ex_earnings_lane_resolves_levels_and_rr():
+    res, fails = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                             earnings_stance="EXIT_BEFORE", ex_earnings=_xe_lane()), earnings_days=3)
+    assert fails == []
+    xe = res["ex_earnings"]
+    assert xe["verdict"] == "ARMED"
+    assert xe["levels"]["entry_low"]["price"] == 95.0 and xe["levels"]["stop"]["price"] == 90.0
+    assert xe["levels"]["target_1"]["price"] == 115.0
+    assert xe["rr_at_entry"] == round(18 / 7, 2)
+
+
+def test_ex_earnings_lane_missing_inside_block_is_a_fail_but_not_outside():
+    _, fails = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                           earnings_stance="EXIT_BEFORE"), earnings_days=3)
+    assert any(f.startswith("ex_earnings: missing") for f in fails)
+    res, fails = _check(_obj(), earnings_days=10)
+    assert not any(f.startswith("ex_earnings") for f in fails) and "ex_earnings" not in res
+
+
+def test_ex_earnings_lane_bad_content_quarantines_without_hard_fail():
+    # inverted geometry: lane drops into withheld, never a hard fail, never a retry trigger
+    bad = _xe_lane(stop="PINE_TARGET", target_1="PINE_STOP")
+    res, fails = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                             earnings_stance="EXIT_BEFORE", ex_earnings=bad), earnings_days=3)
+    assert fails == [] and "ex_earnings" not in res
+    assert any(w.startswith("ex_earnings") and "inverted geometry" in w for w in res["withheld"])
+    # non-ladder level in the lane: same quarantine
+    bad2 = _xe_lane(stop="88.5")
+    res2, fails2 = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                               earnings_stance="EXIT_BEFORE", ex_earnings=bad2), earnings_days=3)
+    assert fails2 == [] and "ex_earnings" not in res2
+    assert any("ex_earnings stop" in w for w in res2["withheld"])
+    # bad verdict: quarantined too
+    bad3 = _xe_lane(verdict="WATCH (EVENT RISK)")
+    res3, _ = _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                          earnings_stance="EXIT_BEFORE", ex_earnings=bad3), earnings_days=3)
+    assert "ex_earnings" not in res3
 
 
 def test_prose_with_price_and_side_mismatch_fail():

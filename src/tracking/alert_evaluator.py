@@ -167,18 +167,26 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
                 "liquidity_rating": m.get("liquidity-rating"),
                 "borrow_rate": m.get("borrow-rate"),
             }
-            report_date_str = m.get("earnings", {}).get("expected-report-date")
+            earn_meta = m.get("earnings") or {}
+            report_date_str = earn_meta.get("expected-report-date")
+            earn_tod = earn_meta.get("time-of-day")
             days_away = None
             b_days_away = None
             past_days_ago = None
+            reported_today = False
             if report_date_str:
                 try:
+                    from src.clients.earnings_client import is_same_day_earnings_done
+
                     r_dt = datetime.strptime(str(report_date_str)[:10], "%Y-%m-%d").date()
-                    today_dt = get_eastern_now().date()
+                    now_et = get_eastern_now()
+                    today_dt = now_et.date()
                     raw_days = (r_dt - today_dt).days
                     if raw_days < 0:
                         # Stale past earnings date (e.g. -33d): NEVER treat as 0 trading days / imminent binary!
                         past_days_ago = abs(raw_days)
+                    elif raw_days == 0 and is_same_day_earnings_done(r_dt, time_of_day=earn_tod, now_et=now_et):
+                        reported_today = True
                     else:
                         days_away = raw_days
                         from src.utils.market_calendar import trading_days_between
@@ -186,7 +194,7 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
                 except Exception:
                     pass
 
-            if days_away is None:
+            if days_away is None and not reported_today:
                 try:
                     from src.clients.earnings_client import get_next_earnings_days
                     b_days = get_next_earnings_days(symbol)
@@ -197,8 +205,12 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
                     pass
 
             if days_away is not None:
+                tod_lbl = f" ({earn_tod})" if earn_tod else ""
                 gate = f"{days_away} calendar days / {b_days_away} trading days away; context for the earnings stance, not a veto"
-                eff_report_str = report_date_str or "UPCOMING"
+                eff_report_str = f"{report_date_str}{tod_lbl}" if report_date_str else "UPCOMING"
+            elif reported_today:
+                gate = f"ALREADY REPORTED today ({report_date_str}) — NO upcoming binary earnings gate"
+                eff_report_str = f"{report_date_str} (reported today)"
             elif past_days_ago is not None:
                 gate = f"ALREADY REPORTED {past_days_ago} calendar days ago ({report_date_str}) — NO upcoming binary earnings gate"
                 eff_report_str = f"{report_date_str} (reported {past_days_ago}d ago)"

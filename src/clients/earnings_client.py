@@ -7,12 +7,15 @@ import re
 import threading
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
 _CACHE_TTL_S = 12 * 3600
 _NEG_TTL_S = 1800
 _cache_lock = threading.Lock()
+BEFORE_OPEN_PRINT_DONE_ET = (9, 30)
+AFTER_CLOSE_PRINT_DONE_ET = (16, 30)
 
 
 def _cache_path():
@@ -60,22 +63,88 @@ def _to_date(v: Any) -> Optional[date]:
     return None
 
 
-def _tasty_date(sym: str) -> Optional[date]:
+def _normalize_tod(raw: Optional[str]) -> Optional[str]:
+    s = str(raw or "").strip().upper()
+    if s in ("BTO", "BMO", "PRE", "PRE-MKT", "BEFORE_OPEN", "BEFORE OPEN"):
+        return "BTO"
+    if s in ("AMC", "AFT", "AFTER_CLOSE", "AFTER CLOSE", "AFTER-MKT"):
+        return "AMC"
+    return None
+
+
+def _dw_reported_on(dw: Optional[Dict[str, Any]], day_iso: str) -> bool:
+    for ev in (dw or {}).get("_earnings_reaction_events") or []:
+        if isinstance(ev, dict) and ev.get("eps_reported") is not None and str(ev.get("date"))[:10] == day_iso:
+            return True
+    return False
+
+
+def is_same_day_earnings_done(
+    report_date: Optional[date],
+    *,
+    time_of_day: Optional[str] = None,
+    dw: Optional[Dict[str, Any]] = None,
+    sec_events: Optional[list] = None,
+    now_et: Optional[datetime] = None,
+    as_of_date: Optional[date] = None,
+) -> bool:
+    """True once an earnings print scheduled on `report_date` has already landed.
+
+    Clears immediately on: past date, reported EPS for that date in Data Window,
+    same-day SEC 8-K Item 2.02 filing, or Eastern Time clock past the session
+    cutoff (09:30 ET for BTO/BMO; 16:30 ET for AMC or unknown time-of-day).
+    """
+    if report_date is None:
+        return False
+    now = now_et or datetime.now(ZoneInfo("America/New_York"))
+    ref = as_of_date or now.date()
+    if report_date < ref:
+        return True
+    if report_date > ref:
+        return False
+    day_iso = report_date.isoformat()
+    if _dw_reported_on(dw, day_iso):
+        return True
+    for ev in sec_events or []:
+        s = str(ev)
+        if s.startswith(day_iso) and "8-K" in s and "2.02" in s:
+            return True
+    if ref == now.date():
+        cutoff = BEFORE_OPEN_PRINT_DONE_ET if _normalize_tod(time_of_day) == "BTO" else AFTER_CLOSE_PRINT_DONE_ET
+        if (now.hour, now.minute) >= cutoff:
+            return True
+    return False
+
+
+def cached_earnings_time_of_day(ticker: str, for_date: Optional[date] = None) -> Optional[str]:
+    """Return cached BTO/AMC time-of-day without network I/O (only if date matches when given)."""
+    sym = (ticker or "").strip().upper()
+    cached = _cache_read().get(sym) if sym else None
+    if not isinstance(cached, dict):
+        return None
+    if for_date is not None and str(cached.get("date") or "")[:10] != for_date.isoformat():
+        return None
+    return _normalize_tod(cached.get("time_of_day"))
+
+
+def _tasty_earnings(sym: str) -> tuple[Optional[date], Optional[str]]:
     from src.clients.tastytrade_client import get_tastytrade_client
 
     for m in get_tastytrade_client().get_market_metrics(sym) or []:
         if str(m.get("symbol", "")).upper() == sym:
-            return _to_date((m.get("earnings") or {}).get("expected-report-date"))
-    return None
+            earn = m.get("earnings") or {}
+            return _to_date(earn.get("expected-report-date")), _normalize_tod(earn.get("time-of-day"))
+    return None, None
 
 
-def _yf_dates(sym: str) -> tuple[Optional[date], Optional[date]]:
-    """(next future earnings date, last reported date) from yfinance."""
+def _yf_dates(sym: str) -> tuple[Optional[date], Optional[date], Optional[str]]:
+    """(next future earnings date, last reported date, time_of_day) from yfinance."""
     import yfinance as yf
 
     t = yf.Ticker(sym.replace(".", "-").replace("/", "-"))
     today = date.today()
     nxt = last = None
+    tod: Optional[str] = None
     try:
         cal = t.calendar
         raw = cal.get("Earnings Date") if hasattr(cal, "get") else None
@@ -92,13 +161,20 @@ def _yf_dates(sym: str) -> tuple[Optional[date], Optional[date]]:
                 d = _to_date(idx)
                 if d is None:
                     continue
-                if d >= today and nxt is None:
-                    nxt = d
+                if d >= today and (nxt is None or d == nxt):
+                    if nxt is None:
+                        nxt = d
+                    hr = getattr(idx, "hour", None)
+                    if isinstance(hr, int) and tod is None:
+                        if 0 < hr < 12:
+                            tod = "BTO"
+                        elif hr >= 16:
+                            tod = "AMC"
                 elif d < today and str(row.get("Reported EPS")) not in ("nan", "None") and (last is None or d > last):
                     last = d
     except Exception:
         pass
-    return nxt, last
+    return nxt, last, tod
 
 
 def _grounded_date(sym: str, last_report: Optional[date]) -> Optional[date]:
@@ -120,65 +196,113 @@ def _grounded_date(sym: str, last_report: Optional[date]) -> Optional[date]:
     return d
 
 
-def resolve_next_earnings_date(ticker: str, allow_network: bool = True) -> tuple[Optional[date], str]:
-    """Next earnings date and the source that supplied it, cached 12h on disk.
+def _resolve_next_earnings_info(
+    ticker: str,
+    allow_network: bool = True,
+    *,
+    dw: Optional[Dict[str, Any]] = None,
+    sec_events: Optional[list] = None,
+    now_et: Optional[datetime] = None,
+) -> tuple[Optional[date], str, Optional[str], Optional[date]]:
+    """Return (next_date, source, time_of_day, reported_today_date).
 
-    Order: Tastytrade expected-report-date, yfinance, Google grounding (cadence-checked).
-    When allow_network=False, only returns the result if already present in disk cache.
+    When a print scheduled for today is already done (per BTO/AMC time-of-day,
+    reported EPS in `dw`, or SEC 8-K Item 2.02), returns
+    `(None, "reported_today", time_of_day, today_date)`.
     """
     sym = (ticker or "").strip().upper()
     if not sym or sym in ("UNKNOWN", "NONE"):
-        return None, "none"
+        return None, "none", None, None
+    now = now_et or datetime.now(ZoneInfo("America/New_York"))
+    today = now.date()
     cached = _cache_read().get(sym)
     if cached:
         try:
             age = (datetime.now() - datetime.fromisoformat(cached["fetched"])).total_seconds()
             d = _to_date(cached.get("date"))
+            tod = _normalize_tod(cached.get("time_of_day"))
             if d is None and age < _NEG_TTL_S:
-                return None, "none"
-            if d is not None and d >= date.today() and age < _CACHE_TTL_S:
-                return d, cached.get("source", "cache")
+                return None, "none", None, None
+            needs_tod_refresh = (
+                d == today
+                and "time_of_day" not in cached
+                and allow_network
+                and (now.hour, now.minute) < AFTER_CLOSE_PRINT_DONE_ET
+            )
+            if d is not None and d >= today and age < _CACHE_TTL_S and not needs_tod_refresh:
+                if is_same_day_earnings_done(d, time_of_day=tod, dw=dw, sec_events=sec_events, now_et=now):
+                    return None, "reported_today", tod, d
+                return d, cached.get("source", "cache"), tod, None
         except Exception:
             pass
 
     if not allow_network:
-        return None, "none"
+        return None, "none", None, None
 
     last_report: Optional[date] = None
     found: Optional[date] = None
+    found_tod: Optional[str] = None
     source = "none"
 
-    def _try(name, fn):
-        nonlocal found, source
-        if found is not None:
-            return
-        try:
-            d = fn()
-            if d and d >= date.today():
-                found, source = d, name
-        except Exception as e:
-            logger.debug(f"[{sym}] earnings via {name} failed: {e}")
+    try:
+        d_tt, tod_tt = _tasty_earnings(sym)
+        if d_tt and d_tt >= today:
+            found, found_tod, source = d_tt, tod_tt, "tastytrade"
+    except Exception as e:
+        logger.debug(f"[{sym}] earnings via tastytrade failed: {e}")
 
-    _try("tastytrade", lambda: _tasty_date(sym))
     if found is None:
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         fut = ex.submit(_yf_dates, sym)
         try:
-            nxt, last_report = fut.result(timeout=8.0)
-            if nxt:
-                found, source = nxt, "yfinance"
+            nxt, last_report, tod_yf = fut.result(timeout=8.0)
+            if nxt and nxt >= today:
+                found, found_tod, source = nxt, tod_yf, "yfinance"
         except Exception as e:
             logger.debug(f"[{sym}] earnings via yfinance failed: {e}")
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
-    _try("google-grounding (cadence-checked)", lambda: _grounded_date(sym, last_report))
+
+    if found is None:
+        try:
+            d_g = _grounded_date(sym, last_report)
+            if d_g and d_g >= today:
+                found, source = d_g, "google-grounding (cadence-checked)"
+        except Exception as e:
+            logger.debug(f"[{sym}] earnings via google-grounding failed: {e}")
+
+    # Network miss: keep the last known good date rather than clobbering the
+    # cache with a negative entry that locks lookups out for _NEG_TTL_S.
+    if found is None and isinstance(cached, dict):
+        try:
+            d_prev = _to_date(cached.get("date"))
+            if d_prev is not None and d_prev >= today:
+                found = d_prev
+                found_tod = _normalize_tod(cached.get("time_of_day"))
+                source = cached.get("source", "cache")
+        except Exception:
+            pass
 
     _cache_write(sym, {
         "date": found.isoformat() if found else None,
         "source": source,
+        "time_of_day": found_tod,
         "fetched": datetime.now().isoformat(timespec="seconds"),
     })
-    return found, source
+    if found is not None and is_same_day_earnings_done(found, time_of_day=found_tod, dw=dw, sec_events=sec_events, now_et=now):
+        return None, "reported_today", found_tod, found
+    return found, source, found_tod, None
+
+
+def resolve_next_earnings_date(ticker: str, allow_network: bool = True) -> tuple[Optional[date], str]:
+    """Next earnings date and the source that supplied it, cached 12h on disk.
+
+    Order: Tastytrade expected-report-date, yfinance, Google grounding (cadence-checked).
+    Clears automatically once a same-day print is done (BTO >= 09:30 ET, AMC >= 16:30 ET).
+    When allow_network=False, only returns the result if already present in disk cache.
+    """
+    d, src, _tod, _rep = _resolve_next_earnings_info(ticker, allow_network=allow_network)
+    return d, src
 
 
 def _bdays_between(start: date, end: date) -> int:
@@ -295,21 +419,39 @@ def get_next_earnings_days(
     return None
 
 
-def format_earnings_fact_block(ticker: str, dw: Optional[Dict[str, Any]] = None) -> str:
+def format_earnings_fact_block(ticker: str, dw: Optional[Dict[str, Any]] = None, now_et: Optional[datetime] = None) -> str:
     """Formats deterministic earnings date, gate status, and historical reactions/PEAD table."""
-    nd, src = resolve_next_earnings_date(ticker)
-    days = _bdays_between(date.today(), nd) if nd else None
+    now = now_et or datetime.now(ZoneInfo("America/New_York"))
+    today = now.date()
+    nd, src, tod, reported_today = _resolve_next_earnings_info(ticker, dw=dw, now_et=now)
+    if nd == today:
+        try:
+            from src.logic.prefetch_facts import _recent_sec_material_events
+
+            sec_events = _recent_sec_material_events(ticker)
+            if is_same_day_earnings_done(nd, time_of_day=tod, dw=dw, sec_events=sec_events, now_et=now):
+                reported_today, nd, src = nd, None, "reported_today"
+        except Exception:
+            pass
+    days = _bdays_between(today, nd) if nd else None
     lines = [f"--- DETERMINISTIC EARNINGS DATE & CATALYST HISTORY ({src}) ---"]
 
-    if nd is not None:
+    if reported_today is not None and nd is None:
+        tod_tag = f" {tod}" if tod else ""
+        lines.append(
+            f"Earnings ALREADY REPORTED today ({reported_today:%Y-%m-%d}{tod_tag}) — "
+            f"NO upcoming binary earnings gate (next quarter's report date is not yet scheduled)."
+        )
+    elif nd is not None:
         gate_status = "FAIL (<3d)" if days < 3 else "WARNING (<7d)" if days < 7 else "CLEAR (>=7d)"
+        tod_tag = f" {tod}" if tod else ""
         trust = (
             "Trust this over anything found via search for this ticker's earnings date."
             if not src.startswith("google")
             else "Date comes from Google grounding and passed a quarterly-cadence check; call it 'unconfirmed'."
         )
         lines.append(
-            f"Next earnings: {nd:%Y-%m-%d} ({days} trading day(s) away, {(nd - date.today()).days} calendar day(s); source: {src}). "
+            f"Next earnings: {nd:%Y-%m-%d}{tod_tag} ({days} trading day(s) away, {(nd - today).days} calendar day(s); source: {src}). "
             f"Earnings Gate: {gate_status}.\n{trust}"
         )
     else:

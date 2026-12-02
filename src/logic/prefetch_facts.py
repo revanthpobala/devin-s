@@ -246,35 +246,49 @@ def _recent_sec_material_events(ticker: str, days: int = 14) -> list:
         return []
 
 
-def build_earnings_packet(ticker: str, spot: Optional[float] = None, dw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    from src.clients.earnings_client import get_next_earnings_days, resolve_next_earnings_date
+def build_earnings_packet(ticker: str, spot: Optional[float] = None, dw: Optional[Dict[str, Any]] = None, now_et: Optional[datetime] = None) -> Dict[str, Any]:
+    from src.clients.earnings_client import (
+        _resolve_next_earnings_info,
+        _to_date,
+        get_next_earnings_days,
+        is_same_day_earnings_done,
+    )
     from src.logic import earnings_move
     from src.logic.level_validation import _dw_num
 
     ticker = ticker.upper()
-    report, source = resolve_next_earnings_date(ticker)
-    today_iso = date.today().isoformat()
+    recent_sec = _recent_sec_material_events(ticker)
+    report, source, tod, reported_today = _resolve_next_earnings_info(
+        ticker, dw=dw, sec_events=recent_sec, now_et=now_et,
+    )
+    today_iso = (now_et.date() if now_et else date.today()).isoformat()
     cat_events = _catalyst_ledger_events(ticker, today_iso)
-    if not report:
+    if not report and not reported_today:
         for ev in cat_events:
             if ev["kind"] == "EARNINGS":
-                report, source = ev["date"], "catalyst_ledger"
+                cand_d = _to_date(ev["date"])
+                if is_same_day_earnings_done(cand_d, dw=dw, sec_events=recent_sec, now_et=now_et):
+                    reported_today = cand_d
+                else:
+                    report, source = cand_d, "catalyst_ledger"
                 break
     days = get_next_earnings_days(ticker) if report else None
     if report and days is None:
         try:
-            cal_d = (date.fromisoformat(str(report)[:10]) - date.today()).days
+            cal_d = (date.fromisoformat(str(report)[:10]) - (now_et.date() if now_et else date.today())).days
             days = max(0, round(cal_d * 5 / 7))
         except ValueError:
             days = None
     pkt: Dict[str, Any] = {
         "ticker": ticker,
         "report_date": str(report) if report else None,
+        "reported_today": str(reported_today) if reported_today else None,
+        "time_of_day": tod,
         "source": source,
         "trading_days": days,
         "in_window": trade_rules.earnings_in_window(days),
-        "upcoming_catalysts": [e for e in cat_events if e["kind"] != "EARNINGS" or str(e["date"]) != str(report)],
-        "recent_sec_events": _recent_sec_material_events(ticker),
+        "upcoming_catalysts": [e for e in cat_events if e["kind"] != "EARNINGS" or str(e["date"]) != str(report or reported_today)],
+        "recent_sec_events": recent_sec,
     }
     if report and days is not None and days <= 60:
         pkt["reaction"] = _historical_reaction(ticker)
@@ -307,14 +321,22 @@ def format_earnings_packet(pkt: Dict[str, Any]) -> str:
     for sec_ev in pkt.get("recent_sec_events") or []:
         extra_tail.append(f"- Recent filing (14d): {sec_ev}")
     if not pkt.get("report_date"):
-        base = f"EARNINGS PACKET: next report date unknown ({pkt.get('source') or 'no source'})."
+        if pkt.get("reported_today"):
+            tod_tag = f" ({pkt['time_of_day']})" if pkt.get("time_of_day") else ""
+            base = (
+                f"EARNINGS PACKET: earnings ALREADY REPORTED today ({pkt['reported_today']}{tod_tag}) — "
+                f"NO active binary earnings risk; next quarter date unknown."
+            )
+        else:
+            base = f"EARNINGS PACKET: next report date unknown ({pkt.get('source') or 'no source'})."
         return "\n".join([base, *extra_tail]) if extra_tail else base
     src_raw = str(pkt.get("source") or "unknown")
     is_official = any(tag in src_raw.lower() for tag in ("sec", "8-k", "10-q", "10-k", "official", "confirmed"))
     src_note = f"source {src_raw}" if is_official else f"ESTIMATED — unconfirmed calendar vendor ({src_raw})"
+    tod_tag = f" {pkt['time_of_day']}" if pkt.get("time_of_day") else ""
     lines = [
         "EARNINGS PACKET (context, not a veto; the plan declares HOLD_THROUGH / EXIT_BEFORE / EARNINGS_PLAY):",
-        f"- Report {pkt['report_date']} ({pkt['trading_days']} trading days, {src_note}); inside 21-bar window: {pkt['in_window']}",
+        f"- Report {pkt['report_date']}{tod_tag} ({pkt['trading_days']} trading days, {src_note}); inside 21-bar window: {pkt['in_window']}",
         *extra_tail,
     ]
     r = pkt.get("reaction") or {}

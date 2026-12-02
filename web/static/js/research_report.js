@@ -153,6 +153,31 @@ window.ResearchDecision = (() => {
     </div>`;
   }
 
+  function exEarningsCard(rep) {
+    const xe = rep.ex_earnings;
+    if (!xe || !xe.verdict) return '';
+    const h = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const lv = xe.levels || {};
+    const px = (k) => (lv[k] || {}).price;
+    const active = xe.now_active === true;
+    const lvlBits = [];
+    if (px('entry_low') && px('entry_high')) lvlBits.push(`Zone <b>${money(px('entry_low'))}–${money(px('entry_high'))}</b>`);
+    else if (px('trigger')) lvlBits.push(`Breakout trigger <b>${money(px('trigger'))}</b>`);
+    if (px('stop')) lvlBits.push(`Stop <b style="color:var(--rose-light);">${money(px('stop'))}</b>`);
+    if (px('target_1')) lvlBits.push(`T1 <b style="color:var(--green);">${money(px('target_1'))}</b>`);
+    if (px('target_2')) lvlBits.push(`T2 <b style="color:var(--green);">${money(px('target_2'))}</b>`);
+    if (xe.rr_at_entry != null) lvlBits.push(`R:R <b>${num(xe.rr_at_entry)}</b> at the entry`);
+    return `<div class="rd-cmp-box ${active ? 'rd-cmp-bull' : 'rd-cmp-cyan'}" style="margin-bottom:4px;">
+      <div class="rd-cmp-head"><span>⚖️ Ex-earnings lane · what happens once there is no print</span>
+        <span class="rd-pill ${active ? 'ok' : ''}">${h(xe.verdict)}${active ? ' · NOW ACTIVE — print is done' : ''}</span></div>
+      ${lvlBits.length ? `<div class="rd-note" style="margin-top:6px;font-family:var(--font-mono);">${lvlBits.join(' · ')}</div>` : ''}
+      ${xe.read ? `<div class="rd-note" style="margin-top:6px;">${fmtTokens(xe.read)}</div>` : ''}
+      ${active
+        ? `<div class="rd-note" style="margin-top:6px;color:var(--text-muted);"><em>Levels are pre-print geometry as of the report close — the gap has already moved the tape. Re-run research for post-print levels before acting.</em></div>`
+        : `<div class="rd-note" style="margin-top:6px;color:var(--text-muted);"><em>Counterfactual: the plan the veto is hiding. Brokers position for the print — this is the tape once that positioning unwinds.</em></div>`}
+    </div>`;
+  }
+
   function thesisCard(rep) {
     const items = rep.thesis || [];
     const em = rep.earnings || {};
@@ -972,6 +997,7 @@ window.ResearchDecision = (() => {
     el.innerHTML = `<div class="rd-wrap">
       ${hero(rep)}
       ${dualLensCard(rep)}
+      ${exEarningsCard(rep)}
       ${thesisCard(rep)}
       <div class="${hasRail ? 'rd-workspace' : ''}">
         <div class="rd-ws-main">
