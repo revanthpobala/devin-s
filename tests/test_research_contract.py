@@ -219,6 +219,23 @@ def test_ex_earnings_lane_dynamic_stop_uses_regime_floor_like_main_plan():
     assert "ex_earnings" not in res and "noise floor" in res["ex_earnings_unavailable"]
 
 
+def test_dual_lens_lane2_shows_anchored_levels_instead_of_rerun_placeholder():
+    from src.ui.routes.research import _build_dual_lens_decision
+
+    wl = {"side": "LONG", "verdict": "WATCH (EVENT RISK)", "veto": "EVENT_RISK", "spot_price": 193.13, "atr14": 5.0,
+          "shares_plan": {"side": "LONG", "entry_type": "NO_ENTRY", "entry_zone_low": 0.0, "entry_zone_high": 0.0,
+                          "tactical_stop": 180.0, "target_1": 200.39, "target_2": 212.03}}
+    rep = {"veto": "EVENT_RISK", "ex_earnings": {"verdict": "CASH_SKIP", "read": ""}}
+    sa = _build_dual_lens_decision("T", 192.81, wl, report=rep)["without_position"]
+    assert sa["verdict"] == "NO RESTING ENTRY — EVENT RISK"
+    assert "Run fresh Deep Research" not in sa["summary"]
+    assert "stop $180.00" in sa["summary"] and "T1 $200.39" in sa["summary"]
+    assert sa["stop"] == 180.0 and sa["target_1"] == 200.39
+    # nothing anchored at all: the placeholder is still honest
+    sa2 = _build_dual_lens_decision("T", 192.81, {"side": "LONG", "verdict": "WATCH"}, report={})["without_position"]
+    assert sa2["verdict"] == "STAND ASIDE / AWAIT LEVELS" and "re-run Deep Research" in sa2["summary"]
+
+
 def test_ex_earnings_lane_short_side_snap():
     dw = {"close": 100.0, "Short Entry Zone Bot": 103.0, "Short Entry Zone Top": 105.0, "Short Stop Loss": 107.2,
           "Short Target": 90.0, "bar_date": "2026-11-02"}

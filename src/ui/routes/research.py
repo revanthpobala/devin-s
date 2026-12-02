@@ -1943,6 +1943,7 @@ def _build_dual_lens_decision(
     ticker: str,
     live_price: Optional[float],
     watch_levels: Optional[Dict[str, Any]] = None,
+    report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build side-by-side Dual-Lens trade decisions:
       1. without_position ('Standalone / Fresh Capital' — never suppressed by MANAGE mode!)
@@ -2096,9 +2097,24 @@ def _build_dual_lens_decision(
             f"At ${px:.2f}, immediate R:R to T1 ${t1:.2f} is {rr_mkt or 0:.2f}R{t2_note}. "
             f"Work resting pyramid limits at ${ez_l:.2f}–${ez_h:.2f} ({rr_zone or 0:.2f}R+ to T1, stop ${stop:.2f})."
         )
+    elif stop > 0 and t1 > 0:
+        # The contract anchored a stop and targets but withheld a resting entry (event risk, gate rejection):
+        # say so with the real levels instead of telling the user to re-run research that just ran.
+        rp = report if isinstance(report, dict) else {}
+        xe = rp.get("ex_earnings") if isinstance(rp.get("ex_earnings"), dict) else {}
+        veto_lbl = str(rp.get("veto") or wl.get("veto") or "").upper()
+        sa_verdict = ("NO RESTING ENTRY — EVENT RISK" if veto_lbl == "EVENT_RISK" else
+                      "NO RESTING ENTRY — GATE REJECTED" if standalone_gate_failed else "NO RESTING ENTRY — AWAIT SETUP")
+        sa_summary = (
+            f"Anchored levels: stop ${stop:.2f}, T1 ${t1:.2f}" + (f", T2 ${t2:.2f}" if t2 else "") + ". "
+            + ("The entry re-arms once the print resolves — " if veto_lbl == "EVENT_RISK" else "")
+            + (f"ex-earnings lane says {xe.get('verdict')}"
+               + (f": {xe.get('read')}" if xe.get("read") else " — no bindable no-earnings entry.")
+               if xe.get("verdict") else "re-run research for a post-print entry zone.")
+        )
     else:
         sa_verdict = "STAND ASIDE / AWAIT LEVELS"
-        sa_summary = "Run fresh Deep Research to anchor standalone entry, stop, and target levels."
+        sa_summary = "No entry, stop or target anchored yet — re-run Deep Research."
 
     without_pos = {
         "verdict": sa_verdict,
@@ -2387,7 +2403,7 @@ def get_report_json(ticker: str, date: Optional[str] = None):
         if not live_px:
             live_px = float((rep.get("as_of") or {}).get("live") or (rep.get("as_of") or {}).get("close") or 0.0)
         _clear_completed_earnings_binary(ticker_u, rep)
-        rep["dual_lens"] = _build_dual_lens_decision(ticker_u, live_px or None, wl)
+        rep["dual_lens"] = _build_dual_lens_decision(ticker_u, live_px or None, wl, report=rep)
         return rep
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"report json unreadable: {e}")

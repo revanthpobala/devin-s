@@ -1762,6 +1762,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                         cap = T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100
                         if (xt1 < close * (1 - cap) - PRICE_TOL) if xshort else (xt1 > close * (1 + cap) + PRICE_TOL):
                             xe_f.append(f"ex_earnings: target_1 {xt1} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
+        if not str(xe.get("read") or "").strip():
+            # The read is the lane's point: what the tape does once the binary is gone.
+            withheld.append("ex_earnings: empty read — the lane states no ex-earnings narrative")
         if xe_f:
             withheld += xe_f
             res["ex_earnings_unavailable"] = re.sub(r"^ex_earnings:? ", "", xe_f[0])
@@ -3994,7 +3997,9 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     try:
         from src.ui.routes.research import _build_dual_lens_decision
 
-        watch["dual_lens"] = _build_dual_lens_decision(ticker, _f(facts.get("live")) or _f(facts.get("close")), watch)
+        watch["dual_lens"] = _build_dual_lens_decision(
+            ticker, _f(facts.get("live")) or _f(facts.get("close")), watch,
+            report={"veto": res.get("veto"), "ex_earnings": res.get("ex_earnings")})
     except Exception as e_dl:
         logger.debug(f"[{ticker}] dual_lens build skipped: {e_dl}")
     if not fails:
