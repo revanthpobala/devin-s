@@ -2055,7 +2055,22 @@ def _build_dual_lens_decision(
             # Align rr_min=2.0 with sa_verdict so <2.0R setups emit LIMIT rungs only (never a contradictory MARKET rung!)
             lay = build_layers(px, ez_l, ez_h, stop, t1, atr, 500.0, rr_min=2.0, pyramid=True)
 
-    if standalone_gate_failed and not reconstructed:
+    rp = report if isinstance(report, dict) else {}
+    xe = rp.get("ex_earnings") if isinstance(rp.get("ex_earnings"), dict) else {}
+    veto_lbl = str(rp.get("veto") or wl.get("veto") or "").upper()
+    if veto_lbl == "EVENT_RISK" and not is_manage_wl and not reconstructed and stop > 0 and t1 > 0 and ez_h <= 0:
+        # The contract anchored a stop and targets but withheld a resting entry because the print is the
+        # binding risk: say that with the real levels instead of a generic gate rejection or a re-run prompt.
+        sa_verdict = "NO RESTING ENTRY — EVENT RISK"
+        sa_summary = (
+            f"Anchored levels: stop ${stop:.2f}, T1 ${t1:.2f}" + (f", T2 ${t2:.2f}" if t2 else "") + ". "
+            + "The entry re-arms once the print resolves — "
+            + (f"ex-earnings lane says {xe.get('verdict')}"
+               + (f": {xe.get('read')}" if xe.get("read") else " — no bindable no-earnings entry.")
+               if xe.get("verdict") else "re-run research for a post-print entry zone.")
+        )
+        lay = None
+    elif standalone_gate_failed and not reconstructed:
         why_rej = str(gate_reasons_wl[0]) if gate_reasons_wl and not is_manage_wl else f"Zone R:R {rr_zone or 0:.2f}R / stop geometry below desk floor"
         sa_verdict = "AVOID — GATE REJECTED"
         sa_summary = f"Standalone fresh-capital gate rejected ({why_rej}); levels shown for reference only."
@@ -2098,23 +2113,17 @@ def _build_dual_lens_decision(
             f"Work resting pyramid limits at ${ez_l:.2f}–${ez_h:.2f} ({rr_zone or 0:.2f}R+ to T1, stop ${stop:.2f})."
         )
     elif stop > 0 and t1 > 0:
-        # The contract anchored a stop and targets but withheld a resting entry (event risk, gate rejection):
-        # say so with the real levels instead of telling the user to re-run research that just ran.
-        rp = report if isinstance(report, dict) else {}
-        xe = rp.get("ex_earnings") if isinstance(rp.get("ex_earnings"), dict) else {}
-        veto_lbl = str(rp.get("veto") or wl.get("veto") or "").upper()
-        sa_verdict = ("NO RESTING ENTRY — EVENT RISK" if veto_lbl == "EVENT_RISK" else
-                      "NO RESTING ENTRY — GATE REJECTED" if standalone_gate_failed else "NO RESTING ENTRY — AWAIT SETUP")
+        # Levels anchored but no entry zone for a non-event reason (setup not armed yet).
+        sa_verdict = "NO RESTING ENTRY — AWAIT SETUP"
         sa_summary = (
             f"Anchored levels: stop ${stop:.2f}, T1 ${t1:.2f}" + (f", T2 ${t2:.2f}" if t2 else "") + ". "
-            + ("The entry re-arms once the print resolves — " if veto_lbl == "EVENT_RISK" else "")
             + (f"ex-earnings lane says {xe.get('verdict')}"
                + (f": {xe.get('read')}" if xe.get("read") else " — no bindable no-earnings entry.")
-               if xe.get("verdict") else "re-run research for a post-print entry zone.")
+               if xe.get("verdict") else "Re-run research for a post-print entry zone.")
         )
     else:
         sa_verdict = "STAND ASIDE / AWAIT LEVELS"
-        sa_summary = "No entry, stop or target anchored yet — re-run Deep Research."
+        sa_summary = "No entry, stop or target anchored yet — re-run Deep Research for levels."
 
     without_pos = {
         "verdict": sa_verdict,

@@ -974,7 +974,8 @@ def run_data_window_filter(
         triage = "PASS"
         reason = "reversal_buy_lane"
     # THE BREADTH-VERIFIED LANE. Mirrors the chart's slate/teal callout exactly: in long zone AND
-    # at-market R:R >= 2 AND fade off. PASS lanes require B1 (PB funnel bit and stop width >= 0.7 ATR).
+    # at-market R:R >= 2 AND fade off. PASS lanes require B1: the five-condition composite count >= 3
+    # (Pine R:R >= 3, Ext Z < 0, PB funnel, IV rank > 80, HV20 below the universe median — see b1_label.py).
     elif (
         RR_LANE_ENABLED
         and W["side"] == "long"

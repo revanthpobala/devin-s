@@ -233,7 +233,11 @@ def test_dual_lens_lane2_shows_anchored_levels_instead_of_rerun_placeholder():
     assert sa["stop"] == 180.0 and sa["target_1"] == 200.39
     # nothing anchored at all: the placeholder is still honest
     sa2 = _build_dual_lens_decision("T", 192.81, {"side": "LONG", "verdict": "WATCH"}, report={})["without_position"]
-    assert sa2["verdict"] == "STAND ASIDE / AWAIT LEVELS" and "re-run Deep Research" in sa2["summary"]
+    assert sa2["verdict"] == "STAND ASIDE / AWAIT LEVELS" and "Deep Research" in sa2["summary"]
+    # event risk wins over the generic gate-rejection wording when the levels are anchored
+    wl_rej = {**wl, "verdict": "AVOID"}
+    sa3 = _build_dual_lens_decision("T", 192.81, wl_rej, report=rep)["without_position"]
+    assert sa3["verdict"] == "NO RESTING ENTRY — EVENT RISK" and "stop $180.00" in sa3["summary"]
 
 
 def test_ex_earnings_lane_short_side_snap():
