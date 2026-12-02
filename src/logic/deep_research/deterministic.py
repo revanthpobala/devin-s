@@ -1657,6 +1657,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         withheld.append("ex_earnings: dropped (the lane applies only inside the earnings block window and never over a HARD_FUNDAMENTAL veto)")
     elif isinstance(xe, dict):
         xe_f: List[str] = []
+        xe_notes: List[str] = []
         XE_VERDICTS = ("ENTER", "ARMED", "WATCH", "CASH_SKIP")
         xshort = side == SIDE_SHORT
         xv = str(xe.get("verdict") or "").strip().upper()
@@ -1705,9 +1706,32 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 else:
                     rr = (xt1 - xfh) / (xfh - xs)
                     atr_ok = not atr or xs <= xfl - STOP_ATR_MIN * atr + PRICE_TOL
+                if not atr_ok:
+                    # Mechanical snap, like the main plan: a stop inside the noise floor by <= 0.35 ATR moves to
+                    # the nearest legal ladder stop when R:R still clears the floor.
+                    stop_names = (("DYNAMIC_SHORT_STRUCTURAL_STOP", "ATR_CEILING_STOP", "RR_CEILING_STOP") if xshort else
+                                  ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_PULLBACK_STOP", "ATR_FLOOR_STOP", "RR_FLOOR_STOP"))
+                    need = (xfh + STOP_ATR_MIN * atr) if xshort else (xfl - STOP_ATR_MIN * atr)
+                    cands = []
+                    for nm in stop_names:
+                        px = (reg.get(nm) or {}).get("price")
+                        if not px or abs(px - xs) > 0.35 * atr + PRICE_TOL:
+                            continue
+                        if (px >= need - PRICE_TOL and px > xs) if xshort else (px <= need + PRICE_TOL and px < xs):
+                            r2 = ((xfl - xt1) / (px - xfl)) if xshort else ((xt1 - xfh) / (xfh - px))
+                            if r2 >= floor - 1e-9:
+                                cands.append((px, nm))
+                    if cands:
+                        px, nm = (min if xshort else max)(cands)
+                        xe_notes.append(f"ex_earnings: stop snapped {(XL['stop'] or {}).get('level')} -> {nm} ({xs:.2f} -> {px:.2f}): "
+                                        f"inside the {STOP_ATR_MIN:g} ATR noise floor; R:R still clears {floor:g}")
+                        XL["stop"] = dict(reg[nm], level=nm)
+                        xs = xp["stop"] = px
+                        rr = ((xfl - xt1) / (xs - xfl)) if xshort else ((xt1 - xfh) / (xfh - xs))
+                        atr_ok = True
                 xres["rr_at_entry"] = round(rr, 2)
                 if not atr_ok:
-                    xe_f.append(f"ex_earnings: stop {xs} tighter than {STOP_ATR_MIN:g} ATR from the fill")
+                    xe_f.append(f"ex_earnings: stop {xs} tighter than {STOP_ATR_MIN:g} ATR from the fill and no legal ladder stop keeps R:R above {floor:g}")
                 if round(rr, 2) < floor and rr < floor - 1e-9:
                     xe_f.append(f"ex_earnings: R:R {rr:.2f} at the entry below the floor {floor:g}")
                 if close:
@@ -1727,9 +1751,12 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                             xe_f.append(f"ex_earnings: target_1 {xt1} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
         if xe_f:
             withheld += xe_f
+            res["ex_earnings_unavailable"] = xe_f[0].split(": ", 1)[-1]
         else:
+            withheld += xe_notes
             res["ex_earnings"] = xres
     elif xe_window:
+        res["ex_earnings_unavailable"] = "the writer did not produce the lane"
         fails.append("ex_earnings: missing the counterfactual no-earnings lane required when earnings are inside the block window")
     return res, main_fails
 
@@ -3161,6 +3188,7 @@ def build_report_obj(ticker: str, date_str: str, side: Optional[str], watch: Dic
                                     for k, v in (xe_res.get("levels") or {}).items() if v},
                          "rr_at_entry": xe_res.get("rr_at_entry")}
                         if xe_res else None),
+        "ex_earnings_unavailable": (esc(res.get("ex_earnings_unavailable")) if not xe_res and res.get("ex_earnings_unavailable") else None),
         "transmission": [{"event": esc(ch.get("event")), "status": ch.get("status"),
                           "channel": ch.get("channel"), "direction": ch.get("direction"),
                           "horizon": ch.get("horizon"), "exposure": esc(ch.get("exposure")),

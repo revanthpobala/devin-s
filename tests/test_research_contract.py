@@ -184,6 +184,29 @@ def test_ex_earnings_lane_price_sanity_mirrors_main_plan():
     assert fails == [] and res["ex_earnings"]["rr_at_entry"] == round(18 / 7, 2)
 
 
+def test_ex_earnings_lane_snaps_slightly_tight_stop_and_reports_unavailable_reason():
+    # stop 0.2 inside the noise floor: snaps to the legal ATR_FLOOR_STOP, R:R still clears the floor
+    dw = {**DW, "Long Stop Loss": 92.7}
+    res, fails = _xe_check(_xe_lane(), reg=c.registry(dw, ATR), dw=dw)
+    assert fails == []
+    xe = res["ex_earnings"]
+    assert xe["levels"]["stop"]["level"] == "ATR_FLOOR_STOP" and xe["levels"]["stop"]["price"] == 92.5
+    assert xe["rr_at_entry"] == round(18 / 4.5, 2)
+    assert any(w.startswith("ex_earnings: stop snapped PINE_STOP -> ATR_FLOOR_STOP") for w in res["withheld"])
+    assert "ex_earnings_unavailable" not in res
+    # far too tight (gap > 0.35 ATR): no snap, lane rejected, and the reason is surfaced
+    dw2 = {**DW, "Long Stop Loss": 94.5}
+    res, _ = _xe_check(_xe_lane(), reg=c.registry(dw2, ATR), dw=dw2)
+    assert "ex_earnings" not in res
+    assert "no legal ladder stop" in res["ex_earnings_unavailable"]
+    # report object carries the reason for the UI
+    rep = c.build_report_obj("T", "2026-11-02", "LONG", {"verdict": "WATCH (EVENT RISK)"}, res, [], "", {"close": 100.0}, {}, None, [])
+    assert rep["ex_earnings"] is None and "no legal ladder stop" in rep["ex_earnings_unavailable"]
+    # missing lane carries its own reason
+    res, fails = _xe_check(None)
+    assert res["ex_earnings_unavailable"] == "the writer did not produce the lane"
+
+
 def test_ex_earnings_lane_bad_content_quarantines_without_hard_fail():
     # inverted geometry: lane drops into withheld, never a hard fail, never a retry trigger
     bad = _xe_lane(stop="PINE_TARGET", target_1="PINE_STOP")

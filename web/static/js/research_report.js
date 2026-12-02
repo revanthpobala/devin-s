@@ -155,6 +155,12 @@ window.ResearchDecision = (() => {
 
   function exEarningsCard(rep) {
     const xe = rep.ex_earnings;
+    if ((!xe || !xe.verdict) && rep.ex_earnings_unavailable) {
+      return `<div class="rd-cmp-box rd-cmp-cyan" style="margin-bottom:4px;">
+        <div class="rd-cmp-head"><span>⚖️ Ex-earnings lane · what happens once there is no print</span><span class="rd-pill">UNAVAILABLE</span></div>
+        <div class="rd-note" style="margin-top:6px;color:var(--text-muted);">No bindable no-earnings plan: ${fmtTokens(rep.ex_earnings_unavailable)}</div>
+      </div>`;
+    }
     if (!xe || !xe.verdict) return '';
     const h = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const lv = xe.levels || {};
