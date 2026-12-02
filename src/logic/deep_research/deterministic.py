@@ -1647,14 +1647,18 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     res["style"] = _check_style(obj, fails)
 
     # Counterfactual no-earnings lane: the plan the writer would bind if there were no binary.
-    # Missing inside the block window is a hard fail so the retry asks for it (the runner strips
-    # the residual failure post-retry rather than killing the report); content failures quarantine
-    # the lane into `withheld`, the same economics as scenarios.
+    # Only meaningful inside the block window, and never over a HARD_FUNDAMENTAL veto (that veto
+    # stands with or without the print). A missing lane is a retry-worthy failure the runner strips
+    # post-retry; content failures quarantine into `withheld` like scenarios (no retry cost).
+    # Same price-sanity rules as the main plan: stop and entry vs close, ATR noise floor, R:R floor.
     xe = obj.get("ex_earnings")
-    xe_needed = earnings_days is not None and 0 <= earnings_days <= block_days and not manage
-    if isinstance(xe, dict):
+    xe_window = earnings_days is not None and 0 <= earnings_days <= block_days and not manage and veto != "HARD_FUNDAMENTAL"
+    if isinstance(xe, dict) and not xe_window:
+        withheld.append("ex_earnings: dropped (the lane applies only inside the earnings block window and never over a HARD_FUNDAMENTAL veto)")
+    elif isinstance(xe, dict):
         xe_f: List[str] = []
         XE_VERDICTS = ("ENTER", "ARMED", "WATCH", "CASH_SKIP")
+        xshort = side == SIDE_SHORT
         xv = str(xe.get("verdict") or "").strip().upper()
         if xv not in XE_VERDICTS:
             xe_f.append(f"ex_earnings: verdict {xe.get('verdict')!r} not in {XE_VERDICTS}")
@@ -1664,6 +1668,8 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
             xe_f.append(f"ex_earnings: entry.kind {xentry.get('kind')!r} not in (ZONE, LIMIT, BREAKOUT, NONE)")
         if xv == "CASH_SKIP" and xkind != "NONE":
             xe_f.append(f"ex_earnings: CASH_SKIP with entry kind {xkind}")
+        if xv in ("ENTER", "ARMED") and xkind == "NONE":
+            xe_f.append(f"ex_earnings: {xv} without an entry")
         XL: Dict[str, Any] = {}
         xhas = xkind != "NONE" and xv != "CASH_SKIP" and not xe_f
         if xkind in ("ZONE", "LIMIT"):
@@ -1680,26 +1686,50 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         xfl = xp.get("entry_low") or xp.get("trigger") or xp.get("entry_high")
         xfh = xp.get("entry_high") or xp.get("trigger")
         xres: Dict[str, Any] = {"verdict": xv, "read": str(xe.get("read") or ""), "levels": XL}
-        if xhas and xp.get("stop") and xp.get("target_1") and xfl and xfh:
-            if side == SIDE_SHORT:
-                if not xp["target_1"] < xfl <= xfh < xp["stop"]:
-                    xe_f.append(f"ex_earnings: inverted short geometry: target_1 {xp['target_1']} / entry {xfl}-{xfh} / stop {xp['stop']}")
-                elif xfl < xp["stop"]:
-                    xres["rr_at_entry"] = round((xfl - xp["target_1"]) / (xp["stop"] - xfl), 2)
-                if xp.get("target_2") and not xp["target_2"] < xp["target_1"]:
-                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not below target_1 {xp['target_1']}")
+        if xhas and not xe_f and xp.get("stop") and xp.get("target_1") and xfl and xfh:
+            xs, xt1 = xp["stop"], xp["target_1"]
+            if xshort:
+                if not xt1 < xfl <= xfh < xs:
+                    xe_f.append(f"ex_earnings: inverted short geometry: target_1 {xt1} / entry {xfl}-{xfh} / stop {xs}")
+                if xp.get("target_2") and not xp["target_2"] < xt1:
+                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not below target_1 {xt1}")
             else:
-                if not xp["stop"] < xfl <= xfh < xp["target_1"]:
-                    xe_f.append(f"ex_earnings: inverted geometry: stop {xp['stop']} / entry {xfl}-{xfh} / target_1 {xp['target_1']}")
-                elif xfh > xp["stop"]:
-                    xres["rr_at_entry"] = round((xp["target_1"] - xfh) / (xfh - xp["stop"]), 2)
-                if xp.get("target_2") and not xp["target_2"] > xp["target_1"]:
-                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not above target_1 {xp['target_1']}")
+                if not xs < xfl <= xfh < xt1:
+                    xe_f.append(f"ex_earnings: inverted geometry: stop {xs} / entry {xfl}-{xfh} / target_1 {xt1}")
+                if xp.get("target_2") and not xp["target_2"] > xt1:
+                    xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not above target_1 {xt1}")
+            if not xe_f:
+                if xshort:
+                    rr = (xfl - xt1) / (xs - xfl)
+                    atr_ok = not atr or xs >= xfh + STOP_ATR_MIN * atr - PRICE_TOL
+                else:
+                    rr = (xt1 - xfh) / (xfh - xs)
+                    atr_ok = not atr or xs <= xfl - STOP_ATR_MIN * atr + PRICE_TOL
+                xres["rr_at_entry"] = round(rr, 2)
+                if not atr_ok:
+                    xe_f.append(f"ex_earnings: stop {xs} tighter than {STOP_ATR_MIN:g} ATR from the fill")
+                if round(rr, 2) < floor and rr < floor - 1e-9:
+                    xe_f.append(f"ex_earnings: R:R {rr:.2f} at the entry below the floor {floor:g}")
+                if close:
+                    if (xs <= close) if xshort else (xs >= close):
+                        xe_f.append(f"ex_earnings: stop {xs} on the wrong side of close {close}")
+                    if xkind == "BREAKOUT":
+                        if (xfh >= close) if xshort else (xfl <= close):
+                            xe_f.append(f"ex_earnings: BREAKOUT trigger {xfl if not xshort else xfh} on the wrong side of close {close}")
+                    elif xv == "ENTER":
+                        if not xfl - PRICE_TOL <= close <= xfh + PRICE_TOL:
+                            xe_f.append(f"ex_earnings: ENTER with close {close} outside the entry {xfl}-{xfh}")
+                    elif (xfl <= close + PRICE_TOL) if xshort else (xfh >= close - PRICE_TOL):
+                        xe_f.append(f"ex_earnings: resting entry {xfl}-{xfh} is not {'above' if xshort else 'below'} close {close}")
+                    if (em_pct or 0) > 0:
+                        cap = T1_MAX_EXPECTED_MOVE_MULT * em_pct / 100
+                        if (xt1 < close * (1 - cap) - PRICE_TOL) if xshort else (xt1 > close * (1 + cap) + PRICE_TOL):
+                            xe_f.append(f"ex_earnings: target_1 {xt1} beyond {T1_MAX_EXPECTED_MOVE_MULT:g}x the 21-bar expected move")
         if xe_f:
             withheld += xe_f
         else:
             res["ex_earnings"] = xres
-    elif xe_needed:
+    elif xe_window:
         fails.append("ex_earnings: missing the counterfactual no-earnings lane required when earnings are inside the block window")
     return res, main_fails
 
@@ -3415,7 +3445,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         res, fails = _check(obj)
         rw1 = _retry_withheld(res)
         if first and (rw1 or fails):
-            note = "\n".join(f"- {x}" for x in [*fails, *rw1])
+            xe_rej = [w for w in res.get("withheld") or [] if w.startswith("ex_earnings")]
+            note = "\n".join(f"- {x}" for x in [*fails, *rw1, *xe_rej])
             # The writer cannot compute the 0.7 ATR floor from prose, so hand it the exact numbers: the
             # stop width is a code-owned number and a retry that only restates the violation never lands.
             if atr and any("tighter than" in f for f in fails):
@@ -3563,11 +3594,16 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                             + "\n\nAddress the critique directly - adjust verdict, veto, entry or stop within the same HARD RULES "
                               "(e.g. veto EVENT_RISK, widen the stop to a legal ladder level, or downgrade ENTER to an ARMED resting "
                               "limit). If the critique is factually wrong per the SOURCES, keep the plan and rebut it in wrong_if. "
+                              "Keep the ex_earnings lane when earnings are inside the block window. "
                               "Output ONLY the revised JSON object.")
                 raw_rev = _writer(sys_p, rev_user, ticker, sections, max_rounds=1, reasoning=w_reas, max_tokens_cap=w_toks)
                 obj_rev = parse_json(raw_rev)
                 if obj_rev:
                     res_rev, fails_rev = _check(obj_rev)
+                    # The lane is never report-fatal: a revision that drops it keeps the prior lane.
+                    fails_rev = [f for f in fails_rev if not f.startswith("ex_earnings")]
+                    if not res_rev.get("ex_earnings") and res.get("ex_earnings"):
+                        res_rev["ex_earnings"] = res["ex_earnings"]
                     if not fails_rev:
                         lv_rev, sp_rev, upd_rev, gf_rev = _build_and_gate(obj_rev, res_rev, [])
                         if not gf_rev:

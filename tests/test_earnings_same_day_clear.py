@@ -121,6 +121,9 @@ def test_network_miss_preserves_valid_cache_instead_of_clobbering():
         d, src, tod, rep = ec._resolve_next_earnings_info("ABC", now_et=pre)
         assert d == date(2026, 12, 1) and rep is None  # binary date survives the outage
         assert written.get("date") == "2026-12-01"     # not clobbered to a negative-cache None
+        # restored, not re-verified: only one negative-TTL window of validity, not another 12h
+        age = (datetime.now() - datetime.fromisoformat(written["fetched"])).total_seconds()
+        assert ec._CACHE_TTL_S - ec._NEG_TTL_S - 5 <= age < ec._CACHE_TTL_S
 
         # Same restore path post-print: restored same-day date still clears via clock
         post = datetime(2026, 12, 1, 17, 0, tzinfo=ET)

@@ -154,6 +154,36 @@ def test_ex_earnings_lane_missing_inside_block_is_a_fail_but_not_outside():
     assert not any(f.startswith("ex_earnings") for f in fails) and "ex_earnings" not in res
 
 
+def _xe_check(lane, **kw):
+    return _check(_obj(verdict="WATCH (EVENT RISK)", veto="EVENT_RISK", veto_fact="earnings on 2026-11-05 [S0]",
+                       earnings_stance="EXIT_BEFORE", ex_earnings=lane), **{"earnings_days": 3, **kw})
+
+
+def test_ex_earnings_lane_dropped_outside_window_and_over_hard_fundamental():
+    res, fails = _check(_obj(ex_earnings=_xe_lane()), earnings_days=10)
+    assert "ex_earnings" not in res and any(w.startswith("ex_earnings: dropped") for w in res["withheld"])
+    res, fails = _check(_obj(verdict="CASH_SKIP", veto="HARD_FUNDAMENTAL", veto_fact="guidance cut 2026-11-01 [S0]",
+                             entry={"kind": "NONE"}, stop=None, target_1=None, target_2=None,
+                             earnings_stance="EXIT_BEFORE", ex_earnings=_xe_lane()), earnings_days=3)
+    assert "ex_earnings" not in res and not any(f.startswith("ex_earnings") for f in fails)
+
+
+def test_ex_earnings_lane_price_sanity_mirrors_main_plan():
+    # R:R below the floor: wide stop
+    res, _ = _xe_check(_xe_lane(stop="ATR_FLOOR_STOP", target_1="MA50"))
+    assert "ex_earnings" not in res
+    # resting ARMED entry at/above close is not resting
+    dw = {**DW, "close": 96.0}
+    res, _ = _xe_check(_xe_lane(), reg=c.registry(dw, ATR), dw=dw)
+    assert "ex_earnings" not in res and any("not below close" in w for w in res["withheld"])
+    # ARMED without an entry
+    res, _ = _xe_check(_xe_lane(entry={"kind": "NONE"}))
+    assert "ex_earnings" not in res and any("without an entry" in w for w in res["withheld"])
+    # a clean lane still passes
+    res, fails = _xe_check(_xe_lane())
+    assert fails == [] and res["ex_earnings"]["rr_at_entry"] == round(18 / 7, 2)
+
+
 def test_ex_earnings_lane_bad_content_quarantines_without_hard_fail():
     # inverted geometry: lane drops into withheld, never a hard fail, never a retry trigger
     bad = _xe_lane(stop="PINE_TARGET", target_1="PINE_STOP")

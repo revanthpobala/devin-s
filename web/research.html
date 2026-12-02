@@ -4931,9 +4931,19 @@
                   streamEl.scrollTop = streamEl.scrollHeight;
                 }
 
-                // Check for completion or error in logs
-                const lastBlock = logLines.slice(-5).join(' ');
-                if (lastBlock.includes('RESEARCH COMPLETE') || lastBlock.includes('Senior Quantitative PM Arbitration') || lastBlock.includes('Execution complete')) {
+                // Check for error before completion (a failed worker can follow a subprocess banner)
+                const lastBlock = logLines.slice(-6).join(' ');
+                if (lastBlock.includes('FATAL ERROR') || lastBlock.includes('FAILED') || lastBlock.includes('Exception in research worker') || lastBlock.includes('Traceback (most recent call last)')) {
+                  clearInterval(poller);
+                  clearInterval(timerInterval);
+                  if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = origText;
+                  }
+                  showNotification(`❌ Deep Research failed for $${sym}`, 'error');
+                  return;
+                }
+                if (lastBlock.includes('Deep Research Complete') || lastBlock.includes('Local Triage Complete') || lastBlock.includes('RESEARCH COMPLETE') || lastBlock.includes('Senior Quantitative PM Arbitration') || lastBlock.includes('Execution complete')) {
                   clearInterval(poller);
                   clearInterval(timerInterval);
                   if (btn) {
@@ -4947,16 +4957,6 @@
                     State.explicitTab = false;
                     loadReportBundle(sym, 'latest');
                   }, 1500);
-                  return;
-                }
-                if (lastBlock.includes('FATAL ERROR') || lastBlock.includes('FAILED')) {
-                  clearInterval(poller);
-                  clearInterval(timerInterval);
-                  if (btn) {
-                    btn.disabled = false;
-                    btn.innerHTML = origText;
-                  }
-                  showNotification(`❌ Deep Research failed for $${sym}`, 'error');
                   return;
                 }
               }
@@ -5725,7 +5725,7 @@
   <script defer src="/static/vendor/lightweight-charts.standalone.production.js?v=123"></script>
   <!-- Deep Research Suggested Trade Level & P&L Visualizer -->
   <script defer src="/static/js/trade_level_graph.js?v=123"></script>
-  <script defer src="/static/js/research_report.js?v=123"></script>
+  <script defer src="/static/js/research_report.js?v=124"></script>
   <!-- Universal TradingView Live Chart Hover Engine -->
   <script defer src="/static/js/tv_hover.js?v=123"></script>
   <!-- Floating Edge Tab to Expand/Unhide Copilot when Collapsed -->

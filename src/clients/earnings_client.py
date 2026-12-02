@@ -273,6 +273,7 @@ def _resolve_next_earnings_info(
 
     # Network miss: keep the last known good date rather than clobbering the
     # cache with a negative entry that locks lookups out for _NEG_TTL_S.
+    fetched_at = datetime.now()
     if found is None and isinstance(cached, dict):
         try:
             d_prev = _to_date(cached.get("date"))
@@ -280,6 +281,9 @@ def _resolve_next_earnings_info(
                 found = d_prev
                 found_tod = _normalize_tod(cached.get("time_of_day"))
                 source = cached.get("source", "cache")
+                # Restored, not re-verified: valid for one negative-TTL window only, so a stale
+                # date cannot outlive an outage by another full 12h.
+                fetched_at -= timedelta(seconds=_CACHE_TTL_S - _NEG_TTL_S)
         except Exception:
             pass
 
@@ -287,7 +291,7 @@ def _resolve_next_earnings_info(
         "date": found.isoformat() if found else None,
         "source": source,
         "time_of_day": found_tod,
-        "fetched": datetime.now().isoformat(timespec="seconds"),
+        "fetched": fetched_at.isoformat(timespec="seconds"),
     })
     if found is not None and is_same_day_earnings_done(found, time_of_day=found_tod, dw=dw, sec_events=sec_events, now_et=now):
         return None, "reported_today", found_tod, found
@@ -325,7 +329,8 @@ def get_next_earnings_days(
         import pandas as pd
         import yfinance as yf
 
-        ref_date = date.today()
+        today_et = datetime.now(ZoneInfo("America/New_York")).date()
+        ref_date = today_et
         is_past = False
         if as_of_date is not None:
             if isinstance(as_of_date, datetime):
@@ -336,8 +341,8 @@ def get_next_earnings_days(
                 try:
                     ref_date = datetime.strptime(as_of_date[:10], "%Y-%m-%d").date()
                 except Exception:
-                    ref_date = date.today()
-            if ref_date < date.today():
+                    ref_date = today_et
+            if ref_date < today_et:
                 is_past = True
 
         if not is_past:
