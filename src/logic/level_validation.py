@@ -657,7 +657,8 @@ def validate_levels(
     elif has_shares_entry:
         # Judge-invented levels (FLOOR_DEFENSE, BREAKOUT, WATCH_SHADOW, JUDGE): the stop may not be tighter than
         # Pine's own stop (the geometry the measured edge was earned with). With no Pine stop the floor is the
-        # measured minimum width, STOP_ATR_MIN (0.7 ATR), below the fill.
+        # measured minimum width from dynamic_max_allowed_stop (STOP_ATR_MIN, 1.25 ATR wick floor in the
+        # normal-vol regime; 0.90-1.35 close-confirmed by regime), below the fill.
         fill = (
             breakout_level if (entry_type == "BREAKOUT" and breakout_level > 0)
             else (_zone_midpoint(entry_low, entry_high) if (plan.get("close_only_stop") and entry_low > 0 and entry_high > 0)

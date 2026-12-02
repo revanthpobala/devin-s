@@ -3488,7 +3488,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         if first and (rw1 or fails):
             xe_rej = [w for w in res.get("withheld") or [] if w.startswith("ex_earnings") and "snapped" not in w]
             note = "\n".join(f"- {x}" for x in [*fails, *rw1, *xe_rej])
-            # The writer cannot compute the 0.7 ATR floor from prose, so hand it the exact numbers: the
+            # The writer cannot compute the ATR noise floor from prose, so hand it the exact numbers: the
             # stop width is a code-owned number and a retry that only restates the violation never lands.
             if atr and any("tighter than" in f for f in fails):
                 from src.logic.scenario_plans import _rr_floor as _floor_of

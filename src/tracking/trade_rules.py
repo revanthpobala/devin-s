@@ -473,7 +473,7 @@ import os as _os
 ACCOUNT_EQUITY_USD = float(_os.getenv("ACCOUNT_EQUITY_USD", "170000"))
 MAX_POSITION_NOTIONAL_PCT = float(_os.getenv("MAX_POSITION_NOTIONAL_PCT", "0.05"))  # 5% of equity per name
 MAX_EARNINGS_GAP_LOSS_USD = float(_os.getenv("MAX_EARNINGS_GAP_LOSS_USD", "1000"))  # 2x implied move gap
-MIN_STOP_ATR_FOR_SIZING = STOP_ATR_MIN  # never size off a stop tighter than the 0.7 ATR floor
+MIN_STOP_ATR_FOR_SIZING = STOP_ATR_MIN  # never size off a stop tighter than the STOP_ATR_MIN (1.25 ATR) floor
 
 
 def max_shares_by_notional(price: float, equity_usd: float = 0.0) -> int:

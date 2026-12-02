@@ -2288,7 +2288,8 @@ def trigger_idle_gpu_backfill(max_enqueue: int = 2):
 
 
 def _clear_completed_earnings_binary(ticker: str, rep: dict, now_et=None) -> None:
-    """Clear stale pre-earnings binary fields on a frozen report once that print has landed."""
+    """Clear stale pre-earnings binary fields on a frozen report once that print has landed, and flag
+    the counterfactual no-earnings lane (ex_earnings) as now active."""
     em = rep.get("earnings")
     if not isinstance(em, dict) or not em.get("date"):
         return

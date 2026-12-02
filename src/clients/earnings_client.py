@@ -319,9 +319,10 @@ def _bdays_between(start: date, end: date) -> int:
 def get_next_earnings_days(
     ticker: str, as_of_date: Optional[Any] = None, allow_network: bool = True
 ) -> int | None:
-    """Deterministic next-earnings-date lookup via yfinance. None if unavailable -
-    should be the rare exception for S&P 500 large-caps, not the common case, but
-    callers MUST handle it gracefully (see format_earnings_fact_block).
+    """Deterministic next-earnings-date lookup (tastytrade, then yfinance, then cadence-checked grounding).
+    None if unavailable - should be the rare exception for S&P 500 large-caps, not the common case, but
+    callers MUST handle it gracefully (see format_earnings_fact_block). None also once a print dated the
+    reference day is already out (BTO past 09:30 ET, AMC past 16:30 ET, reported EPS or a same-day 8-K 2.02).
     When allow_network=False, skips external network requests and only uses disk cache.
     """
     try:
