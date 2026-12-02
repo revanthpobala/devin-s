@@ -207,6 +207,18 @@ def test_ex_earnings_lane_snaps_slightly_tight_stop_and_reports_unavailable_reas
     assert res["ex_earnings_unavailable"] == "the writer did not produce the lane"
 
 
+def test_ex_earnings_lane_dynamic_stop_uses_regime_floor_like_main_plan():
+    # a close-confirmed DYNAMIC_* stop is judged by the regime floor off the zone midpoint (squeeze 0.9 ATR here:
+    # 96 - 1.8 = 94.2), a plain stop by the legacy 1.25 ATR wick floor off the fill (95 - 2.5 = 92.5)
+    reg = c.registry(DW, ATR)
+    reg["DYNAMIC_STRUCTURAL_STOP"] = {"price": 93.0, "source": "dynamic: test"}
+    reg["PINE_STOP"] = {"price": 93.0, "source": "Long Stop Loss"}
+    res, fails = _xe_check(_xe_lane(stop="DYNAMIC_STRUCTURAL_STOP"), reg=reg)
+    assert fails == [] and res["ex_earnings"]["levels"]["stop"]["price"] == 93.0
+    res, _ = _xe_check(_xe_lane(stop="PINE_STOP"), reg=reg)
+    assert "ex_earnings" not in res and "noise floor" in res["ex_earnings_unavailable"]
+
+
 def test_ex_earnings_lane_short_side_snap():
     dw = {"close": 100.0, "Short Entry Zone Bot": 103.0, "Short Entry Zone Top": 105.0, "Short Stop Loss": 107.2,
           "Short Target": 90.0, "bar_date": "2026-11-02"}

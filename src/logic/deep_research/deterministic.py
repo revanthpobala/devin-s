@@ -1700,38 +1700,51 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 if xp.get("target_2") and not xp["target_2"] > xt1:
                     xe_f.append(f"ex_earnings: target_2 {xp['target_2']} not above target_1 {xt1}")
             if not xe_f:
+                # Same floors as the main plan: dynamic structural stops are close-confirmed (regime floor off the zone
+                # midpoint); every other stop keeps the legacy STOP_ATR_MIN wick floor off the fill.
+                from src.tracking.trade_rules import dynamic_swing_atr_floor
+                _hv = bool(_f(dw.get("HV20 Low Causal (Stagnation Flag)")) or _f(dw.get("hv20_low")))
+                k_dyn = dynamic_swing_atr_floor((atr / close) if (atr and close) else None, hv20_low=_hv, close_only=True)
+                xmid = 0.5 * (xfl + xfh)
+
+                def _lim(nm: Optional[str]) -> Tuple[float, float]:
+                    dyn = str(nm or "").startswith("DYNAMIC_")
+                    k = k_dyn if dyn else STOP_ATR_MIN
+                    return (((xmid if dyn else xfh) + k * atr), k) if xshort else (((xmid if dyn else xfl) - k * atr), k)
+
+                def _ok(px: float, nm: Optional[str]) -> bool:
+                    return not atr or ((px >= _lim(nm)[0] - PRICE_TOL) if xshort else (px <= _lim(nm)[0] + PRICE_TOL))
+
                 if xshort:
                     rr = (xfl - xt1) / (xs - xfl)
-                    atr_ok = not atr or xs >= xfh + STOP_ATR_MIN * atr - PRICE_TOL
                 else:
                     rr = (xt1 - xfh) / (xfh - xs)
-                    atr_ok = not atr or xs <= xfl - STOP_ATR_MIN * atr + PRICE_TOL
+                atr_ok = _ok(xs, (XL["stop"] or {}).get("level"))
                 if not atr_ok:
                     # Mechanical snap, like the main plan: a stop inside the noise floor by <= 0.35 ATR moves to
                     # the nearest legal ladder stop when R:R still clears the floor.
                     stop_names = (("DYNAMIC_SHORT_STRUCTURAL_STOP", "ATR_CEILING_STOP", "RR_CEILING_STOP") if xshort else
                                   ("DYNAMIC_STRUCTURAL_STOP", "DYNAMIC_PULLBACK_STOP", "ATR_FLOOR_STOP", "RR_FLOOR_STOP"))
-                    need = (xfh + STOP_ATR_MIN * atr) if xshort else (xfl - STOP_ATR_MIN * atr)
                     cands = []
                     for nm in stop_names:
                         px = (reg.get(nm) or {}).get("price")
                         if not px or abs(px - xs) > 0.35 * atr + PRICE_TOL:
                             continue
-                        if (px >= need - PRICE_TOL and px > xs) if xshort else (px <= need + PRICE_TOL and px < xs):
+                        if _ok(px, nm) and ((px > xs) if xshort else (px < xs)):
                             r2 = ((xfl - xt1) / (px - xfl)) if xshort else ((xt1 - xfh) / (xfh - px))
                             if r2 >= floor - 1e-9:
                                 cands.append((px, nm))
                     if cands:
                         px, nm = (min if xshort else max)(cands)
                         xe_notes.append(f"ex_earnings: stop snapped {(XL['stop'] or {}).get('level')} -> {nm} ({xs:.2f} -> {px:.2f}): "
-                                        f"inside the {STOP_ATR_MIN:g} ATR noise floor; R:R still clears {floor:g}")
+                                        f"inside the {_lim(nm)[1]:g} ATR noise floor; R:R still clears {floor:g}")
                         XL["stop"] = dict(reg[nm], level=nm)
                         xs = xp["stop"] = px
                         rr = ((xfl - xt1) / (xs - xfl)) if xshort else ((xt1 - xfh) / (xfh - xs))
                         atr_ok = True
                 xres["rr_at_entry"] = round(rr, 2)
                 if not atr_ok:
-                    xe_f.append(f"ex_earnings: stop {xs} tighter than {STOP_ATR_MIN:g} ATR from the fill and no legal ladder stop keeps R:R above {floor:g}")
+                    xe_f.append(f"ex_earnings: stop {xs} tighter than the {_lim((XL['stop'] or {}).get('level'))[1]:g} ATR noise floor and no legal ladder stop keeps R:R above {floor:g}")
                 if round(rr, 2) < floor and rr < floor - 1e-9:
                     xe_f.append(f"ex_earnings: R:R {rr:.2f} at the entry below the floor {floor:g}")
                 if close:
