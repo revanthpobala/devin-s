@@ -73,3 +73,6 @@ _test_script_0.js
 # --- Ad-hoc output dumps ---
 pytest_run.txt
 /'2026-*'
+
+# --- Windows reserved-name artifact from bash redirects ---
+NUL

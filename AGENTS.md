@@ -4,6 +4,7 @@
 
 - **`.env` and `service_account.json` are STRICTLY OFF-LIMITS (NEVER READ OR MODIFY).** Never read, open, grep, glob, diff, print, or inspect `.env` (or `.env.local` / `.env.production` / `.env.development`) or `service_account.json` (or any `*service_account*.json` file) via any tool (`read`, `edit`, `write`, `grep`, `find_file_by_name`, shell/Python/PowerShell commands, `dotenv_values()`, or subagents) — even if `.env` is open in the IDE. Inspect `.env.template` or `src/config.py` instead when checking variable names.
 - **Never delete files or folders without explicit permission first.** Always ask for confirmation before any destructive operation, including deletions, overwrites, or irreversible file changes.
+- **Never redirect to `NUL` / `nul` from the bash tool.** Shell commands run under Git Bash, where `> NUL` and `2>NUL` create a real file named `NUL` in the working directory (a Windows-reserved name that normal tools cannot delete; remove it with PowerShell `Remove-Item -LiteralPath '\\?\<abs path>\NUL' -Force`). Use `/dev/null` in bash. `>nul` is only correct inside `.bat`/`cmd` files.
 - **Playwright is already available locally.** Never attempt to download, install, or fetch Playwright binaries or driver archives from external CDNs (e.g. Azure, Akamai, or Verizon CDN 404s). Use the local Playwright installation (`playwright 1.61.0`) and local Chrome/Chromium binaries directly via Python scripts.
 
 ## Parallel Agents (one worktree per agent)
