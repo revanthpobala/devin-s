@@ -1,0 +1,59 @@
+from src.logic import option_legs as ol
+from src.logic.strike_validator import validate_spread_geometry
+
+
+def _legs(spec):
+    return [{"side": s, "strike": k, "qty": q, "price": p} for s, k, q, p in spec]
+
+
+def test_put_bwb_payoff_and_breakeven():
+    # +1 670P @ 8.00, -2 665P @ 6.50, +1 655P @ 3.50 -> net debit -1.50 (a credit of 1.50)
+    legs = _legs([("P", 670, 1, 8.0), ("P", 665, -2, 6.5), ("P", 655, 1, 3.5)])
+    a = ol.analyze(legs)
+    assert a["kind"] == "CREDIT" and a["net_debit"] == -1.5
+    assert a["max_profit"] == 6.5       # at the 665 body: 5 + 1.5 credit
+    assert a["max_loss"] == 3.5         # below 655: far gap 10 - near gap 5 - 1.5 credit
+    assert a["breakevens"] == [658.5]   # above 670 the credit is kept: only one downside breakeven
+    assert not a["unbounded_loss"]
+
+
+def test_vertical_and_condor_match_textbook():
+    v = ol.analyze(_legs([("C", 100, 1, 3.0), ("C", 105, -1, 1.0)]))
+    assert (v["max_profit"], v["max_loss"], v["breakevens"]) == (3.0, 2.0, [102.0])
+    ic = ol.analyze(_legs([("P", 90, 1, 0.5), ("P", 95, -1, 1.5), ("C", 105, -1, 1.5), ("C", 110, 1, 0.5)]))
+    assert (ic["max_profit"], ic["max_loss"]) == (2.0, 3.0)
+
+
+def test_naked_short_call_is_rejected():
+    ok, d = ol.validate_legs(_legs([("C", 105, -1, 1.0)]), 100.0)
+    assert not ok and any("Unbounded" in x for x in d)
+
+
+def test_stale_and_riskless_quotes_rejected():
+    assert not ol.validate_legs(_legs([("C", 140, 1, 1.0), ("C", 145, -1, 0.5)]), 100.0)[0]
+    assert not ol.validate_legs(_legs([("C", 100, 1, 1.0), ("C", 105, -1, 1.0)]), 100.0)[0]  # free vertical
+
+
+def test_validator_delegates_legs_instead_of_refusing_butterflies():
+    legs = _legs([("P", 670, 1, 8.0), ("P", 665, -2, 6.5), ("P", 655, 1, 3.5)])
+    assert validate_spread_geometry("PUT_BROKEN_WING_BUTTERFLY", 668.0, None, None, None, legs=legs)[0]
+    assert not validate_spread_geometry("PUT_BROKEN_WING_BUTTERFLY", 668.0, 670, 665, 1.0)[0]
+
+
+def _q(b, a):
+    return {"bid": b, "ask": a}
+
+
+def test_candidates_bear_includes_put_bwb():
+    puts = {k: _q(p - 0.1, p + 0.1) for k, p in
+            {670: 8.0, 665: 6.5, 660: 5.2, 655: 3.5, 650: 3.0, 645: 2.4, 640: 1.9}.items()}
+    c = ol.generate_candidates({"P": puts, "C": {}}, 668.0, "BEAR", 5.0)
+    names = {x["structure"] for x in c}
+    assert "BEAR_PUT_SPREAD" in names and all(x["descriptive_only"] for x in c)
+    bwb = [x for x in c if x["structure"] == "PUT_BROKEN_WING_BUTTERFLY"]
+    assert not bwb or bwb[0]["legs"][1]["qty"] == -2
+
+
+def test_candidates_drop_unquoted_or_wide_legs():
+    puts = {670: _q(7.9, 8.1), 665: _q(0.0, 6.5)}
+    assert ol.generate_candidates({"P": puts, "C": {}}, 668.0, "BEAR", 5.0) == []

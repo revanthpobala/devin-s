@@ -312,8 +312,12 @@ def validate_spread_geometry(
     contract_multiplier: int = 100,
     exp_move_pct: Optional[float] = None,
     target: Optional[float] = None,
+    legs: Optional[List[dict]] = None,
 ) -> Tuple[bool, List[str]]:
     """Reject verticals that cannot exist at the quoted spot.
+
+    `legs` (generic N-leg structures: condor, butterfly, broken-wing butterfly) bypasses the
+    2-strike vertical math and is validated by src.logic.option_legs instead.
 
     Three independent defects, any one of which makes the row unusable:
       1. a leg more than the drift band from spot -> the strikes came from a stale price;
@@ -323,6 +327,13 @@ def validate_spread_geometry(
     Credit verticals (BULL_PUT_SPREAD / BEAR_CALL_SPREAD) mirror the ordering and carry a credit
     instead of a debit: 0 < credit < width is the whole test, and intrinsic does not apply.
     """
+    if legs:
+        from src.logic.option_legs import validate_legs
+        try:
+            return validate_legs(legs, float(spot_price or 0.0))
+        except (KeyError, TypeError):
+            return False, ["Malformed legs: each needs side, strike, qty, price"]
+
     defects: List[str] = []
 
     strat = (structure or "").upper().replace(" ", "_")
