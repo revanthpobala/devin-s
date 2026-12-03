@@ -19,6 +19,7 @@ import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from src import config
 
@@ -31,6 +32,29 @@ _SEEN_DAY: Optional[str] = None
 _SUGGEST_CACHE: Dict[tuple, tuple] = {}
 SUGGEST_TTL = 300
 SUGGEST_FAIL_TTL = 60  # also cache empty/failed lookups so a 15s poll loop cannot hammer a rate-limited chain API
+
+
+_ET = ZoneInfo("America/New_York")
+# Index/sector ETFs have no earnings; skip the lookup for them.
+_NO_EARNINGS = frozenset({"SPY", "QQQ", "IWM", "SMH", "DIA", "SPX", "NDX", "RUT"})
+
+
+def _today_et() -> str:
+    """Trading date in ET, matching the audit DB (the local calendar day flips hours before the ET one)."""
+    return datetime.now(_ET).date().isoformat()
+
+
+def _next_earnings(sym: str) -> Optional[str]:
+    if sym.upper() in _NO_EARNINGS:
+        return None
+    try:
+        from src.clients.earnings_client import resolve_next_earnings_date
+
+        d = resolve_next_earnings_date(sym)[0]
+        return str(d)[:10] if d else None
+    except Exception as e:
+        logger.debug(f"[{sym}] earnings lookup unavailable: {e}")
+        return None
 
 
 def _paths() -> tuple:
@@ -58,7 +82,7 @@ def record(sym: str, bias: str, spot: float, em_dollars: float, expiry: str,
     if os.getenv("STRUCTURE_NO_LEDGER"):
         return 0
     ledger, _, _ = _paths()
-    today = date.today().isoformat()
+    today = _today_et()
     n = 0
     with _LOCK:
         if _SEEN_DAY != today:
@@ -91,13 +115,13 @@ def settle(closes: Optional[Dict[tuple, float]] = None) -> int:
 
     ledger, outcomes, _ = _paths()
     done = {r["id"] for r in _read(outcomes)}
-    today = date.today().isoformat()
+    today = _today_et()
     due = [r for r in _read(ledger) if r["id"] not in done and r["expiry"] < today]
     if not due:
         return 0
     if closes is None:
         from src.tracking.bars_store import fetch_daily
-        span = (date.today() - date.fromisoformat(min(r["expiry"] for r in due))).days + 10
+        span = (date.fromisoformat(today) - date.fromisoformat(min(r["expiry"] for r in due))).days + 10
         bars = fetch_daily({r["sym"] for r in due}, days=max(span, 30))
         closes = {(s, b["date"]): float(b["close"]) for s, bs in bars.items() for b in bs}
     n = 0
@@ -159,7 +183,7 @@ def suggest_and_record(sym: str, bias: str, spot: float, em_dollars: float, ctx:
     their forward measurement badge. Fail-soft: any data problem returns []."""
     if os.getenv("PYTEST_CURRENT_TEST") or spot <= 0 or em_dollars <= 0:
         return []
-    key = (sym, bias, date.today().isoformat())
+    key = (sym, bias, _today_et())
     hit = _SUGGEST_CACHE.get(key)
     if hit and time.time() - hit[0] < (SUGGEST_TTL if hit[1] else SUGGEST_FAIL_TTL):
         return hit[1]
@@ -170,7 +194,10 @@ def suggest_and_record(sym: str, bias: str, spot: float, em_dollars: float, ctx:
 
         raw = fetch_schwab_option_chain_raw(sym, strike_count=80, days_out=45)
         exps = sorted((k.split(":")[0], int(k.split(":")[1])) for k in (raw.get("putExpDateMap") or {}))
-        expiry, dte = next(((e, d) for e, d in exps if d >= min_dte), (None, 0))
+        # An expiry that spans an earnings print is an IV-crush trade this generator does not model: only expiries
+        # strictly BEFORE the next print qualify (a BMO print on the expiry date still lands before its close).
+        nxt = _next_earnings(sym)
+        expiry, dte = next(((e, d) for e, d in exps if d >= min_dte and (not nxt or e < nxt)), (None, 0))
         if not expiry:
             _SUGGEST_CACHE[key] = (time.time(), [])
             return []

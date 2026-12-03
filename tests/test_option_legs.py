@@ -140,3 +140,46 @@ def test_options_plugin_never_exposes_a_low_confidence_gamma_sign(monkeypatch):
     res = {}
     P._overlay_real_gex("AAA", res)
     assert res["options_net_gex_regime"] == "LOW_CONFIDENCE"
+
+
+def _fake_chain(expiries):
+    puts = {k: {"bid": p - 0.05, "ask": p + 0.05, "delta": -0.3} for k, p in
+            {740.0: 8.0, 735.0: 6.5, 730.0: 5.2, 725.0: 3.5, 720.0: 3.0, 715.0: 2.4, 710.0: 1.9}.items()}
+    pm = {f"{e}:{d}": {str(k): [{"bid": v["bid"], "ask": v["ask"]}] for k, v in puts.items()} for e, d in expiries}
+    return {"underlyingPrice": 739.0, "putExpDateMap": pm, "callExpDateMap": {}}
+
+
+def test_suggestions_only_use_expiries_before_the_next_earnings_print(monkeypatch):
+    import src.clients.schwab_client as sc
+    from src.tracking import structure_ledger as sl
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("STRUCTURE_NO_LEDGER", "1")
+    monkeypatch.setattr(sc, "fetch_schwab_option_chain_raw", lambda *a, **k: _fake_chain([("2026-12-07", 7), ("2026-12-18", 18)]))
+
+    sl._SUGGEST_CACHE.clear()
+    monkeypatch.setattr(sl, "_next_earnings", lambda sym: "2026-12-10")   # between the two expiries
+    got = sl.suggest_and_record("AAA", "BEAR", 739.0, 4.0, min_dte=5)
+    assert got and {c["expiry"] for c in got} == {"2026-12-07"}
+
+    sl._SUGGEST_CACHE.clear()
+    monkeypatch.setattr(sl, "_next_earnings", lambda sym: "2026-12-07")   # print on the first expiry date -> spans it
+    assert sl.suggest_and_record("AAA", "BEAR", 739.0, 4.0, min_dte=5) == []
+
+    sl._SUGGEST_CACHE.clear()
+    monkeypatch.setattr(sl, "_next_earnings", lambda sym: None)           # ETFs / unknown -> nearest qualifying expiry
+    assert {c["expiry"] for c in sl.suggest_and_record("SPY", "BEAR", 739.0, 4.0, min_dte=5)} == {"2026-12-07"}
+    sl._SUGGEST_CACHE.clear()
+
+
+def test_ledger_dates_rows_by_the_et_trading_day(monkeypatch):
+    from datetime import datetime
+    from src.tracking import structure_ledger as sl
+
+    class _FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 3, 23, 30, tzinfo=sl._ET)           # 21:30 MT, still 12-03 in ET
+
+    monkeypatch.setattr(sl, "datetime", _FakeDT)
+    assert sl._today_et() == "2026-12-03"
