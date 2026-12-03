@@ -876,3 +876,27 @@ def test_expired_0dte_condor_settles_on_expiry_close_not_current_spot(audit_db, 
     conn.close()
     assert got["INSIDE"][0] == "TARGET_HIT" and got["INSIDE"][1] == pytest.approx(0.33, abs=0.01)
     assert got["BREACH"][0] == "STOP_BREACHED" and got["BREACH"][1] == pytest.approx(-1.0, abs=0.01)
+
+
+def test_condor_lane_scores_from_settled_audit_rows_not_diverging_ledger(audit_db, tmp_path, monkeypatch):
+    """The audit row is the trade as first triggered; a ledger re-trigger with different strikes must not
+    double count or override it. Unsettled rows are ignored."""
+    from src.tracking import forward_log as fl
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    for tk, r, st in (("SPY", 0.5, "TARGET_HIT"), ("QQQ", -1.0, "STOP_BREACHED"), ("IWM", None, "IN_TRADE")):
+        _seed(audit_db, ticker=tk, date="2026-11-30", trade_type="INCOME", side="NEUTRAL",
+              trade_structure="IRON_CONDOR__INDEX_0DTE_CONDOR", status=st, r_multiple=r)
+    res = fl._audit_condor_results()
+    assert res["INDEX_0DTE_CONDOR"] == {("SPY", "2026-11-30"): 0.5, ("QQQ", "2026-11-30"): -1.0}
+    assert res["INDEX_SWING_CONDOR"] == {}
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "x")
+    f_path = tmp_path / "fwd_audit.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(fl, "_audit_condor_results", lambda: res)
+    f_path.write_text('{"INDEX_0DTE_CONDOR": [{"ticker": "SPY", "timestamp": "2026-11-30T09:00:00", "rule": "INDEX_0DTE_CONDOR",'
+                      ' "data": {"option": {"put_short_strike": 1, "call_short_strike": 2}}}]}', encoding="utf-8")
+    lane = fl.score_forward_lanes(write_output=False)["lanes"]["INDEX_0DTE_CONDOR"]
+    assert lane["scored_n"] == 2 and lane["audit_settled_n"] == 2 and lane["avg_r"] == -0.25

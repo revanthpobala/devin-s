@@ -719,6 +719,37 @@ def _score_flow_0dte(ticker: str, d: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+_AUDIT_CONDOR_RULES = ("INDEX_0DTE_CONDOR", "INDEX_SWING_CONDOR")
+_AUDIT_TERMINAL = ("TARGET_HIT", "STOP_BREACHED", "STOPPED", "GAP_STOP", "TIME_EXIT", "COMPLETED")
+
+
+def _audit_condor_results() -> Dict[str, Dict[tuple, float]]:
+    """{rule: {(ticker, date): R}} for settled condors in `suggested_trades_audit`.
+
+    The audit row is the trade as first triggered and settled on the expiry-day close; a forward-ledger
+    observation can be a later re-trigger with different strikes, so the audit R wins per (ticker, date)."""
+    out: Dict[str, Dict[tuple, float]] = {r: {} for r in _AUDIT_CONDOR_RULES}
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return out  # never leak the live audit DB into unrelated lane tests
+    try:
+        from src.tracking.watch_manager import _get_connection, _db_lock
+
+        with _db_lock:
+            with _get_connection() as conn:
+                rows = conn.cursor().execute(
+                    "SELECT ticker, date, trade_structure, r_multiple, status FROM suggested_trades_audit "
+                    "WHERE trade_structure LIKE 'IRON_CONDOR__%' AND r_multiple IS NOT NULL"
+                ).fetchall()
+    except Exception as e:
+        logger.debug(f"audit condor results unavailable: {e}")
+        return out
+    for tk, dt, struct, r, status in rows:
+        rule = str(struct).split("__", 1)[-1].upper()
+        if rule in out and str(status).upper() in _AUDIT_TERMINAL:
+            out[rule][(str(tk).upper(), str(dt)[:10])] = float(r)
+    return out
+
+
 def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
     """Replay forward_log_ledger.json & data/gex_ledger.jsonl against daily OHLC bars
     fetched via fast batch Alpaca REST (`prefetch_bars_batch`), grading win rate, avg R,
@@ -793,10 +824,19 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
 
     # 1. Grade forward_log_ledger rules
     lanes_out: Dict[str, Any] = {}
+    audit_r = _audit_condor_results()
+    for _cr in _AUDIT_CONDOR_RULES:
+        if audit_r.get(_cr):
+            ledger.setdefault(_cr, [])
     for rule_name, obs_list in ledger.items():
         r_vals: List[float] = []
         wins = losses = 0
         seen = set()
+        audit_keys = set(audit_r.get(rule_name) or {})
+        for _k, _r in (audit_r.get(rule_name) or {}).items():
+            r_vals.append(_r)
+            wins += 1 if _r >= 0.1 else 0
+            losses += 1 if _r <= -0.1 else 0
         for o in (obs_list or []):
             tk = str(o.get("ticker") or "").upper().strip()
             d = o.get("data") or {}
@@ -804,6 +844,8 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             if not tk or len(dt) != 10 or (tk, dt) in seen:
                 continue
             seen.add((tk, dt))
+            if (tk, dt) in audit_keys:
+                continue
             if rule_name == "OPTIONS_FLOW_0DTE":
                 r_v = _score_flow_0dte(tk, d)
                 if r_v is not None:
@@ -931,6 +973,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             "avg_r": avg_r,
             "profit_factor": pf if n_scored else None,
             "status": status,
+            **({"audit_settled_n": len(audit_keys)} if audit_keys else {}),
         }
 
     # 2. Grade gex_ledger.jsonl: LONG_GAMMA wall containment & next-day range vs SHORT_GAMMA
