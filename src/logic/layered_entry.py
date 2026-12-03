@@ -454,7 +454,6 @@ def evaluate_and_recalibrate_layers(
     rvol: Optional[float] = None,
     veto_reason: Optional[str] = None,
     catalyst_check: Optional[Dict[str, Any]] = None,
-    intraday_regime: Optional[str] = None,
     risk_budget_usd: float = 500.0,
     now_et: Optional[Any] = None,
     real_held_shares: Optional[float] = None,
@@ -683,10 +682,11 @@ def evaluate_and_recalibrate_layers(
         # above stop that reclaims the rung can still return CONFIRMED instead of permanently returning FAILED!
         c_state, c_why = confirm_from_bars(bars_5m, stop, rung_px)
 
+    # Dealer-GEX regime labels are descriptive-only and never a gate (AGENTS.md);
+    # waterfall detection keys off measured price/RVOL action only.
     is_waterfall = bool(
         cat_wait
         or (rvol is not None and float(rvol) >= 2.0 and px < rung_px - 0.15 * eff_atr)
-        or (str(intraday_regime or "").upper() == "EXPANSION_BEARISH")
         or (px < rung_px - 0.35 * eff_atr)
     )
     if is_waterfall and c_state != "CONFIRMED":

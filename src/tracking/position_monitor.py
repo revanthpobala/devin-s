@@ -457,18 +457,10 @@ def intraday_regime_blocks_entry(raw_side: str, alert: dict) -> Optional[str]:
     if spy_bull is not False:
         return None
     ctx = " ".join(str(alert.get(k) or "") for k in ("context", "bias", "verdict", "why_now")).lower()
-    # Also check SPY dealer GEX posture when cached (SHORT_GAMMA = spot below gamma flip -> accelerates drops)
-    gex_short = "short_gamma" in ctx
-    if not gex_short:
-        try:
-            from src.data import gex as _gex_mod
-            spy_gex = (_gex_mod._CACHE.get("SPY") or (0, None))[1]
-            if isinstance(spy_gex, dict) and (spy_gex.get("net_gex") or 0) < 0:
-                gex_short = True
-        except Exception:
-            pass
-    if gex_short or any(m in ctx for m in ("below vwap", "vwap: below", "bear", "expansion_bearish")) or not ctx.strip():
-        return "SPY <= 20 EMA & bearish/short-gamma intraday regime — LONG 0DTE blocked (favor 0DTE puts)"
+    # Dealer GEX is descriptive-only and never a gate (AGENTS.md); the block keys off
+    # measured tape (SPY vs 20 EMA + VWAP/bearish context), not gamma regime labels.
+    if any(m in ctx for m in ("below vwap", "vwap: below", "bear")) or not ctx.strip():
+        return "SPY <= 20 EMA & bearish intraday tape — LONG 0DTE blocked (favor 0DTE puts)"
     return None
 
 

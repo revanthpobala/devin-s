@@ -557,12 +557,10 @@ def _run_tranche_recalibration(
     except Exception:
         pass
 
-    intra_reg = (etf_matrix or {}).get("intraday_regime")
     res = evaluate_and_recalibrate_layers(
         ticker, lay, live_price,
         bars_5m=bars_5m, daily_atr=daily_atr, daily_ema20=daily_ema20,
         rvol=rvol, veto_reason=veto_reason, catalyst_check=catalyst_check,
-        intraday_regime=intra_reg,
         now_et=now_et, real_held_shares=real_held, real_avg_cost=real_basis,
         target_2=_f(pv.get("target_2")) or None,
     )

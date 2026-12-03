@@ -31,7 +31,7 @@ INTRADAY_MAX_DTE = 1
 SWING_MAX_DTE = 45
 MIN_IV = 0.05  # large-cap floor; drops stale/zero IV quotes whose gamma explodes
 MEASURED_VERDICT = (
-    "Unmeasured: dealer sign is assumed (customers long calls, short puts), not observed; "
+    "Unmeasured: dealer sign is assumed (customers short calls, long puts), not observed; "
     "no backtest of net GEX or the flip exists in this repo."
 )
 
@@ -144,8 +144,9 @@ def build_gex(contracts: List[dict], spot: float, source: str, now_et: Optional[
 
 
 def _schwab_contracts(ticker: str, force_refresh: bool = False) -> Optional[tuple]:
-    # Shares the same bounded /chains fetch (100-strike ETF / 80-strike equity, 45d) as
-    # session options flow so +/-10% gamma-flip coverage stays intact on 1 shared request.
+    # Shares the same bounded /chains fetch (80 strikes, 45d) as session options flow.
+    # ponytail: coverage is only +/-2-3% around spot on SPX/NDX (chain density), so the
+    # flip scan clamps to the truncated universe — treat index flips as low-confidence.
     from src.clients.schwab_client import fetch_schwab_option_chain_raw
     sym = ticker.upper().replace(".", "/")
     try:
