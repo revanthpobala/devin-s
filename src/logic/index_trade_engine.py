@@ -2501,8 +2501,10 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
     update_alert_llm(mid, f"{'MEASURED' if measured else 'UNMEASURED'} INDEX ENGINE", playbook)
 
     # Always record triggered priced index setups into SQLite `suggested_trades_audit` + forward log
+    already_audited = False
     try:
-        from src.tracking.suggested_trades_auditor import record_index_trade_to_audit
+        from src.tracking.suggested_trades_auditor import index_trade_already_audited, record_index_trade_to_audit
+        already_audited = index_trade_already_audited(sym, today, plan)
         record_index_trade_to_audit(sym, today, setup, plan)
     except Exception as e_aud:
         logger.debug(f"[{sym}] index audit DB write skipped: {e_aud}")
@@ -2511,10 +2513,15 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
         plan["rule"] if plan.get("rule") in ("INDEX_0DTE_CONDOR", "INDEX_SWING_CONDOR")
         else ("INDEX_INTRADAY_STRUCT" if plan.get("horizon") == "0-2 DTE" else "INDEX_SWING_UNMEASURED")
     )
-    try:
-        record_forward_observation(obs_bucket, sym, plan)
-    except Exception:
-        pass
+    # Condor lanes are scored from the audit row (the first-trigger snapshot). A re-dispatch after a restart or a
+    # ledger reset would otherwise log a LATER plan with different strikes for the same ticker-day.
+    if already_audited and obs_bucket in ("INDEX_0DTE_CONDOR", "INDEX_SWING_CONDOR"):
+        logger.debug(f"[{sym}] {obs_bucket} already audited today; not logging a diverging forward observation")
+    else:
+        try:
+            record_forward_observation(obs_bucket, sym, plan)
+        except Exception as e_fwd:
+            logger.warning(f"[{sym}] forward observation for {obs_bucket} failed: {e_fwd}")
 
     if measured and plan.get("horizon") == "14-45 DTE" and side != "CONDOR":
         ticket = _swing_ticket(sym, plan, today)

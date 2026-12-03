@@ -941,3 +941,26 @@ def test_negative_ev_rules_blocked_and_synthetic_condor_not_measured(monkeypatch
 
 
 
+
+
+def test_redispatched_condor_does_not_log_diverging_forward_observation(monkeypatch):
+    """A restart re-dispatches the day's condor with a LATER plan; the audit row already holds the first trigger,
+    so the forward ledger must not record a second, different snapshot."""
+    from src.logic import index_trade_engine as ite
+    from src.tracking import alert_db, forward_log, suggested_trades_auditor as sta
+
+    seen = []
+    monkeypatch.setattr(alert_db, "record_alert", lambda *a, **k: None)
+    monkeypatch.setattr(alert_db, "update_alert_llm", lambda *a, **k: None)
+    monkeypatch.setattr(ite, "_playbook_text", lambda *a, **k: "")
+    monkeypatch.setattr(sta, "record_index_trade_to_audit", lambda *a, **k: True)
+    monkeypatch.setattr(forward_log, "record_forward_observation", lambda rule, sym, plan: seen.append(rule))
+    plan = {"rule": "INDEX_0DTE_CONDOR", "side": "CONDOR", "state": "TRIGGERED", "horizon": "0DTE"}
+
+    monkeypatch.setattr(sta, "index_trade_already_audited", lambda *a, **k: False)
+    ite._dispatch_one("SPY", "2026-12-03", {"spot": 700.0}, plan)
+    assert seen == ["INDEX_0DTE_CONDOR"]
+
+    monkeypatch.setattr(sta, "index_trade_already_audited", lambda *a, **k: True)
+    ite._dispatch_one("SPY", "2026-12-03", {"spot": 700.0}, plan)
+    assert seen == ["INDEX_0DTE_CONDOR"]

@@ -115,6 +115,23 @@ _SHADOW_GATES = frozenset({
 })
 
 
+def index_trade_already_audited(sym: str, today: str, plan: Dict[str, Any]) -> bool:
+    """True when this (ticker, day, structure__rule) already has an audit row, i.e. the first-trigger snapshot exists."""
+    opt = plan.get("option") or {}
+    struct = str(opt.get("structure") or plan.get("structure") or "").upper()
+    rule = str(plan.get("rule") or "INDEX_ENGINE").upper()
+    if not struct:
+        return False
+    try:
+        with _db_lock:
+            with _get_connection() as conn:
+                return conn.cursor().execute(
+                    "SELECT 1 FROM suggested_trades_audit WHERE ticker=? AND date=? AND trade_structure=? LIMIT 1",
+                    (sym.upper(), today, f"{struct}__{rule}")).fetchone() is not None
+    except Exception:
+        return False
+
+
 def record_index_trade_to_audit(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, Any]) -> bool:
     """Persist a TRIGGERED priced Big-4 Index trade (0DTE/Swing Condor or Directional Spread) into
     `suggested_trades_audit` inside research_watch.db so every live index signal is DB-tracked & scored."""
@@ -197,15 +214,27 @@ def _expiry_close(ticker: str, expiry: Optional[str]) -> Optional[float]:
     if key not in _EXPIRY_CLOSE_MEMO:
         px = None
         try:
-            from datetime import date as _d
-            from src.tracking.bars_store import fetch_daily
+            from src.tracking.execution_validator import get_bars_since_date
 
-            days = max((_d.today() - _d.fromisoformat(e)).days + 10, 30)
-            for b in fetch_daily([key[0]], days=days).get(key[0], []):
-                if str(b.get("date"))[:10] == e and float(b.get("close") or 0) > 0:
-                    px = float(b["close"])
+            df = get_bars_since_date(key[0], e, allow_network=False)
+            if df is not None and not df.empty:
+                c_col = next((c for c in df.columns if str(c).lower() == "close"), None)
+                for idx, v in zip(df.index, df[c_col] if c_col is not None else []):
+                    if str(idx)[:10] == e and float(v or 0) > 0:
+                        px = float(v)
         except Exception as ex:
-            logger.debug(f"[{ticker}] expiry close unavailable for {e}: {ex}")
+            logger.debug(f"[{ticker}] cached bars lacked expiry close {e}: {ex}")
+        if px is None:
+            try:
+                from datetime import date as _d
+                from src.tracking.bars_store import fetch_daily
+
+                days = max((_d.today() - _d.fromisoformat(e)).days + 10, 30)
+                for b in fetch_daily([key[0]], days=days).get(key[0], []):
+                    if str(b.get("date"))[:10] == e and float(b.get("close") or 0) > 0:
+                        px = float(b["close"])
+            except Exception as ex:
+                logger.debug(f"[{ticker}] expiry close unavailable for {e}: {ex}")
         if px is not None:
             _EXPIRY_CLOSE_MEMO[key] = px
         else:
