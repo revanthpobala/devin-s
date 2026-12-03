@@ -30,8 +30,13 @@ LEDGER_BUCKET_MIN = 30
 INTRADAY_MAX_DTE = 1
 SWING_MAX_DTE = 45
 MIN_IV = 0.05  # large-cap floor; drops stale/zero IV quotes whose gamma explodes
+# ponytail: heuristic thresholds, unmeasured; tune only against gex_ledger.jsonl forward returns.
+MIN_NET_GROSS = 0.10   # |net|/gross below this: sign is a small residual of offsetting call/put gamma
+MIN_TOTAL_OI = 10_000  # contracts; below this the book is too thin to call a regime
+AT_FLIP_PCT = 0.001    # spot within 0.1% of the flip: sign flips on a tick
 MEASURED_VERDICT = (
     "Unmeasured: dealer sign is assumed (customers short calls, long puts), not observed; "
+    "open interest is prior-session (intraday trades are invisible); "
     "no backtest of net GEX or the flip exists in this repo."
 )
 
@@ -62,10 +67,11 @@ def _net_gex(contracts: List[dict], spot: float, now_et: Optional[datetime]) -> 
 
 
 def _find_flip(contracts: List[dict], spot: float, now_et: Optional[datetime]) -> Optional[float]:
-    """Spot where net GEX changes sign, nearest to current spot within +/-10%."""
+    """Spot where net GEX changes sign, nearest to current spot within +/-10%, never beyond the fetched strikes
+    (a truncated chain says nothing about gamma past its last strike)."""
     ks = [c["strike"] for c in contracts]
-    lo = max(spot * 0.90, min(ks) * 0.97)
-    hi = min(spot * 1.10, max(ks) * 1.03)
+    lo = max(spot * 0.90, min(ks))
+    hi = min(spot * 1.10, max(ks))
     if lo >= hi:
         return None
     steps = [lo + (hi - lo) * i / 40 for i in range(41)]
@@ -114,13 +120,28 @@ def compute_gex(contracts: List[dict], spot: float, max_dte: int, now_et: Option
         d = by_strike.setdefault(c["strike"], {"C": 0.0, "P": 0.0})
         d[c["side"]] += v
     net = sum(d["C"] - d["P"] for d in by_strike.values())
+    gross = sum(d["C"] + d["P"] for d in by_strike.values())
     call_wall = _pick_wall(by_strike, spot, "C")
     put_wall = _pick_wall(by_strike, spot, "P", exclude=call_wall)
     top = sorted(by_strike.items(), key=lambda kv: abs(kv[1]["C"] - kv[1]["P"]), reverse=True)[:3]
     flip = _find_flip(cs, spot, now_et)
+    net_gross = net / gross if gross > 0 else 0.0
+    total_oi = sum(c["oi"] for c in cs)
+    reasons = []
+    if abs(net_gross) < MIN_NET_GROSS:
+        reasons.append(f"net is {abs(net_gross):.0%} of gross gamma (sign is a residual)")
+    if total_oi < MIN_TOTAL_OI:
+        reasons.append(f"thin open interest ({total_oi:,} contracts)")
+    if flip is not None and abs(spot - flip) / spot < AT_FLIP_PCT:
+        reasons.append("spot is at the gamma flip")
     return {
         "max_dte": max_dte,
         "contracts": len(cs),
+        "total_oi": total_oi,
+        "net_gross_ratio": round(net_gross, 3),
+        "strike_coverage_pct": [round(min(by_strike) / spot * 100 - 100, 1), round(max(by_strike) / spot * 100 - 100, 1)],
+        "confidence": "LOW" if reasons else "OK",
+        "confidence_reasons": reasons,
         "net_gex_usd_per_1pct": round(net),
         "regime": "LONG_GAMMA" if net > 0 else "SHORT_GAMMA",
         "gamma_flip": flip,
@@ -266,8 +287,9 @@ def _scope_line(label: str, g: Optional[dict]) -> Optional[str]:
     if not g:
         return None
     walls = f"call wall {g['call_gex_wall']}, put wall {g['put_gex_wall']}"
-    flip = g["gamma_flip"] if g["gamma_flip"] is not None else "none within +/-10%"
-    return f"{label}: net {_fmt_usd(g['net_gex_usd_per_1pct'])} per 1% ({g['regime']}), flip {flip}, {walls}"
+    flip = g["gamma_flip"] if g["gamma_flip"] is not None else "none within fetched strikes"
+    low = f" [LOW CONFIDENCE: {'; '.join(g['confidence_reasons'])}]" if g.get("confidence") == "LOW" else ""
+    return f"{label}: net {_fmt_usd(g['net_gex_usd_per_1pct'])} per 1% ({g['regime']}), flip {flip}, {walls}{low}"
 
 
 def gex_summary_line(res: dict) -> str:
@@ -276,8 +298,9 @@ def gex_summary_line(res: dict) -> str:
     g = res.get("intraday") or res.get("swing")
     label = "0-1 DTE" if res.get("intraday") else f"<={SWING_MAX_DTE} DTE"
     flip = g["gamma_flip"] if g["gamma_flip"] is not None else "none"
+    low = " [LOW CONFIDENCE]" if g.get("confidence") == "LOW" else ""
     return (
-        f"{label} net GEX {_fmt_usd(g['net_gex_usd_per_1pct'])}/1% ({g['regime']}), flip {flip}, "
+        f"{label} net GEX {_fmt_usd(g['net_gex_usd_per_1pct'])}/1% ({g['regime']}{low}), flip {flip}, "
         f"call wall {g['call_gex_wall']}, put wall {g['put_gex_wall']}"
     )
 

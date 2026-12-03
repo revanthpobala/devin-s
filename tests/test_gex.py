@@ -129,3 +129,24 @@ def test_fetch_gex_prefers_tastytrade_before_yfinance(monkeypatch):
     monkeypatch.setattr(gex, "_yfinance_contracts", lambda s: (_ for _ in ()).throw(AssertionError("yfinance should not run")))
     res = gex.fetch_gex("SPX", force_refresh=True)
     assert res["status"] == "ok" and res["source"] == "tastytrade"
+
+
+def test_flip_never_extrapolates_past_fetched_strikes():
+    from src.data.gex import _find_flip
+    cs = [{"side": "C", "strike": 100.0, "oi": 1000, "iv": 0.2, "dte": 5},
+          {"side": "P", "strike": 99.0, "oi": 5000, "iv": 0.2, "dte": 5}]
+    f = _find_flip(cs, 100.0, None)
+    assert f is None or 99.0 <= f <= 100.0
+
+
+def test_compute_gex_flags_low_confidence():
+    from src.data.gex import compute_gex
+    thin = [{"side": "C", "strike": 100.0, "oi": 50, "iv": 0.2, "dte": 5},
+            {"side": "P", "strike": 95.0, "oi": 10, "iv": 0.2, "dte": 5}]
+    g = compute_gex(thin, 100.0, 45)
+    assert g["confidence"] == "LOW" and any("thin" in r for r in g["confidence_reasons"])
+    offset = [{"side": s, "strike": 100.0, "oi": 50_000, "iv": 0.2, "dte": 5} for s in "CP"]
+    g2 = compute_gex(offset, 100.0, 45)
+    assert g2["confidence"] == "LOW" and any("residual" in r for r in g2["confidence_reasons"])
+    solid = offset[:1] + [{"side": "P", "strike": 90.0, "oi": 5_000, "iv": 0.2, "dte": 5}]
+    assert compute_gex(solid, 100.0, 45)["confidence"] == "OK"

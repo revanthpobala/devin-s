@@ -869,3 +869,14 @@ def test_cash_index_gex_sidecar_in_matrix():
         mat2 = etf_flow_engine.poll_cycle(force_flow=True, force_gex=True)
     assert mat2["index_gex"]["SPX"]["gex"]["gamma_flip"] == 6800.0
     assert mat2["index_gex"]["SPX"]["gex_stale"] is True
+
+
+def test_low_confidence_gamma_sign_never_drives_regime():
+    low = {"swing": {"regime": "SHORT_GAMMA", "gamma_flip": 740.0, "confidence": "LOW", "confidence_reasons": ["residual"]}}
+    ok = {"swing": {"regime": "LONG_GAMMA", "gamma_flip": 660.0, "confidence": "OK"}}
+    assert etf_flow_engine._resolve_gex_profile(low)[0] == "LOW_CONFIDENCE"
+    reg, _ = etf_flow_engine._classify_master_regime(low, ok, 0.0, 0.0, 735.0, 670.0, spy_chg=-0.5, qqq_chg=-0.5)
+    assert reg not in ("EXPANSION_BEARISH", "MIXED_GAMMA")
+    recs = {"SPY": {"spot": 735.0, "intraday_gex": {"regime": "LOW_CONFIDENCE"}},
+            "QQQ": {"spot": 670.0, "intraday_gex": {"regime": "LOW_CONFIDENCE"}}}
+    assert etf_flow_engine._classify_intraday_regime(recs, -0.5, -0.5)[0] == "UNKNOWN"

@@ -266,6 +266,30 @@ def _opposite_gamma(a: str, b: str) -> bool:
     return a in known and b in known and a != b
 
 
+def _pick_scope(gex_obj: Optional[Dict[str, Any]], prefer_intraday: bool, strict_scope: bool) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    swing = (gex_obj or {}).get("swing") or {}
+    intra = (gex_obj or {}).get("intraday") or {}
+    if strict_scope:
+        return (intra if prefer_intraday else swing), {}
+    if prefer_intraday:
+        primary = intra if intra.get("regime") else swing
+    else:
+        primary = swing if swing.get("regime") else intra
+    return primary, (swing if primary is intra else intra)
+
+
+def gex_confidence(gex_obj: Optional[Dict[str, Any]], prefer_intraday: bool = False, strict_scope: bool = False) -> Dict[str, Any]:
+    """Raw sign + confidence of the scope _resolve_gex_profile reads, for display next to the (demoted) regime."""
+    primary, _ = _pick_scope(gex_obj if isinstance(gex_obj, dict) else None, prefer_intraday, strict_scope)
+    return {
+        "raw_regime": primary.get("regime"),
+        "low_confidence": primary.get("confidence") == "LOW",
+        "confidence_reasons": primary.get("confidence_reasons") or [],
+        "net_gross_ratio": primary.get("net_gross_ratio"),
+        "strike_coverage_pct": primary.get("strike_coverage_pct"),
+    }
+
+
 def _resolve_gex_profile(
     gex_obj: Optional[Dict[str, Any]],
     prefer_intraday: bool = False,
@@ -274,32 +298,27 @@ def _resolve_gex_profile(
     """Deterministically resolve (regime, gamma_flip, call_wall, put_wall, net_gex) from a GEX payload.
     Default prioritizes swing (macro 45 DTE baseline); prefer_intraday=True prioritizes 0-1 DTE intraday walls/flip.
     When strict_scope=True, an absent partition returns UNKNOWN rather than cloning the other horizon's box.
+    A scope whose sign is not trustworthy (residual net, thin OI, at the flip) resolves to LOW_CONFIDENCE:
+    the sign never drives a regime verdict, but flip/walls/net stay visible.
     """
     if not gex_obj or not isinstance(gex_obj, dict):
         return "UNKNOWN", None, None, None, 0
 
-    swing = gex_obj.get("swing") or {}
+    primary, secondary = _pick_scope(gex_obj, prefer_intraday, strict_scope)
+    if strict_scope and (not primary.get("regime") or primary.get("regime") == "UNKNOWN"):
+        return "UNKNOWN", None, None, None, 0
     intra = gex_obj.get("intraday") or {}
-    if strict_scope:
-        primary = intra if prefer_intraday else swing
-        if not primary.get("regime") or primary.get("regime") == "UNKNOWN":
-            return "UNKNOWN", None, None, None, 0
-        secondary = {}
-    elif prefer_intraday:
-        primary = intra if intra.get("regime") else swing
-        secondary = swing if primary is intra else intra
-    else:
-        primary = swing if swing.get("regime") else intra
-        secondary = intra if primary is swing else swing
     regime = primary.get("regime") or "UNKNOWN"
+    if primary.get("confidence") == "LOW":
+        regime = "LOW_CONFIDENCE"
 
     # Never splice a fallback flip onto an opposite gamma regime
     flip = primary.get("gamma_flip")
-    if flip is None and secondary.get("regime") == regime:
+    if flip is None and secondary.get("regime") == primary.get("regime"):
         flip = secondary.get("gamma_flip")
 
     # Never splice 45-DTE swing walls into an active 0-1 DTE intraday profile (or across opposite regimes).
-    sec_walls = {} if (prefer_intraday and primary is intra) else (secondary if secondary.get("regime") == regime else {})
+    sec_walls = {} if (prefer_intraday and primary is intra) else (secondary if secondary.get("regime") == primary.get("regime") else {})
     cw_val = _first_num(
         primary.get("call_wall"), primary.get("call_gex_wall"),
         sec_walls.get("call_wall"), sec_walls.get("call_gex_wall"),
@@ -333,7 +352,7 @@ def _classify_master_regime(
     eff_qqq_spot = qqq_spot if qqq_spot > 0 else float((qqq_gex or {}).get("spot") or 0.0)
 
     def _above_flip(regime: str, flip: Optional[float], spot: float) -> Optional[bool]:
-        if regime == "UNKNOWN":
+        if regime not in ("LONG_GAMMA", "SHORT_GAMMA"):
             return None
         if flip is not None:
             return (spot >= flip) if spot > 0 else None
@@ -345,7 +364,7 @@ def _classify_master_regime(
     if spy_above is None and qqq_above is None:
         return (
             "UNKNOWN",
-            "Dealer GEX chain unavailable; macro gamma posture unclassified (descriptive only).",
+            "Dealer GEX chain unavailable or low-confidence; macro gamma posture unclassified (descriptive only).",
         )
 
     # Opposite signed books are not one market-wide gamma regime. Collapsing a split
@@ -429,8 +448,9 @@ def _classify_intraday_regime(
     qqq_ig = qqq_r.get("intraday_gex") or {}
     spy_reg = spy_ig.get("regime") or "UNKNOWN"
     qqq_reg = qqq_ig.get("regime") or "UNKNOWN"
-    if spy_reg == "UNKNOWN" and qqq_reg == "UNKNOWN":
-        return ("UNKNOWN", "0DTE GEX chain unavailable; intraday gamma posture unclassified (descriptive only).")
+    _usable = ("LONG_GAMMA", "SHORT_GAMMA")
+    if spy_reg not in _usable and qqq_reg not in _usable:
+        return ("UNKNOWN", "0DTE GEX chain unavailable or low-confidence; intraday gamma posture unclassified (descriptive only).")
 
     spy_spot = float(spy_r.get("spot") or 0.0)
     qqq_spot = float(qqq_r.get("spot") or 0.0)
@@ -529,9 +549,10 @@ def _classify_intraday_regime(
             "0DTE +GEX trend support: SPY & QQQ in 0-1 DTE positive gamma with directional travel (descriptive, unmeasured).",
         )
 
+    why = "one index gamma sign is low-confidence" if "LOW_CONFIDENCE" in (spy_reg, qqq_reg) else "mixed 0-1 DTE gamma across SPY & QQQ"
     return (
         "DEFENSIVE_PULLBACK",
-        "0DTE transitional posture: mixed 0-1 DTE gamma across SPY & QQQ — trade setup-specific OR/wall levels (descriptive, unmeasured).",
+        f"0DTE transitional posture: {why} — trade setup-specific OR/wall levels (descriptive, unmeasured).",
     )
 
 
@@ -1088,6 +1109,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     "gamma_flip": flip_s,
                     "call_wall": cw_s,
                     "put_wall": pw_s,
+                    **gex_confidence(g, strict_scope=False),
                 },
                 "intraday_gex": {
                     "regime": i_reg,
@@ -1095,6 +1117,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     "gamma_flip": i_flip,
                     "call_wall": i_cw,
                     "put_wall": i_pw,
+                    **gex_confidence(g, prefer_intraday=True, strict_scope=True),
                 },
             }
 
@@ -1124,6 +1147,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     "gamma_flip": x_flip,
                     "call_wall": x_cw,
                     "put_wall": x_pw,
+                    **gex_confidence(g, strict_scope=False),
                 },
                 "intraday_gex": {
                     "regime": xi_reg,
@@ -1131,6 +1155,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     "gamma_flip": xi_flip,
                     "call_wall": xi_cw,
                     "put_wall": xi_pw,
+                    **gex_confidence(g, prefer_intraday=True, strict_scope=True),
                 },
             }
 
