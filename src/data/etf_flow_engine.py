@@ -261,6 +261,11 @@ def _first_num(*vals: Any) -> Optional[float]:
     return None
 
 
+def _opposite_gamma(a: str, b: str) -> bool:
+    known = ("LONG_GAMMA", "SHORT_GAMMA")
+    return a in known and b in known and a != b
+
+
 def _resolve_gex_profile(
     gex_obj: Optional[Dict[str, Any]],
     prefer_intraday: bool = False,
@@ -341,6 +346,14 @@ def _classify_master_regime(
         return (
             "UNKNOWN",
             "Dealer GEX chain unavailable; macro gamma posture unclassified (descriptive only).",
+        )
+
+    # Opposite signed books are not one market-wide gamma regime. Collapsing a split
+    # SPY/QQQ book into "downside expansion" lets one weak index overrule the other.
+    if _opposite_gamma(spy_regime, qqq_regime):
+        return (
+            "MIXED_GAMMA",
+            f"Mixed 45DTE dealer gamma: SPY {spy_regime} vs QQQ {qqq_regime}; no single market-wide volatility regime (descriptive, unmeasured).",
         )
 
     # 1. Bearish acceleration: bound per-index (same index must be below flip in -GEX AND selling off)
@@ -434,14 +447,24 @@ def _classify_intraday_regime(
     # 1. Check active -GEX downside expansion FIRST so one index crashing never masks behind the other's box
     spy_below_flip = spy_flip is not None and spy_spot > 0 and spy_spot < float(spy_flip)
     qqq_below_flip = qqq_flip is not None and qqq_spot > 0 and qqq_spot < float(qqq_flip)
+    spy_hard_dn = spy_reg == "SHORT_GAMMA" and spy_ip.get("state") == "TRIGGERED" and spy_ip.get("side") == "SHORT"
+    qqq_hard_dn = qqq_reg == "SHORT_GAMMA" and qqq_ip.get("state") == "TRIGGERED" and qqq_ip.get("side") == "SHORT"
     spy_dn = spy_reg == "SHORT_GAMMA" and (
-        (spy_ip.get("state") == "TRIGGERED" and spy_ip.get("side") == "SHORT")
-        or ((spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25)
+        spy_hard_dn or ((spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25)
     )
     qqq_dn = qqq_reg == "SHORT_GAMMA" and (
-        (qqq_ip.get("state") == "TRIGGERED" and qqq_ip.get("side") == "SHORT")
-        or ((qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35)
+        qqq_hard_dn or ((qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35)
     )
+    if spy_hard_dn or qqq_hard_dn:
+        return (
+            "EXPANSION_BEARISH",
+            "0DTE downside expansion risk: triggered short in one index pre-empts mixed gamma (descriptive, unmeasured).",
+        )
+    if _opposite_gamma(spy_reg, qqq_reg):
+        return (
+            "MIXED_GAMMA",
+            f"Mixed 0DTE dealer gamma: SPY {spy_reg} vs QQQ {qqq_reg}; no single market-wide volatility regime (descriptive, unmeasured).",
+        )
     if spy_dn or qqq_dn:
         has_real_flip = (spy_dn and spy_below_flip) or (qqq_dn and qqq_below_flip)
         flip_clause = "below 0-1 DTE Gamma Flip in -GEX" if has_real_flip else "in deep 0-1 DTE -GEX (no nearby flip)"
@@ -601,6 +624,30 @@ MASTER_REGIME_CONFIG: Dict[str, Dict[str, Any]] = {
             "Trailing Equity Stops",
         ],
         "tactical_rule": "Descriptive context only (unmeasured): avoid capping upside tightly into momentum.",
+    },
+    "MIXED_GAMMA": {
+        "display_name": "Mixed Index Gamma",
+        "short_title": "Mixed Gamma",
+        "icon": "⚖️",
+        "tone": "amber",
+        "gamma_status": "DIVERGENT",
+        "gamma_label": "SPY/QQQ Gamma Split (Unmeasured)",
+        "volatility_mode": "TRANSITIONAL",
+        "volatility_label": "Index-Specific Volatility (Descriptive)",
+        "volatility_score": 60,
+        "condor_verdict": "HIGH_RISK",
+        "condor_badge": "MIXED GAMMA (UNMEASURED)",
+        "prohibited_strategies": [
+            "Broad-Market Tight Neutral Short Vol",
+        ],
+        "prohibited_reason": (
+            "SPY/QQQ gamma signs disagree, so a single market-wide dealer-gamma regime is not defined. Descriptive context only."
+        ),
+        "favored_strategies": [
+            "Index-Specific Defined-Risk Structures",
+            "Cash / Wait for Gamma Alignment",
+        ],
+        "tactical_rule": "Descriptive context only (unmeasured): trade the individual index/setup level; do not infer broad upside or downside expansion from a split gamma book.",
     },
     "DEFENSIVE_PULLBACK": {
         "display_name": "Defensive Flip / Skew Watch",

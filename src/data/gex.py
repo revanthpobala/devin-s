@@ -1,6 +1,6 @@
 """Net dealer gamma exposure (GEX) from option open interest. Descriptive only.
 
-Convention (SpotGamma/SqueezeMetrics): customers are assumed long calls and short puts, so
+Convention (SpotGamma/SqueezeMetrics): customers are assumed short calls and long puts, so
 dealers are long call gamma (+) and short put gamma (-). The sign is an assumption, not observed.
 GEX per contract = sign * OI * 100 * gamma * spot^2 * 0.01 (dollars per 1% spot move).
 Gamma is Black-Scholes from each contract's own IV, so the flip can be found by re-pricing at other spots.

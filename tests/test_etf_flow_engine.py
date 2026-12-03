@@ -194,6 +194,38 @@ def test_classify_master_regime():
     assert regime == "PINNED_RANGE"
 
 
+def test_split_index_gamma_is_not_market_wide_downside_expansion():
+    """Regression for SPX/SPY short-gamma vs NDX/QQQ long-gamma divergence: a split book is mixed, not broad downside expansion."""
+    spy_short = {"swing": {"regime": "SHORT_GAMMA", "gamma_flip": 736.31}}
+    qqq_long = {"swing": {"regime": "LONG_GAMMA", "gamma_flip": 665.72}}
+    reg, txt = etf_flow_engine._classify_master_regime(
+        spy_gex=spy_short,
+        qqq_gex=qqq_long,
+        semi_lead=1.45,
+        breadth_lead=-0.20,
+        spy_spot=735.66,
+        qqq_spot=669.08,
+        spy_chg=-0.40,
+        qqq_chg=+0.80,
+    )
+    assert reg == "MIXED_GAMMA" and "SPY SHORT_GAMMA vs QQQ LONG_GAMMA" in txt
+
+    etf_records = {
+        "SPY": {
+            "spot": 735.66,
+            "intraday_gex": {"regime": "SHORT_GAMMA", "gamma_flip": 736.31},
+            "index_setup": {"intraday_plan": {"state": "ARMED"}},
+        },
+        "QQQ": {
+            "spot": 669.08,
+            "intraday_gex": {"regime": "LONG_GAMMA", "gamma_flip": 665.72},
+            "index_setup": {"intraday_plan": {"state": "ARMED"}},
+        },
+    }
+    code, txt = etf_flow_engine._classify_intraday_regime(etf_records, spy_chg=-0.40, qqq_chg=+0.80)
+    assert code == "MIXED_GAMMA" and "SPY SHORT_GAMMA vs QQQ LONG_GAMMA" in txt
+
+
 def test_two_speed_cache_invalidation():
     """Verify flow updates every 60s while GEX reuses cached data up to 180s."""
     mock_quotes_1 = {
@@ -482,7 +514,7 @@ def test_classify_master_regime_no_cross_contamination():
     )
     # Must NOT evaluate to EXPANSION_BEARISH (since SPY is above its -GEX flip and QQQ is in +GEX)
     assert regime != "EXPANSION_BEARISH"
-    assert regime == "DEFENSIVE_PULLBACK"
+    assert regime == "MIXED_GAMMA"
 
 
 def test_poll_cycle_with_none_change_pct():
@@ -592,7 +624,7 @@ def test_sequencing_no_scope_chimera_or_tape_cross_contamination():
         spy_spot=729.0, qqq_spot=665.0,
         spy_chg=-0.35, qqq_chg=+0.80,
     )
-    assert reg == "DEFENSIVE_PULLBACK"
+    assert reg == "MIXED_GAMMA"
 
     # 3. Missing change_pct_1d (None) must NOT masquerade as 0.0% muted tape and trigger PINNED_RANGE
     reg_none_chg, _ = etf_flow_engine._classify_master_regime(
