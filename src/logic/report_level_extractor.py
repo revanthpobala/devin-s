@@ -198,6 +198,30 @@ def _apply_options_cleanup(data: dict, dw_data: dict, spot_price: float, safe_ti
             options_menu["tactical_spread"]["target_credit"] = 0.0
 
 
+def _attach_structure_candidates(data: dict, dw_data: dict, spot_price: float, safe_ticker: str) -> None:
+    """Attach deterministic live-chain option structures (vertical / broken-wing butterfly) to the plan.
+
+    Never LLM-authored: legs come from the live two-sided chain, are validated by option_legs and recorded in the
+    structure ledger so they are settled and scored forward. Fail-soft: any data problem leaves the plan untouched."""
+    if data.get("level_gate_rejected"):
+        return
+    bias = {"LONG": "BULL", "SHORT": "BEAR"}.get(str(data.get("side") or "LONG").upper())
+    em_pct = _dw_lookup(dw_data, "Exp Move % (21b)", "exp_move_pct", "Exp Move Pct 21b")
+    spot = float(data.get("spot_price") or spot_price or 0.0)
+    if not bias or not em_pct or spot <= 0:
+        return
+    try:
+        from src.tracking.structure_ledger import suggest_and_record
+
+        # ponytail: the Data Window EM is a 21-bar move; scale to 1 day (sqrt time) since suggest_and_record rescales to the expiry.
+        cands = suggest_and_record(safe_ticker, bias, spot, spot * float(em_pct) / 100.0 / (21 ** 0.5),
+                                   ctx={"source": "deep_research", "lane": data.get("setup_lane")}, min_dte=14)
+        if cands:
+            data.setdefault("options_plan", {})["structure_candidates"] = cands
+    except Exception as e:
+        logger.debug(f"[{safe_ticker}] structure candidates skipped: {e}")
+
+
 def extract_watch_levels_from_report(ticker: str, date_str: str, overwrite: bool = False) -> Optional[Dict[str, Any]]:
     """Extract structured watch levels for a ticker on a date.
 
@@ -434,6 +458,7 @@ def extract_watch_levels_from_report(ticker: str, date_str: str, overwrite: bool
                 v_ok, v_reasons = validate_levels(val_plan, dw_data, data.get("side", "LONG"), ticker=safe_ticker, date_str=date_str)
                 data["level_gate_rejected"] = not v_ok
                 data["gate_reasons"] = v_reasons
+                _attach_structure_candidates(data, dw_data, spot_price, safe_ticker)
 
                 # Persist to raw and reports folders
                 save_path = raw_dir / f"{safe_ticker}_watch_levels.json"
@@ -854,6 +879,7 @@ def extract_watch_levels_from_report(ticker: str, date_str: str, overwrite: bool
     v_ok, v_reasons = validate_levels(val_plan, dw_data, side, ticker=safe_ticker, date_str=date_str)
     result["level_gate_rejected"] = not v_ok
     result["gate_reasons"] = v_reasons
+    _attach_structure_candidates(result, dw_data, spot_price, safe_ticker)
 
     save_path = raw_dir / f"{safe_ticker}_watch_levels.json"
     if overwrite or not save_path.exists():

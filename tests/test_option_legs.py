@@ -82,3 +82,24 @@ def test_structure_ledger_track_settle_score_gate(tmp_path, monkeypatch):
         sl.settle({("QQQ", day): 105.0})                                       # expires worthless: -1R
     assert sl.scorecard()["by_structure_bias"]["BEAR_PUT_SPREAD|BEAR"]["status"] == "MEASURED_NEGATIVE"
     assert sl.is_blocked("BEAR_PUT_SPREAD", "BEAR")
+
+
+def test_report_extractor_attaches_deterministic_structure_candidates(monkeypatch):
+    from src.logic import report_level_extractor as rle
+    from src.tracking import structure_ledger as sl
+
+    calls = []
+    monkeypatch.setattr(sl, "suggest_and_record",
+                        lambda sym, bias, spot, em, ctx=None, min_dte=5: calls.append((sym, bias, round(em, 3), min_dte)) or [{"structure": "BEAR_PUT_SPREAD"}])
+    dw = {"Exp Move % (21b)": 9.17}
+    d = {"side": "SHORT", "spot_price": 100.0, "options_plan": {"structure": "NONE"}}
+    rle._attach_structure_candidates(d, dw, 100.0, "AAA")
+    assert d["options_plan"]["structure_candidates"] == [{"structure": "BEAR_PUT_SPREAD"}]
+    assert calls == [("AAA", "BEAR", 2.001, 14)]            # 9.17% / sqrt(21) of $100 = $2.001 per day
+
+    gated = {"side": "LONG", "spot_price": 100.0, "level_gate_rejected": True}
+    rle._attach_structure_candidates(gated, dw, 100.0, "AAA")
+    assert "options_plan" not in gated and len(calls) == 1  # a rejected plan gets no structures
+    none = {"side": "LONG", "spot_price": 100.0}
+    rle._attach_structure_candidates(none, {}, 100.0, "AAA")  # no expected move -> nothing
+    assert "options_plan" not in none and len(calls) == 1

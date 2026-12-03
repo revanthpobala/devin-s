@@ -3460,6 +3460,27 @@
       `;
     }
 
+    function renderStructureCandidatesCard(cands) {
+      if (!Array.isArray(cands) || !cands.length) return '';
+      const per = (v) => (v != null && isFinite(Number(v))) ? '$' + (Number(v) * 100).toFixed(0) : '∞';
+      const legTxt = (l) => (l.qty > 0 ? '+' : '−') + Math.abs(l.qty) + '×' + escapeHtml(String(l.strike)) + escapeHtml(String(l.side));
+      return `
+          <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-lg); padding:16px 20px;">
+            <h3 style="margin:0 0 4px;">🧩 Live-Chain Option Structures</h3>
+            <div style="font-size:10px; color:var(--text-muted); margin-bottom:8px;">Deterministic, priced at natural fills from the live chain · expiry ${escapeHtml(String((cands[0] || {}).expiry || ''))} · held-to-expiry · descriptive, unmeasured — not a signal.</div>
+            ${cands.map((c) => {
+              const m = c.measurement || {};
+              const rr = c.reward_risk != null ? Number(c.reward_risk).toFixed(2) + 'R' : 'n/a';
+              return `<div style="font-family:var(--font-mono); font-size:12px; padding:6px 0; border-top:1px dashed var(--border);">
+                <b style="color:var(--cyan);">${escapeHtml(String(c.structure || '').replace(/_/g, ' '))}</b>
+                ${(c.legs || []).map(legTxt).join(' ')}<br>
+                <span style="color:var(--text-muted);">${escapeHtml(String(c.kind || ''))} ${per(Math.abs(c.net_debit))} · max +${per(c.max_profit)} / −${per(c.max_loss)} · R:R ${rr} · BE ${(c.breakevens || []).map((b) => escapeHtml(String(b))).join(' / ') || '–'}</span>
+                <span style="font-weight:800; color:var(--text-dim);">${escapeHtml(String(m.status || 'UNMEASURED'))} n=${Number(m.n || 0)}</span>
+              </div>`;
+            }).join('')}
+          </div>`;
+    }
+
     function renderTradePlanTab(el, data) {
       const wl = data.watch_levels || {};
       const sp = wl.shares_plan || {};
@@ -3505,6 +3526,8 @@
               </div>
             </div>
           </div>
+
+          ${renderStructureCandidatesCard(op.structure_candidates)}
 
           ${ideas.length ? `
             <div>
