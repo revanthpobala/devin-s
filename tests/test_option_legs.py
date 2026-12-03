@@ -57,3 +57,28 @@ def test_candidates_bear_includes_put_bwb():
 def test_candidates_drop_unquoted_or_wide_legs():
     puts = {670: _q(7.9, 8.1), 665: _q(0.0, 6.5)}
     assert ol.generate_candidates({"P": puts, "C": {}}, 668.0, "BEAR", 5.0) == []
+
+
+def test_structure_ledger_track_settle_score_gate(tmp_path, monkeypatch):
+    from src import config
+    from src.tracking import structure_ledger as sl
+
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(sl, "_SEEN_DAY", None)
+    monkeypatch.setattr(sl, "MEASURED_N", 3)
+    legs = _legs([("P", 100, 1, 3.0), ("P", 95, -1, 1.0)])          # bear put spread, risk 2, reward 3
+    cand = {"structure": "BEAR_PUT_SPREAD", "legs": legs, **ol.analyze(legs)}
+    assert sl.record("SPY", "BEAR", 100.0, 2.0, "2020-01-03", [cand, cand]) == 1  # second is a dupe
+    assert sl.settle({("SPY", "2020-01-03"): 90.0}) == 1                       # full win: +3/2 = +1.5R
+    assert sl.settle({("SPY", "2020-01-03"): 90.0}) == 0                       # idempotent
+    card = sl.scorecard()
+    assert card["by_structure_bias"]["BEAR_PUT_SPREAD|BEAR"]["mean_r"] == 1.5
+    assert not sl.is_blocked("BEAR_PUT_SPREAD", "BEAR")
+    losers = [{**cand, "legs": legs}]
+    for day in ("2020-01-06", "2020-01-07", "2020-01-08"):
+        monkeypatch.setattr(sl, "_SEEN_DAY", None)
+        sl._SEEN.clear()
+        sl.record("QQQ", "BEAR", 100.0, 2.0, day, losers)
+        sl.settle({("QQQ", day): 105.0})                                       # expires worthless: -1R
+    assert sl.scorecard()["by_structure_bias"]["BEAR_PUT_SPREAD|BEAR"]["status"] == "MEASURED_NEGATIVE"
+    assert sl.is_blocked("BEAR_PUT_SPREAD", "BEAR")

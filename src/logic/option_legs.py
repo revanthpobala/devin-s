@@ -22,6 +22,11 @@ def _payoff(legs: List[dict], s: float, net_debit: float) -> float:
     return sum(l["qty"] * _intrinsic(l["side"], l["strike"], s) for l in legs) - net_debit
 
 
+def expiry_pnl(legs: List[dict], s: float) -> float:
+    """Per-share P&L of a priced leg set if held to expiry with the underlying at `s`."""
+    return _payoff(legs, s, sum(l["qty"] * l["price"] for l in legs))
+
+
 def analyze(legs: List[dict]) -> Dict[str, Any]:
     """Expiry P&L per share. Payoff is piecewise linear, so extremes sit at 0 and the strikes;
     beyond the top strike the slope is the net call qty (non-zero = unbounded on that side)."""

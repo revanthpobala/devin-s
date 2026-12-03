@@ -1015,4 +1015,11 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             except Exception:
                 pass
         p.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        try:
+            from src.tracking import structure_ledger
+
+            structure_ledger.settle()
+            structure_ledger.scorecard()
+        except Exception as e_sl:
+            logger.debug(f"structure ledger settle skipped: {e_sl}")
     return out

@@ -2358,6 +2358,21 @@ def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
         "structure": swing.get("structure"),
         "pdh": swing.get("pdh"), "pdl": swing.get("pdl"), "pdc": swing.get("pdc"),
     }
+    # Priced, validated multi-leg candidates (vertical / broken-wing butterfly) for an armed or triggered
+    # directional plan; recorded to the structure ledger and scored forward. Fail-soft, never a gate.
+    try:
+        bias = {"LONG": "BULL", "SHORT": "BEAR"}.get(str((intraday or {}).get("side") or "").upper())
+        em_d = float(((st.get("em") or {}).get("dollar")) or 0.0)
+        if bias and (intraday or {}).get("state") in ("TRIGGERED", "ARMED") and em_d > 0:
+            from src.tracking.structure_ledger import suggest_and_record
+
+            gx_i = _gex_bias(spot, gex)
+            out["option_candidates"] = suggest_and_record(
+                sym, bias, float(spot or 0.0), em_d,
+                ctx={"rule": intraday.get("rule"), "gex_regime": gx_i["regime"],
+                     "gex_confidence": "LOW" if gx_i["regime"] == "LOW_CONFIDENCE" else "OK"})
+    except Exception as e:
+        logger.debug(f"[{sym}] option candidates skipped: {e}")
     # The engine synthesises the trade itself: re-evaluated levels + IVR-appropriate structure + size.
     try:
         out["opportunity"] = build_index_opportunity(
