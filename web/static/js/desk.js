@@ -1776,6 +1776,26 @@ window.AppDesk = {
         <div style="font-size:9.5px; color:var(--text-muted); margin-top:2px;">${esc(scp.why)}</div>
       </div>` : '';
 
+    // Priced, validated multi-leg candidates (vertical / broken-wing butterfly) from the live chain. Per-contract $.
+    const oc = Array.isArray(idx.option_candidates) ? idx.option_candidates : [];
+    const per = (v) => (v != null && isFinite(Number(v))) ? `$${(Number(v) * 100).toFixed(0)}` : '∞';
+    const legTxt = (l) => `${l.qty > 0 ? '+' : '−'}${Math.abs(l.qty)}×${esc(l.strike)}${esc(l.side)}`;
+    const candLines = oc.length ? `
+        <div style="margin-top:6px; padding-top:6px; border-top:1px dashed var(--border);">
+          <div style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">OPTION STRUCTURES · ${esc(oc[0].expiry || '')} · natural fills · descriptive, unmeasured</div>
+          ${oc.map((c) => {
+            const m = c.measurement || {};
+            const tone = m.status === 'MEASURED' ? 'var(--green)' : (m.status === 'MEASURED_NEGATIVE' ? 'var(--rose-light)' : 'var(--text-dim)');
+            const rr = c.reward_risk != null ? `${Number(c.reward_risk).toFixed(2)}R` : 'n/a';
+            return `<div style="font-size:10px; font-family:var(--font-mono); margin-top:3px;" title="Held to expiry, no commissions. Ranked by reward/risk only; not a signal.">
+              <b style="color:var(--cyan);">${esc(String(c.structure || '').replace(/_/g, ' '))}</b>
+              <span style="color:var(--text-main);">${(c.legs || []).map(legTxt).join(' ')}</span><br>
+              <span style="color:var(--text-muted);">${esc(c.kind)} ${per(Math.abs(c.net_debit))} · max +${per(c.max_profit)} / −${per(c.max_loss)} · R:R ${rr} · BE ${(c.breakevens || []).map(esc).join(' / ') || '–'}</span>
+              <span style="color:${tone}; font-weight:800;">${esc(m.status || 'UNMEASURED')} n=${Number(m.n || 0)}</span>
+            </div>`;
+          }).join('')}
+        </div>` : '';
+
     return `
       <div style="background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; padding:10px 12px; font-size:11px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:6px;">
@@ -1786,7 +1806,7 @@ window.AppDesk = {
         </div>
         <div style="font-size:10px; font-family:var(--font-mono); color:var(--text-main); font-weight:700;">${levels}</div>
         <div style="font-size:9.5px; font-family:var(--font-mono); color:var(--text-muted); margin-top:2px;">${stats}</div>
-        ${ipLine}${cpLine}${spLine}${scpLine}
+        ${ipLine}${cpLine}${spLine}${scpLine}${candLines}
       </div>`;
   },
 
@@ -2433,6 +2453,8 @@ window.AppDesk = {
             const xipw = xig.put_wall != null ? Number(xig.put_wall) : null;
             const xDist = (xflip && xspot > 0) ? ((xspot - xflip) / xflip) * 100 : null;
             const xPillCls = (r) => r === 'LONG_GAMMA' ? 'green' : (r === 'SHORT_GAMMA' ? 'red' : '');
+            const xLowTip = (o) => (o.low_confidence ? `Low confidence (raw sign ${o.raw_regime || '?'}): ${(o.confidence_reasons || []).join('; ')}` : '').replace(/"/g, '&quot;');
+            const xPillTxt = (r, o) => r === 'LOW_CONFIDENCE' ? `LOW CONF (${(o.raw_regime || '?').replace('_GAMMA', '')})` : r;
             return `
               <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:6px;">
                 <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:6px;">
@@ -2449,13 +2471,13 @@ window.AppDesk = {
                 ${xHasIg ? `
                 <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:10.5px;">
                   <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--cyan);">0-1 DTE</span>
-                  <span class="pill ${xPillCls(xIgRegime)}" style="font-size:9px; font-weight:800;">${xIgRegime}</span>
+                  <span class="pill ${xPillCls(xIgRegime)}" style="font-size:9px; font-weight:800;" title="${xLowTip(xig)}">${xPillTxt(xIgRegime, xig)}</span>
                   <span>Flip: <b>${xiflip != null ? xiflip.toFixed(0) : 'None'}</b></span>
                   <span>P: <b style="color:var(--green);">${xipw != null ? xipw.toFixed(0) : '–'}</b> · C: <b style="color:var(--rose-light);">${xicw != null ? xicw.toFixed(0) : '–'}</b></span>
                 </div>` : ''}
                 <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:10.5px;">
                   <span style="font-size:9px; font-weight:900; letter-spacing:0.5px; color:var(--text-dim);">45 DTE</span>
-                  <span class="pill ${xPillCls(xGRegime)}" style="font-size:9px; font-weight:800;">${xGRegime}</span>
+                  <span class="pill ${xPillCls(xGRegime)}" style="font-size:9px; font-weight:800;" title="${xLowTip(xg)}">${xPillTxt(xGRegime, xg)}</span>
                   <span>Flip: <b>${xflip != null ? xflip.toFixed(0) : 'None'}</b></span>
                   <span>P: <b style="color:var(--green);">${xpwn != null ? xpwn.toFixed(0) : '–'}</b> · C: <b style="color:var(--rose-light);">${xcw != null ? xcw.toFixed(0) : '–'}</b></span>
                 </div>
