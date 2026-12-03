@@ -849,3 +849,30 @@ def test_app_lifecycle_never_kills_live_daemons_under_pytest(monkeypatch):
     with TestClient(create_app()):
         pass
     assert killed == [], "TestClient shutdown must never kill live production daemons"
+
+
+def test_expired_0dte_condor_settles_on_expiry_close_not_current_spot(audit_db, monkeypatch):
+    """Regression: expired index condors were settled on today's spot and left IN_TRADE forever with a
+    garbage frozen mark. QQQ 11-30 closed INSIDE its 650/659 shorts, so it keeps the full credit."""
+    from unittest.mock import patch
+
+    import src.tracking.suggested_trades_auditor as sta
+
+    sta._AUDIT_CACHE.clear()
+    monkeypatch.setattr(sta, "_expiry_close", lambda tk, exp: {"INSIDE": 658.15, "BREACH": 670.0}[tk])
+    for tk in ("INSIDE", "BREACH"):
+        _seed(audit_db, ticker=tk, side="NEUTRAL", trade_type="INCOME", trade_structure="IRON_CONDOR__INDEX_0DTE_CONDOR",
+              trade_label="INDEX_0DTE_CONDOR (645/650P · 659/664C)", entry_type="MARKET", options_expiration="2020-01-17",
+              long_strike=650.0, short_strike=659.0, target_debit=1.25, max_profit=125.0, max_loss=375.0,
+              last_price=700.0, status="IN_TRADE", vehicle_tier="index_0dte",
+              exit_option_mid=None if tk == "BREACH" else 5.0, exit_date=None if tk == "BREACH" else "2020-01-20")
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle",
+               return_value={"status": "IN_TRADE", "was_filled": True, "fill_price": 656.0}), \
+         patch("src.tracking.execution_validator.get_bars_since_date", return_value=None), \
+         patch("src.tracking.suggestion_scorer.evaluate_all_suggestions", return_value={}):
+        sta.evaluate_all_suggested_trades(refresh_quotes=False, window=100)
+    conn = sqlite3.connect(str(audit_db))
+    got = {r[0]: r[1:] for r in conn.execute("SELECT ticker, status, r_multiple FROM suggested_trades_audit")}
+    conn.close()
+    assert got["INSIDE"][0] == "TARGET_HIT" and got["INSIDE"][1] == pytest.approx(0.33, abs=0.01)
+    assert got["BREACH"][0] == "STOP_BREACHED" and got["BREACH"][1] == pytest.approx(-1.0, abs=0.01)

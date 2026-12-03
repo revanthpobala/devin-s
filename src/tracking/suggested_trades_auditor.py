@@ -182,6 +182,37 @@ def record_index_trade_to_audit(sym: str, today: str, setup: Dict[str, Any], pla
         return False
 
 
+_EXPIRY_CLOSE_MEMO: Dict[tuple, Optional[float]] = {}
+
+
+def _expiry_close(ticker: str, expiry: Optional[str]) -> Optional[float]:
+    """Underlying's closing price ON the expiry date (cash/ETF options settle on it), or None if unavailable.
+
+    Settling an expired structure on today's spot instead made every old 0DTE condor read as if the
+    underlying had since drifted away from its strikes; only the expiry-day close is the settlement price."""
+    e = str(expiry or "")[:10]
+    if not e:
+        return None
+    key = (str(ticker).upper(), e)
+    if key not in _EXPIRY_CLOSE_MEMO:
+        px = None
+        try:
+            from datetime import date as _d
+            from src.tracking.bars_store import fetch_daily
+
+            days = max((_d.today() - _d.fromisoformat(e)).days + 10, 30)
+            for b in fetch_daily([key[0]], days=days).get(key[0], []):
+                if str(b.get("date"))[:10] == e and float(b.get("close") or 0) > 0:
+                    px = float(b["close"])
+        except Exception as ex:
+            logger.debug(f"[{ticker}] expiry close unavailable for {e}: {ex}")
+        if px is not None:
+            _EXPIRY_CLOSE_MEMO[key] = px
+        else:
+            return None
+    return _EXPIRY_CLOSE_MEMO[key]
+
+
 def _base_struct(struct: str) -> str:
     s = (struct or "").upper().split("__", 1)[0]
     return {"LEAPS_CALL": "LONG_CALL", "LEAPS_PUT": "LONG_PUT"}.get(s, s)
@@ -1176,13 +1207,18 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             credit = debit if debit > 0 else (max_prof / _MULTIPLIER if max_prof > 0 else 0.0)
             if status in TERMINAL and frozen_mid is not None:
                 buyback, provider = float(frozen_mid), (frozen_prov or "frozen")
-            elif _expired(t.get("options_expiration"), frozen_mid):
-                # Expired short premium: intrinsic settlement if filled (0 when OTM, >0 when ITM),
-                # or None if the plan never filled.
+            elif str(t.get("options_expiration") or "")[:10] and str(t.get("options_expiration"))[:10] < today_str:
+                # Expired short premium: intrinsic settlement at the EXPIRY-DAY close (0 when OTM, >0 when ITM),
+                # or None if the plan never filled / the close is unavailable. A stale frozen mark on a row that
+                # never reached a terminal status must not keep it unpriced forever, so frozen_mid is ignored here.
+                settle_px = None if not was_filled else _expiry_close(t["ticker"], t.get("options_expiration"))
+                if settle_px is None and was_filled and status in TERMINAL and exit_px and exit_px > 0:
+                    settle_px = exit_px
                 if not was_filled:
                     buyback, provider = None, "expired"
+                elif settle_px is None:
+                    buyback, provider = None, "no-expiry-close"
                 else:
-                    settle_px = exit_px if (status in TERMINAL and exit_px and exit_px > 0) else spot
                     if struct == "IRON_CONDOR" and settle_px > 0 and long_k > 0 and short_k > 0:
                         # long_k = put_short_strike, short_k = call_short_strike; symmetric wing from credit + max_loss
                         w_ic = round((max_loss / _MULTIPLIER) + credit, 2) if max_loss > 0 else (2.0 if t["ticker"] == "IWM" else 5.0)
@@ -1212,6 +1248,9 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                     status = "TARGET_HIT"
                 elif captured <= -100.0 or (status in ("STOP_BREACHED", "STOPPED", "GAP_STOP") and captured < 0):
                     status = "STOP_BREACHED"
+                elif provider == "expired":
+                    # Held to expiry: settle cleanly instead of leaving a dead contract IN_TRADE forever.
+                    status = "TARGET_HIT" if gain > 0 else "STOP_BREACHED"
                 else:
                     status = "IN_TRADE"
                 dollar_pnl = round(gain * _MULTIPLIER, 2)
@@ -1224,7 +1263,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                          f"({captured:.0f}% captured, mid via {provider})")
                 mark_provider = provider
                 if status in TERMINAL and frozen_mid is None:
-                    exit_date, exit_mid = today_str, buyback
+                    exit_date, exit_mid = (str(t.get("options_expiration"))[:10] if provider == "expired" else today_str), buyback
             else:
                 status = "IN_TRADE" if was_filled else "STALKING"
                 r_mult = None
