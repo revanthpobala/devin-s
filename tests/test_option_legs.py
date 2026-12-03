@@ -103,3 +103,40 @@ def test_report_extractor_attaches_deterministic_structure_candidates(monkeypatc
     none = {"side": "LONG", "spot_price": 100.0}
     rle._attach_structure_candidates(none, {}, 100.0, "AAA")  # no expected move -> nothing
     assert "options_plan" not in none and len(calls) == 1
+
+
+def test_zero_bid_long_wing_is_fillable_but_zero_bid_short_is_not():
+    puts = {740: _q(3.8, 3.9), 734: _q(1.9, 2.0), 722: _q(0.0, 0.05), 728: _q(0.0, 0.04)}
+    c = ol.generate_candidates({"P": puts, "C": {}}, 739.8, "BEAR", 5.8)
+    assert "PUT_BROKEN_WING_BUTTERFLY" in {x["structure"] for x in c}   # far long wing at 0.00 x 0.05 is buyable
+    dead_short = {**puts, 734: _q(0.0, 2.0)}                              # short body with no bid cannot be sold
+    assert ol.generate_candidates({"P": dead_short, "C": {}}, 739.8, "BEAR", 5.8) == []
+
+
+def test_suggest_caches_failures_so_polls_do_not_hammer_the_chain(monkeypatch):
+    import src.clients.schwab_client as sc
+    from src.tracking import structure_ledger as sl
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    sl._SUGGEST_CACHE.clear()
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("429")
+
+    monkeypatch.setattr(sc, "fetch_schwab_option_chain_raw", boom)
+    for _ in range(5):
+        assert sl.suggest_and_record("ZZZ", "BEAR", 100.0, 2.0) == []
+    assert len(calls) == 1
+    sl._SUGGEST_CACHE.clear()
+
+
+def test_options_plugin_never_exposes_a_low_confidence_gamma_sign(monkeypatch):
+    from src.plugins.options_skew_gex_plugin import OptionsSkewGEXPlugin as P
+
+    monkeypatch.setattr("src.data.gex.fetch_gex", lambda t: {"status": "ok", "swing": {
+        "regime": "SHORT_GAMMA", "gamma_flip": 99.0, "net_gex_usd_per_1pct": -5, "confidence": "LOW"}})
+    res = {}
+    P._overlay_real_gex("AAA", res)
+    assert res["options_net_gex_regime"] == "LOW_CONFIDENCE"

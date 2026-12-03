@@ -119,12 +119,15 @@ def _fill(legs: List[dict], quotes: Dict[str, Dict[float, dict]]) -> Tuple[Optio
     out, d = [], []
     for l in legs:
         q = (quotes.get(l["side"]) or {}).get(l["strike"])
-        if not q or not q.get("bid") or not q.get("ask") or q["ask"] < q["bid"]:
-            d.append(f"No two-sided quote for {l['side']} {l['strike']}")
+        bid, ask = (q or {}).get("bid") or 0.0, (q or {}).get("ask") or 0.0
+        # A long leg is bought at the ask and a short leg sold at the bid, so only that side must exist: a far
+        # wing routinely quotes 0.00 x 0.05, and rejecting it would drop exactly the cheap wing a BWB needs.
+        if not q or (l["qty"] > 0 and ask <= 0) or (l["qty"] < 0 and bid <= 0) or (bid > 0 and ask > 0 and ask < bid):
+            d.append(f"No fillable quote for {l['side']} {l['strike']}")
             continue
-        mid = (q["bid"] + q["ask"]) / 2
-        if (q["ask"] - q["bid"]) > 0.10 and (q["ask"] - q["bid"]) / mid * 100 > MAX_LEG_SPREAD_PCT:
-            d.append(f"{l['side']} {l['strike']} bid/ask {q['bid']}/{q['ask']} too wide to fill")
+        mid = (bid + ask) / 2
+        if bid > 0 and ask > 0 and (ask - bid) > 0.10 and (ask - bid) / mid * 100 > MAX_LEG_SPREAD_PCT:
+            d.append(f"{l['side']} {l['strike']} bid/ask {bid}/{ask} too wide to fill")
             continue
         out.append({**l, "price": q["ask"] if l["qty"] > 0 else q["bid"]})
     return (None, d) if d else (out, [])

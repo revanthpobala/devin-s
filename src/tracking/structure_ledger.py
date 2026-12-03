@@ -30,6 +30,7 @@ _SEEN: set = set()
 _SEEN_DAY: Optional[str] = None
 _SUGGEST_CACHE: Dict[tuple, tuple] = {}
 SUGGEST_TTL = 300
+SUGGEST_FAIL_TTL = 60  # also cache empty/failed lookups so a 15s poll loop cannot hammer a rate-limited chain API
 
 
 def _paths() -> tuple:
@@ -160,8 +161,9 @@ def suggest_and_record(sym: str, bias: str, spot: float, em_dollars: float, ctx:
         return []
     key = (sym, bias, date.today().isoformat())
     hit = _SUGGEST_CACHE.get(key)
-    if hit and time.time() - hit[0] < SUGGEST_TTL:
+    if hit and time.time() - hit[0] < (SUGGEST_TTL if hit[1] else SUGGEST_FAIL_TTL):
         return hit[1]
+    cands: List[Dict[str, Any]] = []
     try:
         from src.clients.schwab_client import fetch_schwab_option_chain_raw
         from src.logic.option_legs import generate_candidates, quotes_from_schwab
@@ -170,6 +172,7 @@ def suggest_and_record(sym: str, bias: str, spot: float, em_dollars: float, ctx:
         exps = sorted((k.split(":")[0], int(k.split(":")[1])) for k in (raw.get("putExpDateMap") or {}))
         expiry, dte = next(((e, d) for e, d in exps if d >= min_dte), (None, 0))
         if not expiry:
+            _SUGGEST_CACHE[key] = (time.time(), [])
             return []
         qspot, quotes = quotes_from_schwab(raw, expiry)
         # ponytail: sqrt-time scaling of the 1-day session EM to the chosen expiry; replace with the chain's own IV if it matters.
@@ -181,6 +184,6 @@ def suggest_and_record(sym: str, bias: str, spot: float, em_dollars: float, ctx:
             c["measurement"] = measurement(c["structure"], bias)
     except Exception as e:
         logger.debug(f"[{sym}] structure suggestion unavailable: {e}")
-        return []
+        cands = []
     _SUGGEST_CACHE[key] = (time.time(), cands)
     return cands

@@ -2361,9 +2361,11 @@ def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
     # Priced, validated multi-leg candidates (vertical / broken-wing butterfly) for an armed or triggered
     # directional plan; recorded to the structure ledger and scored forward. Fail-soft, never a gate.
     try:
-        bias = {"LONG": "BULL", "SHORT": "BEAR"}.get(str((intraday or {}).get("side") or "").upper())
+        ip_c = intraday or {}
+        bias = {"LONG": "BULL", "SHORT": "BEAR"}.get(str(ip_c.get("side") or ip_c.get("armed_side") or "").upper())
         em_d = float(((st.get("em") or {}).get("dollar")) or 0.0)
-        if bias and (intraday or {}).get("state") in ("TRIGGERED", "ARMED") and em_d > 0:
+        # A lane the replay proved negative is held at ARMED + blocked_by_measurement: never suggest structures for it.
+        if bias and ip_c.get("state") in ("TRIGGERED", "ARMED") and not ip_c.get("blocked_by_measurement") and em_d > 0:
             from src.tracking.structure_ledger import suggest_and_record
 
             gx_i = _gex_bias(spot, gex)

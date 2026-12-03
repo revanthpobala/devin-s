@@ -101,7 +101,8 @@ class OptionsSkewGEXPlugin(BaseAnalyticsPlugin):
             logger.debug(f"Real GEX unavailable for {ticker}: {e}")
         if g:
             res["options_zero_gamma_flip"] = g["gamma_flip"]
-            res["options_net_gex_regime"] = g["regime"]
+            # A residual / thin-OI / at-the-flip sign is not a regime: never hand the raw sign to the research prompts.
+            res["options_net_gex_regime"] = "LOW_CONFIDENCE" if g.get("confidence") == "LOW" else g["regime"]
             res["options_net_gex_usd_per_1pct"] = g["net_gex_usd_per_1pct"]
         else:
             res["options_zero_gamma_flip"] = None
