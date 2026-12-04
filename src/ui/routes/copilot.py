@@ -209,7 +209,8 @@ def get_chat_llm_config() -> dict:
 
 
 def _save_turn_meta(session_id: str, ticker: str, provider: str, model: str,
-                    latency_ms: float, tools: list, path: str = "stream"):
+                    latency_ms: float, tools: list, path: str = "stream",
+                    prompt_tokens: int = None, completion_tokens: int = None):
     """Forward-only telemetry per copilot turn. Never raises — telemetry must not break chat."""
     try:
         import json as _json
@@ -222,7 +223,7 @@ def _save_turn_meta(session_id: str, ticker: str, provider: str, model: str,
             conn.execute(
                 "INSERT INTO copilot_turn_meta (session_id, ticker, provider, model, latency_ms,"
                 " prompt_tokens, completion_tokens, tools, path, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (session_id, ticker, provider or "", model or "", round(latency_ms or 0, 1), None, None,
+                (session_id, ticker, provider or "", model or "", round(latency_ms or 0, 1), prompt_tokens, completion_tokens,
                  _json.dumps([t.get("name", t) if isinstance(t, dict) else str(t) for t in (tools or [])]),
                  path, _dt.now().isoformat(timespec="seconds")))
             conn.commit()
@@ -755,6 +756,8 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
             generating_notice_sent = False
             all_executed_tool_records = []
             total_tool_ms = 0
+            turn_started = time.monotonic()
+            usage_tokens = {"prompt": None, "completion": None}
 
             try:
                 while turn < max_turns:
@@ -911,6 +914,10 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
 
                         if await request.is_disconnected():
                             break
+                        _u = getattr(chunk, "usage", None)
+                        if _u is not None:
+                            usage_tokens["prompt"] = (usage_tokens["prompt"] or 0) + (getattr(_u, "prompt_tokens", 0) or 0)
+                            usage_tokens["completion"] = (usage_tokens["completion"] or 0) + (getattr(_u, "completion_tokens", 0) or 0)
                         if chunk.choices and len(chunk.choices) > 0:
                             delta = chunk.choices[0].delta
                             delta_content = getattr(delta, "content", None)
@@ -1126,9 +1133,9 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     yield f"data: {json.dumps({'replace_content': complete_answer})}\n\n"
                 elif footer:
                     yield f"data: {json.dumps({'token': footer})}\n\n"
-                _save_turn_meta(session_id, ticker_u, chat_cfg.get("provider"), locals().get("model_name"),
-                                (time.monotonic() - stream_t0) * 1000 if "stream_t0" in dir() else total_tool_ms,
-                                all_executed_tool_records)
+                _save_turn_meta(session_id, ticker_u, chat_cfg.get("provider"), model_name,
+                                (time.monotonic() - turn_started) * 1000, all_executed_tool_records,
+                                prompt_tokens=usage_tokens["prompt"], completion_tokens=usage_tokens["completion"])
                 yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': all_executed_tool_records, 'total_ms': total_tool_ms})}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as stream_err:

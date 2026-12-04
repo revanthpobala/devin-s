@@ -204,3 +204,65 @@ def test_backfill_ledger_needs_a_live_row(tmp_path, monkeypatch):
     ms.ledger_path().parent.mkdir(parents=True, exist_ok=True)
     ms.ledger_path().write_text(json.dumps({"session": idx[-3], "src": "backfill"}) + "\n")
     assert ms.backfill_ledger(idx[-1]) == []
+
+
+def test_recovery_study_declusters_and_is_labelled():
+    px = _px(n=4200, crash_at=3000)  # long enough that some of the series is after 2010-01-01 start
+    px.index = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2004-01-01", periods=len(px))]
+    score = ms.score_series(ms.components(px))
+    act = ms.actions(score, px["^VIX"] / px["^VIX3M"], px["QQQ"])
+    r = ms.recovery_study(px, act)
+    assert "post-hoc" in r["label"] and r["baseline_qqq"]["n"] > 100
+    for state in ms.RECOVERY_STATES:
+        assert r[state]["n"] == len(set(r[state]["recent_events"])) or r[state]["n"] >= len(r[state]["recent_events"])
+        ev = r[state]["recent_events"]
+        idx = list(px.index)
+        assert all(idx.index(b) - idx.index(a) >= ms.RECOVERY_GAP for a, b in zip(ev, ev[1:]))
+        assert all(d >= ms.RECOVERY_START for d in ev)
+    assert sum(r[s]["n"] for s in ms.RECOVERY_STATES) >= 1, "synthetic crash should reach a recovery state"
+
+
+def _episode_fixture():
+    n = 90
+    idx = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-01", periods=n)]
+    score = [40.0] * 30 + [70, 72, 75, 80, 78, 74, 68, 62, 55, 52, 49, 48, 47, 46, 45] + [40.0] * 45
+    # price: peak at index 29, then falls to a trough at index 36, then recovers
+    close = [100.0] * 29 + [110.0] + [108, 104, 100, 96, 92, 90, 88] + [90, 93, 96, 98, 100, 102, 104, 105] + [106.0] * 45
+    close = close[:n]
+    act = ["NORMAL"] * 30 + ["REDUCE"] * 8 + ["SELECTIVE_ACCUMULATION"] * 2 + ["NO_NEW_ENTRIES"] * 5 + ["NORMAL"] * 45
+    act[33] = "SELECTIVE_ACCUMULATION"  # false start before the trough at index 36
+    act[34] = "REDUCE"
+    mk = lambda v: pd.Series(v, index=idx)
+    return mk(score), mk(act), mk(close)
+
+
+def test_find_episodes_definition():
+    score, _, _ = _episode_fixture()
+    ep = ms.find_episodes(score)
+    assert len(ep) == 1 and ep[0][0] == 30
+    s = score.tolist()
+    assert ep[0][1] is not None and all(x < 50 for x in s[ep[0][1] - 4: ep[0][1] + 1])
+    assert not ms.find_episodes(pd.Series([70.0] * 40 + [40.0] * 40)), "no quiet period before the start -> no episode"
+
+
+def test_episode_metrics_known_path():
+    score, act, q = _episode_fixture()
+    (i, e), = ms.find_episodes(score)
+    m = ms.episode_metrics(score, act, q, i, e)
+    assert m["ref_peak"]["close"] == 110.0 and m["trough"]["close"] == 88.0
+    assert m["drawdown_pct"] == -20.0
+    assert m["first_reduce"] == "2026-02-12" or m["first_reduce"] == q.index[30]
+    # REDUCE at idx 30 (close 108): 2 of the 22 drop taken -> ~9.1%; further downside 88/108-1 = -18.5%
+    assert m["drop_taken_before_first_reduce_pct"] == 9.1 and m["further_downside_after_first_reduce_pct"] == -18.5
+    assert [f["date"] for f in m["false_starts"]] == [q.index[33]] and m["false_starts"][0]["further_downside_pct"] < 0
+    assert m["peak_score"] == 80.0 and m["peak_score_lag_sessions"] == 33 - 36
+    assert m["in_sample"] is True
+
+
+def test_write_episodes_is_append_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms.config, "BASE_DIR", tmp_path)
+    score, act, q = _episode_fixture()
+    assert ms.write_episodes(score, act, q) == [str(q.index[30])]
+    assert ms.write_episodes(score, act, q) == []
+    rows = (ms._dir() / "episodes.jsonl").read_text().splitlines()
+    assert len(rows) == 1 and json.loads(rows[0])["src"] == "reconstructed"

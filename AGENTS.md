@@ -569,7 +569,7 @@ python run_ui.py --port 8080 --no-browser
 - `catastrophe_risk_controls.md`: Capital protection circuit breakers, maximum $1.25\times$ 5m ATR stop distance, 3 consecutive intraday loss day pause, slippage limits.
 - `weinstein_stage_rules.md`: Stan Weinstein 4-Stage cycle classification (Stage 1 Base, Stage 2 Markup, Stage 3 Distribution, Stage 4 Markdown, Stage 5 Recovery) and multi-timeframe moving average confluence (20 EMA, 50 SMA, 200 SMA).
 - `options_spread_architect.md`: Structure selection mapped to Tastytrade IV Rank (<30 Long Debit/Singles, 30-50 Defined-Risk Spreads, >50 Credit Spreads/Short Financing), Expected Move (EM) bounds, and strike delta selection.
-- `postmortem_learnings.md`: Empirical session audit findings (+683 capital saved by AI guardrails, lunch lull failure clustering analysis, index power hour exceptions).
+- `postmortem_learnings.md`: Empirical session audit findings (vetoed Grade A entries: -0.030 R, n=74; lunch lull failure clustering analysis, index power hour exceptions).
 
 ---
 
@@ -697,3 +697,13 @@ Mover table fix (`catalyst_ledger.log_movers`): one Alpaca batch for the wider s
    - `{T}_report.json` carries `horizon_1m_conflict` (top level) and `audit.adversary_revised` / `audit.adversary_first_fail`; `GET /api/research/{ticker}/report-json` backfills all three from `{T}_watch_levels.json` for dossiers built before those fields existed, and feeds `_build_dual_lens_decision` the quote-router live price (falling back to frozen `as_of`).
    - Decision tab (`web/static/js/research_report.js`) splits `audit.withheld` into citation-withheld lines, mechanical contract rescues (`stop snapped`, `ENTER downgraded to ARMED`, `scenarios[..]: normalized`) and dropped scenarios / stop-reference fixes, and renders `unverified_fields` collapsed — keep these categories distinct; "numbers in no source" must never describe a deliberate code repair.
 
+## Measurement rules (Dec 2026)
+
+- **Maturity before reading.** `measurement_status.report()` (`/api/notifications/trust` -> `measurement`) says what can be read now. A surface needs `MIN_READ=30` MATURE rows over `MIN_DATES=10` distinct dates (`src/tracking/measurement_stats.py`); raw row counts are not maturity (outcome_attribution had 522 rows and 12 mature on 2026-12-04).
+- **Effective n is dates, not rows.** Use `date_clustered`. Compare PASS vs REJECTED (or any two groups) matched by date on excess returns (`h - s`, stock minus SPY), duplicate (ticker, date) cells collapsed (`research_scorecard._gate_matched`).
+- **Compare models only on the same items** and report skill against the base rate (`get_superforecasting_stats`: `brier_skill`, `paired`). The two superforecasting models are asked different questions, so a raw Brier comparison is invalid.
+- **Label provenance.** Stress ledger rows carry `src` (live, backfill) and `missing_components`; reconstructions use revised closes. `market_stress.backfill_ledger()` fills gaps only. Live rows before 2026-12-04 use the pre-fix lookback alignment (phantom 2026-11-26 row).
+- **Forward beats replay.** `recovery_study` and the episode scorecard definitions were written after the Nov 2026 episode, so they are post-hoc descriptive and never gate anything; only episodes starting after 2026-12-04 are out-of-sample.
+- **No retuning on the data that judged a rule.** Weights, bands and gates stay as pre-registered; a failed validation is recorded, not tuned away.
+- **Collectors ship before analyses.** Forward-only data cannot be backfilled: `veto_exit_log`, `copilot_turn_meta`, `agent_look.levels_json`, stress `src`/`missing_components`.
+- **Restarts.** The backend, UI and ingestor load code at start. After a change, restart through `scripts\launchers\start_ui.bat` (it restarts a backend running old code). `main.py --loop` has no single-instance guard: after a restart check for stray duplicates (2026-12-04 found two, one 11 days old, both running stale code that sent a reasoning effort the Qwen4 chat template rejects).

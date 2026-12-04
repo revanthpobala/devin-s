@@ -222,6 +222,121 @@ def _fwd_stats(closes: List[float], idx: List[int]) -> Dict[str, Any]:
     return res
 
 
+RECOVERY_STATES = ("SELECTIVE_ACCUMULATION", "ADD_EXPOSURE")
+RECOVERY_START = "2010-01-01"
+RECOVERY_GAP = 20
+
+
+def recovery_study(px, act) -> Dict[str, Any]:
+    """QQQ forward returns after each recovery state's run-starts since 2010, declustered 20 sessions,
+    against every-5th-day baseline. POST-HOC and descriptive: written after the Nov 2026 episode was seen, so
+    it cannot count as a pre-registered test, and it never gates anything. Events cluster in a few stress
+    episodes, so n overstates independence; read the spread (p10/p90), not just the mean."""
+    q = _qqq(px)
+    a = act.reindex(q.index).tolist()
+    closes, dates = q.tolist(), list(q.index)
+    i0 = next((i for i, d in enumerate(dates) if d >= RECOVERY_START), len(dates))
+    out: Dict[str, Any] = {
+        "label": "post-hoc descriptive; never a gate",
+        "definition": f"first session of each run of the state since {RECOVERY_START}, >= {RECOVERY_GAP} sessions apart",
+        "baseline_qqq": _fwd_stats(closes, list(range(i0, len(closes) - 1, 5)))}
+    for state in RECOVERY_STATES:
+        starts = [i >= i0 and a[i] == state and (i == 0 or a[i - 1] != state) for i in range(len(a))]
+        ev = _events(starts, RECOVERY_GAP)
+        out[state] = {**_fwd_stats(closes, ev), "recent_events": [dates[i] for i in ev[-5:]]}
+    return out
+
+
+def _qqq(px):
+    return px["QQQ"].fillna(px["^NDX"]) if "^NDX" in px else px["QQQ"]
+
+
+EPISODE_QUIET = 20
+EPISODE_LEVEL = 65.0
+EPISODE_END_LEVEL = 50.0
+EPISODE_END_DAYS = 5
+EPISODE_LOOKBACK = 60
+EPISODE_IN_SAMPLE_THROUGH = "2026-12-04"
+
+
+def find_episodes(score) -> List[Tuple[int, Optional[int]]]:
+    """Stress episodes as (start_index, end_index_or_None).
+
+    DEFINITIONS (written before the history run, never tuned afterwards):
+    start  = first session with score >= 65 after 20 consecutive sessions below 65;
+    end    = first session that completes 5 consecutive sessions below 50 after the start; None = still open.
+    Metrics per episode (episode_metrics): ref peak = highest QQQ close in the 60 sessions up to the start;
+    trough = lowest QQQ close from start to end; pct of the peak-to-trough drop already taken at the first
+    REDUCE/DEFENSIVE session; further downside from that session to the trough; recovery-state false starts
+    (SELECTIVE_ACCUMULATION / ADD_EXPOSURE run-starts before the price trough) and the further drop each
+    suffered; peak score and its lag to the price trough in sessions. The Nov 2026 episode was seen before
+    these definitions were written, so it and every historical episode are flagged in_sample; the first
+    episode starting after 2026-12-04 is the first out-of-sample one."""
+    v = score.tolist()
+    n, out, i = len(v), [], 0
+    lt = lambda k, lvl: v[k] == v[k] and v[k] < lvl
+    while i < n:
+        if v[i] == v[i] and v[i] >= EPISODE_LEVEL and i >= EPISODE_QUIET and all(lt(k, EPISODE_LEVEL) for k in range(i - EPISODE_QUIET, i)):
+            end = next((j for j in range(i + EPISODE_END_DAYS, n)
+                        if all(lt(k, EPISODE_END_LEVEL) for k in range(j - EPISODE_END_DAYS + 1, j + 1))), None)
+            out.append((i, end))
+            i = (end if end is not None else n) + 1
+        else:
+            i += 1
+    return out
+
+
+def episode_metrics(score, act, q, i: int, e: Optional[int]) -> Dict[str, Any]:
+    dates, c = [str(d)[:10] for d in q.index], q.tolist()
+    sc, a = score.reindex(q.index).tolist(), act.reindex(q.index).tolist()
+    last = e if e is not None else len(c) - 1
+    peak_i = max(range(max(0, i - EPISODE_LOOKBACK), i + 1), key=lambda k: c[k])
+    trough_i = min(range(i, last + 1), key=lambda k: c[k])
+    drop = c[peak_i] - c[trough_i]
+    fr = next((k for k in range(i, last + 1) if a[k] in ("REDUCE", "DEFENSIVE")), None)
+    peak_sc_i = max((k for k in range(i, last + 1) if sc[k] == sc[k]), key=lambda k: sc[k])
+    false_starts = [{"date": dates[k], "close": round(c[k], 2), "further_downside_pct": round(100 * (c[trough_i] / c[k] - 1), 1)}
+                    for k in range(i, trough_i) if a[k] in RECOVERY_STATES and a[k - 1] != a[k]]
+    return {"start": dates[i], "end": dates[e] if e is not None else None, "open": e is None,
+            "ref_peak": {"date": dates[peak_i], "close": round(c[peak_i], 2)},
+            "trough": {"date": dates[trough_i], "close": round(c[trough_i], 2)},
+            "drawdown_pct": round(100 * (c[trough_i] / c[peak_i] - 1), 1),
+            "first_reduce": dates[fr] if fr is not None else None,
+            "drop_taken_before_first_reduce_pct": round(100 * min(1.0, max(0.0, (c[peak_i] - c[fr]) / drop)), 1) if fr is not None and drop > 0 else None,
+            "further_downside_after_first_reduce_pct": round(100 * (c[trough_i] / c[fr] - 1), 1) if fr is not None else None,
+            "false_starts": false_starts,
+            "peak_score": round(sc[peak_sc_i], 1), "peak_score_date": dates[peak_sc_i],
+            "peak_score_lag_sessions": peak_sc_i - trough_i,
+            "in_sample": dates[i] <= EPISODE_IN_SAMPLE_THROUGH}
+
+
+def write_episodes(score, act, q) -> List[str]:
+    """Append each COMPLETED episode once (keyed by start date) to episodes.jsonl; open ones wait.
+    Ledger provenance (live / backfill rows, partial-component days) is attached when the ledger covers it."""
+    path = _dir() / "episodes.jsonl"
+    have = {json.loads(x)["start"] for x in path.read_text(encoding="utf-8").splitlines() if x.strip()} if path.exists() else set()
+    try:
+        ledger = [json.loads(x) for x in ledger_path().read_text(encoding="utf-8").splitlines() if x.strip()]
+    except Exception:
+        ledger = []
+    added = []
+    for i, e in find_episodes(score):
+        if e is None:
+            continue
+        m = episode_metrics(score, act, q, i, e)
+        if m["start"] in have:
+            continue
+        rows = [r for r in ledger if m["start"] <= r["session"] <= m["end"]]
+        m["ledger"] = {"rows": len(rows), "live": sum(r.get("src", "live") == "live" for r in rows),
+                       "backfill": sum(r.get("src") == "backfill" for r in rows),
+                       "partial_component_days": sum(bool(r.get("missing_components")) for r in rows)}
+        m["src"] = "ledger" if rows else "reconstructed"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(m, default=str) + "\n")
+        added.append(m["start"])
+    return added
+
+
 def vix_study(px) -> Dict[str, Any]:
     """First close above 25 after 20+ sessions at or below it; forward index returns and stabilization variants."""
     vix = px["^VIX"].dropna()
@@ -385,7 +500,12 @@ def study(session: str, force: bool = False) -> Dict[str, Any]:
     term = px["^VIX"] / px["^VIX3M"] if "^VIX3M" in px else score * math.nan
     act = actions(score, term, px["QQQ"])
     s = {"session": session, "built_at": datetime.now().isoformat(timespec="seconds"),
-         "vix": vix_study(px), "lead": lead_study(px, score), "backtest": backtest(px, act.dropna())}
+         "vix": vix_study(px), "lead": lead_study(px, score), "backtest": backtest(px, act.dropna()),
+         "recovery": recovery_study(px, act)}
+    try:
+        write_episodes(score, act, _qqq(px))
+    except Exception as e:
+        logger.warning("episode scorecard failed: %s", e)
     p.write_text(json.dumps(s, indent=1, default=str), encoding="utf-8")
     return s
 
