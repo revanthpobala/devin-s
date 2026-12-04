@@ -1036,14 +1036,14 @@ def run_deep_research(
                 clean_response, _ = save_model_a_report(
                     ticker, date_str, p2.response, tdir, out_path, reports_dir, _drift_checker, dw_dict=dw_dict
                 )
-                clean_ind_response = save_model_b_report(
-                    ticker, date_str, p2.ind_response, tdir, reports_dir, dw_dict=dw_dict
-                )
                 if not clean_response:
                     logger.error(
                         f"[{ticker}] Model A output was rejected as empty/too short — refusing to publish an incomplete report without Model A."
                     )
                     continue
+                clean_ind_response = save_model_b_report(
+                    ticker, date_str, p2.ind_response, tdir, reports_dir, dw_dict=dw_dict
+                )
 
             resolved_lane = (
                 "SHADOW_SHORT"

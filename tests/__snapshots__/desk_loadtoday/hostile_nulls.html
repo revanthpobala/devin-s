@@ -55,7 +55,7 @@
         <span style="font-size:10px; font-family:var(--font-mono); padding:2px 7px; border-radius:4px; background:rgba(220,38,38,0.1); border:1px solid rgba(220,38,38,0.35); color:var(--rose-light);">? +0%</span>
         <button class="btn secondary" style="font-size:9.5px; padding:2px 8px; margin-left:auto;" onclick="AppChat.askRevChat('Walk me through the drastic movers right now, why they moved, and whether any affect my holdings.')">💬 Explain the movers</button>
       </div>
-    </div></div><div id="desk-bat-signal"></div><div id="desk-macro-flow">
+    </div></div><div id="desk-bat-signal"></div><div id="desk-exec-brief" style="display:contents;"></div><div id="desk-macro-flow">
         <div class="station-card" style="padding:14px 18px; margin-bottom:12px; border-left:4px solid var(--cyan-glow); background:linear-gradient(90deg, rgba(6,182,212,0.06) 0%, var(--bg-surface) 60%);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
             <div style="display:flex; align-items:center; gap:10px;">
@@ -116,7 +116,10 @@
         <!-- Cockpit Primary Navigation Tabs -->
         <div style="display:flex; gap:8px; margin-top:14px; padding-top:12px; border-top:1px solid var(--border); flex-wrap:wrap;">
           <button id="subtab-today-opps" class="btn " style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('opps')">
-            🎯 Actionable Opportunities (<span id="subtab-count-opps">1</span>)
+            🎯 Opportunity Board (<span id="subtab-count-opps">1</span>)
+          </button>
+          <button id="subtab-today-briefing" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('briefing')">
+            Morning Briefing
           </button>
           <button id="subtab-today-alerts" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('alerts')">
             🚨 Actionable Alerts (<span id="subtab-count-alerts">1</span>)
@@ -148,12 +151,14 @@
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:18px;">🎯</span>
                 <span style="font-size:14px; font-weight:900; color:var(--text-main); letter-spacing:0.5px;">
-                  TOP QUALIFIED ACTIONABLE OPPORTUNITIES
+                  OPPORTUNITY BOARD
                 </span>
-                <span class="pill cyan" style="font-weight:800; font-size:10px;">1 Setups</span>
+                <span class="pill cyan" style="font-weight:800; font-size:10px;">1 shown</span>
+                <span class="pill green" style="font-weight:800; font-size:10px;" title="Rows with a completed deep-research artifact that pass the canonical execution gate">0 executable</span>
+                <span class="pill" style="font-weight:800; font-size:10px;" title="Screener/PEAD candidates visible for monitoring; deep research is required before execution">0 shadow</span>
               </div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:3px;">
-                Institutional Senior PM directives with defined risk floors, binding invalidations, and specific options spread blueprints.
+                Deep-research executions plus screener/PEAD shadow candidates. Only gate-passing deep-research rows unlock 🚀; shadow rows require 🔬 first. ARMED is limit geometry, not permission to trade.
               </div>
             </div>
 
@@ -218,13 +223,13 @@
               </thead>
               <tbody>
         
-              <tr tabindex="0" style="cursor:pointer;" title="–  · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab"
+              <tr tabindex="0" style="cursor:pointer;" title="–  · click for plan/research details · ⌘/Ctrl-click or middle-click for a new tab"
                   onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;latest&quot;, &quot;&quot;, 'plan', event)"
                   onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;latest&quot;, &quot;&quot;, 'plan', event)"
                   onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;latest&quot;, &quot;&quot;, 'plan', event); }">
                 <td style="padding:8px 10px; white-space:nowrap;">
                   <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">–</b>
-                  <span title="🔬 DEEP RESEARCH" style="font-size:11px; margin-left:3px;">🔬</span>
+                  <span title="shadow / unverified row" style="font-size:11px; margin-left:3px;">•</span>
                   
                   
                   <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">

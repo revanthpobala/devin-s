@@ -458,6 +458,7 @@ def run_arbitration(
         model=os.getenv("OPENROUTER_JUDGE_MODEL") or os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL") or None,
         use_tools=False,
         disable_thinking=not use_or_judge,
+        reasoning_effort="low" if use_or_judge else None,
         max_tokens=4096,
     )
 

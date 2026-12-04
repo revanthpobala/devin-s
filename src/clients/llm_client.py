@@ -2868,7 +2868,7 @@ def summarize_heavy_tool_external(
             if "400" not in str(e_eb):
                 raise
             resp = client.chat.completions.create(**req_kw)
-        out = _extract_text(resp.choices[0].message).strip()
+        out = _choice_text(resp.choices[0]).strip()
         if out and len(out) >= 80:
             # Always preserve SEC.gov / primary source URLs if the summarizer omitted them
             urls = re.findall(r"https?://(?:www\.)?sec\.gov/\S+", raw_text)
@@ -2882,6 +2882,15 @@ def summarize_heavy_tool_external(
     except Exception as e:
         logger.debug(f"[ExtSummarizer] Skipped for {fn_name} ({type(e).__name__}: {e}); using raw output")
     return raw_text
+
+
+def _choice_text(choice) -> str:
+    """Return message.content; fall back to reasoning only when generation did not hit finish_reason='length'."""
+    msg = choice.message
+    raw = getattr(msg, "content", None) or ""
+    if raw.strip() or getattr(choice, "finish_reason", None) == "length":
+        return raw
+    return _extract_text(msg)
 
 
 def _extract_text(message) -> str:
@@ -3243,9 +3252,12 @@ def query_local_llm(
         # will otherwise burn the token budget on chain-of-thought and return an
         # empty `content` with finish_reason='length'. Disable thinking for direct
         # summarization / extraction tasks. NVIDIA models ignore this extra_body.
-        if provider == "openrouter" and reasoning_effort:
-            kwargs.setdefault("extra_body", {})["reasoning"] = (
-                {"enabled": False} if reasoning_effort == "none" else {"effort": reasoning_effort})
+        if provider == "openrouter":
+            eff = reasoning_effort or ("none" if disable_thinking else None)
+            if eff:
+                kwargs.setdefault("extra_body", {})["reasoning"] = (
+                    {"enabled": False} if eff == "none" else {"effort": eff}
+                )
         if provider == "local":
             extra_body = kwargs.setdefault("extra_body", {})
             extra_body["cache_prompt"] = True
@@ -3382,10 +3394,18 @@ def query_local_llm(
                 if provider == "openrouter" and "reasoning" in err_str and ("mandatory" in err_str or "cannot be disabled" in err_str or "unsupported" in err_str):
                     extra = kwargs.get("extra_body")
                     if isinstance(extra, dict) and "reasoning" in extra:
+                        if extra["reasoning"] == {"enabled": False} and "unsupported" not in err_str:
+                            logger.warning(
+                                f"OpenRouter rejected reasoning payload ({e}); retrying with reasoning enabled (low effort)."
+                            )
+                            extra["reasoning"] = {"effort": "low"}
+                            continue
                         logger.warning(
-                            f"OpenRouter rejected reasoning payload ({e}); retrying with reasoning enabled (low effort)."
+                            f"OpenRouter rejected reasoning payload ({e}); retrying without reasoning override."
                         )
-                        extra["reasoning"] = {"effort": "low"}
+                        extra.pop("reasoning", None)
+                        if not extra:
+                            kwargs.pop("extra_body", None)
                         continue
                 # If tool calling fails (HTTP 400 or HTTP 500 JSON parse errors) — retry cleanly without tools.
                 if attach_tools and ("400" in str(e) or "500" in str(e) or "tool" in str(e).lower()):
@@ -3403,7 +3423,8 @@ def query_local_llm(
                 else:
                     raise
             message = response.choices[0].message
-            content_text = _extract_text(message) or ""
+            raw_content = getattr(message, "content", None) or ""
+            content_text = raw_content
 
             # Check for native tool calls or text-based tool calls emitted directly into content
             effective_tool_calls = message.tool_calls or []
@@ -3592,8 +3613,8 @@ def query_local_llm(
                             logger.warning(f"Wrap-up mid-loop cloud burst failed ({_eb_wrap}); finishing on Local GPU.")
             else:
                 # Model returned a final string response
-                content = _extract_text(message)
                 finish_reason = getattr(response.choices[0], "finish_reason", None)
+                content = _choice_text(response.choices[0])
 
                 # Check if output was truncated due to output token limit (finish_reason='length')
                 full_content = re.sub(r"(.)\1{60,}", lambda m: m.group(1) * 40, content or "")
@@ -3647,24 +3668,31 @@ def query_local_llm(
                         # A reasoning model can spend the entire budget in reasoning_content before emitting
                         # any `content` (Inkling at effort 0 still burns ~180 tokens). Retrying with the same
                         # max_tokens reproduces the empty response, so give the continuation real headroom.
+                        if provider == "openrouter":
+                            eb_cont = dict(kwargs_cont.get("extra_body") or {})
+                            if eb_cont.get("reasoning") != {"enabled": False}:
+                                eb_cont["reasoning"] = {"effort": "low"}
+                            kwargs_cont["extra_body"] = eb_cont
                         try:
                             cur_tok = int(kwargs_cont.get("max_tokens") or 0)
                         except (TypeError, ValueError):
                             cur_tok = 0
-                        if cur_tok and cur_tok < 8192:
-                            kwargs_cont["max_tokens"] = min(max(cur_tok * 2, 1024), 8192)
+                        if cur_tok and cur_tok < 16384:
+                            kwargs_cont["max_tokens"] = min(max(cur_tok * 2, 2048), 16384)
                     kwargs_cont["messages"] = cont_messages
 
                     try:
                         cont_response = _create_completion(client, provider, **kwargs_cont)
-                        cont_msg = cont_response.choices[0].message
-                        cont_text = _extract_text(cont_msg)
+                        cont_choice = cont_response.choices[0]
+                        cont_finish = getattr(cont_choice, "finish_reason", None)
+                        cont_text = _choice_text(cont_choice)
                         if cont_text and cont_text.strip():
-                            full_content += "\n" + cont_text.strip()
+                            full_content = f"{full_content}\n{cont_text.strip()}" if full_content else cont_text.strip()
+                            is_report_like = bool(re.search(r"(?m)^#+\s+", full_content)) or len(full_content) > 2000
                         elif full_content.strip():
                             # Continuation made zero forward progress (e.g. budget consumed by thinking); stop looping.
                             break
-                        finish_reason = getattr(cont_response.choices[0], "finish_reason", None)
+                        finish_reason = cont_finish
                     except Exception as ce:
                         logger.error(f"Auto-continuation pass failed: {ce}")
                         break
@@ -3681,7 +3709,7 @@ def query_local_llm(
         kwargs.pop("tools", None)
         kwargs.pop("tool_choice", None)
         final_response = _create_completion(client, provider, **kwargs)
-        final_text = _clean_llm_response(_extract_text(final_response.choices[0].message))
+        final_text = _clean_llm_response(_choice_text(final_response.choices[0]))
         _populate_stats(final_text)
         return final_text
 

@@ -100,7 +100,7 @@
         "dist_pct": 0.0,
         "side": "LONG",
         "live_rr": 2.65,
-        "state_label": "IN ZONE",
+        "state_label": "✅ TAKE NOW (gate passed)",
         "stage": "DEEP_RESEARCH",
         "ran_since_cut": null,
         "vintage": "TODAY",
@@ -117,6 +117,9 @@
         "pb_message": null,
         "gate_reasons": [],
         "invalidation": { "level": 481.4, "rationale": "Daily close below the 20 EMA" },
+        "is_actionable": true,
+        "opportunity_state": "TAKE_NOW",
+        "trade_state": { "state": "ACTIONABLE", "label": "ACTIONABLE · R:R 2.7", "detail": "in zone, R:R 2.65 at market" },
         "needs_deep_research": false
       },
       {
@@ -130,7 +133,7 @@
         "dist_pct": -2.4,
         "side": "LONG",
         "live_rr": 1.4,
-        "state_label": "COILING",
+        "state_label": "🔬 NEEDS DEEP RESEARCH",
         "stage": "SCREENER_COIL",
         "ran_since_cut": "1.2 ATR",
         "vintage": "1d old",
@@ -145,8 +148,11 @@
         "pm_bullets": [],
         "wait_for": null,
         "pb_message": "PB funnel unset — size down",
-        "gate_reasons": ["R:R below the 2.0 measured floor"],
+        "gate_reasons": ["deep research required before execution", "R:R below the 2.0 measured floor"],
         "invalidation": null,
+        "is_actionable": false,
+        "opportunity_state": "NEEDS_DEEP_RESEARCH",
+        "trade_state": { "state": "NO_TRADE", "label": "NO TRADE · gate", "detail": "deep research required before execution" },
         "needs_deep_research": true
       },
       {
@@ -177,6 +183,9 @@
         "pb_message": null,
         "gate_reasons": [],
         "invalidation": { "level": 246.8, "rationale": null },
+        "is_actionable": false,
+        "opportunity_state": "STALKING",
+        "trade_state": { "state": "ARMED", "label": "ARMED 253.20 · 58% fill", "detail": "out of zone; limit 253.20 is 1.0 ATR below, ~58% fill odds in 10 days, R:R >= 2 there" },
         "needs_deep_research": false
       }
     ],
@@ -233,7 +242,8 @@
       "measured": 11,
       "deep_queued": 2,
       "deep_done": 4,
-      "actionable": 3
+      "actionable": 3,
+      "executable": 1
     },
     "rr_gates": {
       "values": { "rr_market_min": 2.0, "rr_hi_rr": 5.0 },

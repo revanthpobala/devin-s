@@ -60,3 +60,16 @@ def test_release_after_the_close_does_not_hit_options_expiring_that_day():
     g = release_groups(now, late, [_opt("2026-10-15"), _opt("2026-10-16")])
     assert g[0]["same_day"] is False
     assert g[0]["exposed"] == [{"underlying": "$NDX", "expiry": "2026-10-16", "legs": 1}]
+
+
+def test_weekly_horizon_and_tier2_usd_filter():
+    from src.tracking.macro_calendar import _keep_usd_event, release_groups
+    assert _keep_usd_event({"country": "USD", "impact": "Medium", "title": "ISM Manufacturing PMI"})
+    assert _keep_usd_event({"country": "USD", "impact": "Low", "title": "ADP Non-Farm Employment Change"})
+    assert not _keep_usd_event({"country": "USD", "impact": "Low", "title": "Natural Gas Storage"})
+    ev = [
+        {"title": "ISM Manufacturing PMI", "at": "2026-12-01T10:00:00-05:00", "impact": "Medium", "actual": "55.2"},
+        {"title": "Non-Farm Employment Change", "at": "2026-12-04T08:30:00-05:00", "impact": "High"},
+    ]
+    g = release_groups(datetime(2026, 12, 1, 11, 0, tzinfo=ET), ev, [], horizon_h=168, include_today=True)
+    assert len(g) == 2 and g[0]["hours"] == -1.0 and g[0]["releases"][0]["actual"] == "55.2"

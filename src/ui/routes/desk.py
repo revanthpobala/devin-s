@@ -306,7 +306,7 @@ def _pb_bucket(pb_funnel) -> str:
 
 @router.get("/macro")
 def get_macro_board():
-    """High-impact US releases in the next 48h and which open options they can hit."""
+    """High-impact and Tier-2 US releases this week and which open options they can hit."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -317,7 +317,8 @@ def get_macro_board():
         from src.tracking.spread_check import spread_flags
 
         positions = get_portfolio_positions() or []
-        return {"releases": mc.release_groups(now, mc.fetch_events(now), positions), "spreads": spread_flags(positions, now.date()),
+        return {"releases": mc.release_groups(now, mc.fetch_events(now), positions, horizon_h=168, include_today=True),
+                "spreads": spread_flags(positions, now.date()),
                 "opex": mc.opex_status(now, positions)}
     except Exception as e:
         logger.error(f"macro board failed: {type(e).__name__} {e}")

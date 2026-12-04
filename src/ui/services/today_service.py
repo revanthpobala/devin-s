@@ -1370,6 +1370,15 @@ def get_missed_moves_payload(force: bool = False) -> Dict[str, Any]:
     return serve_payload("missed_moves", _build_missed_moves_sync, force_refresh=force)
 
 
+def _build_morning_briefing_live() -> Dict[str, Any]:
+    today_str = datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
+    try:
+        from src.logic.morning_briefing import generate_morning_briefing
+        return generate_morning_briefing(target_date=today_str, force_live_quotes=True)
+    except Exception as e:
+        return {"error": str(e), "tier1_actionable": [], "regime": "NEUTRAL"}
+
+
 def get_morning_briefing_payload(date: Optional[str] = None, force_refresh: bool = False) -> Dict[str, Any]:
     """Return Morning Executive Briefing from in-memory cache (lazy: 5-minute TTL).
 
@@ -1377,7 +1386,7 @@ def get_morning_briefing_payload(date: Optional[str] = None, force_refresh: bool
     """
     if force_refresh and not date:
         return serve_payload(
-            "morning_briefing", _build_morning_briefing_sync, force_refresh=True
+            "morning_briefing", _build_morning_briefing_live, force_refresh=True
         )
     if date:
         payload = _build_morning_briefing_sync()

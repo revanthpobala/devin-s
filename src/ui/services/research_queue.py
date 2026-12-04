@@ -1327,7 +1327,10 @@ def run_research_worker(
             rep_chk_date = date_to_use or datetime.now().strftime("%Y-%m-%d")
             rep_file = config.BASE_DIR / "reports" / rep_chk_date / f"{ticker_u}_summary.md"
             arb_file = config.BASE_DIR / "reports" / rep_chk_date / f"{ticker_u}_arbitration.md"
-            skipped_cut = any("resolved to CUT triage" in ln or "Skipping Models A/B (NO TRADE)" in ln for ln in recent_lines)
+            skipped_cut = any(
+                "resolved to cut triage" in ln.lower() or "skipping models a/b (no trade)" in ln.lower()
+                for ln in recent_lines
+            )
             if not rep_file.exists() and not arb_file.exists() and not skipped_cut:
                 raise RuntimeError(f"Deep research completed but generated no report files in reports/{rep_chk_date}/")
 

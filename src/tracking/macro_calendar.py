@@ -24,10 +24,23 @@ CACHE_S = 3600
 LEADS_H = (24, 1)
 EXPOSURE_DAYS = 7
 SETTLE_ET = (16, 0)
+TIER2_USD = (
+    "ISM", "JOLTS", "ADP", "Unemployment Claims", "Consumer Sentiment",
+    "Inflation Expectations", "GDP", "PCE", "FOMC", "Fed Chair",
+)
 
 
 def _cache_path():
     return config.BASE_DIR / "data" / "macro_calendar.json"
+
+
+def _keep_usd_event(e: Dict[str, Any]) -> bool:
+    if e.get("country") != "USD":
+        return False
+    if e.get("impact") in ("High", "Medium"):
+        return True
+    title = str(e.get("title") or "")
+    return any(k in title for k in TIER2_USD)
 
 
 def fetch_events(now: datetime) -> List[Dict[str, Any]]:
@@ -35,20 +48,23 @@ def fetch_events(now: datetime) -> List[Dict[str, Any]]:
     now_et = now.astimezone(ET)
     ttl = 120 if (now_et.weekday() < 5 and (8, 29) <= (now_et.hour, now_et.minute) <= (10, 15)) else CACHE_S
     if path.exists() and now.timestamp() - path.stat().st_mtime < ttl:
-        return json.loads(path.read_text())
+        cached = json.loads(path.read_text())
+        if cached and "impact" in cached[0]:
+            return cached
     raw: List[Dict[str, Any]] = []
     for url in URLS:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=2.0) as r:
+            with urllib.request.urlopen(req, timeout=3.0) as r:
                 raw += json.loads(r.read().decode("utf-8"))
         except Exception as e:
             logger.warning("macro calendar fetch failed for %s: %s", url, e)
     if not raw:
         return json.loads(path.read_text()) if path.exists() else []
-    events = [{"title": e["title"], "at": e["date"], "forecast": e.get("forecast", ""), "previous": e.get("previous", ""),
-               "actual": e.get("actual", "")}
-              for e in raw if e.get("country") == "USD" and e.get("impact") == "High"]
+    events = [{"title": e["title"], "at": e["date"], "impact": e.get("impact", "High"),
+               "forecast": e.get("forecast") or "", "previous": e.get("previous") or "",
+               "actual": e.get("actual") or ""}
+              for e in raw if _keep_usd_event(e)]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(events))
     return events
@@ -122,8 +138,15 @@ def _num_ev(v: Any) -> Optional[float]:
         return None
 
 
-def release_groups(now: datetime, events: List[Dict[str, Any]], positions: List[Dict[str, Any]], horizon_h: float = 48) -> List[Dict[str, Any]]:
+def release_groups(
+    now: datetime,
+    events: List[Dict[str, Any]],
+    positions: List[Dict[str, Any]],
+    horizon_h: float = 48,
+    include_today: bool = False,
+) -> List[Dict[str, Any]]:
     """Upcoming releases grouped by timestamp, each with the open options (expiring within a week of it) it can hit."""
+    now_et = now.astimezone(ET)
     options = [(p, _option_expiry(p)) for p in positions if p.get("asset_type") == "OPTION" and p.get("quantity")]
     options = [(p, e) for p, e in options if e]
     groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -132,8 +155,8 @@ def release_groups(now: datetime, events: List[Dict[str, Any]], positions: List[
     out = []
     for at, evs in sorted(groups.items()):
         when = datetime.fromisoformat(at).astimezone(ET)
-        hours = (when - now.astimezone(ET)).total_seconds() / 3600
-        if not 0 < hours <= horizon_h:
+        hours = (when - now_et).total_seconds() / 3600
+        if not ((0 < hours <= horizon_h) or (include_today and when.date() == now_et.date())):
             continue
         exposed: Dict[tuple, int] = {}
         for p, exp in options:
@@ -144,7 +167,9 @@ def release_groups(now: datetime, events: List[Dict[str, Any]], positions: List[
             "at": at, "hours": round(hours, 1),
             "when": f"{when:%a %b %d %H:%M} ET ({when.astimezone(MT):%H:%M} MT)",
             "pre_open": (when.hour, when.minute) < (9, 30),
-            "releases": [{"title": e["title"], "forecast": e.get("forecast", ""), "previous": e.get("previous", "")} for e in evs],
+            "releases": [{"title": e["title"], "impact": e.get("impact", "High"),
+                          "actual": e.get("actual") or "", "forecast": e.get("forecast") or "",
+                          "previous": e.get("previous") or ""} for e in evs],
             "exposed": [{"underlying": u, "expiry": x, "legs": n} for (u, x), n in sorted(exposed.items(), key=lambda i: i[0][1])],
             "playbook": _playbook([e["title"] for e in evs]),
             "same_day": any(x == when.date().isoformat() for _, x in exposed),
@@ -172,7 +197,8 @@ def opex_status(now: datetime, positions: List[Dict[str, Any]]) -> Dict[str, Any
 
 def macro_events(now: datetime, events: List[Dict[str, Any]], positions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
-    for g in release_groups(now, events, positions, horizon_h=max(LEADS_H)):
+    high_only = [e for e in events if e.get("impact", "High") == "High"]
+    for g in release_groups(now, high_only, positions, horizon_h=max(LEADS_H)):
         if not g["exposed"]:
             continue
         names = ", ".join(sorted({r["title"] for r in g["releases"]}))

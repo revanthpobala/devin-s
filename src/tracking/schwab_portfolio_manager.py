@@ -559,6 +559,22 @@ def get_held_equity_map(force_refresh: bool = False) -> Dict[str, Dict[str, Any]
 
     from src.tracking.position_targets import pair_call_legs
 
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    spot_by_sym: Dict[str, float] = {}
+    for r in eq_rows:
+        at = str(r.get("asset_type") or "").upper()
+        if at not in ("EQUITY", "COLLECTIVE_INVESTMENT"):
+            continue
+        sym = str(r.get("underlying_symbol") or r.get("symbol") or "").strip().upper()
+        q = float(r.get("quantity") or 0.0)
+        if sym and q > 1e-6:
+            grouped.setdefault(sym, []).append(r)
+            c_px = float(r.get("current_price") or 0.0)
+            if c_px <= 0 and float(r.get("market_value") or 0.0) > 0:
+                c_px = float(r["market_value"]) / q
+            if c_px > 0:
+                spot_by_sym[sym] = c_px
+
     for r in eq_rows:
         if str(r.get("asset_type") or "").upper() != "OPTION":
             continue
@@ -579,22 +595,12 @@ def get_held_equity_map(force_refresh: bool = False) -> Dict[str, Dict[str, Any]
                 "expiration": r.get("option_expiration"),
                 "mark": float(r.get("current_price") or 0.0),
             })
-    paired_by_sym_acct = {k: pair_call_legs(v) for k, v in opt_legs_by_sym_acct.items()}
+    paired_by_sym_acct = {k: pair_call_legs(v, spot=spot_by_sym.get(k[0], 0.0)) for k, v in opt_legs_by_sym_acct.items()}
     uncovered_sc_by_sym_acct = {k: v[0] for k, v in paired_by_sym_acct.items()}
     pmcc_legs_by_sym: Dict[str, List[Dict[str, Any]]] = {}
     for (s_k, _), (_, p_legs) in paired_by_sym_acct.items():
         if p_legs:
             pmcc_legs_by_sym.setdefault(s_k, []).extend(p_legs)
-
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for r in eq_rows:
-        at = str(r.get("asset_type") or "").upper()
-        if at not in ("EQUITY", "COLLECTIVE_INVESTMENT"):
-            continue
-        sym = str(r.get("underlying_symbol") or r.get("symbol") or "").strip().upper()
-        q = float(r.get("quantity") or 0.0)
-        if sym and q > 1e-6:
-            grouped.setdefault(sym, []).append(r)
 
     for sym, srows in grouped.items():
         qty = sum(float(r.get("quantity") or 0.0) for r in srows)

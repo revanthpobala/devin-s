@@ -41,13 +41,15 @@ def test_all_active_positions_one_aggregated_row_per_symbol(sc):
     assert rows["AMZN"]["quantity"] == 133 and rows["KO"]["quantity"] == 5
 
 
-def test_position_block_states_total_and_covered_call_capacity(sc):
+def test_position_block_states_total_and_covered_call_capacity(sc, monkeypatch):
     spec = importlib.util.spec_from_file_location("schwab_plugin_t", "src/plugins/schwab_plugin.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("src.plugins", types.ModuleType("src.plugins")).__path__ = []
+    pkg = types.ModuleType("src.plugins")
+    pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "src.plugins", pkg)
     base = types.ModuleType("src.plugins.base_plugin")
     base.BaseAnalyticsPlugin = type("BaseAnalyticsPlugin", (), {})
-    sys.modules.setdefault("src.plugins.base_plugin", base)
+    monkeypatch.setitem(sys.modules, "src.plugins.base_plugin", base)
     spec.loader.exec_module(mod)
     with patch.object(sc, "get_schwab_positions", return_value=DATA):
         txt = mod.format_active_position_block("AMZN")

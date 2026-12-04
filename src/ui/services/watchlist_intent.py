@@ -28,13 +28,21 @@ _DIRECT_WATCHLIST_QUESTION_RE = re.compile(
 )
 
 
+# Terse list requests only: longer messages are paste-and-ask analysis questions, and the
+# LLM can always call the get_watchlist_decisions tool itself when rows are actually needed.
+_MAX_LIST_REQUEST_CHARS = 200
+
+
 def watchlist_query(question: str) -> Optional[Dict[str, str]]:
     """Parse a Watchlist action/decision list request; None for general market questions."""
     q = " ".join(str(question or "").lower().replace("’", "'").split())
-    if not q:
+    if not q or len(q) > _MAX_LIST_REQUEST_CHARS:
         return None
     has_watchlist = ("watchlist" in q or "watch list" in q)
-    action = next((label for phrase, label in WATCHLIST_ACTION_PHRASES if phrase in q), None)
+    action = next(
+        (label for phrase, label in WATCHLIST_ACTION_PHRASES if re.search(rf"\b{re.escape(phrase)}\b", q)),
+        None,
+    )
     lane = next((l for l in WATCHLIST_LANES if l.lower() in q or l.lower().replace("_", " ") in q), None)
     status = next((s for s in WATCHLIST_STATUSES if s.lower() in q or s.lower().replace("_", " ") in q), None)
     verdict = None

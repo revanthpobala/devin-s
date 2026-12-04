@@ -654,7 +654,7 @@ window.AppWatchlist = {
         actCount++;
       }
 
-      const isFilled = Boolean(t.fill_price || t.was_filled || t.user_taken);
+      const isFilled = Boolean(t.paper_fill || (!t.broker_held && t.fill_price) || t.was_filled || t.user_taken || t.is_paper_trade);
       const hasR = t.r_multiple !== undefined && t.r_multiple !== null;
       const rVal = hasR ? Number(t.r_multiple) : 0;
 
@@ -977,13 +977,16 @@ window.AppWatchlist = {
         `;
       }
     } else if ((statusUpper === 'IN_TRADE' || statusUpper === 'IN_ZONE') && spot > 0) {
-      const effEntry = t.fill_price || entryMid || spot;
+      const simEntry = Number(t.paper_fill || (!t.broker_held ? t.fill_price : 0) || entryMid || spot);
+      const effEntry = (t.is_manage_holding && isOpenPos) ? posAvg : simEntry;
       const dollarPnl = t.trade_dollar_pnl !== undefined && t.trade_dollar_pnl !== null ? Number(t.trade_dollar_pnl) : null;
       const pnlSign = (dollarPnl !== null && dollarPnl >= 0) ? '+' : '-';
       const pnlColor = (dollarPnl !== null && dollarPnl >= 0) ? '#10b981' : '#f43f5e';
       const pnlBg = (dollarPnl !== null && dollarPnl >= 0) ? 'rgba(16,185,129,0.14)' : 'rgba(244,63,94,0.14)';
       const pnlBorder = (dollarPnl !== null && dollarPnl >= 0) ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)';
-      const perShareStr = (effEntry && spot > 0) ? `${spot >= effEntry ? '+' : '-'}$${Math.abs(spot - effEntry).toFixed(2)}/sh` : '';
+      const isShortRow = String(t.side || '').toUpperCase() === 'SHORT';
+      const perShDelta = isShortRow ? (effEntry - spot) : (spot - effEntry);
+      const perShareStr = (effEntry && spot > 0) ? `${perShDelta >= 0 ? '+' : '-'}$${Math.abs(perShDelta).toFixed(2)}/sh` : '';
       const dollarStr = dollarPnl !== null ? `${pnlSign}$${Math.abs(dollarPnl).toFixed(0)} <span style="font-size:9px; opacity:0.85;">(${perShareStr})</span>` : '';
 
       if (t.is_manage_holding && isOpenPos) {

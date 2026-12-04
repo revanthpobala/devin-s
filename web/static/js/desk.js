@@ -234,14 +234,21 @@ window.AppDesk = {
     const g = (r) => {
       const hot = r.exposed.length;
       const col = r.same_day ? 'var(--rose-light)' : (hot ? 'var(--amber, #f59e0b)' : 'var(--text-dim)');
-      const items = r.releases.map(x => `${x.title}${x.forecast ? ` (fcst ${x.forecast}, prev ${x.previous || '–'})` : ''}`).join(' · ');
+      const items = r.releases.map(x => {
+        const tag = x.impact === 'High' ? '<b style="color:var(--rose-light);">[HIGH]</b> ' : '';
+        const nums = x.actual
+          ? ` (act <b>${x.actual}</b>, fcst ${x.forecast || '–'}, prev ${x.previous || '–'})`
+          : (x.forecast || x.previous ? ` (fcst ${x.forecast || '–'}, prev ${x.previous || '–'})` : '');
+        return `${tag}${x.title}${nums}`;
+      }).join(' · ');
       const ex = hot ? `<div style="margin-top:3px; font-size:11px; color:${col};"><b>${r.same_day ? 'Your options expire that day' : 'Your options expire within a week'}:</b> ${r.exposed.map(x => `${x.underlying} ${x.expiry} (${x.legs} leg${x.legs !== 1 ? 's' : ''})`).join('; ')}. ${r.pre_open ? 'Prints before the open; you can only react from 9:30 ET.' : ''}</div>` : '';
       const pb = (r.playbook || []).map(x => `<div style="font-size:10px; color:var(--text-dim);"><b>${x.release}</b> · ${x.hot} ${x.cool}</div>`).join('');
       const plan = r.same_day ? `<div style="margin-top:3px; font-size:11px;"><b>Plan:</b> check futures before the open; the print lands first and you can only act from 9:30 ET. Decide hold or close before then.</div>` : '';
+      const whenSub = r.hours <= 0 ? 'printed' : `in ${r.hours}h`;
       const prompt = `${r.when} (in ${r.hours}h): ${titles(r)}. ` +
         (hot ? `My open options exposed: ${legs(r)}${r.same_day ? ', expiring that day' : ''}. ` : 'None of my open options expire near it. ') +
         'Using my real book, give the dollar impact on my positions if it prints hot, in line, or cool' + (hot ? ', and whether to hold or close the exposed options before it' : '') + '. No direction predictions.';
-      return `<div style="padding:5px 0; border-top:1px dashed var(--border);"><div style="font-size:11px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;"><span><b style="font-family:var(--font-mono);">${r.when}</b> · in ${r.hours}h</span>${ask('Ask about this release', prompt)}</div><div style="font-size:11px; color:var(--text-dim);">${items}</div>${pb}${ex}${plan}</div>`;
+      return `<div style="padding:5px 0; border-top:1px dashed var(--border);"><div style="font-size:11px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;"><span><b style="font-family:var(--font-mono);">${r.when}</b> · ${whenSub}</span>${ask('Ask about this release', prompt)}</div><div style="font-size:11px; color:var(--text-dim);">${items}</div>${pb}${ex}${plan}</div>`;
     };
     let opexHtml = '';
     if (ox.date) {
@@ -252,7 +259,7 @@ window.AppDesk = {
         'Using my real book, how far is each from the nearest round strike, and should I hold, close or roll before the close? Timing and exposure only, no direction predictions.';
       opexHtml = `<div style="padding:5px 0; border-top:1px dashed var(--border); font-size:11px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; color:${ox.legs && ox.legs.length ? 'var(--rose-light)' : 'var(--amber, #f59e0b)'};"><span><b>${ox.quarterly ? 'QUARTERLY' : 'MONTHLY'} OPEX ${when} (${ox.date}):</b> ${legTxt ? `your legs expire: ${legTxt}` : 'no open option expires that day'}. Pinning near round strikes is possible; not a measured edge.</span>${ask('Ask about opex', prompt, ox.legs && ox.legs.length ? 'danger' : 'secondary')}</div>`;
     }
-    return `<div class="station-card" style="padding:12px 18px; border-left:4px solid ${rel.some(r => r.same_day) || (ox.legs && ox.legs.length) ? 'var(--rose-light)' : 'var(--cyan-glow)'};"><div style="font-size:13px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">ECONOMIC DATA · NEXT 48H · RISK CHECK <span style="font-size:10px; font-weight:400; color:var(--text-dim);">(reading guide is policy, not a forecast)</span></div>${opexHtml}${spreadHtml}${rel.map(g).join('')}</div>`;
+    return `<div class="station-card" style="padding:12px 18px; border-left:4px solid ${rel.some(r => r.same_day) || (ox.legs && ox.legs.length) ? 'var(--rose-light)' : 'var(--cyan-glow)'};"><div style="font-size:13px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">ECONOMIC DATA · THIS WEEK · RISK CHECK <span style="font-size:10px; font-weight:400; color:var(--text-dim);">(reading guide is policy, not a forecast)</span></div>${opexHtml}${spreadHtml}${rel.map(g).join('')}</div>`;
   },
 
   _refreshMacro() {
@@ -2759,7 +2766,7 @@ window.AppDesk = {
       btn.innerText = '🔄 Quoting...';
     }
     try {
-      await window.AppApi.request('/api/desk/morning-briefing/refresh', { method: 'POST' });
+      this._lastBriefingData = await window.AppApi.request('/api/desk/morning-briefing/refresh', { method: 'POST' });
       await this.loadToday();
     } catch (e) {
       alert('Failed refreshing morning briefing quotes: ' + e);
@@ -3143,29 +3150,38 @@ window.AppDesk = {
 
   // The one screen that answers "what do I do today": act now, accumulate, or wait.
   // Rendered right under the bat signal so nothing requires scrolling a research page.
-  _renderExecutiveBrief(brief) {
-    const anchor = document.getElementById('desk-bat-signal');
-    if (!anchor || !anchor.parentElement) return;
-    let host = document.getElementById('desk-exec-brief');
-    if (!host) {
-      host = document.createElement('div');
-      host.id = 'desk-exec-brief';
-      anchor.parentElement.insertBefore(host, anchor.nextSibling);
-    }
-    if (!brief) { host.innerHTML = ''; return; }
-    const bucket = (title, tone, rows, fmt) => !rows || !rows.length ? '' : `
+  renderExecutiveBrief(brief) {
+    if (!brief || typeof brief !== 'object') return '';
+    const bucket = (title, tone, rawRows, fmt) => {
+      const rows = this._list(rawRows);
+      return !rows.length ? '' : `
       <div style="flex:1; min-width:240px; background:var(--bg-main); border:1px solid ${tone.border}; border-radius:10px; padding:9px 11px;">
         <div style="font-size:9.5px; font-weight:900; letter-spacing:0.5px; color:${tone.fg}; text-transform:uppercase; margin-bottom:5px;">${title}</div>
         ${rows.map(r => `<div style="display:flex; align-items:center; gap:6px; font-size:10.5px; font-family:var(--font-mono); margin-bottom:3px;">
-          <b style="color:var(--cyan-glow); min-width:44px;">${r.ticker}</b>
+          <b style="color:var(--cyan-glow); min-width:44px;">${r.ticker || '–'}</b>
           <span style="color:var(--text-main);">${fmt(r)}</span>
-          ${r.date ? `<span style="color:var(--text-dim); font-size:9px;" title="plan date">${r.date.slice(5)}</span>` : ''}
+          ${r.date ? `<span style="color:var(--text-dim); font-size:9px;" title="plan date">${String(r.date).slice(5)}</span>` : ''}
           <button class="btn secondary" style="margin-left:auto; padding:0 5px; font-size:9.5px; font-weight:700; color:var(--blue);"
                   onclick="if(window.AppChat) AppChat.openChatWithPrompt(${r.held ? `'Evaluate my held $${r.ticker} position and standalone plan (spot $${r.spot}${(r.zone && r.zone[1] > 0) ? `, pullback zone $${r.zone[0]}-$${r.zone[1]}` : ''}, stop $${r.stop}): hold core / add on pullback, or monetize via covered call / collar?'` : `'Evaluate $${r.ticker} against its plan (spot $${r.spot}${(r.zone && r.zone[1] > 0) ? `, zone $${r.zone[0]}-$${r.zone[1]}` : ''}, stop $${r.stop}): enter now, wait for pullback, or take the defined-risk option?'`}, '${r.ticker}')">💬</button>
         </div>`).join('')}
       </div>`;
-    host.innerHTML = `
-      <div style="margin-top:8px; border:1px solid var(--border); border-radius:10px; padding:9px 11px; background:var(--bg-subtle);">
+    };
+    const body = [
+      bucket('🎯 1-4W Swings (Act Now)', { fg: '#10b981', border: 'rgba(16,185,129,0.45)' }, brief.act_now,
+             r => `$${r.spot}${r.vehicle && r.vehicle !== 'SHARES' ? ' · ' + r.vehicle : ''}${r.rr ? ' · R:R ' + r.rr : ''}`),
+      bucket('🏛️ Long-Term Compounders (In Zone)', { fg: '#38bdf8', border: 'rgba(56,189,248,0.45)' }, brief.compounders,
+             r => `$${r.spot}${r.in_zone ? ' · IN ZONE' : ' · wait ' + (r.zone && r.zone[1] ? '$' + r.zone[1] : '')}${r.leaps_time_value_pct ? ' · LEAPS TV ' + r.leaps_time_value_pct + '%' : ''}`),
+      bucket('🎣 Bottom-Fish Franchises (-20%+)', { fg: '#a855f7', border: 'rgba(168,85,247,0.45)' }, brief.bottom_fish,
+             r => `$${r.spot} (${r.dd_52w_pct}%) · CSP / >20SMA`),
+      bucket('⚡ Quick Trades (0DTE-5d Rent Only)', { fg: '#f59e0b', border: 'rgba(245,158,11,0.45)' },
+             brief.quick_trades,
+             r => `$${r.spot} · ${r.vehicle || 'wait >20SMA'}`),
+      bucket('⏳ Wait (Stage-4 Tape)', { fg: '#94a3b8', border: 'rgba(148,163,184,0.45)' }, brief.shopping_list,
+             r => `$${r.spot} · wait >20EMA`),
+    ].join('');
+    if (!body) return '';
+    return `
+      <div style="border:1px solid var(--border); border-radius:10px; padding:9px 11px; background:var(--bg-subtle);">
         <div style="display:flex; align-items:center; gap:8px; margin-bottom:7px; flex-wrap:wrap;">
           <span style="font-size:10px; font-weight:900; letter-spacing:0.5px; color:var(--text-muted);">📋 EXECUTIVE RESEARCH BRIEF</span>
           <span style="font-size:9px; color:var(--text-dim);">${brief.as_of || ''}</span>
@@ -3176,19 +3192,147 @@ window.AppDesk = {
           </div>
         </div>
         <div id="desk-exhaustion-drawer"></div>
-        <div style="display:flex; gap:9px; flex-wrap:wrap;">
-          ${bucket('🎯 1-4W Swings (Act Now)', { fg: '#10b981', border: 'rgba(16,185,129,0.45)' }, brief.act_now,
-                   r => `$${r.spot}${r.vehicle && r.vehicle !== 'SHARES' ? ' · ' + r.vehicle : ''}${r.rr ? ' · R:R ' + r.rr : ''}`)}
-          ${bucket('🏛️ Long-Term Compounders (In Zone)', { fg: '#38bdf8', border: 'rgba(56,189,248,0.45)' }, brief.compounders,
-                   r => `$${r.spot}${r.in_zone ? ' · IN ZONE' : ' · wait ' + (r.zone && r.zone[1] ? '$' + r.zone[1] : '')}${r.leaps_time_value_pct ? ' · LEAPS TV ' + r.leaps_time_value_pct + '%' : ''}`)}
-          ${bucket('🎣 Bottom-Fish Franchises (-20%+)', { fg: '#a855f7', border: 'rgba(168,85,247,0.45)' }, brief.bottom_fish,
-                   r => `$${r.spot} (${r.dd_52w_pct}%) · CSP / >20SMA`)}
-          ${bucket('⚡ Quick Trades (0DTE-5d Rent Only)', { fg: '#f59e0b', border: 'rgba(245,158,11,0.45)' },
-                   brief.quick_trades,
-                   r => `$${r.spot} · ${r.vehicle || 'wait >20SMA'}`)}
-          ${bucket('⏳ Wait (Stage-4 Tape)', { fg: '#94a3b8', border: 'rgba(148,163,184,0.45)' }, brief.shopping_list,
-                   r => `$${r.spot} · wait >20EMA`)}
+        <div style="display:flex; gap:9px; flex-wrap:wrap;">${body}</div>
+      </div>`;
+  },
+
+  _renderExecutiveBrief(brief) {
+    this._writeMemo('desk-exec-brief', 'exec_brief', brief || null, (b) => this.renderExecutiveBrief(b));
+  },
+
+  renderMorningBriefing(briefingData) {
+    const b = briefingData || {};
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const fPx = (v) => (v !== null && v !== undefined && isFinite(Number(v)) && Number(v) > 0) ? `$${Number(v).toFixed(2)}` : '–';
+    const t1 = this._list(b.tier1_actionable);
+    const t2 = this._list(b.tier2_stalking);
+    const t3Count = Number(b.tier3_count || (Array.isArray(b.tier3_monitor) ? b.tier3_monitor.length : 0));
+    const total = Number(b.total_researched || (t1.length + t2.length + t3Count));
+    const genTime = b.generated_at ? new Date(b.generated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '–';
+    const t2Open = t1.length === 0 && t2.length > 0;
+
+    const t1Html = t1.length === 0
+      ? `<div style="padding:14px 16px; text-align:center; color:var(--text-muted); font-size:12px; background:var(--bg-main); border:1px solid var(--border); border-radius:8px;">No Tier-1 setups inside immediate entry zone right now. Review Tier-2 coiled stalking limits below.</div>`
+      : `<div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(340px, 1fr)); gap:12px;">
+          ${t1.map(s => {
+            const sym = esc(s.ticker || '–');
+            const repDate = esc(s.report_date || 'latest');
+            const dist = s.dist_pct != null && isFinite(Number(s.dist_pct)) ? Number(s.dist_pct) : null;
+            const distTxt = s.in_zone ? 'IN ZONE' : (dist != null ? `${dist > 0 ? '+' : ''}${dist.toFixed(2)}%` : '–');
+            const distCol = s.in_zone ? 'var(--green)' : (dist != null && Math.abs(dist) <= 1.5 ? 'var(--cyan)' : 'var(--amber)');
+            const rrTxt = Number(s.live_rr) > 0 ? `R:R ${Number(s.live_rr).toFixed(2)}:1` : '–';
+            const bullets = Array.isArray(s.pm_bullets) ? s.pm_bullets.filter(Boolean) : [];
+            return `
+              <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:10px; padding:14px; display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
+                <div>
+                  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+                    <div>
+                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <span style="font-size:17px; font-weight:900; color:var(--cyan); font-family:var(--font-mono); cursor:pointer;" onclick="if(window.AppSwing) AppSwing.openReportModal('${repDate}', '${sym}', 'plan', event)">${sym}</span>
+                        <span class="pill ${s.side === 'SHORT' ? 'red' : 'green'}" style="font-size:9.5px; font-weight:800;">${esc(s.side || 'LONG')}</span>
+                        <span class="pill cyan" style="font-size:9.5px; font-weight:800;">${esc(String(s.state || 'IN_ZONE').replace(/_/g, ' '))}</span>
+                      </div>
+                      <div style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">${esc(s.vintage || repDate)} &middot; Score <b>${esc(s.score ?? '–')}</b>/100 &middot; Conv ${esc(s.conviction ?? '–')}/10</div>
+                    </div>
+                    <div style="text-align:right; font-family:var(--font-mono);">
+                      <div style="font-size:15px; font-weight:800; color:var(--text-main);">${fPx(s.spot_price)}</div>
+                      <div style="font-size:11px; font-weight:700; color:${distCol};">${distTxt}</div>
+                    </div>
+                  </div>
+                  <div style="margin-top:8px; background:var(--bg-surface); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:11px; font-family:var(--font-mono);">
+                    <div style="font-weight:700; color:var(--text-main);">${esc(s.vehicle_label || 'EQUITY SHARES')}</div>
+                    <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; font-size:10.5px; color:var(--text-muted);">
+                      <span>Zone: ${fPx(s.entry_low)}&ndash;${fPx(s.entry_high)}</span>
+                      <span>Stop: <b style="color:var(--rose-light);">${fPx(s.tactical_stop)}</b></span>
+                      <span>T1: <b style="color:var(--green);">${fPx(s.target_1)}</b></span>
+                      <span style="color:var(--green); font-weight:700;">${rrTxt}</span>
+                    </div>
+                  </div>
+                  ${bullets.length ? `<div style="margin-top:8px; font-size:11px; color:var(--text-main); line-height:1.45; background:var(--bg-surface); border-radius:6px; padding:8px 10px; border:1px solid var(--border);">${bullets.map(x => `<div style="margin-bottom:3px;">&bull; ${x}</div>`).join('')}</div>` : ''}
+                  ${s.gate_warning ? `<div style="margin-top:4px; font-size:10.5px; color:var(--amber); font-family:var(--font-mono);">${esc(s.gate_warning)}</div>` : ''}
+                </div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <button class="btn secondary" style="flex:1; font-size:11px; padding:4px 8px; font-weight:700; color:var(--cyan);" onclick="if(window.AppSwing) AppSwing.openReportModal('${repDate}', '${sym}', 'plan', event)">Dossier</button>
+                  <button class="btn secondary" style="flex:1; font-size:11px; padding:4px 8px;" onclick="AppDesk.setTastytradeAlert('${sym}', this)">TT Alerts</button>
+                </div>
+              </div>`;
+          }).join('')}
+        </div>`;
+
+    const t2Html = t2.length === 0 ? '' : `
+      <div style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer; gap:8px; flex-wrap:wrap;" onclick="AppDesk.toggleBriefingTier2()">
+          <div style="font-size:12.5px; font-weight:800; color:var(--amber);">
+            <span id="briefing-t2-toggle">${t2Open ? '&#9660;' : '&#9654;'}</span> TIER 2: COILED STALKING SETUPS (${t2.length})
+            <span style="font-size:11px; font-weight:500; color:var(--text-muted); margin-left:6px;">Resting limits waiting for price to reach entry zone</span>
+          </div>
+          <span style="font-size:11px; color:var(--cyan); font-weight:700;">Toggle list</span>
         </div>
+        <div id="briefing-t2-container" style="display:${t2Open ? 'block' : 'none'}; margin-top:10px; overflow-x:auto;">
+          <table class="data-table" style="width:100%; border-collapse:collapse; font-size:11.5px; min-width:760px;">
+            <thead>
+              <tr style="background:var(--bg-subtle); border-bottom:1px solid var(--border);">
+                <th style="padding:7px 10px; text-align:left;">Ticker</th>
+                <th style="padding:7px 10px; text-align:left;">Side</th>
+                <th style="padding:7px 10px; text-align:left;">Vintage</th>
+                <th style="padding:7px 10px; text-align:right;">Spot</th>
+                <th style="padding:7px 10px; text-align:right;">Dist %</th>
+                <th style="padding:7px 10px; text-align:right;">Live R:R</th>
+                <th style="padding:7px 10px; text-align:left;">Vehicle &amp; Plan</th>
+                <th style="padding:7px 10px; text-align:center;">Score</th>
+                <th style="padding:7px 10px; text-align:right;">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${t2.map(s => {
+                const sym = esc(s.ticker || '–');
+                const repDate = esc(s.report_date || 'latest');
+                const dist = s.dist_pct != null && isFinite(Number(s.dist_pct)) ? Number(s.dist_pct) : null;
+                const rr = Number(s.live_rr) > 0 ? `${Number(s.live_rr).toFixed(2)}:1` : '–';
+                return `
+                  <tr style="border-bottom:1px solid var(--border);">
+                    <td style="padding:7px 10px; font-weight:800; color:var(--cyan); font-family:var(--font-mono); cursor:pointer;" onclick="if(window.AppSwing) AppSwing.openReportModal('${repDate}', '${sym}', 'plan', event)">${sym}</td>
+                    <td style="padding:7px 10px;"><span class="pill ${s.side === 'SHORT' ? 'red' : 'green'}" style="font-size:9.5px; font-weight:800;">${esc(s.side || 'LONG')}</span></td>
+                    <td style="padding:7px 10px; color:var(--text-muted); font-size:10.5px;">${esc(s.vintage || repDate)}</td>
+                    <td style="padding:7px 10px; text-align:right; font-family:var(--font-mono); font-weight:700;">${fPx(s.spot_price)}</td>
+                    <td style="padding:7px 10px; text-align:right; font-family:var(--font-mono); color:var(--amber); font-weight:700;">${dist != null ? `${dist > 0 ? '+' : ''}${dist.toFixed(2)}%` : '–'}</td>
+                    <td style="padding:7px 10px; text-align:right; font-family:var(--font-mono);">${rr}</td>
+                    <td style="padding:7px 10px; font-family:var(--font-mono); font-size:11px;">${esc(s.vehicle_label || '–')}</td>
+                    <td style="padding:7px 10px; text-align:center; font-family:var(--font-mono); font-weight:700;">${esc(s.score ?? '–')}</td>
+                    <td style="padding:7px 10px; text-align:right; white-space:nowrap;">
+                      <button class="btn secondary" style="font-size:10px; padding:2px 8px;" onclick="if(window.AppSwing) AppSwing.openReportModal('${repDate}', '${sym}', 'plan', event)">Dossier</button>
+                      <button class="btn secondary" style="font-size:10px; padding:2px 8px;" onclick="AppDesk.setTastytradeAlert('${sym}', this)">TT Alert</button>
+                    </td>
+                  </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+
+    return `
+      <div class="station-card" style="border-left:4px solid var(--cyan-glow); padding:18px 20px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
+          <div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:15px; font-weight:900; letter-spacing:0.5px; color:var(--text-main);">MORNING EXECUTIVE BRIEFING</span>
+              ${b.briefing_date ? `<span class="pill cyan" style="font-size:10px; font-weight:800; font-family:var(--font-mono);">${esc(b.briefing_date)}</span>` : ''}
+              <span class="pill" style="font-size:10px; font-weight:700;">${total} Researched &middot; ${t1.length} Tier-1 &middot; ${t2.length} Stalking &middot; ${t3Count} Monitor</span>
+            </div>
+            <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">
+              ${esc(b.summary_headline || 'Rolling 7-day deep research setups scored against live quotes.')}
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted);">Updated: ${esc(genTime)}</span>
+            <button class="btn secondary" style="font-size:11px; padding:4px 10px; font-weight:700;" onclick="AppDesk.refreshBriefing(this)">Refresh Live Quotes</button>
+          </div>
+        </div>
+        <div style="font-size:12px; font-weight:800; color:var(--green); letter-spacing:0.4px; text-transform:uppercase; margin-bottom:8px;">
+          TIER 1: ACTIONABLE OPPORTUNITIES (${t1.length})
+        </div>
+        ${t1Html}
+        ${t2Html}
       </div>`;
   },
 
@@ -3312,7 +3456,7 @@ window.AppDesk = {
     this._setText('desk-funnel-measured', f.measured || 0);
     this._setText('desk-funnel-deep-queued', f.deep_queued || 0);
     this._setText('desk-funnel-deep-done', f.deep_done || 0);
-    this._setText('desk-funnel-actionable', Math.max(f.actionable || 0, f.screener_actionable || 0));
+    this._setText('desk-funnel-actionable', f.executable !== undefined ? f.executable : (f.screener_actionable || 0));
 
     // 3b. the six sub-tab count badges
     this._setText('subtab-count-opps', topOpps.length);
@@ -3615,6 +3759,7 @@ window.AppDesk = {
       const inZoneOpps = topOpps.filter(o => o.in_zone);
       const coilingOpps = topOpps.filter(o => !o.in_zone && o.priority_tier <= 2);
       const armedOpps = topOpps.filter(o => o && o.trade_state && o.trade_state.state !== 'NO_TRADE');
+      const rrFloor = Number(todayData && todayData.rr_gates && todayData.rr_gates.values && todayData.rr_gates.values.rr_market_min) || 2.0;
 
       // Sub-tab badge counts, computed once through _list() exactly as _patchLive() computes them.
       // They used to be re-derived inline with a raw `.length`, so a null hole made a controller
@@ -3631,6 +3776,8 @@ window.AppDesk = {
       if (oppFilter === 'IN_ZONE') filteredOpps = inZoneOpps;
       else if (oppFilter === 'COILING') filteredOpps = coilingOpps;
       else if (oppFilter === 'ARMED') filteredOpps = armedOpps;
+      const executableOpps = filteredOpps.filter(o => o && o.is_actionable === true && o.needs_deep_research !== true);
+      const shadowOpps = filteredOpps.filter(o => o && (o.needs_deep_research === true || (o.stage && o.stage !== 'DEEP_RESEARCH')));
 
       let html = `<div style="display:flex; flex-direction:column; gap:16px;">`;
 
@@ -3649,6 +3796,7 @@ window.AppDesk = {
       // every cycle, and a changed payload updates the div without rebuilding the desk.
       html += `<div id="desk-regime-strip">${this.memoRender('regime_strip', regime, (r) => this.renderRegimeStrip(r))}</div>`;
       html += `<div id="desk-bat-signal">${this.memoRender('bat_signal', actionPanel, (p) => this.renderBatSignal(p))}</div>`;
+      html += `<div id="desk-exec-brief" style="display:contents;">${this.memoRender('exec_brief', todayData.executive_brief || null, (b) => this.renderExecutiveBrief(b))}</div>`;
       html += `<div id="desk-macro-flow">${this.renderEtfFlowBar(todayData.etf_flow)}</div>`;
       html += `<div id="desk-macro"></div>`;
       html += `<div id="desk-deploy-plan"></div>`;
@@ -3719,14 +3867,17 @@ window.AppDesk = {
             <span style="color:var(--text-muted);">➔</span>
             <span>Deep Done: <b id="desk-funnel-deep-done" style="color:var(--blue-light);">${todayData.funnel.deep_done || 0}</b></span>
             <span style="color:var(--text-muted);">➔</span>
-            <span>Actionable: <b id="desk-funnel-actionable" style="color:var(--green); font-size:12px;">${Math.max(todayData.funnel.actionable || 0, todayData.funnel.screener_actionable || 0)}</b></span>
+            <span>Executable: <b id="desk-funnel-actionable" style="color:var(--green); font-size:12px;" title="Deep-research rows passing the canonical execution gate">${todayData.funnel.executable !== undefined ? todayData.funnel.executable : (todayData.funnel.screener_actionable || 0)}</b></span>
           </div>
         </div>` : ''}
 
         <!-- Cockpit Primary Navigation Tabs -->
         <div style="display:flex; gap:8px; margin-top:14px; padding-top:12px; border-top:1px solid var(--border); flex-wrap:wrap;">
           <button id="subtab-today-opps" class="btn ${activeTab === 'opps' ? '' : 'secondary'}" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('opps')">
-            🎯 Actionable Opportunities (<span id="subtab-count-opps">${topOpps.length}</span>)
+            🎯 Opportunity Board (<span id="subtab-count-opps">${topOpps.length}</span>)
+          </button>
+          <button id="subtab-today-briefing" class="btn ${activeTab === 'briefing' ? '' : 'secondary'}" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('briefing')">
+            Morning Briefing
           </button>
           <button id="subtab-today-alerts" class="btn ${activeTab === 'alerts' ? '' : 'secondary'}" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('alerts')">
             🚨 Actionable Alerts (<span id="subtab-count-alerts">${actionableAlerts.length}</span>)
@@ -3778,12 +3929,14 @@ window.AppDesk = {
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:18px;">🎯</span>
                 <span style="font-size:14px; font-weight:900; color:var(--text-main); letter-spacing:0.5px;">
-                  TOP QUALIFIED ACTIONABLE OPPORTUNITIES
+                  OPPORTUNITY BOARD
                 </span>
-                <span class="pill cyan" style="font-weight:800; font-size:10px;">${filteredOpps.length} Setups</span>
+                <span class="pill cyan" style="font-weight:800; font-size:10px;">${filteredOpps.length} shown</span>
+                <span class="pill green" style="font-weight:800; font-size:10px;" title="Rows with a completed deep-research artifact that pass the canonical execution gate">${executableOpps.length} executable</span>
+                <span class="pill" style="font-weight:800; font-size:10px;" title="Screener/PEAD candidates visible for monitoring; deep research is required before execution">${shadowOpps.length} shadow</span>
               </div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:3px;">
-                Institutional Senior PM directives with defined risk floors, binding invalidations, and specific options spread blueprints.
+                Deep-research executions plus screener/PEAD shadow candidates. Only gate-passing deep-research rows unlock 🚀; shadow rows require 🔬 first. ARMED is limit geometry, not permission to trade.
               </div>
             </div>
 
@@ -3877,7 +4030,7 @@ window.AppDesk = {
             const riskChips = (riskEntry && riskEntry.flags) ? riskEntry.flags.map(f => `
               <span title="${esc(f.label)}${f.note ? ' — ' + esc(f.note) : ''}" style="font-size:11px; cursor:help;">${f.tone === 'rose' ? '⛔' : (f.tone === 'cyan' ? '👤' : '⚠️')}</span>`).join('') : '';
 
-            const rrTone = !(opp.live_rr > 0) ? 'var(--text-muted)' : (opp.live_rr < 2.0 ? 'var(--amber)' : 'var(--green)');
+            const rrTone = !(opp.live_rr > 0) ? 'var(--text-muted)' : (opp.live_rr < rrFloor ? 'var(--amber)' : 'var(--green)');
 
             // One visible caveat per row; the full blueprint + PM thesis lives in the row tooltip.
             const gate = (opp.gate_reasons && opp.gate_reasons[0]) || '';
@@ -3896,7 +4049,7 @@ window.AppDesk = {
               gate ? `Gate Blocker: ${gate}` : '',
               inval ? `Invalidation: ${inval}` : ''
             ].filter(Boolean).join(' · ');
-            const rowTitle = esc(`${sym || '–'} ${opp.side || ''} · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab${blueprint ? ' · ' + blueprint : ''}`);
+            const rowTitle = esc(`${sym || '–'} ${opp.side || ''} · click for plan/research details · ⌘/Ctrl-click or middle-click for a new tab${blueprint ? ' · ' + blueprint : ''}`);
 
             const eLow = opp.entry_low ? `$${parseFloat(opp.entry_low).toFixed(2)}` : '–';
             const eHigh = opp.entry_high ? `$${parseFloat(opp.entry_high).toFixed(2)}` : '–';
@@ -3904,11 +4057,17 @@ window.AppDesk = {
             const t1Val = opp.target_1 ? `$${parseFloat(opp.target_1).toFixed(2)}` : '–';
             const t2Val = opp.target_2 ? `$${parseFloat(opp.target_2).toFixed(2)}` : '–';
             const takePx = opp.entry_low || opp.spot_price;
-            const canTake = opp.is_actionable === true || (opp.is_actionable === undefined && Boolean(opp.in_zone) && !gate && !opp.needs_deep_research);
+            const canTake = opp.is_actionable === true && opp.needs_deep_research !== true;
             const takeTitle = canTake
               ? (takePx ? `Take trade at $${parseFloat(takePx).toFixed(2)}` : 'Take trade')
               : (gate ? `Gate blocked: ${gate}` : `Not actionable yet — wait for entry zone (${eLow}–${eHigh}) & gate pass`);
             const chatPrompt = `Evaluate $${sym} right now against its plan (Entry ${eLow}-${eHigh}, Stop ${stopVal}, T1 ${t1Val})${(opp.options_plan && opp.options_plan.structure) ? ' and suggested ' + opp.options_plan.structure : ''}: should I enter shares, take the defined-risk option, or wait?`;
+            const stageMeta = ({
+              DEEP_RESEARCH: ['🔬', '🔬 DEEP RESEARCH'],
+              SCREENER_COIL: ['⚡', '⚡ SCREENER COIL · shadow until deep research'],
+              SCREENER_SHORT: ['🔻', '🔻 SCREENER SHORT · shadow until deep research'],
+              PEAD_DRIFT: ['📣', '📣 PEAD DRIFT · shadow until deep research'],
+            })[opp.stage] || ['•', 'shadow / unverified row'];
 
             html += `
               <tr tabindex="0" style="cursor:pointer;" title="${rowTitle}"
@@ -3917,7 +4076,7 @@ window.AppDesk = {
                   onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(${jsStr(repDate)}, ${jsStr(sym)}, 'plan', event); }">
                 <td style="padding:8px 10px; white-space:nowrap;">
                   <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">${esc(sym || '–')}</b>
-                  <span title="${opp.stage === 'SCREENER_COIL' ? '⚡ SCREENER COIL' : '🔬 DEEP RESEARCH'}" style="font-size:11px; margin-left:3px;">${opp.stage === 'SCREENER_COIL' ? '⚡' : '🔬'}</span>
+                  <span title="${esc(stageMeta[1])}" style="font-size:11px; margin-left:3px;">${stageMeta[0]}</span>
                   ${opp.ran_since_cut ? `<span title="Ran ${esc(opp.ran_since_cut)} since triage — candidate needs re-triage" style="font-size:10px; margin-left:2px;">🏃</span>` : ''}
                   ${riskChips ? `<span style="margin-left:4px; display:inline-flex; gap:2px;">${riskChips}</span>` : ''}
                   <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
@@ -3929,7 +4088,7 @@ window.AppDesk = {
                   <span class="badge" style="border-color:${sideTone}; color:${sideTone}; font-weight:800; font-size:10px; white-space:nowrap;">${esc(opp.side || '–')}</span>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">
-                  <span class="badge" style="border-color:${distTone}; color:${distTone}; font-weight:800; font-size:10px; white-space:nowrap;">${opp.in_zone ? '🎯 IN ZONE' : esc(opp.state_label || '–')}</span>
+                  <span class="badge" style="border-color:${distTone}; color:${distTone}; font-weight:800; font-size:10px; white-space:nowrap;">${esc(opp.state_label || (opp.in_zone ? '🎯 IN ZONE' : '–'))}</span>
                 </td>
 
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: ${esc(String(opp.quote_source || 'n/a').toLowerCase())}">
@@ -3939,7 +4098,7 @@ window.AppDesk = {
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); white-space:nowrap;">${eLow}–${eHigh}</td>
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--rose-light); white-space:nowrap;">${stopVal}</td>
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:700; color:var(--green); white-space:nowrap;" title="Target 2: ${t2Val}">${t1Val}</td>
-                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:${rrTone}; white-space:nowrap;" title="${(opp.live_rr && opp.live_rr > 0 && opp.live_rr < 2.0) ? 'Below the 2.0 measured R:R floor' : 'Measured R:R at the live price'}">${rrTxt}</td>
+                <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; color:${rrTone}; white-space:nowrap;" title="${(opp.live_rr && opp.live_rr > 0 && opp.live_rr < rrFloor) ? `Below the ${rrFloor.toFixed(1)} measured R:R floor` : 'Measured R:R at the live price'}">${rrTxt}</td>
 
                 <td style="padding:8px 10px; max-width:340px;">
                   <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(opp.vehicle_label || '–')}</div>
@@ -4543,6 +4702,10 @@ window.AppDesk = {
             </div>
           </div>
           `;
+        }
+
+        else if (activeTab === 'briefing') {
+          html += this.renderMorningBriefing(briefingData);
         }
 
         html += `</div>`;

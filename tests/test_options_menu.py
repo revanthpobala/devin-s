@@ -526,6 +526,17 @@ def test_implied_delta_gate_underwater_90dte_and_pmcc_lots():
     ideas_pmcc = generate_trade_ideas_for_target({"ticker": "NVDA", "last_price": 145.0, "target_1": 158.0, "tactical_stop": 132.0}, position=pos_leaps)
     assert ideas_pmcc[0]["badge"] == "PMCC (1x)" and "$158.00" in ideas_pmcc[0]["action"]
 
+    # Options-only LEAPS position (0 shares held, avg_price 0.0) still emits PMCC (1x) and NO bogus 1-share stop/trim cards
+    pos_leaps_only = {
+        "has_position": True, "quantity": 0.0, "average_price": 0.0,
+        "deliverable_cc_lots": 0, "available_cc_lots": 0, "pmcc_lots": 1,
+        "pmcc_legs": [{"exp": leaps_exp, "strike": 110.0, "average_price": 42.50, "breakeven": 152.50, "account": "***6929", "dte": 240}],
+    }
+    ideas_lo = generate_trade_ideas_for_target({"ticker": "NVDA", "last_price": 145.0, "target_1": 158.0, "tactical_stop": 132.0}, position=pos_leaps_only)
+    assert ideas_lo and ideas_lo[0]["badge"] == "PMCC (1x)"
+    assert all(i["id"] not in ("scale_out", "capital_defense") for i in ideas_lo)
+
+
 
 
 

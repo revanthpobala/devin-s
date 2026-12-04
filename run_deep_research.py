@@ -131,7 +131,8 @@ def run_deep_research_pipeline(
         except Exception as e_sync:
             logger.debug(f"Post-research watchlist sync note: {e_sync}")
 
-        _mark_job_complete(final_job_id, success=True)
+        if job_id is None:
+            _mark_job_complete(final_job_id, success=True)
         logger.info("=" * 60)
         logger.info(f"DEEP RESEARCH PHASE COMPLETE [{tier}].")
         logger.info("=" * 60)

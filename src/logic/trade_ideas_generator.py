@@ -18,9 +18,12 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
 
     if is_open:
         pos_data = position or target.get("position") or {}
-        qty_f = float(pos_data.get("quantity") or 1.0)
+        raw_qty = float(pos_data.get("quantity") if pos_data.get("quantity") is not None else (pos_data.get("qty") or 0.0))
+        has_shares = raw_qty > 1e-6
+        qty_f = raw_qty if has_shares else 1.0
         qty = max(1, int(round(qty_f)))
-        raw_entry = pos_data.get("average_price") or target.get("entry_price")
+        has_leaps_hint = bool(int(pos_data.get("pmcc_lots") or 0) >= 1 or pos_data.get("pmcc_legs") or pos_data.get("options"))
+        raw_entry = pos_data.get("average_price") or target.get("entry_price") or (spot if has_leaps_hint and not has_shares else None)
         if not raw_entry:
             return []
         try:
@@ -68,10 +71,10 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
             if float(a.get("quantity") if a.get("quantity") is not None else (a.get("shares") or 0)) >= 100
         )
 
-        # 1. Scale-Out & Profit Taking Idea (only when the target is actually profitable vs basis;
+        # 1. Scale-Out & Profit Taking Idea (only when shares are held and target is profitable vs basis;
         # skip share trims on core compounders and +60% taxable winners where assignment tax dominates)
         t1_is_profit = (t1 > entry) if "LONG" in side else (t1 < entry)
-        if t1 > 0 and stop > 0 and t1_is_profit and not is_core_cc:
+        if has_shares and t1 > 0 and stop > 0 and t1_is_profit and not is_core_cc:
             scale_qty = max(1, qty // 2) if qty >= 2 else qty
             rem_qty = qty - scale_qty
             if "LONG" in side:
@@ -113,8 +116,8 @@ def generate_trade_ideas_for_target(target: Dict[str, Any], position: Optional[D
                 "rationale": f"T1: ${t1:.2f} ({t1_pct:+.2f}%) | Stop: ${stop:.2f}"
             })
 
-        # 2. Capital Defense / Stop Floor (only if valid stop exists)
-        if stop > 0:
+        # 2. Capital Defense / Stop Floor (only when equity shares are held and valid stop exists)
+        if has_shares and stop > 0:
             risk_per_sh = abs((spot if spot > 0 else entry) - stop)
             tot_risk = risk_per_sh * qty_f
             risk_pct = (risk_per_sh / (spot if spot > 0 else entry) * 100) if (spot or entry) > 0 else 0.0

@@ -27,6 +27,8 @@ const methods = [
   extract(deskSrc, 'renderBatSignal'),
   extract(deskSrc, 'renderRegimeStrip'),
   extract(deskSrc, 'renderRadarAndCalibration'),
+  extract(deskSrc, 'renderExecutiveBrief'),
+  extract(deskSrc, 'renderMorningBriefing'),
 ].join(',\n');
 
 const loadDesk = () =>
@@ -124,6 +126,28 @@ run('radar+calib: coverage with nulls', () =>
       coverage: { available: true, closed_total: 10, with_exit_price: null, exit_coverage_pct: null, stop_coverage_pct: null, worst_months: null },
     },
   }));
+
+run('exec brief: null/empty', () => {
+  assert.strictEqual(loadDesk().renderExecutiveBrief(null), '');
+  assert.strictEqual(loadDesk().renderExecutiveBrief({}), '');
+});
+run('exec brief: populated with null holes', () => {
+  const html = loadDesk().renderExecutiveBrief({
+    as_of: '09:30 ET',
+    act_now: [null, { ticker: 'BCPC', spot: 167.28, rr: 3.22, date: '2026-11-17' }],
+    compounders: [{ ticker: null, spot: null, zone: null }],
+  });
+  assert.ok(html.includes('BCPC'));
+});
+run('morning briefing: null and hostile nulls', () => {
+  assert.ok(loadDesk().renderMorningBriefing(null).includes('MORNING EXECUTIVE BRIEFING'));
+  const html = loadDesk().renderMorningBriefing({
+    briefing_date: '2026-12-01',
+    tier1_actionable: [null, { ticker: null, spot_price: null, dist_pct: null, pm_bullets: [null, 'Thesis A'] }],
+    tier2_stalking: [null, { ticker: 'DIS', spot_price: 127.84, dist_pct: 1.22, live_rr: 0.97, score: 55 }],
+  });
+  assert.ok(html.includes('DIS') && html.includes('Thesis A'));
+});
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

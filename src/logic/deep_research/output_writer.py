@@ -34,11 +34,24 @@ def _strip_tool_artifacts(text: str) -> str:
     return text.strip()
 
 
+def _first_heading_pos(text: str) -> Optional[int]:
+    """Offset of the first markdown heading outside fenced code blocks, or None."""
+    in_fence = False
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        if re.match(r"^\s*```", line):
+            in_fence = not in_fence
+        elif not in_fence and re.match(r"^#{1,3}\s+\S", line):
+            return pos
+        pos += len(line)
+    return None
+
+
 def _trim_preamble(text: str) -> str:
     """Strip any prose before the first markdown heading."""
-    match = re.search(r"(?m)^#+\s+.*", text)
-    if match and match.start() > 0:
-        return text[match.start():].strip()
+    pos = _first_heading_pos(text)
+    if pos is not None and pos > 0:
+        return text[pos:].strip()
     return text
 
 
@@ -125,7 +138,7 @@ def save_model_a_report(
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     text = _strip_tool_artifacts(response)
-    has_heading = bool(re.search(r"(?m)^#{1,3}\s+\S", text))
+    has_heading = _first_heading_pos(text) is not None
     text = _trim_preamble(text)
 
     if len(text) < 400 or not has_heading:
@@ -183,10 +196,13 @@ def save_model_b_report(
         return ""
 
     text = _strip_tool_artifacts(ind_response)
+    has_heading = _first_heading_pos(text) is not None
     text = _trim_preamble(text)
 
-    if len(text) < 200:
-        logger.warning(f"[{ticker}] Model B response too short (len={len(text)}). Rejecting.")
+    if len(text) < 200 or not has_heading:
+        logger.warning(
+            f"[{ticker}] Model B response rejected as incomplete/scratchpad (len={len(text)}, has_heading={has_heading})."
+        )
         return ""
 
     text = _ensure_h1(text, ticker, "INDEPENDENT QUANTITATIVE & MACRO THESIS")

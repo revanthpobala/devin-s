@@ -50,6 +50,7 @@ const scenarios = [
   { name: 'positions_tab', fixture: 'happy_opps', subtab: 'positions' },
   { name: 'coverage_tab', fixture: 'happy_opps', subtab: 'coverage' },
   { name: 'missed_moves_tab', fixture: 'happy_opps', subtab: 'missed_moves' },
+  { name: 'briefing_tab', fixture: 'happy_opps', subtab: 'briefing' },
   { name: 'radar_tab', fixture: 'happy_opps', subtab: 'radar' },
   { name: 'hostile_nulls', fixture: 'hostile_nulls' },
   { name: 'fetch_failure', fixture: 'happy_opps', failWith: ['/api/desk/coverage', '/api/desk/missed-moves'] },

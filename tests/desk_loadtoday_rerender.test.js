@@ -127,7 +127,7 @@ function test(name, fn) {
     fixture.today.market_pulse.qqq = 700.07;
     fixture.today.market_pulse.vix = 44.22;
     fixture.today.market_pulse.market_status_text = 'SENTINEL_LIVE_STATUS';
-    fixture.today.funnel.actionable = 99;
+    fixture.today.funnel.executable = 99;
     fixture.today.top_opportunities.push({ ticker: 'SENTINEL_LIVE' });   // sub-tab badge: 3 -> 4
     fixture.today.actionable_alerts.push({ symbol: 'SENTINEL_LIVE2' }); // sub-tab badge: 2 -> 3
     await h.AppDesk.loadToday(true);

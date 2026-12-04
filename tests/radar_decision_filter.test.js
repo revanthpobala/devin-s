@@ -159,5 +159,31 @@ test('clicking All chip from ACTIONABLE shows full watchlist and null numeric so
   assert.deepStrictEqual(Array.from(W.getFilteredTargets(), t => t.ticker).slice(0, 2), ['B', 'D']);
 });
 
+test('broker-held swing row uses simulated paper_fill/entryMid instead of broker_avg_price in P&L cell', () => {
+  const rowHtml = W.renderTargetRow({
+    ticker: 'GOOGL',
+    date: '2026-11-30',
+    status: 'IN_TRADE',
+    side: 'LONG',
+    last_price: 205.0,
+    entry_zone_low: 198.0,
+    entry_zone_high: 202.0,
+    entry_midpoint: 200.0,
+    paper_fill: 200.0,
+    fill_price: 115.0,
+    broker_held: true,
+    broker_avg_price: 115.0,
+    broker_qty: 300,
+    tactical_stop: 190.0,
+    target_1: 220.0,
+    r_multiple: 0.5,
+    trade_dollar_pnl: 500,
+    is_paper_open: true,
+    is_manage_holding: false,
+  });
+  assert.ok(rowHtml.includes('+$5.00/sh'), `expected simulated +$5.00/sh vs $200 paper_fill, got: ${rowHtml}`);
+  assert.ok(!rowHtml.includes('+$90.00/sh'), 'must not leak $115 Schwab basis into simulated swing P&L');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

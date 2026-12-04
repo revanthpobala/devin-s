@@ -48,7 +48,8 @@ def _detect_provider(use_remote: bool) -> tuple[bool, str]:
         model = os.getenv("META_LLM", "muse-spark-1.2-contributor")
     else:
         candidate_model = (
-            os.getenv("OPENROUTER_MODEL")
+            os.getenv("CHAT_MODEL")
+            or os.getenv("OPENROUTER_MODEL")
             or os.getenv("SMART_LLM")
             or os.getenv("FAST_LLM")
             or "openrouter/free"
@@ -135,6 +136,7 @@ def _call_model(
                 summarize_tool_context=tool_ctx,
                 max_tool_batches=max_tool_batches,
                 stats_out=stats_out,
+                reasoning_effort="low",
             )
         except Exception as e:
             logger.warning(f"[{ticker}] Remote API inference for {label} failed ({e}) — falling back to Local GPU!")

@@ -112,7 +112,7 @@
           <button class="btn" style="margin-top:9px; width:100%; font-size:10.5px; font-weight:800; justify-content:center;" onclick="AppChat.askRevChat('Give me my bat signal for right now: the posture you would take, why, and the exact per-position actions for my book.')">💬 Ask the copilot to act on this</button>
         </div>
       </div>
-    </div></div><div id="desk-macro-flow">
+    </div></div><div id="desk-exec-brief" style="display:contents;"></div><div id="desk-macro-flow">
         <div class="station-card" style="padding:14px 18px; margin-bottom:12px; border-left:4px solid var(--cyan-glow); background:linear-gradient(90deg, rgba(6,182,212,0.06) 0%, var(--bg-surface) 60%);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
             <div style="display:flex; align-items:center; gap:10px;">
@@ -186,14 +186,17 @@
             <span style="color:var(--text-muted);">➔</span>
             <span>Deep Done: <b id="desk-funnel-deep-done" style="color:var(--blue-light);">4</b></span>
             <span style="color:var(--text-muted);">➔</span>
-            <span>Actionable: <b id="desk-funnel-actionable" style="color:var(--green); font-size:12px;">3</b></span>
+            <span>Executable: <b id="desk-funnel-actionable" style="color:var(--green); font-size:12px;" title="Deep-research rows passing the canonical execution gate">1</b></span>
           </div>
         </div>
 
         <!-- Cockpit Primary Navigation Tabs -->
         <div style="display:flex; gap:8px; margin-top:14px; padding-top:12px; border-top:1px solid var(--border); flex-wrap:wrap;">
           <button id="subtab-today-opps" class="btn " style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('opps')">
-            🎯 Actionable Opportunities (<span id="subtab-count-opps">3</span>)
+            🎯 Opportunity Board (<span id="subtab-count-opps">3</span>)
+          </button>
+          <button id="subtab-today-briefing" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('briefing')">
+            Morning Briefing
           </button>
           <button id="subtab-today-alerts" class="btn secondary" style="font-size:12px; font-weight:800; padding:6px 16px;" onclick="AppDesk.setTodaySubTab('alerts')">
             🚨 Actionable Alerts (<span id="subtab-count-alerts">2</span>)
@@ -225,12 +228,14 @@
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:18px;">🎯</span>
                 <span style="font-size:14px; font-weight:900; color:var(--text-main); letter-spacing:0.5px;">
-                  TOP QUALIFIED ACTIONABLE OPPORTUNITIES
+                  OPPORTUNITY BOARD
                 </span>
-                <span class="pill cyan" style="font-weight:800; font-size:10px;">3 Setups</span>
+                <span class="pill cyan" style="font-weight:800; font-size:10px;">3 shown</span>
+                <span class="pill green" style="font-weight:800; font-size:10px;" title="Rows with a completed deep-research artifact that pass the canonical execution gate">1 executable</span>
+                <span class="pill" style="font-weight:800; font-size:10px;" title="Screener/PEAD candidates visible for monitoring; deep research is required before execution">1 shadow</span>
               </div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:3px;">
-                Institutional Senior PM directives with defined risk floors, binding invalidations, and specific options spread blueprints.
+                Deep-research executions plus screener/PEAD shadow candidates. Only gate-passing deep-research rows unlock 🚀; shadow rows require 🔬 first. ARMED is limit geometry, not permission to trade.
               </div>
             </div>
 
@@ -239,7 +244,7 @@
               <button class="btn " style="padding:4px 10px; font-size:11px;" onclick="AppDesk.setOppsFilter('ALL')">All (3)</button>
               <button class="btn secondary" style="padding:4px 10px; font-size:11px;" onclick="AppDesk.setOppsFilter('IN_ZONE')">🎯 In Entry Zone (1)</button>
               <button class="btn secondary" style="padding:4px 10px; font-size:11px;" onclick="AppDesk.setOppsFilter('COILING')">⚡ Coiling Triggers (1)</button>
-              <button class="btn secondary" style="padding:4px 10px; font-size:11px;" onclick="AppDesk.setOppsFilter('ARMED')">🎯 Actionable / Armed (0)</button>
+              <button class="btn secondary" style="padding:4px 10px; font-size:11px;" onclick="AppDesk.setOppsFilter('ARMED')">🎯 Actionable / Armed (2)</button>
             </div>
           </div>
 
@@ -309,7 +314,7 @@
               </thead>
               <tbody>
         
-              <tr tabindex="0" style="cursor:pointer;" title="MSFT LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · MSFT 490/500 CALL DEBIT SPREAD · • Stage 2 markup off a defended 20 EMA. · • PB funnel is set. · Stalk Target Limit: 492.50 limit · Invalidation: Daily close below the 20 EMA"
+              <tr tabindex="0" style="cursor:pointer;" title="MSFT LONG · click for plan/research details · ⌘/Ctrl-click or middle-click for a new tab · MSFT 490/500 CALL DEBIT SPREAD · • Stage 2 markup off a defended 20 EMA. · • PB funnel is set. · Stalk Target Limit: 492.50 limit · Invalidation: Daily close below the 20 EMA"
                   onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event)"
                   onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event)"
                   onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-10&quot;, &quot;MSFT&quot;, 'plan', event); }">
@@ -322,14 +327,14 @@
               <span title="WEAK R:R — 1.4 below the 2.0 measured floor" style="font-size:11px; cursor:help;">⚠️</span></span>
                   <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
                     <span class="pill green" style="font-size:9px; font-weight:800; padding:0 5px;">TODAY</span>
-                    
+                    <span class="badge">ACTIONABLE · R:R 2.7</span>
                   </div>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">
                   <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">LONG</span>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">
-                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">🎯 IN ZONE</span>
+                  <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">✅ TAKE NOW (gate passed)</span>
                 </td>
 
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: schwab">
@@ -360,25 +365,25 @@
                 </td>
               </tr>
             
-              <tr tabindex="0" style="cursor:pointer;" title="NVDA LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Structure Note: PB funnel unset — size down · Gate Blocker: R:R below the 2.0 measured floor"
+              <tr tabindex="0" style="cursor:pointer;" title="NVDA LONG · click for plan/research details · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Structure Note: PB funnel unset — size down · Gate Blocker: deep research required before execution"
                   onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event)"
                   onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event)"
                   onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-09&quot;, &quot;NVDA&quot;, 'plan', event); }">
                 <td style="padding:8px 10px; white-space:nowrap;">
                   <b style="color:var(--cyan); font-family:var(--font-mono); font-size:13px;">NVDA</b>
-                  <span title="⚡ SCREENER COIL" style="font-size:11px; margin-left:3px;">⚡</span>
+                  <span title="⚡ SCREENER COIL · shadow until deep research" style="font-size:11px; margin-left:3px;">⚡</span>
                   <span title="Ran 1.2 ATR since triage — candidate needs re-triage" style="font-size:10px; margin-left:2px;">🏃</span>
                   
                   <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
                     <span class="pill cyan" style="font-size:9px; font-weight:800; padding:0 5px;">1d old</span>
-                    
+                    <span class="badge">NO TRADE · gate</span>
                   </div>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">
                   <span class="badge" style="border-color:var(--green); color:var(--green); font-weight:800; font-size:10px; white-space:nowrap;">LONG</span>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">
-                  <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px; white-space:nowrap;">COILING</span>
+                  <span class="badge" style="border-color:var(--amber); color:var(--amber); font-weight:800; font-size:10px; white-space:nowrap;">🔬 NEEDS DEEP RESEARCH</span>
                 </td>
 
                 <td style="padding:8px 10px; text-align:right; font-family:var(--font-mono); font-weight:800; white-space:nowrap;" title="Quote source: yahoo_fallback">
@@ -392,11 +397,11 @@
 
                 <td style="padding:8px 10px; max-width:340px;">
                   <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Straight shares</div>
-                  <div style="font-size:10px; margin-top:2px; color:var(--amber); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">⚠️ R:R below the 2.0 measured floor</div>
+                  <div style="font-size:10px; margin-top:2px; color:var(--amber); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">⚠️ deep research required before execution</div>
                 </td>
 
                 <td class="sticky-right" style="padding:8px 10px; text-align:right; white-space:nowrap;" onclick="event.stopPropagation();">
-                  <button class="btn secondary" disabled style="font-size:12px; padding:4px 8px; opacity:0.4; cursor:not-allowed;" title="Gate blocked: R:R below the 2.0 measured floor">🔒</button>
+                  <button class="btn secondary" disabled style="font-size:12px; padding:4px 8px; opacity:0.4; cursor:not-allowed;" title="Gate blocked: deep research required before execution">🔒</button>
                   <button class="btn secondary" style="font-size:12px; padding:4px 8px; color:var(--blue);" title="Ask Rev about NVDA" onclick="event.stopPropagation(); if(window.AppChat) AppChat.openChatWithPrompt(&quot;Evaluate $NVDA right now against its plan (Entry $174.00-$176.20, Stop $170.10, T1 $188.00): should I enter shares, take the defined-risk option, or wait?&quot;, &quot;NVDA&quot;)">
                     💬
                   </button>
@@ -409,7 +414,7 @@
                 </td>
               </tr>
             
-              <tr tabindex="0" style="cursor:pointer;" title="AAPL LONG · click for the deep research dossier · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Invalidation: Breaches $246.8"
+              <tr tabindex="0" style="cursor:pointer;" title="AAPL LONG · click for plan/research details · ⌘/Ctrl-click or middle-click for a new tab · Straight shares · Invalidation: Breaches $246.8"
                   onclick="const sel = window.getSelection && window.getSelection(); if (sel && !sel.isCollapsed && this.contains(sel.anchorNode)) return; AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event)"
                   onauxclick="if (event.button === 1 && !event.target.closest('button,a')) AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event)"
                   onkeydown="if ((event.key === 'Enter' || event.key === ' ') && event.target === this) { event.preventDefault(); AppSwing.openReportModal(&quot;2026-10-08&quot;, &quot;AAPL&quot;, 'plan', event); }">
@@ -420,7 +425,7 @@
                   
                   <div style="display:flex; align-items:center; gap:4px; margin-top:2px;">
                     <span class="pill cyan" style="font-size:9px; font-weight:800; padding:0 5px;">2d old</span>
-                    
+                    <span class="badge">ARMED 253.20 · 58% fill</span>
                   </div>
                 </td>
                 <td style="padding:8px 10px; white-space:nowrap;">

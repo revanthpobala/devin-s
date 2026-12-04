@@ -1673,7 +1673,7 @@
     .flow-meter-bar {
       height: 8px;
       width: 100%;
-      background: rgba(255,255,255,0.08);
+      background: var(--border);
       border-radius: 4px;
       display: flex;
       overflow: hidden;
@@ -1682,27 +1682,27 @@
       transition: all 0.15s ease;
     }
     .flow-filter-btn.active {
-      background: rgba(56, 189, 248, 0.16) !important;
+      background: rgba(6, 182, 212, 0.14) !important;
       color: var(--cyan) !important;
-      border-color: rgba(56, 189, 248, 0.45) !important;
+      border-color: var(--cyan) !important;
       font-weight: 800 !important;
     }
     .flow-filter-btn.filter-call.active {
-      background: rgba(16, 185, 129, 0.16) !important;
-      color: #10b981 !important;
-      border-color: rgba(16, 185, 129, 0.45) !important;
+      background: rgba(16, 185, 129, 0.14) !important;
+      color: var(--emerald) !important;
+      border-color: var(--emerald) !important;
     }
     .flow-filter-btn.filter-put.active {
-      background: rgba(244, 63, 94, 0.16) !important;
-      color: #f43f5e !important;
-      border-color: rgba(244, 63, 94, 0.45) !important;
+      background: rgba(244, 63, 94, 0.14) !important;
+      color: var(--rose) !important;
+      border-color: var(--rose) !important;
     }
     .flow-table-wrapper {
-      background: #090d16;
-      border: 1px solid rgba(148, 163, 184, 0.18);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
       border-radius: var(--radius-lg);
       padding: 14px 18px;
-      box-shadow: 0 8px 30px rgba(0,0,0,0.45);
+      box-shadow: var(--shadow-card);
       overflow-x: auto;
     }
     .flow-table {
@@ -1712,10 +1712,16 @@
       font-family: var(--font-mono);
       font-size: 12px;
     }
+    .markdown-body .flow-table {
+      background: transparent;
+      border: 0;
+      border-radius: 0;
+      margin: 0;
+    }
     .flow-table th {
       background: transparent;
       border: none;
-      color: #94a3b8;
+      color: var(--text-muted);
       font-size: 10.5px;
       font-weight: 700;
       text-transform: uppercase;
@@ -1724,22 +1730,29 @@
       text-align: left;
     }
     .flow-row {
-      background: rgba(18, 25, 41, 0.6);
+      background: var(--bg-subtle);
       transition: background 0.15s;
     }
     .flow-row:hover {
-      background: rgba(30, 41, 59, 0.9);
+      background: var(--bg-card-hover);
     }
     .flow-row.call-row {
-      border-left: 3px solid #10b981;
+      border-left: 3px solid var(--emerald);
     }
     .flow-row.put-row {
-      border-left: 3px solid #f43f5e;
+      border-left: 3px solid var(--rose);
     }
     .flow-cell {
       padding: 8px 10px;
       vertical-align: middle;
       white-space: nowrap;
+    }
+    .flow-table td {
+      border-bottom: 0;
+    }
+    .flow-table tbody tr:nth-child(even) td,
+    .flow-table tbody tr:hover td {
+      background: transparent;
     }
     .flow-term-strip {
       display: flex;
@@ -1749,8 +1762,8 @@
       scrollbar-width: thin;
     }
     .flow-term-pill {
-      background: rgba(18, 25, 41, 0.7);
-      border: 1px solid rgba(148, 163, 184, 0.16);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
       border-radius: 6px;
       padding: 6px 12px;
       display: flex;
@@ -3983,7 +3996,7 @@
 
         const itmBadge = a.in_the_money
           ? '<span class="pill purple" style="font-size:9px; padding:1px 5px; margin-left:4px; font-weight:800;">ITM</span>'
-          : '<span class="pill" style="font-size:9px; padding:1px 5px; margin-left:4px; opacity:0.65;">OTM</span>';
+          : '<span class="pill" style="font-size:9px; padding:1px 5px; margin-left:4px; background:var(--bg-card); border:1px solid var(--border); color:var(--text-muted);">OTM</span>';
 
         const dteVal = Number(a.dte) || 0;
         const dteBadge = dteVal === 0
@@ -3992,7 +4005,9 @@
 
         const volNum = Number(a.volume) || 0;
         const volPct = Math.min(Math.max((volNum / maxVol) * 100, 4), 100);
-        const volBarColor = isCall ? 'rgba(16,185,129,0.35)' : 'rgba(244,63,94,0.35)';
+        const volBarColor = isCall
+          ? 'color-mix(in srgb, var(--emerald) 20%, transparent)'
+          : 'color-mix(in srgb, var(--rose) 20%, transparent)';
 
         const volToOiVal = Number(a.vol_to_oi) || 0;
         let volOiBadge = `<span style="font-family:var(--font-mono); font-weight:600; font-size:12px; color:var(--text-muted);">${volToOiVal.toFixed(1)}x</span>`;
@@ -4021,7 +4036,7 @@
             <td class="flow-cell" style="font-family:var(--font-mono); font-size:11.5px;">${dteBadge}</td>
             <td class="flow-cell" style="position:relative; min-width:110px;">
               <div style="position:absolute; top:4px; bottom:4px; left:0; width:${volPct}%; background:${volBarColor}; border-radius:3px; pointer-events:none;"></div>
-              <span style="position:relative; z-index:2; font-family:var(--font-mono); font-weight:800; color:#fff; font-size:12.5px;">${volNum.toLocaleString()}</span>
+              <span style="position:relative; z-index:2; font-family:var(--font-mono); font-weight:800; color:var(--text-main); font-size:12.5px;">${volNum.toLocaleString()}</span>
             </td>
             <td class="flow-cell" style="font-family:var(--font-mono); color:var(--text-muted); font-size:12px;">
               ${(Number(a.open_interest) || 0).toLocaleString()}
@@ -4032,7 +4047,7 @@
               <div style="font-family:var(--font-mono); font-weight:700; font-size:12px; color:var(--text-main);">${midStr}</div>
               ${bidAskStr ? `<div style="font-size:10px; color:var(--text-muted); font-family:var(--font-mono);">${bidAskStr}</div>` : ''}
             </td>
-            <td class="flow-cell" style="font-family:var(--font-mono); font-weight:800; font-size:13px; color:${isCall ? '#10b981' : '#f43f5e'}; text-align:right;">
+            <td class="flow-cell" style="font-family:var(--font-mono); font-weight:800; font-size:13px; color:${isCall ? 'var(--emerald)' : 'var(--rose)'}; text-align:right;">
               ${premStr}
             </td>
           </tr>
@@ -4057,7 +4072,7 @@
         <div style="padding:48px 20px; text-align:center; color:var(--text-muted); font-family:var(--font-mono);">
           <div style="font-size:32px; margin-bottom:12px; display:inline-block; animation:pulseAnim 1.5s infinite;">🔥</div>
           <div style="font-size:14px; font-weight:700; color:var(--text-main);">Querying Options Tape &amp; Volatility Metrics for $${esc(sym)}...</div>
-          <div style="font-size:11.5px; margin-top:6px; color:#64748b;">Filtering Schwab institutional sweeps &amp; Tastytrade multi-broker volatility dynamics</div>
+          <div style="font-size:11.5px; margin-top:6px; color:var(--text-dim);">Filtering Schwab institutional sweeps &amp; Tastytrade multi-broker volatility dynamics</div>
         </div>
       `;
 
@@ -4102,7 +4117,7 @@
         const sentiment = flow.sentiment || 'NEUTRAL';
         const isBullish = sentiment.includes('BULLISH');
         const isBearish = sentiment.includes('BEARISH');
-        const sentColor = isBullish ? '#10b981' : (isBearish ? '#f43f5e' : '#f59e0b');
+        const sentColor = isBullish ? 'var(--emerald)' : (isBearish ? 'var(--rose)' : 'var(--amber)');
         const sentBg = isBullish ? 'rgba(16,185,129,0.1)' : (isBearish ? 'rgba(244,63,94,0.1)' : 'rgba(245,158,11,0.1)');
         const sentBorder = isBullish ? 'rgba(16,185,129,0.3)' : (isBearish ? 'rgba(244,63,94,0.3)' : 'rgba(245,158,11,0.3)');
 
@@ -4165,17 +4180,17 @@
                 <div style="text-align:right;">
                   <div style="font-size:11px; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">Net Premium Breakdown</div>
                   <div style="font-size:13px; font-weight:800; font-family:var(--font-mono); margin-top:3px;">
-                    <span style="color:#10b981;">Call: $${callPremM}M (${callPct}%)</span>
+                    <span style="color:var(--emerald);">Call: $${callPremM}M (${callPct}%)</span>
                     <span style="color:var(--text-muted); margin:0 4px;">•</span>
-                    <span style="color:#f43f5e;">Put: $${putPremM}M (${putPct}%)</span>
+                    <span style="color:var(--rose);">Put: $${putPremM}M (${putPct}%)</span>
                   </div>
                 </div>
               </div>
 
               <!-- Dual Visual Meter Bar -->
               <div class="flow-meter-bar">
-                <div style="height:100%; width:${callPct}%; background:#10b981; transition:width 0.4s ease;" title="Call Premium: ${callPct}%"></div>
-                <div style="height:100%; width:${putPct}%; background:#f43f5e; transition:width 0.4s ease;" title="Put Premium: ${putPct}%"></div>
+                <div style="height:100%; width:${callPct}%; background:var(--emerald); transition:width 0.4s ease;" title="Call Premium: ${callPct}%"></div>
+                <div style="height:100%; width:${putPct}%; background:var(--rose); transition:width 0.4s ease;" title="Put Premium: ${putPct}%"></div>
               </div>
             </div>
 
@@ -4189,13 +4204,13 @@
 
               <div class="flow-card">
                 <span class="tactical-card-label">🟢 Call Sweeps Volume</span>
-                <span class="tactical-card-val" style="color:#10b981; font-size:18px;">${callVolK}k <span style="font-size:11px; font-weight:600; color:var(--text-muted);">contracts</span></span>
+                <span class="tactical-card-val" style="color:var(--emerald); font-size:18px;">${callVolK}k <span style="font-size:11px; font-weight:600; color:var(--text-muted);">contracts</span></span>
                 <span class="tactical-card-sub">Est. Premium: <strong>$${callPremM}M</strong></span>
               </div>
 
               <div class="flow-card">
                 <span class="tactical-card-label">🔴 Put Sweeps Volume</span>
-                <span class="tactical-card-val" style="color:#f43f5e; font-size:18px;">${putVolK}k <span style="font-size:11px; font-weight:600; color:var(--text-muted);">contracts</span></span>
+                <span class="tactical-card-val" style="color:var(--rose); font-size:18px;">${putVolK}k <span style="font-size:11px; font-weight:600; color:var(--text-muted);">contracts</span></span>
                 <span class="tactical-card-sub">Est. Premium: <strong>$${putPremM}M</strong></span>
               </div>
 
@@ -4239,8 +4254,8 @@
                 <div class="flow-term-strip">
                   ${expVols.map((ev, idx) => {
                     const ivVal = ev.implied_vol != null ? Number(ev.implied_vol) : 0;
-                    const ivColor = ivVal >= 45 ? '#f59e0b' : (ivVal >= 35 ? 'var(--cyan)' : 'var(--text-main)');
                     const isFront = idx === 0;
+                    const ivColor = isFront ? 'var(--amber)' : 'var(--text-main)';
                     return `
                       <div class="flow-term-pill" style="${isFront ? 'border-color:rgba(245,158,11,0.4); background:rgba(245,158,11,0.08);' : ''}">
                         <span style="font-size:10.5px; color:var(--text-muted); font-family:var(--font-mono);">${ev.expiration ? ev.expiration.slice(5) : '--'}</span>
@@ -4254,12 +4269,12 @@
 
             <!-- 5. Sweeps Table & Controls -->
             <div class="flow-table-wrapper">
-              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; border-bottom:1px solid rgba(148,163,184,0.15); padding-bottom:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:8px;">
                 <div style="display:flex; align-items:center; gap:8px;">
-                  <span style="font-family:var(--font-heading); font-size:13px; font-weight:800; color:#f8fafc;">
+                  <span style="font-family:var(--font-heading); font-size:13px; font-weight:800; color:var(--text-main);">
                     🎯 UNUSUAL INSTITUTIONAL SWEEPS (<span id="flow-table-count">${initialRows.count}</span>)
                   </span>
-                  <span style="font-size:10.5px; color:#94a3b8; font-weight:600;">Sorted by volume</span>
+                  <span style="font-size:10.5px; color:var(--text-muted); font-weight:600;">Sorted by volume</span>
                 </div>
                 
                 <!-- Filter Buttons -->
@@ -4267,10 +4282,10 @@
                   <button class="btn-action btn-secondary flow-filter-btn ${filter === 'ALL' ? 'active' : ''}" data-filter="ALL" onclick="setOptionsFlowFilter('ALL')" style="font-size:11px; padding:3px 9px;">
                     All (${totalAnomalies})
                   </button>
-                  <button class="btn-action btn-secondary flow-filter-btn filter-call ${filter === 'CALL' ? 'active' : ''}" data-filter="CALL" onclick="setOptionsFlowFilter('CALL')" style="font-size:11px; padding:3px 9px; color:#10b981;">
+                  <button class="btn-action btn-secondary flow-filter-btn filter-call ${filter === 'CALL' ? 'active' : ''}" data-filter="CALL" onclick="setOptionsFlowFilter('CALL')" style="font-size:11px; padding:3px 9px; color:var(--emerald);">
                     Calls (${callCount})
                   </button>
-                  <button class="btn-action btn-secondary flow-filter-btn filter-put ${filter === 'PUT' ? 'active' : ''}" data-filter="PUT" onclick="setOptionsFlowFilter('PUT')" style="font-size:11px; padding:3px 9px; color:#f43f5e;">
+                  <button class="btn-action btn-secondary flow-filter-btn filter-put ${filter === 'PUT' ? 'active' : ''}" data-filter="PUT" onclick="setOptionsFlowFilter('PUT')" style="font-size:11px; padding:3px 9px; color:var(--rose);">
                     Puts (${putCount})
                   </button>
                   <button class="btn-action btn-secondary flow-filter-btn ${filter === 'SPIKE' ? 'active' : ''}" data-filter="SPIKE" onclick="setOptionsFlowFilter('SPIKE')" style="font-size:11px; padding:3px 9px; color:var(--amber);">

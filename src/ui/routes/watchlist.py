@@ -302,10 +302,6 @@ def get_watch_targets(refresh: bool = False):
                 item["broker_avg_price"] = broker_pos["avg_price"] if broker_pos else None
                 item["is_taken"] = is_manual_taken or is_broker_held
                 item["is_open_position"] = item["is_taken"]
-                if is_broker_held and not is_manual_taken and broker_pos.get("avg_price"):
-                    item["fill_price"] = broker_pos["avg_price"]
-                if is_broker_held and not is_manual_taken:
-                    item["quantity"] = broker_pos["quantity"]
                 item["agent"] = agent_by_id.get(item.get("id")) or agent_by_sym.get(sym)
                 cc_lots_fallback = int(float((broker_pos or {}).get("quantity") or 0) // 100)
                 item["_pos_for_ideas"] = (
@@ -451,7 +447,7 @@ def get_watch_targets(refresh: bool = False):
 
                 # 1. Underlying Stock Price Delta %
                 pnl_pct = None
-                ref_px = entry_mid or item.get("fill_price")
+                ref_px = item.get("paper_fill") or entry_mid or item.get("fill_price") or (item.get("broker_avg_price") if is_manage_only else None)
                 if ref_px and live_px and ref_px > 0:
                     if side == "SHORT":
                         pnl_pct = round(((ref_px - live_px) / ref_px) * 100.0, 2)

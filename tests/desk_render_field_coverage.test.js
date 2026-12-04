@@ -73,7 +73,7 @@ const CASES = [
   ['funnel.measured', 'opps', (d) => { d.today.funnel.measured = 74; }, '>74</b>'],
   ['funnel.deep_queued', 'opps', (d) => { d.today.funnel.deep_queued = 75; }, '>75</b>'],
   ['funnel.deep_done', 'opps', (d) => { d.today.funnel.deep_done = 76; }, '>76</b>'],
-  ['funnel.actionable', 'opps', (d) => { d.today.funnel.actionable = 78; }, '>78</b>'],
+  ['funnel.executable', 'opps', (d) => { d.today.funnel.executable = 78; }, '>78</b>'],
   ['top_opportunities.length (opps badge)', 'opps', (d) => { d.today.top_opportunities.push({ ticker: 'SENTINELOPP', conviction: 1, priority_tier: 9, in_zone: false }); }, 'SENTINELOPP'],
   ['actionable_alerts.length (alerts badge + row)', 'alerts', (d) => { d.today.actionable_alerts.push({ symbol: 'SENTINELALERT', side: 'LONG', action: 'BUY' }); }, ['SENTINELALERT', '<span id="subtab-count-alerts">3</span>']],
   ['open_positions.length (positions badge + row)', 'positions', (d) => { d.feedback.open_positions.push({ ticker: 'SENTINELPOS' }); }, ['SENTINELPOS', 'ACTIVE OPEN POSITIONS (3)']],
