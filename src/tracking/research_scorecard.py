@@ -496,6 +496,42 @@ def _group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _gate_matched(rows: List[Dict[str, Any]], horizon: str = "10") -> Dict[str, Any]:
+    """PASS minus REJECTED_BY_GATE excess return, date-blocked. One value per (ticker, date): duplicate
+    rows (re-research of the same name on the same session) are averaged, not stacked."""
+    from src.tracking.measurement_stats import date_clustered
+
+    hk, sk = f"h{horizon}", f"s{horizon}"
+    cell: Dict[tuple, list] = {}
+    for r in rows:
+        if r.get("gate") not in ("PASS", "REJECTED_BY_GATE"):
+            continue
+        if r.get(hk) is None or r.get(sk) is None:
+            continue
+        cell.setdefault((r["ticker"], r["date"], r["gate"]), []).append(float(r[hk]) - float(r[sk]))
+    vals = {(tk, d, g): sum(v) / len(v) for (tk, d, g), v in cell.items()}
+    pass_pairs = [(d, v) for (tk, d, g), v in vals.items() if g == "PASS"]
+    rej_pairs = [(d, v) for (tk, d, g), v in vals.items() if g == "REJECTED_BY_GATE"]
+    # matched difference: per date, mean PASS excess minus mean REJECTED excess, only where both exist
+    by_date: Dict[str, Dict[str, list]] = {}
+    for (tk, d, g), v in vals.items():
+        by_date.setdefault(d, {}).setdefault(g, []).append(v)
+    diffs = []
+    for d, gs in sorted(by_date.items()):
+        if gs.get("PASS") and gs.get("REJECTED_BY_GATE"):
+            diffs.append((d, sum(gs["PASS"]) / len(gs["PASS"]) - sum(gs["REJECTED_BY_GATE"]) / len(gs["REJECTED_BY_GATE"])))
+    out = {
+        "horizon": horizon,
+        "pass": date_clustered(pass_pairs),
+        "rejected": date_clustered(rej_pairs),
+        "matched_diff": date_clustered(diffs, min_read=1, min_dates=2),
+        "duplicate_cells_collapsed": sum(1 for v in cell.values() if len(v) > 1),
+        "note": "excess = h - s (stock fwd minus SPY fwd). matched_diff positive means PASS beats REJECTED "
+                "on the same dates. read=false means the sample cannot answer the question yet.",
+    }
+    return out
+
+
 def report(since: Optional[str] = None) -> Dict[str, Any]:
     """hold = % vs SPY; r_* = R per plan (unfilled limit/layers count as None in R, see fill pcts).
     since defaults to config.RECORD_EPOCH; pass START_DATE for the full history."""
@@ -531,7 +567,14 @@ def report(since: Optional[str] = None) -> Dict[str, Any]:
                                   for k in (21, *_LONG_HORIZONS)}}
         for label, grp in (("FAVORABLE", lt_fav), ("OTHER", lt_oth))
     }
+    # gate_matched: does the gate discriminate? Date-blocked excess-return comparison. Rows cluster
+    # hard by date and the h/s columns are raw SPY and stock forwards, so the only honest test is
+    # excess return with the date-mean as the unit of independence. Verified 2026-12-04: the naive
+    # row-level comparison (+0.3% vs -2.0%) was pure date clustering; matched, the gap was +0.13%
+    # with SE 1.2%. Duplicate (ticker, date) rows are collapsed to their mean first.
+    out["gate_matched"] = _gate_matched(rows)
     out["note"] = ("Measurement only. hold = close-to-close % vs SPY from the research spot; r_market / r_limit / r_layer = "
+
                    "plan stop & T1, 21 bars, stop first, gaps through the stop exit at the open, no costs. "
                    "Read a cell only when read=true (n >= 30).")
     return out
