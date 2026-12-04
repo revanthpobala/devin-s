@@ -36,3 +36,8 @@ def test_unmatched_dates_dropped():
 def test_missing_horizons_skipped():
     rows = [{"ticker": "P1", "date": "2026-10-01", "gate": "PASS", "h10": None, "s10": 1.0}]
     assert _gate_matched(rows)["pass"]["n"] == 0
+
+
+def test_matched_diff_read_uses_the_shared_bars():
+    out = _gate_matched(_rows())  # 12 matched dates: below MIN_READ=30, so not readable however clean the diff
+    assert out["matched_diff"]["n_dates"] == 12 and out["matched_diff"]["read"] is False

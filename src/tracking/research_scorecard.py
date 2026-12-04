@@ -524,7 +524,7 @@ def _gate_matched(rows: List[Dict[str, Any]], horizon: str = "10") -> Dict[str, 
         "horizon": horizon,
         "pass": date_clustered(pass_pairs),
         "rejected": date_clustered(rej_pairs),
-        "matched_diff": date_clustered(diffs, min_read=1, min_dates=2),
+        "matched_diff": date_clustered(diffs),
         "duplicate_cells_collapsed": sum(1 for v in cell.values() if len(v) > 1),
         "note": "excess = h - s (stock fwd minus SPY fwd). matched_diff positive means PASS beats REJECTED "
                 "on the same dates. read=false means the sample cannot answer the question yet.",

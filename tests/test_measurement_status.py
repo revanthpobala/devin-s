@@ -13,9 +13,10 @@ def test_report_structure_against_live_data():
 
 
 def test_read_flag_math():
-    # rows >= 30 AND dates >= 10, nothing else decides the flag
+    # MATURE rows >= 30 AND their dates >= 10; raw row count decides nothing
     from src.tracking.measurement_status import _surface
-    assert _surface("x", 30, 10, 0)["read"]
-    assert not _surface("x", 29, 100, 0)["read"]
-    assert not _surface("x", 100, 9, 0)["read"]
+    assert _surface("x", 30, 10, 30)["read"]
+    assert not _surface("x", 489, 29, 12)["read"]  # outcome_attribution on 2026-12-04: many rows, few mature
+    assert not _surface("x", 100, 9, 100)["read"]
+    assert not _surface("x", 29, 100, 29)["read"]
     assert not _surface("x", None, None, None)["read"]

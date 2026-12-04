@@ -1,3 +1,4 @@
+import json
 import math
 from datetime import datetime
 
@@ -168,3 +169,38 @@ def test_early_history_kept_when_only_ndx_exists(tmp_path, monkeypatch):
         hist[s] = pd.DataFrame({"close": range(30)}, index=idx)
     df = ms._closes(hist)
     assert len(df) == 30  # nothing dropped: equity index bars are real sessions
+
+
+def _ledger_setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms.config, "BASE_DIR", tmp_path)
+    px = _px()
+    hist = {s: pd.DataFrame({"close": px[s]}) for s in px.columns}
+    monkeypatch.setattr(ms, "fetch_history", lambda session: hist)
+    return list(px.index)
+
+
+def test_backfill_ledger_fills_gaps_only_after_first_live_row(tmp_path, monkeypatch):
+    idx = _ledger_setup(tmp_path, monkeypatch)
+    live = [{"session": idx[-10], "score": 1.0, "action": "X"}, {"session": idx[-5], "score": 2.0, "action": "Y", "src": "live"}]
+    p = ms.ledger_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    raw = [json.dumps(r, separators=(",", ":")) for r in live]
+    p.write_text("\n".join(raw) + "\n")
+    added = ms.backfill_ledger(idx[-1])
+    assert added == [d for d in idx[-10:] if d not in (idx[-10], idx[-5])]
+    out = p.read_text().splitlines()
+    assert raw[0] in out and raw[1] in out
+    rows = [json.loads(x) for x in out]
+    assert [r["session"] for r in rows] == sorted(r["session"] for r in rows)
+    assert all(r.get("src") == "backfill" for r in rows if r["session"] in added)
+    assert min(r["session"] for r in rows) == idx[-10]
+    assert list((tmp_path / "data" / "backups").glob("market_stress_ledger_*.jsonl"))
+    assert ms.backfill_ledger(idx[-1]) == []
+
+
+def test_backfill_ledger_needs_a_live_row(tmp_path, monkeypatch):
+    idx = _ledger_setup(tmp_path, monkeypatch)
+    assert ms.backfill_ledger(idx[-1]) == []
+    ms.ledger_path().parent.mkdir(parents=True, exist_ok=True)
+    ms.ledger_path().write_text(json.dumps({"session": idx[-3], "src": "backfill"}) + "\n")
+    assert ms.backfill_ledger(idx[-1]) == []

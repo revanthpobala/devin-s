@@ -495,6 +495,47 @@ def _append_ledger(row: Dict[str, Any]) -> None:
             fh.write(json.dumps(row) + "\n")
 
 
+def backfill_ledger(session: str) -> List[str]:
+    """Append ledger rows for real sessions the live run missed, tagged src "backfill".
+
+    Gap fill only: sessions from the first LIVE row (src absent or "live") to the latest bar that have no
+    row. Never before the first live session, existing lines are kept verbatim, the file is copied to
+    data/backups/ first, and a second call adds nothing. Rows use today's (revised) closes and the
+    current session calendar, so they are a reconstruction, not what the live run printed. Live rows
+    written before the phantom-session fix (2026-12-04) carry lookbacks shifted by the 2026-11-26 row;
+    that is a known methodology boundary, not corrected here. Returns the sessions added."""
+    p = ledger_path()
+    lines = [x for x in p.read_text(encoding="utf-8").splitlines() if x.strip()] if p.exists() else []
+    rows = {json.loads(x)["session"]: x for x in lines}
+    live = sorted(s for s, x in rows.items() if json.loads(x).get("src", "live") == "live")
+    if not live:
+        return []
+    px = _closes(fetch_history(session))
+    comp = components(px)
+    score = score_series(comp)
+    term = px["^VIX"] / px["^VIX3M"] if "^VIX3M" in px else score * math.nan
+    act = actions(score, term, px["QQQ"])
+    todo = [d for d in score.dropna().index if live[0] <= str(d)[:10] <= session and str(d)[:10] not in rows]
+    if not todo:
+        return []
+    backup = config.BASE_DIR / "data" / "backups"
+    backup.mkdir(parents=True, exist_ok=True)
+    (backup / f"market_stress_ledger_{datetime.now():%Y%m%d_%H%M%S}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for d in todo:
+        missing = [k for k in WEIGHTS if comp.loc[d, k] != comp.loc[d, k]]
+        vt = term.loc[:d].dropna()
+        rows[str(d)[:10]] = json.dumps({
+            "session": str(d)[:10], "as_of_bar": str(d)[:10], "score": round(float(score[d]), 1), "action": act[d],
+            "components": {k: round(float(comp.loc[d, k]), 3) for k in WEIGHTS if k not in missing},
+            "vix": round(float(px["^VIX"].loc[:d].dropna().iloc[-1]), 2) if "^VIX" in px else None,
+            "vix_term": round(float(vt.iloc[-1]), 3) if len(vt) else None,
+            "src": "backfill", "missing_components": missing})
+    tmp = p.with_suffix(".jsonl.tmp")
+    tmp.write_text("\n".join(rows[s] for s in sorted(rows)) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return [str(d)[:10] for d in todo]
+
+
 def _notify(prev: Optional[Dict[str, Any]], cur: Dict[str, Any]) -> None:
     if prev and prev.get("action") == cur["action"]:
         return

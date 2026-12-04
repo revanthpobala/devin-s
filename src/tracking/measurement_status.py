@@ -37,11 +37,13 @@ def _scalar(conn: sqlite3.Connection, sql: str, args=()) -> Optional[float]:
 
 def _surface(name: str, rows: Optional[int], dates: Optional[int], mature: Optional[int],
              note: str = "") -> Dict[str, Any]:
+    """dates = distinct dates among the MATURE rows. A surface is readable only when mature rows and their
+    dates both clear the bar; raw row counts say nothing about outcomes that have not resolved yet."""
     rows = rows or 0
     dates = dates or 0
     mature = mature or 0
     return {"surface": name, "rows": rows, "dates": dates, "mature": mature,
-            "read": rows >= MIN_READ and dates >= MIN_DATES,
+            "read": mature >= MIN_READ and dates >= MIN_DATES,
             "note": note}
 
 
@@ -53,14 +55,14 @@ def report(base: Optional[Path] = None) -> Dict[str, Any]:
     if rw:
         try:
             n = _scalar(rw, "SELECT COUNT(*) FROM research_scorecard") or 0
-            d = _scalar(rw, "SELECT COUNT(DISTINCT date) FROM research_scorecard") or 0
+            d = _scalar(rw, "SELECT COUNT(DISTINCT date) FROM research_scorecard WHERE h21 IS NOT NULL") or 0
             m = _scalar(rw, "SELECT COUNT(*) FROM research_scorecard WHERE h21 IS NOT NULL") or 0
             out["surfaces"].append(_surface("research_scorecard", n, d, m,
                                             "mature = rows with h21 outcome; read needs clustered stats, not raw rows"))
             n = _scalar(rw, "SELECT COUNT(*) FROM outcome_attribution") or 0
-            d = _scalar(rw, "SELECT COUNT(DISTINCT date) FROM outcome_attribution") or 0
-            m = _scalar(rw, "SELECT COUNT(*) FROM outcome_attribution WHERE mature=1 AND a_net IS NOT NULL"
-                            " AND b_net IS NOT NULL AND j_net IS NOT NULL") or 0
+            all3 = "mature=1 AND a_net IS NOT NULL AND b_net IS NOT NULL AND j_net IS NOT NULL"
+            d = _scalar(rw, f"SELECT COUNT(DISTINCT date) FROM outcome_attribution WHERE {all3}") or 0
+            m = _scalar(rw, f"SELECT COUNT(*) FROM outcome_attribution WHERE {all3}") or 0
             out["surfaces"].append(_surface("outcome_attribution", n, d, m,
                                             "mature = all three voices resolved; judge value-add readable only then"))
             n = _scalar(rw, "SELECT COUNT(*) FROM superforecasting_audits WHERE actual_outcome IS NOT NULL") or 0
@@ -88,8 +90,9 @@ def report(base: Optional[Path] = None) -> Dict[str, Any]:
     if at:
         try:
             n = _scalar(at, "SELECT COUNT(*) FROM agent_look WHERE levels_json IS NOT NULL") or 0
-            d = _scalar(at, "SELECT COUNT(*) FROM agent_order WHERE state='CLOSED'") or 0
-            out["surfaces"].append(_surface("agent_shadow", n, d, d,
+            d = _scalar(at, "SELECT COUNT(DISTINCT date(at,'unixepoch')) FROM agent_look WHERE levels_json IS NOT NULL") or 0
+            m = _scalar(at, "SELECT COUNT(*) FROM agent_order WHERE state='CLOSED'") or 0
+            out["surfaces"].append(_surface("agent_shadow", n, d, m,
                                             "mature = closed paper trades; PASS rows shadowable only since levels capture 2026-12-05"))
         finally:
             at.close()
