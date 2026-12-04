@@ -3264,9 +3264,6 @@ def query_local_llm(
             template_kwargs = {}
             if disable_thinking:
                 template_kwargs["enable_thinking"] = False
-                template_kwargs["reasoning_effort"] = "none"
-            elif reasoning_effort:
-                template_kwargs["reasoning_effort"] = reasoning_effort
             if template_kwargs:
                 extra_body["chat_template_kwargs"] = template_kwargs
 

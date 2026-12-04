@@ -115,6 +115,8 @@ def run_deep_research(
         # Every LLM helper in this process (grounded planner, drift check, contract writer)
         # reads this flag and routes to the external provider.
         os.environ["DEEP_RESEARCH_CLOUD"] = "1"
+    elif force_local:
+        os.environ["FORCE_LOCAL_WRITER"] = "1"
 
     import time
     from src.tracking.watch_manager import record_research_timing

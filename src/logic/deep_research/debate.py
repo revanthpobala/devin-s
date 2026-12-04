@@ -124,7 +124,7 @@ def run_debate(
         hash_target = debate_payload
     payload_hash = hashlib.sha256(hash_target.encode("utf-8")).hexdigest()[:16]
 
-    if cache_file.exists():
+    if cache_file.exists() and not os.getenv("FORCE_REDO_DEBATE"):
         try:
             d = json.loads(cache_file.read_text(encoding="utf-8"))
             if d.get("payload_hash") == payload_hash and str(d.get("bull_case") or "").strip() and str(d.get("bear_case") or "").strip():

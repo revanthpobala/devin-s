@@ -726,8 +726,9 @@ def _llm(system: str, user: str, model_env: str, json_mode: bool, max_tokens: in
     from src.clients.llm_client import query_local_llm
 
     model = os.getenv(model_env) or os.getenv("CHAT_MODEL") or None
+    use_openrouter = os.getenv("FORCE_LOCAL_WRITER", "0").lower() not in ("1", "true", "yes")
     try:
-        return query_local_llm(system_prompt=system, user_prompt=user, json_mode=json_mode, use_openrouter=True,
+        return query_local_llm(system_prompt=system, user_prompt=user, json_mode=json_mode, use_openrouter=use_openrouter,
                                model=model, use_tools=False, max_tokens=max_tokens,
                                reasoning_effort=reasoning or os.getenv("JUDGE_REASONING", "high")) or ""
     except Exception as e:
@@ -775,12 +776,18 @@ def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]]
     tools = [CANDLES_TOOL] + [t for t in TOOLS if t.get("function", {}).get("name") in RESEARCH_TOOLS]
 
     try:
-        client, model, provider = _build_client_and_model(True, model=os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL"))
+        force_local_writer = os.getenv("FORCE_LOCAL_WRITER", "0").lower() in ("1", "true", "yes")
+        client, model, provider = _build_client_and_model(not force_local_writer, model=os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL"))
         client.max_retries = 0  # SDK's two slow retries become one fast manual retry below
     except Exception as e:
         logger.warning(f"writer client unavailable: {e}")
         return ""
-    extra = {"reasoning": {"effort": reasoning or os.getenv("JUDGE_REASONING", "high")}} if provider == "openrouter" else {}
+    if provider == "openrouter":
+        extra = {"reasoning": {"effort": reasoning or os.getenv("JUDGE_REASONING", "high")}}
+    elif provider == "local":
+        extra = {"cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}}
+    else:
+        extra = {}
     timeout = float(os.getenv("WRITER_TIMEOUT", "180") or 180)
     from src.logic.anti_hallucination import ensure_anti_hallucination_directive
 
@@ -812,14 +819,19 @@ def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]]
         if provider == "openrouter":
             extra = {"reasoning": {"effort": "low"}}
         logger.info(f"[{ticker}] ⚡ Wrap-up requested — external writer finalizing JSON immediately (0 extra tool rounds).")
-    for rnd in range(max_rounds + 1):
+    force_json_now = False
+    for rnd in range(max_rounds + 2):
+        if rnd > max_rounds and not force_json_now:
+            break
         kw: Dict[str, Any] = {"model": model, "messages": msgs, "temperature": 0.0, "max_tokens": max_out, "seed": 42}
         if extra:
             kw["extra_body"] = extra
         if timeout:
             kw["timeout"] = timeout
-        if rnd < max_rounds:
+        if rnd < max_rounds and not force_json_now:
             kw["tools"] = tools
+        elif provider == "local":
+            kw["response_format"] = {"type": "json_object"}
         choice = _call(kw)
         if choice is None:
             return ""
@@ -855,6 +867,11 @@ def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]]
             continue
         content = msg.content or ""
         finish = getattr(choice, "finish_reason", None)
+        if "<tool_call>" in content and not force_json_now:
+            msgs.append({"role": "assistant", "content": content})
+            msgs.append({"role": "user", "content": "Do not output raw <tool_call> XML. Output ONLY the final JSON object now."})
+            force_json_now = True
+            continue
         if finish == "stop" and content.strip():
             return content
         logger.warning(f"[{ticker}] writer finish_reason={finish} content={len(content)} chars; "
@@ -1216,7 +1233,8 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
         wi_masked = _MASK.sub(lambda x: " " * len(x.group(0)), str(obj.get("wrong_if") or ""))
         for m in _NUM.finditer(wi_masked):
             if (m.end() < len(wi_masked) and wi_masked[m.end()] in "%BMKT-") \
-                    or _NOT_PRICE.match(wi_masked, m.end()):
+                    or _NOT_PRICE.match(wi_masked, m.end()) \
+                    or re.search(r"\b(?:RVOL|R:R|RR|RSI\d*|ATR)\s*(?:[<>]=?|=|:|at)?\s*$", wi_masked[:m.start()], re.I):
                 continue
             n = float(m.group(1).replace(",", ""))
             if side == SIDE_SHORT:
@@ -1309,6 +1327,33 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 )
         if fill_low < p["stop"] and kind != "NEXT_OPEN":
             rr = (fill_low - p["target_1"]) / (p["stop"] - fill_low)
+            _rrl_s = reg.get("RR_CEILING_LIMIT") or {}
+            if (round(rr, 2) < floor and kind in ("ZONE", "LIMIT") and _rrl_s.get("price") and close and fill_low > close + PRICE_TOL
+                    and fill_low < _rrl_s["price"] <= fill_high + PRICE_TOL):
+                withheld.append(f"entry low trimmed {fill_low:.2f} -> {_rrl_s['price']:.2f} (RR_CEILING_LIMIT): "
+                                f"R:R at the short zone low was {rr:.2f} < {floor:g}")
+                L["entry_low"] = dict(_rrl_s, level="RR_CEILING_LIMIT")
+                p["entry_low"] = fill_low = _rrl_s["price"]
+                if isinstance(obj.get("entry"), dict):
+                    obj["entry"]["low"] = "RR_CEILING_LIMIT"
+                rr = (fill_low - p["target_1"]) / (p["stop"] - fill_low)
+            if round(rr, 2) < floor and rr < floor - 1e-9 and atr and (L.get("stop") or {}).get("level") == "DYNAMIC_SHORT_STRUCTURAL_STOP":
+                _atr_ceil_px = (reg.get("ATR_CEILING_STOP") or {}).get("price") or 0.0
+                _std_min_s = round(fill_high + STOP_ATR_MIN * atr, 2)
+                _rr_cs = [(_px, _nm, _lvl) for _nm, _lvl in reg.items()
+                          for _px in [(_lvl or {}).get("price")]
+                          if _px and _std_min_s - PRICE_TOL <= _px < p["stop"] - PRICE_TOL and _px > fill_low
+                          and (_nm == "RR_CEILING_STOP" or (_atr_ceil_px and _px >= _atr_ceil_px - PRICE_TOL))
+                          and round((fill_low - p["target_1"]) / (_px - fill_low), 2) >= floor]
+                if _rr_cs:
+                    _px, _nm, _lvl = max(_rr_cs, key=lambda c: c[0])
+                    withheld.append(f"stop snapped DYNAMIC_SHORT_STRUCTURAL_STOP -> {_nm} ({p['stop']:.2f} -> {_px:.2f}): "
+                                    f"R:R at the entry low was {rr:.2f} < {floor:g} with the wider stop")
+                    _sync_snapped_stop_prose(obj, "DYNAMIC_SHORT_STRUCTURAL_STOP", p["stop"], _nm)
+                    L["stop"] = dict(_lvl, level=_nm)
+                    p["stop"] = _px
+                    obj["stop"] = _nm
+                    rr = (fill_low - p["target_1"]) / (p["stop"] - fill_low)
             res["rr_at_entry"] = round(rr, 2)
             if round(rr, 2) < floor and rr < floor - 1e-9:
                 fails.append(f"R:R {rr:.2f} at the entry low below the floor {floor:g}")
@@ -1402,6 +1447,36 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 )
         if fill_high > p["stop"] and kind != "NEXT_OPEN":
             rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
+            _rrl = reg.get("RR_FLOOR_LIMIT") or {}
+            if (round(rr, 2) < floor and kind in ("ZONE", "LIMIT") and _rrl.get("price") and close and fill_high < close - PRICE_TOL
+                    and fill_low - PRICE_TOL <= _rrl["price"] < fill_high - PRICE_TOL):
+                # The zone top sits above the highest entry that reaches the floor: trim it to RR_FLOOR_LIMIT.
+                withheld.append(f"entry high trimmed {fill_high:.2f} -> {_rrl['price']:.2f} (RR_FLOOR_LIMIT): "
+                                f"R:R at the zone top was {rr:.2f} < {floor:g}")
+                L["entry_high"] = dict(_rrl, level="RR_FLOOR_LIMIT")
+                p["entry_high"] = fill_high = _rrl["price"]
+                if isinstance(obj.get("entry"), dict):
+                    obj["entry"]["high"] = "RR_FLOOR_LIMIT"
+                rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
+            if round(rr, 2) < floor and rr < floor - 1e-9 and atr and (L.get("stop") or {}).get("level") == "DYNAMIC_STRUCTURAL_STOP":
+                # The entry was sized for the ATR-floor stop; a wider structural stop only breaks that pairing.
+                # Snap to the tightest legal ladder stop that clears the floor (never tighter than the noise floor).
+                _atr_flr_px = (reg.get("ATR_FLOOR_STOP") or {}).get("price") or 0.0
+                _std_max_l = round(fill_low - STOP_ATR_MIN * atr, 2)
+                _rr_c = [(_px, _nm, _lvl) for _nm, _lvl in reg.items()
+                         for _px in [(_lvl or {}).get("price")]
+                         if _px and p["stop"] + PRICE_TOL < _px <= _std_max_l + PRICE_TOL and fill_high > _px
+                         and (_nm == "RR_FLOOR_STOP" or (_atr_flr_px and _px <= _atr_flr_px + PRICE_TOL))
+                         and round((p["target_1"] - fill_high) / (fill_high - _px), 2) >= floor]
+                if _rr_c:
+                    _px, _nm, _lvl = min(_rr_c, key=lambda c: c[0])
+                    withheld.append(f"stop snapped DYNAMIC_STRUCTURAL_STOP -> {_nm} ({p['stop']:.2f} -> {_px:.2f}): "
+                                    f"R:R at the entry high was {rr:.2f} < {floor:g} with the wider stop")
+                    _sync_snapped_stop_prose(obj, "DYNAMIC_STRUCTURAL_STOP", p["stop"], _nm)
+                    L["stop"] = dict(_lvl, level=_nm)
+                    p["stop"] = _px
+                    obj["stop"] = _nm
+                    rr = (p["target_1"] - fill_high) / (fill_high - p["stop"])
             res["rr_at_entry"] = round(rr, 2)
             if round(rr, 2) < floor and rr < floor - 1e-9:
                 fails.append(f"R:R {rr:.2f} at the entry high below the floor {floor:g}")
@@ -3479,6 +3554,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                 if not (
                     w.startswith("stop snapped ")
                     or w.startswith("ENTER downgraded to ARMED")
+                    or w.startswith("entry high trimmed ")
+                    or w.startswith("entry low trimmed ")
                     or w.startswith("ex_earnings")
                     or (w.startswith("scenarios[") and ": normalized (" in w)
                     or (had_snap and "cites engine R:R at market" in w)
@@ -3519,6 +3596,23 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                         f"\"stop\": \"{rec_key}\" (${rec_px:.2f}) — or if R:R at '{rec_key}' is below {_floor_of():g}, "
                         + fallback_instr
                     )
+            if not manage and any("below the floor" in f for f in fails):
+                from src.logic.scenario_plans import _rr_floor as _rr_floor_of
+
+                _short = side == SIDE_SHORT
+                _lim_k, _stp_k = ("RR_CEILING_LIMIT", "RR_CEILING_STOP" if "RR_CEILING_STOP" in reg else "ATR_CEILING_STOP") if _short \
+                    else ("RR_FLOOR_LIMIT", "RR_FLOOR_STOP" if "RR_FLOOR_STOP" in reg else "ATR_FLOOR_STOP")
+                _lim, _stp = (reg.get(_lim_k) or {}).get("price"), (reg.get(_stp_k) or {}).get("price")
+                _t1 = (reg.get(str((obj or {}).get("target_1") or "")) or {}).get("price")
+                if _lim and _stp and _t1:
+                    _rr_fix = (_lim - _t1) / (_stp - _lim) if _short else (_t1 - _lim) / (_lim - _stp)
+                    if round(_rr_fix, 2) >= _rr_floor_of():
+                        _ent = f"entry.low AND entry.high = \"{_lim_k}\"" if _short else f"entry.high = \"{_lim_k}\" (entry.low may stay)"
+                        note += (
+                            f"\n\nR:R FIX (code-computed): your entry/stop pair does not clear the {_rr_floor_of():g} floor. Set {_ent} (${_lim:.2f}) "
+                            f"and \"stop\": \"{_stp_k}\" (${_stp:.2f}); with your target_1 that gives R:R {_rr_fix:.2f}. "
+                            f"Do NOT pair a DYNAMIC_* stop with this entry — it is wider than the stop {_lim_k} was computed for."
+                        )
             if manage and any("below the floor" in f for f in fails):
                 note += (
                     "\n\nMANAGE MODE R:R FIX: the standalone entry zone does not clear the R:R floor, so switch "
