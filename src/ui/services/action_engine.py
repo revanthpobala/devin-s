@@ -136,7 +136,8 @@ def get_bat_signal(opportunities: Optional[List[Dict[str, Any]]] = None,
         logger.debug(f"Bat signal holdings failed: {e}")
         holdings = {}
 
-    in_zone = [o for o in opportunities if o.get("in_zone")]
+    triggerable = [o for o in opportunities if o.get("is_actionable") is True]
+    in_zone = [o for o in triggerable if o.get("in_zone")]
     # D1: conviction is a trailing label, never a signal. The high-conviction count is
     # display-only context on the board — no posture, gate or directive reads it, so an
     # LLM's self-score cannot steer anything. The conviction values here arrive capped
@@ -160,13 +161,14 @@ def get_bat_signal(opportunities: Optional[List[Dict[str, Any]]] = None,
     posture = _posture(regime, in_zone, len(held_in_zone), len(blackout))
 
     counts = {
-        "actionable": len(opportunities),
+        "actionable": len(triggerable),
         "in_zone": len(in_zone),
         "high_conviction": len(high_conv),
         "coiling": len(coiling),
         "held_in_zone": len(held_in_zone),
         "open_positions": len(open_positions),
         "earnings_blackout": len(blackout),
+        "shadow_candidates": sum(1 for o in opportunities if o.get("needs_deep_research")),
     }
 
     parts = []

@@ -768,6 +768,7 @@ def _build_today_payload_sync(force: bool = False) -> Dict[str, Any]:
             "deep_done": sum(1 for sym in alert_map.keys() if _has_deep_report(sym, today_str)),
             "actionable": len(actionable),
             "screener_actionable": sum(1 for o in top_opportunities if o.get("is_actionable")),
+            "executable": sum(1 for o in top_opportunities if o.get("is_actionable") and not o.get("needs_deep_research")),
         },
         "coverage": {
             "found_count": len(found_rows) if found_rows else 0,

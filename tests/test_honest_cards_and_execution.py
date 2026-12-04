@@ -52,13 +52,13 @@ def test_coil_with_stop_above_entry_rejected():
 
 
 def test_screener_coil_never_high_conviction():
-    """Verify that screener coils without Data Window measurements are never labeled HIGH_CONVICTION."""
-    # Test opportunity service on dummy or empty data
+    """Screener coils are shadow rows: never executable or high-conviction before deep research."""
     items = collect_active_deep_research_opportunities(lookback_days=1)
     for it in items:
-        source = it.get("source")
-        if source == "SCREENER_COIL":
-            assert it.get("state") == "SCREENER_UNMEASURED"
+        if it.get("stage") == "SCREENER_COIL":
+            assert it.get("needs_deep_research") is True
+            assert it.get("is_actionable") is not True
+            assert it.get("opportunity_state") != "TAKE_NOW"
             assert it.get("badge") != "HIGH CONVICTION"
             assert it.get("conviction") is None
 

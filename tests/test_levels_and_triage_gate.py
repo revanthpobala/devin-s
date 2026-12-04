@@ -22,6 +22,7 @@ def _dw(entry, stop, target, close, **extra):
         "Long Stop Loss": stop,
         "Long Target": target,
         "close": close,
+        "time": datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d"),
         "Zone RR Flags Pack": 1,
         "Signal Pack": 36,
         "Action Long Code": 1,
@@ -95,21 +96,25 @@ def test_goog_style_coil_capped_at_watch(coil):
 
 
 def test_coil_with_dw_levels_missing_capped_at_watch(coil):
-    dw = _dw(100.0, 95.0, 115.0, 100.0)
+    dw = _dw(100.0, 93.75, 115.0, 100.0)
     del dw["Long Target"]
-    row = coil(_candidate("AAA", 100.0, 95.0, 115.0, 120.0, 5.0, 100.0), dw, 100.0)
+    row = coil(_candidate("AAA", 100.0, 93.75, 115.0, 120.0, 5.0, 100.0), dw, 100.0)
     assert row["opportunity_state"] == "WATCH"
     assert any("missing" in r for r in row["gate_reasons"])
+    assert row["trade_state"]["state"] == "NO_TRADE"
 
 
-def test_coil_agreeing_with_dw_can_take_now(coil):
+def test_coil_agreeing_with_dw_is_shadow_until_deep_research(coil):
     row = coil(
-        _candidate("AAA", 100.0, 95.0, 115.0, 120.0, 5.0, 100.0),
-        _dw(100.0, 95.0, 115.0, 100.0),
+        _candidate("AAA", 100.0, 93.75, 115.0, 120.0, 5.0, 100.0),
+        _dw(100.0, 93.75, 115.0, 100.0),
         100.0,
     )
-    assert row["opportunity_state"] == "TAKE_NOW"
-    assert row["is_actionable"] is True
+    assert row["opportunity_state"] == "NEEDS_DEEP_RESEARCH"
+    assert row["is_actionable"] is False
+    assert row["needs_deep_research"] is True
+    assert any("deep research required" in r for r in row["gate_reasons"])
+    assert row["trade_state"]["state"] == "NO_TRADE"
 
 
 @pytest.fixture
@@ -165,3 +170,80 @@ def test_deferred_zero_priced_options_plan_does_not_reject_share_plan():
             "options_plan": {"actionable": False, "structure": "BULL_CALL_SPREAD", "max_loss": 0.0, "max_profit": 0.0}}
     _, reasons = validate_levels(plan, {"close": 72.0}, "LONG", ticker="T", date_str="2026-10-25")
     assert not any("options geometry" in r for r in reasons)
+
+
+def test_stale_datawindow_cannot_validate_shadow_row(coil):
+    stale_dw = _dw(100.0, 93.75, 115.0, 100.0, time="2026-01-01")
+    row = coil(
+        _candidate("AAA", 100.0, 93.75, 115.0, 120.0, 5.0, 100.0),
+        stale_dw,
+        100.0,
+    )
+    assert row["dw_measurement_state"] == "STALE"
+    assert row["is_actionable"] is False
+    assert row["opportunity_state"] == "NEEDS_DEEP_RESEARCH"
+    assert any("stale Data Window" in r for r in row["gate_reasons"])
+    assert row["trade_state"]["state"] == "NO_TRADE"
+
+
+def test_deep_research_row_can_take_now_with_fresh_agreeing_datawindow(tmp_path, monkeypatch):
+    today = datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
+    reports = tmp_path / "reports" / today
+    reports.mkdir(parents=True)
+    wl = {
+        "verdict": "STALK",
+        "actionable": True,
+        "side": "LONG",
+        "shares_plan": {
+            "entry_type": "LIMIT",
+            "side": "LONG",
+            "entry_zone_low": 100.0,
+            "entry_zone_high": 105.0,
+            "tactical_stop": 95.0,
+            "target_1": 120.0,
+            "target_2": 130.0,
+        },
+        "options_plan": {"structure": "NONE", "summary": "None"},
+        "invalidation": {"condition": "DAILY_CLOSE_BELOW", "price_level": 95.0, "rationale": "Floor"},
+    }
+    (reports / "MSFT_arbitration.md").write_text(
+        "## ⚖️ THE JUDGE'S FINAL RULING\n\n```json:watch_levels\n" + json.dumps(wl) + "\n```",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    dw = _dw(102.0, 95.0, 120.0, 102.0)
+    with patch.object(opp, "get_current_prices_batch", return_value={"MSFT": 102.0}), \
+         patch("src.data.datawindow_loader.load_datawindow", return_value=dw):
+        rows = opp._collect_opportunities_uncached(lookback_days=1)
+
+    assert rows, "deep-research arbitration row was not collected"
+    row = rows[0]
+    assert row["stage"] == "DEEP_RESEARCH"
+    assert row["needs_deep_research"] is False
+    assert row["dw_measurement_state"] == "FRESH"
+    assert row["is_actionable"] is True
+    assert row["opportunity_state"] == "TAKE_NOW"
+
+
+def test_datawindow_freshness_counts_trading_days_not_calendar_days():
+    dw = _dw(100.0, 93.75, 115.0, 100.0, time="2026-11-27")  # Friday
+    state, bar_date, age, reason = opp._dw_measurement_state(dw, "2026-11-30")  # Monday
+    assert (state, bar_date, age, reason) == ("FRESH", "2026-11-27", 1, None)
+
+
+def test_future_datawindow_measurement_fails_closed():
+    dw = _dw(100.0, 93.75, 115.0, 100.0, time="2026-12-01")
+    state, bar_date, age, reason = opp._dw_measurement_state(dw, "2026-11-30")
+    assert state == "UNKNOWN"
+    assert bar_date == "2026-12-01"
+    assert age is None
+    assert "future Data Window measurement" in reason
+
+
+def test_only_rr_and_zone_failures_are_price_fixable():
+    f = opp._only_price_fixable_failures
+    assert f(["RR@mkt 1.2 < 1.5 floor", "not in the long zone"])
+    assert not f(["stop width 0.6 ATR < 1.25 floor (inside noise)"])
+    assert not f(["R:R at market undefined from Data Window levels"])
+    assert not f(["not PB funnel", "not in the long zone"])
+    assert not f([])

@@ -250,6 +250,49 @@ def _report_age_days(report_date, now) -> int:
         return 0
 
 
+_DW_MAX_MEASUREMENT_AGE_DAYS = 1
+
+
+def _dw_measurement_state(dw: Optional[Dict[str, Any]], plan_date: Any) -> Tuple[str, Optional[str], Optional[int], Optional[str]]:
+    """(state, bar_date, age_days, rejection_reason) for execution measurement freshness.
+
+    `load_datawindow()` deliberately falls back through historical folders for research context.
+    Execution cannot use that fallback blindly: a today-dated screener row measured on a weeks-old
+    bar is unmeasured today. Age is relative to the plan date, so a yesterday plan measured on its
+    own bar remains valid; missing measurement dates fail closed.
+    """
+    if not isinstance(dw, dict) or not dw:
+        return "MISSING", None, None, "no Data Window measurement"
+    raw_bar = None
+    for key in ("time", "date", "Date", "Time", "bar_date"):
+        raw = str(dw.get(key) or "").strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+            raw_bar = raw[:10]
+            break
+    if not raw_bar:
+        return "UNKNOWN", None, None, "Data Window measurement date unknown"
+    try:
+        from src.utils.market_calendar import trading_days_between
+        plan_d = datetime.strptime(str(plan_date)[:10], "%Y-%m-%d").date()
+        bar_d = datetime.strptime(raw_bar, "%Y-%m-%d").date()
+        if bar_d > plan_d:
+            return "UNKNOWN", raw_bar, None, f"future Data Window measurement (bar {raw_bar}, plan date {str(plan_date)[:10]})"
+        age = trading_days_between(bar_d, plan_d)
+    except Exception:
+        return "UNKNOWN", raw_bar, None, "Data Window measurement date unknown"
+    if age > _DW_MAX_MEASUREMENT_AGE_DAYS:
+        return (
+            "STALE", raw_bar, age,
+            f"stale Data Window measurement (bar {raw_bar}, {age}d older than plan date {str(plan_date)[:10]})",
+        )
+    return "FRESH", raw_bar, age, None
+
+
+def _only_price_fixable_failures(reasons: Optional[List[str]]) -> bool:
+    rs = list(reasons or [])
+    return bool(rs) and all(str(r).startswith("RR@mkt") or str(r).startswith("not in the") for r in rs)
+
+
 _OPPS_REFRESHING = threading.Lock()
 _REPORT_ARTIFACT_CACHE: Dict[Tuple[str, float], Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]] = {}
 
@@ -704,6 +747,12 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
         # 1. Authoritative Data Window Search across triage, raw, _DEEP_RESEARCH, and force dirs
         dw = dw_map.get((sym, str(d_str)))
+        dw_state, dw_bar_date, dw_age_days, dw_reject_reason = _dw_measurement_state(dw, d_str)
+        s["dw_bar_date"] = dw_bar_date
+        s["dw_age_days"] = dw_age_days
+        s["dw_measurement_state"] = dw_state
+        if dw and dw_reject_reason:
+            dw = None
 
         # 2. Calculate distance and in-zone status
         in_zone = False
@@ -901,7 +950,7 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
 
             # Honest PB messaging (Task f3): limit price only when RR/zone is sole blocker
             has_pb_fail = any("PB funnel" in f for f in fails)
-            only_rr_or_zone_fail = all(("RR" in f or "floor" in f or "zone" in f) for f in fails) if fails else False
+            only_rr_or_zone_fail = _only_price_fixable_failures(fails)
             
             if has_pb_fail:
                 s["pb_message"] = "needs PB; waiting for price will not fix it"
@@ -911,11 +960,29 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                 s["wait_for"] = None
         elif s.get("stage") == "SCREENER_COIL":
             s["is_actionable"] = False
-            s["gate_reasons"] = ["Awaiting Data Window measurement"]
+            s["gate_reasons"] = [dw_reject_reason or "Awaiting Data Window measurement"]
             s["wait_for"] = None
         else:
             s["is_actionable"] = False
-            s["gate_reasons"] = s.get("gate_reasons") or ["No Data Window available to evaluate gate"]
+            s["gate_reasons"] = s.get("gate_reasons") or [dw_reject_reason or "No Data Window available to evaluate gate"]
+            s["wait_for"] = None
+
+        if dw_reject_reason and dw_state in ("STALE", "UNKNOWN"):
+            reasons = list(s.get("gate_reasons") or [])
+            if not any("Data Window measurement" in str(r) for r in reasons):
+                reasons.insert(0, dw_reject_reason)
+            s["gate_reasons"] = reasons
+
+        # Execution policy is stricter than the technical measurement gate: screener/PEAD rows
+        # are shadow candidates until deep research produces an arbitration artifact.
+        requires_deep_research = bool(s.get("needs_deep_research")) or s.get("stage") != "DEEP_RESEARCH"
+        if requires_deep_research:
+            reasons = list(s.get("gate_reasons") or [])
+            if not any("deep research" in str(r).lower() for r in reasons):
+                reasons.insert(0, "deep research required before execution")
+            s["is_actionable"] = False
+            s["gate_reasons"] = reasons
+            s["limit_price"] = None
             s["wait_for"] = None
 
         # Opportunity State classification
@@ -932,6 +999,10 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
             s["state_label"] = f"👀 WATCH, {s['level_mismatch']}"
             s["priority_tier"] = 5
             s["wait_for"] = None
+        elif requires_deep_research:
+            s["opportunity_state"] = "NEEDS_DEEP_RESEARCH"
+            s["state_label"] = "🔬 NEEDS DEEP RESEARCH" + (" · in zone" if in_zone else "")
+            s["priority_tier"] = 3 if in_zone else 5
         elif in_zone and s.get("is_actionable"):
             s["opportunity_state"] = "TAKE_NOW"
             s["state_label"] = "✅ TAKE NOW (gate passed)"
@@ -1015,8 +1086,17 @@ def _collect_opportunities_uncached(lookback_days: int = 3) -> List[Dict[str, An
                     f"🛡️ High Vol ({atr_pct}% daily ATR): prefer 30-45 DTE Call Spread (1R max debit, immune to whipsaw stops) over shares"
                 ]
 
-        s["trade_state"] = trade_state(spot, e_low, e_high, stop, t1, atr_val or None, side=s.get("side") or "LONG",
-                                       fade=(dw or {}).get("fade_long") if dw else None, in_zone_now=in_zone)
+        ts_reasons = list(s.get("gate_reasons") or [])
+        ts_gate_rejected = bool(
+            requires_deep_research
+            or (ts_reasons and not _only_price_fixable_failures(ts_reasons))
+            or (not s.get("is_actionable") and not ts_reasons)
+        )
+        s["trade_state"] = trade_state(
+            spot, e_low, e_high, stop, t1, atr_val or None, side=s.get("side") or "LONG",
+            gate_rejected=ts_gate_rejected, reasons=ts_reasons,
+            fade=(dw or {}).get("fade_long") if dw else None, in_zone_now=in_zone, rr_min=active_floor,
+        )
         processed.append(s)
 
     # Automatic Beta-Hedge Pairing when SPY <= 20 EMA: pair Long RS Leaders (+2.27% stock-selection alpha)
