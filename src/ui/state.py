@@ -137,6 +137,21 @@ def init_db(existing_conn: Optional[sqlite3.Connection] = None):
         except Exception:
             pass
         c.execute("""
+            CREATE TABLE IF NOT EXISTS copilot_turn_meta (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                ticker TEXT,
+                provider TEXT,
+                model TEXT,
+                latency_ms REAL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                tools TEXT,
+                path TEXT,
+                created_at TEXT NOT NULL
+            );
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS copilot_chat_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,

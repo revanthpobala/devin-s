@@ -208,6 +208,30 @@ def get_chat_llm_config() -> dict:
     }
 
 
+def _save_turn_meta(session_id: str, ticker: str, provider: str, model: str,
+                    latency_ms: float, tools: list, path: str = "stream"):
+    """Forward-only telemetry per copilot turn. Never raises — telemetry must not break chat."""
+    try:
+        import json as _json
+        import sqlite3 as _sq
+        from datetime import datetime as _dt
+
+        from src.ui.state import db_path as _dbp
+        conn = _sq.connect(str(_dbp()), timeout=10.0)
+        try:
+            conn.execute(
+                "INSERT INTO copilot_turn_meta (session_id, ticker, provider, model, latency_ms,"
+                " prompt_tokens, completion_tokens, tools, path, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (session_id, ticker, provider or "", model or "", round(latency_ms or 0, 1), None, None,
+                 _json.dumps([t.get("name", t) if isinstance(t, dict) else str(t) for t in (tools or [])]),
+                 path, _dt.now().isoformat(timespec="seconds")))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
 def _save_chat_turn(session_id: str, ticker: str, date_str: str, role: str, content: str):
     """Saves a chat message turn directly to SQLite database."""
     try:
@@ -1102,6 +1126,9 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                     yield f"data: {json.dumps({'replace_content': complete_answer})}\n\n"
                 elif footer:
                     yield f"data: {json.dumps({'token': footer})}\n\n"
+                _save_turn_meta(session_id, ticker_u, chat_cfg.get("provider"), locals().get("model_name"),
+                                (time.monotonic() - stream_t0) * 1000 if "stream_t0" in dir() else total_tool_ms,
+                                all_executed_tool_records)
                 yield f"data: {json.dumps({'done': True, 'session_id': session_id, 'tools': all_executed_tool_records, 'total_ms': total_tool_ms})}\n\n"
                 yield "data: [DONE]\n\n"
             except Exception as stream_err:
