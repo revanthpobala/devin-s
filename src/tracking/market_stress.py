@@ -115,7 +115,14 @@ def fetch_history(session: str) -> Dict[str, Any]:
 def _closes(hist: Dict[str, Any]):
     import pandas as pd
 
-    return pd.DataFrame({s: d["close"] for s, d in hist.items()}).sort_index().ffill()
+    df = pd.DataFrame({s: d["close"] for s, d in hist.items()}).sort_index()
+    # A session is real only if the equity market actually traded. ^VIX prints on some equity
+    # holidays (Thanksgiving 2026-11-26 had a VIX bar and nothing else); outer-join + ffill would
+    # otherwise manufacture a phantom session of stale prices that shifts every rolling lookback.
+    eq_cols = [c for c in ("QQQ", "^NDX", "SPY") if c in df.columns]
+    if eq_cols:
+        df = df[df[eq_cols].notna().any(axis=1)]
+    return df.ffill()
 
 
 # ---------------------------------------------------------------- daily score

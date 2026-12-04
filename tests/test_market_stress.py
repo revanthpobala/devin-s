@@ -143,3 +143,28 @@ def test_run_full_components_have_no_missing(tmp_path, monkeypatch):
     monkeypatch.setattr("src.tracking.notification_center.add", lambda *a, **k: None)
     cur = ms.run({}, None, session="2013-06-14", queue=False)
     assert cur["missing_components"] == [] and cur["src"] == "live"
+
+
+def test_phantom_vix_only_session_dropped(tmp_path, monkeypatch):
+    """A date where only ^VIX prints (equity holiday) must not become a session."""
+    monkeypatch.setattr(ms.config, "BASE_DIR", tmp_path)
+    px = _px()
+    extra = pd.DataFrame({"close": [25.0]}, index=pd.Index(["2013-11-28"]))  # Thanksgiving
+    hist = {s: pd.DataFrame({"close": px[s]}) for s in px.columns}
+    hist["^VIX"] = pd.concat([hist["^VIX"], extra]).sort_index()
+    monkeypatch.setattr(ms, "fetch_history", lambda session: hist)
+    monkeypatch.setattr("src.tracking.notification_center.add", lambda *a, **k: None)
+    cur = ms.run({}, None, session="2013-06-14", queue=False)
+    # the phantom date is well inside the window; if it survived, the score series would index it
+    df = ms._closes(hist)
+    assert "2013-11-28" not in [str(i)[:10] for i in df.index]
+
+
+def test_early_history_kept_when_only_ndx_exists(tmp_path, monkeypatch):
+    """Pre-1999 rows have no QQQ; they must survive on ^NDX or SPY."""
+    idx = pd.bdate_range("1992-01-02", periods=30)
+    hist = {}
+    for s in ("^NDX", "SPY", "^VIX"):
+        hist[s] = pd.DataFrame({"close": range(30)}, index=idx)
+    df = ms._closes(hist)
+    assert len(df) == 30  # nothing dropped: equity index bars are real sessions
