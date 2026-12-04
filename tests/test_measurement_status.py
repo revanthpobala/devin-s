@@ -1,0 +1,21 @@
+"""measurement_status: read-only registry of what may be read now, using immutable connections."""
+from src.tracking.measurement_status import report
+
+
+def test_report_structure_against_live_data():
+    r = report()
+    assert r["min_read"] == 30 and r["min_dates"] == 10
+    names = {s["surface"] for s in r["surfaces"]}
+    assert "research_scorecard" in names and "market_stress_ledger" in names
+    for s in r["surfaces"]:
+        assert set(s) >= {"surface", "rows", "dates", "mature", "read", "note"}
+        assert isinstance(s["read"], bool)
+
+
+def test_read_flag_math():
+    # rows >= 30 AND dates >= 10, nothing else decides the flag
+    from src.tracking.measurement_status import _surface
+    assert _surface("x", 30, 10, 0)["read"]
+    assert not _surface("x", 29, 100, 0)["read"]
+    assert not _surface("x", 100, 9, 0)["read"]
+    assert not _surface("x", None, None, None)["read"]

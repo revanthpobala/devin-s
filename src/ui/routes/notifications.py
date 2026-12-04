@@ -106,6 +106,12 @@ def _build_trust():
     try:
         rep = build_trust_report(load_rows())
         try:
+            from src.tracking.measurement_status import report as measurement_report
+
+            rep["measurement"] = measurement_report()
+        except Exception as e_ms:
+            rep["measurement"] = {"error": str(e_ms)}
+        try:
             from src.tracking.counterfactual import policy_report
 
             rep["components"] = {"scorecard": component_scorecard(load_component_rows()), "entry_policy": policy_report()}
