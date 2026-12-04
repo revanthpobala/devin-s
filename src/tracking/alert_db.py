@@ -311,6 +311,20 @@ def init_alert_db():
 
             cursor.execute(
                 """
+                CREATE TABLE IF NOT EXISTS veto_exit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    ts TEXT NOT NULL,
+                    price REAL,
+                    stop REAL,
+                    reason TEXT,
+                    trade_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            cursor.execute(
+                """
                 CREATE TABLE IF NOT EXISTS ignored_emails (
                     email_id TEXT PRIMARY KEY,
                     subject TEXT,
@@ -805,6 +819,22 @@ def sync_position(symbol: str, position_data: Dict[str, Any]):
                 ),
             )
             conn.commit()
+
+
+def record_veto_exit(symbol: str, price=None, stop=None, reason: str = "", trade_id: str = "") -> None:
+    """One row per vetoed TradingView exit. Forward-only collector: the veto audit needs the price path
+    after each veto, and that path does not exist unless the veto moment itself is recorded."""
+    try:
+        init_alert_db()
+        with _get_connection() as conn:
+            conn.execute(
+                "INSERT INTO veto_exit_log (symbol, ts, price, stop, reason, trade_id, created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                ((symbol or "").strip().upper(), get_eastern_now().isoformat(), price, stop,
+                 (reason or "")[:500], trade_id or "", get_eastern_now().isoformat()))
+            conn.commit()
+    except Exception as e:
+        logger.debug("record_veto_exit failed for %s: %s", symbol, e)
 
 
 def record_trade_event(event: Dict[str, Any]) -> int:

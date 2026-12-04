@@ -920,6 +920,14 @@ class PositionManager:
                 last_eval=f"🛡️ VETOED TV EXIT: {decision['reason']}",
                 last_eval_at=_now_iso(),
             )
+            try:
+                from src.tracking.alert_db import record_veto_exit
+
+                pos = list_open().get(symbol) or {}
+                record_veto_exit(symbol, price=decision.get("current_price"), stop=pos.get("stop"),
+                                 reason=decision.get("reason", ""), trade_id=pos.get("trade_id") or "")
+            except Exception as e:
+                logger.debug(f"[manager] veto exit logging failed for {symbol}: {e}")
         return decision
 
     def rehydrate(self):
