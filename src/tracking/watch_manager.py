@@ -1620,6 +1620,46 @@ def get_superforecasting_stats() -> Dict[str, Any]:
                 "directional_pct": round((row_b["directional_accuracy"] or 0.0) * 100, 1) if row_b else 0.0,
             }
 
+            # Brier skill vs the base rate. Raw Brier comparisons across the two models are invalid
+            # when their outcome base rates differ (verified 2026-12-04: A events hit 78%, B events 84%,
+            # and both models score WORSE than always predicting the base rate). Skill 0 = no better
+            # than predicting the base rate constantly; positive = real calibration.
+            for stats, model in ((model_a_stats, "MODEL_A_PINE"), (model_b_stats, "MODEL_B_INDEPENDENT")):
+                row_br = cursor.execute(
+                    "SELECT AVG(actual_outcome) FROM superforecasting_audits"
+                    " WHERE model_type = ? AND actual_outcome IS NOT NULL", (model,)).fetchone()
+                q = row_br[0] if row_br and row_br[0] is not None else None
+                if q is not None and 0.0 < q < 1.0:
+                    brier_base = q * (1.0 - q)
+                    stats["base_rate"] = round(q, 4)
+                    stats["brier_base_rate"] = round(brier_base, 4)
+                    stats["brier_skill"] = round(1.0 - stats["brier_score"] / brier_base, 4) if brier_base else None
+                else:
+                    stats["base_rate"] = stats["brier_base_rate"] = stats["brier_skill"] = None
+
+            # Paired comparison: only items BOTH models predicted and both resolved. As of 2026-12-04
+            # this set is empty, which is itself the finding — the stats must say so rather than
+            # letting readers compare raw Briers across disjoint event sets.
+            cursor.execute(
+                """
+                SELECT a.ticker, a.report_date, a.horizon_days, a.target_date, a.event_description,
+                       a.brier_score AS a_brier, b.brier_score AS b_brier
+                FROM superforecasting_audits a
+                JOIN superforecasting_audits b
+                  ON a.ticker = b.ticker AND a.target_date = b.target_date
+                 AND a.event_description = b.event_description AND a.model_type != b.model_type
+                WHERE a.model_type = 'MODEL_A_PINE'
+                  AND a.actual_outcome IS NOT NULL AND b.actual_outcome IS NOT NULL
+                """
+            )
+            paired_rows = [dict(r) for r in cursor.fetchall()]
+            if paired_rows:
+                paired = {"n": len(paired_rows),
+                          "a_mean_brier": round(sum(r["a_brier"] for r in paired_rows) / len(paired_rows), 4),
+                          "b_mean_brier": round(sum(r["b_brier"] for r in paired_rows) / len(paired_rows), 4)}
+            else:
+                paired = {"n": 0, "note": "no shared resolved items; raw cross-model Brier comparison is invalid"}
+
             # Recent predictions list
             cursor.execute(
                 """
@@ -1634,6 +1674,7 @@ def get_superforecasting_stats() -> Dict[str, Any]:
             return {
                 "model_a": model_a_stats,
                 "model_b": model_b_stats,
+                "paired": paired,
                 "recent_audits": recent_rows,
             }
 
