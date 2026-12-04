@@ -50,7 +50,11 @@ def _conn() -> sqlite3.Connection:
     conn.execute("CREATE TABLE IF NOT EXISTS agent_order (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER, ticker TEXT, plan_date TEXT,"
                  " state TEXT, kind TEXT, limit_px REAL, stop REAL, t1 REAL, qty INTEGER, risk_usd REAL, created_at TEXT, fill_px REAL,"
                  " filled_at TEXT, exit_px REAL, exit_at TEXT, exit_reason TEXT, r_net REAL, why TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS agent_look (plan_id INTEGER, ticker TEXT, decision TEXT, reason TEXT, at REAL, detail TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS agent_look (plan_id INTEGER, ticker TEXT, decision TEXT, reason TEXT, at REAL, detail TEXT, levels_json TEXT)")
+    try:
+        conn.execute("ALTER TABLE agent_look ADD COLUMN levels_json TEXT")
+    except Exception:
+        pass  # column already present
     return conn
 
 
@@ -162,6 +166,23 @@ def parse(raw: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def _levels_snapshot(p: Dict[str, Any]) -> str:
+    """Levels the agent saw at look time. Without this the shadow study of PASSed plans is impossible:
+    the plan dict is ephemeral and agent_look kept only the verdict."""
+    try:
+        return json.dumps({"entry": p.get("last_price") if (p.get("action") or {}).get("label") == "ACT"
+                           else p.get("entry_zone_high"),
+                           "stop": p.get("tactical_stop"), "t1": p.get("target_1"),
+                           "label": (p.get("action") or {}).get("label")})
+    except Exception:
+        return ""
+
+
+def _insert_look(conn, pid, tk, decision, reason, detail, p=None):
+    conn.execute("INSERT INTO agent_look VALUES (?,?,?,?,?,?,?)",
+                 (pid, tk, decision, reason, time.time(), detail, _levels_snapshot(p) if p else None))
+
+
 def candidates(plans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for p in plans:
@@ -241,7 +262,7 @@ def propose(plans: List[Dict[str, Any]], equity: float, earnings_days: Callable[
             if qty < 1:
                 veto = "no valid entry above the stop"
             if veto:
-                conn.execute("INSERT INTO agent_look VALUES (?,?,?,?,?,?)", (pid, tk, "PASS", veto, time.time(), "rule"))
+                _insert_look(conn, pid, tk, "PASS", veto, "rule", p)
                 continue
             if calls >= max_calls:
                 break
@@ -252,10 +273,10 @@ def propose(plans: List[Dict[str, Any]], equity: float, earnings_days: Callable[
                 logger.warning("agent LLM failed for %s: %s", tk, e)
                 d = None
             if not d:
-                conn.execute("INSERT INTO agent_look VALUES (?,?,?,?,?,?)", (pid, tk, "ERROR", "no usable answer", time.time(), ""))
+                _insert_look(conn, pid, tk, "ERROR", "no usable answer", "", p)
                 continue
             why = f"Technical: {d['technical']} Fundamental: {d['fundamental']} Deciding fact: {d['reason']}"
-            conn.execute("INSERT INTO agent_look VALUES (?,?,?,?,?,?)", (pid, tk, d["decision"], d["reason"], time.time(), why))
+            _insert_look(conn, pid, tk, d["decision"], d["reason"], why, p)
             if d["decision"] != "TAKE":
                 continue
             act = p["action"]["label"] == "ACT"
