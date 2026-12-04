@@ -497,6 +497,7 @@ def _notify(prev: Optional[Dict[str, Any]], cur: Dict[str, Any]) -> None:
 
         nc.add("market_stress", sev, f"Market stress {cur['action']} (score {cur['score']:.0f})",
                f"Session {cur['session']}. Components: " + ", ".join(f"{k} {v:.2f}" for k, v in cur["components"].items())
+               + (f". PARTIAL SCORE — missing: {', '.join(cur['missing_components'])}" if cur.get("missing_components") else "")
                + f". Was {prev.get('action') if prev else 'n/a'}. Label: {cur['label']}.",
                dedupe_key=f"market_stress:{cur['session']}:{cur['action']}")
     except Exception as e:
@@ -541,8 +542,14 @@ def run(bars: Dict[str, List[Dict[str, Any]]], market: Optional[Dict[str, Any]] 
     label = "MEASURED" if (st.get("backtest") or {}).get("verdict") == "MEASURED" else "UNMEASURED"
     vix_now = float(px["^VIX"].dropna().iloc[-1]) if "^VIX" in px else None
     quality = punished_quality(bars) if bars else []
+    missing = [k for k in WEIGHTS if comp.loc[last, k] != comp.loc[last, k]]
+    if missing:
+        # A missing component renormalises the weights over the rest, so the printed score is not the
+        # pre-registered score (2026-11-10: breadth absent in the live run, score printed 77.7 vs ~60 full).
+        logger.warning("market stress partial score: missing components %s on %s", missing, last)
     cur = {"session": session, "as_of_bar": last, "built_at": datetime.now().isoformat(timespec="seconds"),
-           "score": round(float(score[last]), 1), "action": act[last], "label": label,
+           "score": round(float(score[last]), 1), "action": act[last], "label": label, "src": "live",
+           "missing_components": missing,
            "components": {k: round(float(comp.loc[last, k]), 3) for k in WEIGHTS if comp.loc[last, k] == comp.loc[last, k]},
            "score_10d": [round(float(x), 1) for x in score.dropna().tail(10)],
            "vix": round(vix_now, 2) if vix_now else None,
@@ -555,7 +562,8 @@ def run(bars: Dict[str, List[Dict[str, Any]]], market: Optional[Dict[str, Any]] 
                    "Context only; the engine zone and at-market R:R decide entries."}
     cur["queued"] = _queue_quality(quality, cur["action"]) if queue else []
     out_path().write_text(json.dumps(cur, indent=1, default=str), encoding="utf-8")
-    _append_ledger({k: cur[k] for k in ("session", "as_of_bar", "score", "action", "components", "vix", "vix_term")})
+    _append_ledger({k: cur[k] for k in ("session", "as_of_bar", "score", "action", "components", "vix", "vix_term",
+                                        "src", "missing_components")})
     _notify(prev, cur)
     return cur
 

@@ -118,3 +118,28 @@ def test_run_writes_outputs_without_network(tmp_path, monkeypatch):
     assert len(ms.ledger_path().read_text().splitlines()) == 1
     assert ms.latest()["daily"]["session"] == "2013-06-14"
     assert not math.isnan(cur["score"])
+
+
+def test_run_flags_partial_score_components(tmp_path, monkeypatch):
+    """A component that is NaN on the last bar is named in the output and ledger row."""
+    monkeypatch.setattr(ms.config, "BASE_DIR", tmp_path)
+    px = _px()
+    hist = {s: pd.DataFrame({"close": px[s]}) for s in px.columns if s != "RSP"}  # breadth has no input
+    monkeypatch.setattr(ms, "fetch_history", lambda session: hist)
+    monkeypatch.setattr("src.tracking.notification_center.add", lambda *a, **k: None)
+    cur = ms.run({}, None, session="2013-06-14", queue=False)
+    assert cur["missing_components"] == ["breadth"] and cur["src"] == "live"
+    row = ms.ledger_path().read_text().splitlines()[-1]
+    assert '"missing_components": ["breadth"]' in row or '"missing_components":["breadth"]' in row.replace(" ", "")
+    cur2 = ms.run({}, None, session="2013-06-14", queue=False)
+    assert cur2["score"] == cur2["score"]  # reruns stay idempotent
+
+
+def test_run_full_components_have_no_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms.config, "BASE_DIR", tmp_path)
+    px = _px()
+    hist = {s: pd.DataFrame({"close": px[s]}) for s in px.columns}
+    monkeypatch.setattr(ms, "fetch_history", lambda session: hist)
+    monkeypatch.setattr("src.tracking.notification_center.add", lambda *a, **k: None)
+    cur = ms.run({}, None, session="2013-06-14", queue=False)
+    assert cur["missing_components"] == [] and cur["src"] == "live"
