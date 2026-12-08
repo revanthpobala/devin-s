@@ -349,6 +349,29 @@ class QuoteRouter:
             logger.debug(f"Bounded call {getattr(fn, '__name__', fn)}{args} failed/timed out: {e!r}")
             return None
 
+    def _first_triggerable(self, sym: str, now: float, with_yfinance: bool = False) -> Tuple[Optional[QuoteData], Optional[QuoteData]]:
+        """Walk TT -> Alpaca -> Yahoo; return (first triggerable quote, best non-fresh fallback).
+
+        The fallback prefers a valid-but-stale quote (e.g. Friday's close) over an invalid one."""
+        display_qd = None
+        for fetcher in (self._fetch_tastytrade_quote, self._fetch_alpaca_snapshot_single, self._fetch_yahoo_direct):
+            try:
+                cand = fetcher(sym)
+            except Exception:
+                cand = None
+            if cand and self.quote_triggerable(cand, now=now):
+                return cand, display_qd
+            if cand and (display_qd is None or (not self.quote_valid(display_qd) and self.quote_valid(cand))):
+                display_qd = cand
+        if with_yfinance and display_qd is None:
+            display_qd = self._call_bounded(self._fetch_yfinance_fast, sym)
+        return None, display_qd
+
+    def _keep_best(self, bucket: Dict[str, QuoteData], sym: str, qd: QuoteData) -> None:
+        cur = bucket.get(sym)
+        if cur is None or (not self.quote_valid(cur) and self.quote_valid(qd)):
+            bucket[sym] = qd
+
     def _stale_surveillance(self, sym: str) -> Optional[QuoteData]:
         """Last good surveillance quote within stale_max, tagged STALE; None if too old."""
         with self._cache_lock:
@@ -446,12 +469,9 @@ class QuoteRouter:
                 logger.debug(f"[ExecutionChannel:{clean_sym}] Screener active on Schwab; intelligently routing quote to Tastytrade.")
             else:
                 logger.warning(f"[ExecutionChannel:{clean_sym}] Schwab unavailable! Engaging backup hierarchy (TT -> Alpaca -> Yahoo -> yfinance).")
-            backup_quote = (
-                self._fetch_tastytrade_quote(clean_sym)
-                or self._fetch_alpaca_snapshot_single(clean_sym)
-                or self._fetch_yahoo_direct(clean_sym)
-                or self._call_bounded(self._fetch_yfinance_fast, clean_sym)
-            )
+            backup_quote, fallback_qd = self._first_triggerable(clean_sym, now, with_yfinance=True)
+            if not backup_quote and self.quote_valid(fallback_qd):
+                backup_quote = fallback_qd  # nothing fresh (weekend/halt): last valid print beats no price
             if backup_quote:
                 backup_quote.source = f"{backup_quote.source}_EMERGENCY_FALLBACK"
                 with self._cache_lock:
@@ -630,7 +650,7 @@ class QuoteRouter:
         with self._cache_lock:
             cached = self._cache_index.get(clean_sym)
             if cached and (now - cached[0] < self.ttl_index):
-                if self.quote_triggerable(cached[1], now=now):
+                if self.quote_valid(cached[1]):
                     return cached[1]
                 display_qd = cached[1]
 
@@ -639,7 +659,7 @@ class QuoteRouter:
             with self._cache_lock:
                 cached = self._cache_index.get(clean_sym)
                 if cached and (now - cached[0] < self.ttl_index):
-                    if self.quote_triggerable(cached[1], now=now):
+                    if self.quote_valid(cached[1]):
                         return cached[1]
                     display_qd = display_qd or cached[1]
 
@@ -697,15 +717,20 @@ class QuoteRouter:
                     with self._cache_lock:
                         self._cache_index[clean_sym] = (now, candidate)
                     return candidate
-                if candidate and display_qd is None:
+                if candidate and (display_qd is None or (not self.quote_valid(display_qd) and self.quote_valid(candidate))):
                     display_qd = candidate
 
-            # yfinance fast_info has no trustworthy print provenance; display-only.
-            qd_yf = self._fetch_yfinance_fast(f"^{clean_sym}")
-            if qd_yf and display_qd is None:
-                display_qd = qd_yf
+            if display_qd is None or not self.quote_valid(display_qd):
+                qd_yf = self._fetch_yfinance_fast(f"^{clean_sym}")
+                if qd_yf:
+                    display_qd = qd_yf
 
-        return (display_qd if include_invalid else None)
+            if self.quote_valid(display_qd):
+                with self._cache_lock:
+                    self._cache_index[clean_sym] = (now, display_qd)
+                return display_qd
+
+        return display_qd if include_invalid else None
 
     # =========================================================================
     # 3. SURVEILLANCE & WATCHLIST CHANNEL (SPLIT ACROSS NON-SCHWAB)
@@ -721,7 +746,7 @@ class QuoteRouter:
             q_idx = self.get_index_quote(clean_sym, include_invalid=include_invalid)
             if include_invalid:
                 return q_idx
-            return q_idx if self.quote_triggerable(q_idx, now=time.time()) else None
+            return q_idx if self.quote_valid(q_idx) else None
 
         now = time.time()
         ttl = self.effective_surveillance_ttl
@@ -729,7 +754,7 @@ class QuoteRouter:
         with self._cache_lock:
             cached = self._cache_surveillance.get(clean_sym)
             if cached and (now - cached[0] < ttl):
-                if self.quote_triggerable(cached[1], now=now):
+                if self.quote_valid(cached[1]):
                     return cached[1]
                 display_qd = cached[1]
 
@@ -790,37 +815,19 @@ class QuoteRouter:
         # Secondary / Surveillance hierarchy: Tastytrade -> Alpaca -> Yahoo -> yfinance.
         # A stale or wide first-provider quote is kept for display, but must not stop fallback
         # providers from supplying a fresh triggerable price.
-        qd = None
-        for fetcher in (
-            self._fetch_tastytrade_quote,
-            self._fetch_alpaca_snapshot_single,
-            self._fetch_yahoo_direct,
-        ):
-            try:
-                candidate = fetcher(clean_sym)
-            except Exception:
-                candidate = None
-            if candidate and self.quote_triggerable(candidate, now=now):
-                qd = candidate
-                break
-            if candidate and display_qd is None:
-                display_qd = candidate
-        if qd is None:
-            try:
-                yf_candidate = self._call_bounded(self._fetch_yfinance_fast, clean_sym)
-            except Exception:
-                yf_candidate = None
-            if yf_candidate and display_qd is None:
-                display_qd = yf_candidate
+        qd, first_display = self._first_triggerable(clean_sym, now, with_yfinance=True)
+        if display_qd is None or (first_display and not self.quote_valid(display_qd) and self.quote_valid(first_display)):
+            display_qd = first_display or display_qd
+        usable = qd or (display_qd if self.quote_valid(display_qd) else None)
         with self._cache_lock:
-            if qd:
-                self._cache_surveillance[clean_sym] = (now, qd)
+            if usable:
+                self._cache_surveillance[clean_sym] = (now, usable)
                 self._neg_cache.pop(clean_sym, None)
             else:
                 self._neg_cache[clean_sym] = now
         if include_invalid:
-            return qd or display_qd or self._stale_surveillance(clean_sym)
-        return qd
+            return usable or display_qd or self._stale_surveillance(clean_sym)
+        return usable
 
     def get_watchlist_quotes_batch(self, symbols: List[str], prefer_schwab: bool = False,
                                    include_invalid: bool = False) -> Dict[str, QuoteData]:
@@ -845,14 +852,8 @@ class QuoteRouter:
                 cache = self._cache_index if self._is_index(s) else self._cache_surveillance
                 cache_ttl = self.ttl_index if self._is_index(s) else ttl
                 cached = cache.get(s)
-                if cached and (now - cached[0] < cache_ttl):
-                    if self.quote_triggerable(cached[1], now=now):
-                        results[s] = cached[1]
-                    else:
-                        # A cached last-known price may still be displayed, but it cannot fill the
-                        # surveillance batch in a way that blocks a fresher fallback provider.
-                        display_candidates.setdefault(s, cached[1])
-                        to_fetch.append(s)
+                if cached and (now - cached[0] < cache_ttl) and self.quote_valid(cached[1]):
+                    results[s] = cached[1]
                 else:
                     to_fetch.append(s)
 
@@ -880,7 +881,7 @@ class QuoteRouter:
                             self._cache_surveillance[s] = (now, qd)
                             results[s] = qd
                         else:
-                            display_candidates.setdefault(s, qd)
+                            self._keep_best(display_candidates, s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
             if not to_fetch:
@@ -896,7 +897,7 @@ class QuoteRouter:
                         self._cache_surveillance[s_] = (now, qd)
                         results[s_] = qd
                     else:
-                        display_candidates.setdefault(s_, qd)
+                        self._keep_best(display_candidates, s_, qd)
             to_fetch = [x for x in to_fetch if x not in results]
             if not to_fetch:
                 return results
@@ -917,7 +918,7 @@ class QuoteRouter:
                             self._cache_surveillance[s] = (now, qd)
                             results[s] = qd
                         else:
-                            display_candidates.setdefault(s, qd)
+                            self._keep_best(display_candidates, s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
         if not to_fetch:
@@ -940,18 +941,22 @@ class QuoteRouter:
                                 self._cache_surveillance[s] = (now, qd)
                             results[s] = qd
                         else:
-                            display_candidates.setdefault(s, qd)
+                            self._keep_best(display_candidates, s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
-        # 4. Display-aware callers may explicitly inspect stale/invalid quotes after every fresh
-        # provider failed validation. Default batch results stay safe for risk/order/trigger logic.
-        if include_invalid:
-            for s in list(to_fetch):
-                if s in results:
-                    continue
-                qd = display_candidates.get(s)
-                if qd is None and not self._is_index(s):
-                    qd = self._stale_surveillance(s)
+        # 4. No fresh quote anywhere: fall back to a valid-but-stale one (last close is a fine display price;
+        # callers that arm levels still gate on quote_triggerable). Invalid quotes (synthetic wide mids, zero
+        # books) are only exposed on request, and never cached.
+        for s in list(to_fetch):
+            if s in results:
+                continue
+            qd = display_candidates.get(s)
+            if qd is not None and self.quote_valid(qd):
+                results[s] = qd
+                with self._cache_lock:
+                    (self._cache_index if self._is_index(s) else self._cache_surveillance)[s] = (now, qd)
+            elif include_invalid:
+                qd = qd or (None if self._is_index(s) else self._stale_surveillance(s))
                 if qd is not None:
                     results[s] = qd
 
@@ -1027,14 +1032,23 @@ class QuoteRouter:
         return q.low * 0.998 <= q.last_price <= q.high * 1.002
 
     def quote_triggerable(self, q: Optional[QuoteData], now: Optional[float] = None) -> bool:
-        """Whether a quote may arm/trigger a level. Display may use a last-known price; a trigger may not.
+        """Whether a quote may arm/trigger a level: a valid quote that is also fresh.
 
-        A trigger needs a real fresh print/candle, or a tight two-sided book observed now. Hours-old
-        DXLink trades and wide after-hours midpoints are exactly the false-cross machine this gates out.
+        Hours-old DXLink trades are real but stale; wide after-hours midpoints are not prices at all.
+        """
+        if not self.quote_valid(q) or q.price_basis == "stale_trade" or not q.price_time:
+            return False
+        return -30.0 <= (now or time.time()) - float(q.price_time) <= self.stale_max
+
+    def quote_valid(self, q: Optional[QuoteData]) -> bool:
+        """A genuine print/candle or a tight two-sided book, of any age (last close is a fine display price).
+
+        Rejects synthetic wide/one-sided midpoints, zero-size books and unknown provenance. Age is a separate
+        question answered by quote_triggerable().
         """
         if not q or q.last_price <= 0 or not self._quote_consistent(q):
             return False
-        if q.price_basis not in ("trade", "candle", "post_market", "regular_market", "quote_mid", "mark", "index_value"):
+        if q.price_basis not in ("trade", "stale_trade", "candle", "post_market", "regular_market", "quote_mid", "mark", "index_value"):
             return False
         if q.price_basis in ("quote_mid", "mark"):
             if not (q.bid > 0 and q.ask >= q.bid):
@@ -1044,11 +1058,7 @@ class QuoteRouter:
                 return False
             if not (q.bid * 0.995 <= q.last_price <= q.ask * 1.005):
                 return False
-        if not q.price_time:
-            return False
-        now = now or time.time()
-        age = now - float(q.price_time)
-        return -30.0 <= age <= self.stale_max
+        return True
 
     def format_quote_text(self, symbol: str) -> Optional[str]:
         """Format a comprehensive quote block for LLM prompts and deep research context."""
@@ -1349,6 +1359,7 @@ class QuoteRouter:
                     net_percent_change=round(((float(px) - prev_c) / prev_c) * 100, 2) if prev_c > 0 else 0.0,
                     source="YFINANCE",
                     timestamp=time.time(),
+                    price_basis="regular_market",  # last price of unknown age: valid for display, never fresh
                 )
         except Exception as e:
             logger.debug(f"yfinance fallback failed for {symbol}: {e}")

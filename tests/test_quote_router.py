@@ -183,6 +183,8 @@ def test_circuit_breaker_cooldown_on_failure(mock_router):
             last_price=180.0,
             source="YAHOO_DIRECT",
             timestamp=time.time(),
+            price_time=time.time(),
+            price_basis="candle",
         )
 
         q = mock_router.get_live_execution_quote("AMZN")

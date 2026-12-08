@@ -49,7 +49,7 @@ def test_screener_gate_auto_expires():
 def test_quote_router_routes_to_tastytrade_when_screener_busy():
     """When screener is active on Schwab, QuoteRouter must route quotes to Tastytrade."""
     router = QuoteRouter()
-    fake_tt = QuoteData(symbol="MSFT", last_price=420.0, source="TASTYTRADE", timestamp=time.time())
+    fake_tt = QuoteData(symbol="MSFT", last_price=420.0, source="TASTYTRADE", timestamp=time.time(), price_time=time.time(), price_basis="trade")
 
     with patch("src.tracking.screener_gate.is_screener_busy", return_value=True), \
          patch.object(router, "_fetch_tastytrade_quote", return_value=fake_tt) as mock_tt, \

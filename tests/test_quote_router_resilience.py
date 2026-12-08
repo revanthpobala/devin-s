@@ -115,14 +115,41 @@ def test_stale_index_quote_does_not_block_fresh_fallback(monkeypatch):
     assert q and q.source == "YAHOO_DIRECT"
 
 
-def test_invalid_batch_quote_is_hidden_unless_explicitly_requested(monkeypatch):
+def test_execution_fallback_skips_wide_book_for_fresh_provider(monkeypatch):
     r = QuoteRouter()
-    stale_tt = QuoteData(symbol="SPXC", last_price=140.62, low=140.1, high=145.8,
-                         source="TASTYTRADE", price_time=time.time() - 3600, price_basis="stale_trade")
+    r.schwab_breaker.force_cooldown(60, "test")
+    now = time.time()
+    wide = QuoteData(symbol="SPXC", last_price=144.355, bid=135.01, ask=153.7, source="TASTYTRADE",
+                     price_time=0.0, price_basis="wide_mid")
+    fresh = QuoteData(symbol="SPXC", last_price=140.6, source="YAHOO_DIRECT", price_time=now, price_basis="candle")
+    monkeypatch.setattr(r, "_fetch_tastytrade_quote", lambda s: wide)
+    monkeypatch.setattr(r, "_fetch_alpaca_snapshot_single", lambda s: None)
+    monkeypatch.setattr(r, "_fetch_yahoo_direct", lambda s, is_index=False: fresh)
+    q = r.get_live_execution_quote("SPXC")
+    assert q and q.last_price == 140.6 and q.source.startswith("YAHOO_DIRECT")
+
+
+def test_weekend_stale_but_real_close_is_still_served_but_never_triggers(monkeypatch):
+    r = QuoteRouter()
+    old = QuoteData(symbol="SPXC", last_price=140.62, low=140.1, high=145.8, source="YAHOO_DIRECT",
+                    price_time=time.time() - 3 * 86400, price_basis="regular_market")
     monkeypatch.delenv("ALPACA_API_KEY", raising=False)
     monkeypatch.delenv("ALPACA_KEY_ID", raising=False)
     monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
-    monkeypatch.setattr(r, "_tastytrade_quotes_batch", lambda syms: {"SPXC": stale_tt})
+    monkeypatch.setattr(r, "_tastytrade_quotes_batch", lambda syms: {})
+    monkeypatch.setattr(r, "_fetch_yahoo_direct_batch", lambda syms: {"SPXC": old})
+    q = r.get_watchlist_quotes_batch(["SPXC"])["SPXC"]
+    assert q.last_price == 140.62 and not r.quote_triggerable(q)
+
+
+def test_invalid_batch_quote_is_hidden_unless_explicitly_requested(monkeypatch):
+    r = QuoteRouter()
+    wide_tt = QuoteData(symbol="SPXC", last_price=144.355, bid=135.01, ask=153.7,
+                        source="TASTYTRADE", price_time=0.0, price_basis="wide_mid")
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_KEY_ID", raising=False)
+    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+    monkeypatch.setattr(r, "_tastytrade_quotes_batch", lambda syms: {"SPXC": wide_tt})
     monkeypatch.setattr(r, "_fetch_yahoo_direct_batch", lambda syms: {})
     assert "SPXC" not in r.get_watchlist_quotes_batch(["SPXC"])
     assert "SPXC" in r.get_watchlist_quotes_batch(["SPXC"], include_invalid=True)
