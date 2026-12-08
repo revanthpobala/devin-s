@@ -572,6 +572,29 @@ def test_zone_touch_acts_only_in_zone_at_green_rr():
     assert ev["YEL"]["title"].startswith("CHECK YEL")
 
 
+def _touch(i, tk, tail):
+    return {"id": i, "trigger_type": "ZONE_TOUCH", "ticker": tk, "date": "d", "spot_price": 10.0,
+            "message": f"[{tk}] Touch #3 of tracked zone $9.90-$10.10 (named d) at $10.00; stop $9.50 (5.0% away). "
+                       f"R:R at market 3.20 to T1 $12.00 (floor 1.0: meets). {tail}"}
+
+
+def test_digest_of_unticketed_touches_is_not_titled_act():
+    from src.tracking.notifier_rules import watch_alert_events
+    rows = [_touch(i, t, f"| {t}: no ticket, levels failed the gate") for i, t in enumerate("ABCDE")]
+    ev = watch_alert_events(rows)
+    assert len(ev) == 1 and ev[0]["title"].startswith("CHECK 5 names") and "buy limit" not in ev[0]["title"]
+
+
+def test_real_act_is_not_buried_in_a_check_digest():
+    from src.tracking.notifier_rules import watch_alert_events
+    rows = [_touch(i, t, f"| {t}: no ticket, levels failed the gate") for i, t in enumerate("ABCDE")]
+    rows.append(_touch(9, "WIN", "-> BUY 10 sh limit $10.00 stop $9.50"))
+    ev = watch_alert_events(rows)
+    win = next(e for e in ev if e.get("ticker") == "WIN")
+    assert win["title"].startswith("ACT WIN") and win["push"] == "ENTRY"
+    assert sum(1 for e in ev if e["title"].startswith("CHECK 5 names")) == 1
+
+
 def test_no_ticket_zone_touch_never_reads_act():
     from src.tracking.notifier_rules import watch_alert_events
     rows = [{"id": 1, "trigger_type": "ZONE_TOUCH", "ticker": "SPXC", "date": "d", "spot_price": 135.69,

@@ -288,13 +288,15 @@ def watch_alert_events(rows: Iterable[Dict[str, Any]], held: Optional[set] = Non
             ev["group"], ev["rank"] = f"WA:STOP:{t}:{r.get('date')}", STOP_SEVERITY[r["trigger_type"]]
         out.append(ev)
         groups.setdefault(r["trigger_type"], []).append((ev, r))
-    for kind, items in groups.items():
-        if len(items) <= GROUP_OVER or items[0][0]["severity"] != "INFO":
+    for kind, grouped in groups.items():
+        items = [(ev, r) for ev, r in grouped if ev["severity"] == "INFO" and "push" not in ev]  # an ACT/EXIT push is never buried in a digest
+        if len(items) <= GROUP_OVER:
             continue
         for ev, _ in items:
             out.remove(ev)
+        label = verdict_line(kind, str(items[0][1].get("message") or "")).partition(":")[0] or VERDICT.get(kind, ("",))[0]
         out.append({"kind": kind, "severity": "INFO", "ticker": None, "key": f"WA:{kind}:GROUP:{items[0][1].get('id')}",
-                    "title": f"{VERDICT.get(kind, ('',))[0]} {len(items)} names: {WATCH_TYPES[kind][1]}".strip() + (f" — {VERDICT[kind][1]}" if kind in VERDICT else ""),
+                    "title": f"{label} {len(items)} names: {WATCH_TYPES[kind][1]}".strip() + (f" — {VERDICT[kind][1]}" if kind in VERDICT and label == VERDICT[kind][0] else ""),
                     "body": "\n".join(ev["body"] for ev, _ in items)})
     return out
 
