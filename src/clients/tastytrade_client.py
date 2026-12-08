@@ -462,8 +462,8 @@ class TastytradeClient:
             return {}
 
         fields = {
-            "Quote": ["eventSymbol", "bidPrice", "askPrice"],
-            "Trade": ["eventSymbol", "price", "dayVolume"],
+            "Quote": ["eventSymbol", "bidPrice", "bidSize", "askPrice", "askSize"],
+            "Trade": ["eventSymbol", "time", "price", "dayVolume", "extendedTradingHours"],
             "Summary": ["eventSymbol", "prevDayClosePrice", "dayOpenPrice", "dayHighPrice", "dayLowPrice"],
         }
 
@@ -566,18 +566,42 @@ class TastytradeClient:
                 self._quote_token = None
 
         out: Dict[str, Dict[str, Any]] = {}
+        now = time.time()
         for sym, ev in raw.items():
             q, t, sm = ev.get("Quote", {}), ev.get("Trade", {}), ev.get("Summary", {})
             bid, ask = _f(q.get("bidPrice")), _f(q.get("askPrice"))
+            bid_sz, ask_sz = _f(q.get("bidSize")), _f(q.get("askSize"))
             last = _f(t.get("price"))
+            trade_time = _f(t.get("time"))
+            trade_time = trade_time / 1000.0 if trade_time and trade_time > 1e11 else (trade_time or 0.0)
             prev = _f(sm.get("prevDayClosePrice"))
             mid = round((bid + ask) / 2.0, 4) if (bid and ask) else (bid or ask)
-            # prevDayClosePrice is yesterday's close, never a live price.
-            price = last if (last and bid and ask and bid * 0.99 <= last <= ask * 1.01) else (last or mid)
+
+            tight_book = bool(
+                bid and ask and ask >= bid and mid
+                and (bid_sz is None or bid_sz > 0) and (ask_sz is None or ask_sz > 0)
+                and (ask - bid) / mid * 100.0 <= 0.5
+            )
+            fresh_trade = bool(last and trade_time and now - trade_time <= 180.0)
+            # prevDayClosePrice is yesterday's close, never a live price. A fresh print wins; otherwise
+            # only a tight two-sided book is a current price. Stale values stay available for display,
+            # tagged by price_basis/price_time so trigger code can refuse them.
+            if fresh_trade:
+                price, price_time, basis = last, trade_time, "trade"
+            elif tight_book:
+                price, price_time, basis = mid, now, "quote_mid"
+            elif last:
+                price, price_time, basis = last, trade_time, "stale_trade"
+            elif bid and ask:
+                price, price_time, basis = mid, 0.0, "wide_mid"
+            else:
+                price, price_time, basis = mid, 0.0, "quote_one_sided"
             if not price or price <= 0:
                 continue
             out[sym] = {
                 "symbol": sym, "bid": bid, "ask": ask, "mid": mid, "price": price, "last_price": price,
+                "price_time": price_time, "price_basis": basis,
+                "is_extended_hours": bool(t.get("extendedTradingHours")),
                 "prev_close": prev, "open": _f(sm.get("dayOpenPrice")), "high": _f(sm.get("dayHighPrice")),
                 "low": _f(sm.get("dayLowPrice")), "volume": int(_f(t.get("dayVolume")) or 0),
             }

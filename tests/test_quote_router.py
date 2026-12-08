@@ -102,6 +102,8 @@ def test_surveillance_channel_bypasses_schwab(mock_router):
         last_price=220.0,
         source="YAHOO_DIRECT",
         timestamp=time.time(),
+        price_time=time.time(),
+        price_basis="candle",
     )
     with patch.object(mock_router, "_fetch_tastytrade_quote", return_value=None), \
          patch.object(mock_router, "_fetch_alpaca_snapshot_single", return_value=None), \
@@ -123,6 +125,8 @@ def test_surveillance_channel_prioritizes_tastytrade(mock_router):
         last_price=245.5,
         source="TASTYTRADE",
         timestamp=time.time(),
+        price_time=time.time(),
+        price_basis="trade",
     )
     with patch.object(mock_router, "_fetch_tastytrade_quote", return_value=fake_tt) as mock_tt, \
          patch.object(mock_router, "_fetch_alpaca_snapshot_single") as mock_alpaca, \
@@ -154,9 +158,9 @@ def test_in_memory_cache_prevents_duplicate_calls(mock_router):
 def test_batch_surveillance_routes_to_surveillance_providers(mock_router):
     """Watchlist batch routes surveillance to non-Schwab providers (Yahoo/Alpaca/Tastytrade)."""
     yahoo = {
-        "AAPL": QuoteData(symbol="AAPL", last_price=250.0, source="YAHOO_DIRECT"),
-        "MSFT": QuoteData(symbol="MSFT", last_price=450.0, source="YAHOO_DIRECT"),
-        "VIX": QuoteData(symbol="VIX", last_price=15.0, source="YAHOO_DIRECT"),
+        "AAPL": QuoteData(symbol="AAPL", last_price=250.0, source="YAHOO_DIRECT", price_time=time.time(), price_basis="candle"),
+        "MSFT": QuoteData(symbol="MSFT", last_price=450.0, source="YAHOO_DIRECT", price_time=time.time(), price_basis="candle"),
+        "VIX": QuoteData(symbol="VIX", last_price=15.0, source="YAHOO_DIRECT", price_time=time.time(), price_basis="candle"),
     }
     with patch.object(mock_router, "_fetch_yahoo_direct_batch", return_value=yahoo) as mock_yahoo, \
          patch("src.clients.schwab_client.get_realtime_quotes_batch") as mock_schwab_batch:
@@ -214,6 +218,8 @@ def test_tastytrade_surveillance_fallback(mock_router):
         ask=490.55,
         source="TASTYTRADE",
         timestamp=time.time(),
+        price_time=time.time(),
+        price_basis="quote_mid",
     )
     with patch.object(mock_router, "_fetch_alpaca_snapshot_single", return_value=None), \
          patch.object(mock_router, "_fetch_yahoo_direct", return_value=None), \

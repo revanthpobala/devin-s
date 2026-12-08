@@ -75,6 +75,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms: {}
     )
+    monkeypatch.setattr(
+        "src.clients.quote_router.quote_router.get_watchlist_quote", lambda sym: None
+    )
     monkeypatch.setattr(run_watch_alerts, "_RULE_LABELS_PATH", tmp_path / "no_rule_labels.json")
     monkeypatch.setattr(run_watch_alerts, "_rule_labels_cache", {"ts": 0.0, "data": None})
     yield
@@ -82,7 +85,9 @@ def _isolate(tmp_path, monkeypatch):
 
 
 def _quote(price: float, volume: int = 0) -> QuoteData:
-    return QuoteData(symbol="GOOGL", last_price=price, volume=volume, source="TEST")
+    import time as _time
+    return QuoteData(symbol="GOOGL", last_price=price, volume=volume, source="TEST",
+                     price_time=_time.time(), price_basis="trade")
 
 
 def _mock_et():

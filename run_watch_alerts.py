@@ -1793,13 +1793,24 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
     from src.clients.quote_router import quote_router
 
     # Offload watchlist stalking to Surveillance Channel (Yahoo Direct REST / Alpaca) - zero Schwab calls
-    q_batch = quote_router.get_watchlist_quotes_batch(target_syms + coverage_syms)
+    q_raw = quote_router.get_watchlist_quotes_batch(target_syms + coverage_syms)
+    q_batch = {sym: qd for sym, qd in q_raw.items() if quote_router.quote_triggerable(qd)}
     prices: Dict[str, float] = {
         sym: qd.last_price for sym, qd in q_batch.items() if qd and qd.last_price > 0
     }
     volumes: Dict[str, float] = {
         sym: _f(getattr(qd, "volume", 0) or 0) for sym, qd in q_batch.items() if qd
     }
+
+    def _trigger_price(sym: str) -> Optional[float]:
+        """Fresh trigger price only; a rejected batch quote must not be resurrected by the float fallback."""
+        qd = q_raw.get(sym)
+        if qd is not None:
+            return float(qd.last_price) if quote_router.quote_triggerable(qd) else None
+        qd = quote_router.get_watchlist_quote(sym)
+        if qd is not None:
+            return float(qd.last_price) if quote_router.quote_triggerable(qd) else None
+        return get_current_price(sym)
 
     for t in targets:
         ticker = t["ticker"]
@@ -1813,13 +1824,10 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         inv_price = t.get("invalidation_price") or tactical_stop
         old_status = t.get("status", "STALKING")
 
-        # 1. Fetch live quote (from parallel pre-fetch or cached spot)
-        live_price = prices.get(ticker) or get_current_price(ticker)
+        # 1. Fetch a fresh triggerable quote (from parallel pre-fetch or the single-symbol path)
+        live_price = prices.get(ticker) or _trigger_price(ticker)
         if not live_price or live_price <= 0:
-            logger.warning(f"[{ticker}] Unable to fetch live price; using cached spot.")
-            live_price = t.get("last_price") or t.get("spot_price") or 0.0
-
-        if not live_price or live_price <= 0:
+            logger.warning(f"[{ticker}] No fresh triggerable quote; skipping level evaluation.")
             continue
 
         # 2. Compute Distance to Entry Zone
@@ -2269,7 +2277,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         ticker = c["ticker"]
         live_price = prices.get(ticker)
         if not live_price:
-            live_price = get_current_price(ticker)
+            live_price = _trigger_price(ticker)
         if not live_price or live_price <= 0:
             continue
         try:
@@ -2283,7 +2291,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
 
         def _fetch_zone_prices(syms: List[str]) -> Dict[str, float]:
             qb = quote_router.get_watchlist_quotes_batch(syms)
-            return {k: qd.last_price for k, qd in qb.items() if qd and qd.last_price > 0}
+            return {k: qd.last_price for k, qd in qb.items() if qd and qd.last_price > 0 and quote_router.quote_triggerable(qd)}
 
         def _emit_zone(tk: str, typ: str, msg: str, px: float, plan_date: Optional[str] = None) -> bool:
             if typ in ("ZONE_TOUCH", "ZONE_APPROACH"):

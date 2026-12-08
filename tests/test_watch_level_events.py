@@ -35,6 +35,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms: {}
     )
+    monkeypatch.setattr(
+        "src.clients.quote_router.quote_router.get_watchlist_quote", lambda sym: None
+    )
     # E2: the label path is isolated to a file that does not exist, so every lane is
     # watch-only unless a test writes its own corpus verdict. The machine's real corpus
     # (data/research/rule_labels.json) must not decide test outcomes.
@@ -70,7 +73,9 @@ def _payload(ticker: str, **over):
 
 
 def _quote(price: float, volume: int = 0) -> QuoteData:
-    return QuoteData(symbol="X", last_price=price, volume=volume, source="TEST")
+    import time as _time
+    return QuoteData(symbol="X", last_price=price, volume=volume, source="TEST",
+                     price_time=_time.time(), price_basis="trade")
 
 
 def _alert_rows(ticker: str) -> list:

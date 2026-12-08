@@ -572,6 +572,14 @@ def test_zone_touch_acts_only_in_zone_at_green_rr():
     assert ev["YEL"]["title"].startswith("CHECK YEL")
 
 
+def test_no_ticket_zone_touch_never_reads_act():
+    from src.tracking.notifier_rules import watch_alert_events
+    rows = [{"id": 1, "trigger_type": "ZONE_TOUCH", "ticker": "SPXC", "date": "d", "spot_price": 135.69,
+             "message": "[SPXC] Touch #1 of tracked zone $134.89-$135.80 (named d) at $135.69. R:R at market 5.64 | SPXC: no ticket, plan superseded"}]
+    ev = watch_alert_events(rows)[0]
+    assert ev["title"].startswith("CHECK SPXC") and ev["severity"] == "INFO" and "push" not in ev
+
+
 def test_noise_is_silent_and_stops_on_unheld_names_become_cancels():
     from src.tracking.notifier_rules import watch_alert_events
 

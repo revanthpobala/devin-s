@@ -28,7 +28,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 # pyrefly: ignore [missing-import]
@@ -46,6 +46,35 @@ _ALPACA_SESSION = net_health.new_session()
 _CONNECT_S, _READ_S = 7.0, 10.0
 
 logger = logging.getLogger(__name__)
+
+
+def _epoch_seconds(v: Any) -> float:
+    """Normalize epoch seconds/ms; anything unparseable is unknown (0)."""
+    try:
+        x = float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return x / 1000.0 if x > 1e11 else x
+
+
+def _iso_epoch_seconds(v: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() if v else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _outside_rth(epoch_s: float) -> bool:
+    """True when an epoch timestamp falls outside 09:30-16:00 ET weekdays."""
+    if not epoch_s:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.fromtimestamp(epoch_s, timezone.utc).astimezone(ZoneInfo("America/New_York"))
+        return dt.weekday() >= 5 or (dt.hour, dt.minute) < (9, 30) or (dt.hour, dt.minute) >= (16, 0)
+    except Exception:
+        return False
+
 
 # Broad market index tickers that must route to Yahoo REST (^ prefix)
 INDEX_SYMBOLS: Set[str] = {"VIX", "SPX", "NDX", "RUT", "DJI", "COMP", "TNX"}
@@ -66,6 +95,9 @@ class QuoteData:
     net_percent_change: float = 0.0
     source: str = "UNKNOWN"
     timestamp: float = field(default_factory=time.time)
+    # Epoch seconds of the print/candle/quote that produced last_price; timestamp is only the fetch time.
+    price_time: float = 0.0
+    price_basis: str = ""
     is_extended_hours: bool = False
     iv_rank: Optional[float] = None
     iv_percentile: Optional[float] = None
@@ -87,6 +119,8 @@ class QuoteData:
             "net_percent_change": self.net_percent_change,
             "source": self.source,
             "timestamp": self.timestamp,
+            "price_time": self.price_time,
+            "price_basis": self.price_basis,
             "is_extended_hours": self.is_extended_hours,
             "iv_rank": self.iv_rank,
             "iv_percentile": self.iv_percentile,
@@ -181,6 +215,7 @@ class QuoteRouter:
         self._neg_cache: Dict[str, float] = {}
         self.ttl_negative = 20.0       # Skip symbols that failed every provider
         self.stale_max = 180.0         # Serve last good surveillance quote this long when providers fail
+        self.trigger_max_spread_pct = 0.5  # Triggering on a wider midpoint is noise, not a market price
         self.slow_timeout = 3.0
 
     def is_market_hours(self) -> bool:
@@ -295,6 +330,8 @@ class QuoteRouter:
                         net_percent_change=float(sq.get("net_percent_change") or 0.0),
                         source="SCHWAB",
                         timestamp=time.time(),
+                        price_time=_epoch_seconds(sq.get("quote_time")),
+                        price_basis="mark",
                         is_extended_hours=bool(sq.get("is_extended_hours", False)),
                     )
             return out
@@ -389,6 +426,8 @@ class QuoteRouter:
                             net_percent_change=float(sq.get("net_percent_change") or 0.0),
                             source="SCHWAB",
                             timestamp=now,
+                            price_time=_epoch_seconds(sq.get("quote_time")),
+                            price_basis="mark",
                             is_extended_hours=bool(sq.get("is_extended_hours", False)),
                         )
                         with self._cache_lock:
@@ -495,6 +534,9 @@ class QuoteRouter:
                                 net_percent_change=float(sq.get("net_percent_change") or 0.0),
                                 source="SCHWAB",
                                 timestamp=now,
+                                price_time=_epoch_seconds(sq.get("quote_time")),
+                                price_basis="mark",
+                                is_extended_hours=bool(sq.get("is_extended_hours", False)),
                             )
                             self._cache_execution[orig_s] = (now, qd)
                             results[orig_s] = qd
@@ -622,6 +664,8 @@ class QuoteRouter:
                                 net_percent_change=float(sq.get("net_percent_change") or 0.0),
                                 source="SCHWAB",
                                 timestamp=now,
+                                price_time=_epoch_seconds(sq.get("quote_time")),
+                                price_basis="mark",
                                 is_extended_hours=bool(sq.get("is_extended_hours", False)),
                             )
                             with self._cache_lock:
@@ -679,11 +723,9 @@ class QuoteRouter:
         if neg_hit:
             return self._stale_surveillance(clean_sym)
 
-        # Outside market hours, prefer serving stale quote over WAN spam on static data
-        if not self.is_market_hours():
-            stale = self._stale_surveillance(clean_sym)
-            if stale:
-                return stale
+        # This is a 23-hour market. A stale cached quote remains useful for display, but it must
+        # not suppress fresh overnight provider checks or arm a level.
+        display_qd = self._stale_surveillance(clean_sym) if not self.is_market_hours() else None
 
         # Primary Broker Real-Time Route (Schwab) for high precision when prefer_schwab=True
         if prefer_schwab:
@@ -714,29 +756,51 @@ class QuoteRouter:
                             net_percent_change=float(sq.get("net_percent_change") or 0.0),
                             source="SCHWAB",
                             timestamp=now,
+                            price_time=_epoch_seconds(sq.get("quote_time")),
+                            price_basis="mark",
                             is_extended_hours=bool(sq.get("is_extended_hours", False)),
                         )
-                        with self._cache_lock:
-                            self._cache_surveillance[clean_sym] = (now, qd)
-                            self._neg_cache.pop(clean_sym, None)
-                        return qd
+                        if self.quote_triggerable(qd, now=now):
+                            with self._cache_lock:
+                                self._cache_surveillance[clean_sym] = (now, qd)
+                                self._neg_cache.pop(clean_sym, None)
+                            return qd
+                        display_qd = qd
                 except Exception as e_schwab:
                     logger.debug(f"[WatchlistQuote:{clean_sym}] Schwab direct quote skipped/failed: {e_schwab}")
 
-        # Secondary / Surveillance hierarchy: Tastytrade -> Alpaca -> Yahoo -> yfinance; failures negative-cached.
-        qd = (
-            self._fetch_tastytrade_quote(clean_sym)
-            or self._fetch_alpaca_snapshot_single(clean_sym)
-            or self._fetch_yahoo_direct(clean_sym)
-            or self._call_bounded(self._fetch_yfinance_fast, clean_sym)
-        )
+        # Secondary / Surveillance hierarchy: Tastytrade -> Alpaca -> Yahoo -> yfinance.
+        # A stale or wide first-provider quote is kept for display, but must not stop fallback
+        # providers from supplying a fresh triggerable price.
+        qd = None
+        for fetcher in (
+            self._fetch_tastytrade_quote,
+            self._fetch_alpaca_snapshot_single,
+            self._fetch_yahoo_direct,
+        ):
+            try:
+                candidate = fetcher(clean_sym)
+            except Exception:
+                candidate = None
+            if candidate and self.quote_triggerable(candidate, now=now):
+                qd = candidate
+                break
+            if candidate and display_qd is None:
+                display_qd = candidate
+        if qd is None:
+            try:
+                yf_candidate = self._call_bounded(self._fetch_yfinance_fast, clean_sym)
+            except Exception:
+                yf_candidate = None
+            if yf_candidate and display_qd is None:
+                display_qd = yf_candidate
         with self._cache_lock:
             if qd:
                 self._cache_surveillance[clean_sym] = (now, qd)
                 self._neg_cache.pop(clean_sym, None)
             else:
                 self._neg_cache[clean_sym] = now
-        return qd or self._stale_surveillance(clean_sym)
+        return qd or display_qd or self._stale_surveillance(clean_sym)
 
     def get_watchlist_quotes_batch(self, symbols: List[str], prefer_schwab: bool = False) -> Dict[str, QuoteData]:
         """
@@ -745,6 +809,7 @@ class QuoteRouter:
         ZERO impact on Schwab connection unless prefer_schwab=True.
         """
         results: Dict[str, QuoteData] = {}
+        display_candidates: Dict[str, QuoteData] = {}
         if not symbols:
             return results
 
@@ -755,35 +820,25 @@ class QuoteRouter:
 
         with self._cache_lock:
             for s in clean_syms:
-                if self._is_index(s):
-                    cached_idx = self._cache_index.get(s)
-                    if cached_idx and (now - cached_idx[0] < self.ttl_index):
-                        results[s] = cached_idx[1]
-                    else:
-                        to_fetch.append(s)
-                else:
-                    cached = self._cache_surveillance.get(s)
-                    if cached and (now - cached[0] < ttl):
+                cache = self._cache_index if self._is_index(s) else self._cache_surveillance
+                cache_ttl = self.ttl_index if self._is_index(s) else ttl
+                cached = cache.get(s)
+                if cached and (now - cached[0] < cache_ttl):
+                    if self.quote_triggerable(cached[1], now=now):
                         results[s] = cached[1]
                     else:
+                        # A cached last-known price may still be displayed, but it cannot fill the
+                        # surveillance batch in a way that blocks a fresher fallback provider.
+                        display_candidates.setdefault(s, cached[1])
                         to_fetch.append(s)
-
-        if not to_fetch:
-            return results
-
-        # Outside market hours, serve stale quotes where possible to avoid redundant WAN traffic
-        if not self.is_market_hours() and to_fetch:
-            still_needed = []
-            for s in to_fetch:
-                stale = self._stale_surveillance(s)
-                if stale:
-                    results[s] = stale
                 else:
-                    still_needed.append(s)
-            to_fetch = still_needed
+                    to_fetch.append(s)
 
         if not to_fetch:
             return results
+
+        # This is a 23-hour surveillance market: overnight prints are valid, but stale cache entries
+        # are only display fallbacks. Never let them suppress a fresh provider lookup.
 
         # 0. Schwab API batch for equities/ETFs (only when prefer_schwab=True)
         if prefer_schwab:
@@ -799,8 +854,11 @@ class QuoteRouter:
                 schwab_quotes = self._schwab_quotes(schwab_syms)
                 with self._cache_lock:
                     for s, qd in schwab_quotes.items():
-                        self._cache_surveillance[s] = (now, qd)
-                        results[s] = qd
+                        if self.quote_triggerable(qd, now=now):
+                            self._cache_surveillance[s] = (now, qd)
+                            results[s] = qd
+                        else:
+                            display_candidates.setdefault(s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
             if not to_fetch:
@@ -812,8 +870,11 @@ class QuoteRouter:
             tt_quotes = self._tastytrade_quotes_batch(tt_syms)
             with self._cache_lock:
                 for s_, qd in tt_quotes.items():
-                    self._cache_surveillance[s_] = (now, qd)
-                    results[s_] = qd
+                    if self.quote_triggerable(qd, now=now):
+                        self._cache_surveillance[s_] = (now, qd)
+                        results[s_] = qd
+                    else:
+                        display_candidates.setdefault(s_, qd)
             to_fetch = [x for x in to_fetch if x not in results]
             if not to_fetch:
                 return results
@@ -830,8 +891,11 @@ class QuoteRouter:
                 alp_quotes = self._fetch_alpaca_snapshots_batch(alpaca_syms)
                 with self._cache_lock:
                     for s, qd in alp_quotes.items():
-                        self._cache_surveillance[s] = (now, qd)
-                        results[s] = qd
+                        if self.quote_triggerable(qd, now=now):
+                            self._cache_surveillance[s] = (now, qd)
+                            results[s] = qd
+                        else:
+                            display_candidates.setdefault(s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
         if not to_fetch:
@@ -847,19 +911,26 @@ class QuoteRouter:
                 yahoo_quotes = self._fetch_yahoo_direct_batch(yahoo_targets)
                 with self._cache_lock:
                     for s, qd in yahoo_quotes.items():
-                        if self._is_index(s):
-                            self._cache_index[s] = (now, qd)
+                        if self.quote_triggerable(qd, now=now):
+                            if self._is_index(s):
+                                self._cache_index[s] = (now, qd)
+                            else:
+                                self._cache_surveillance[s] = (now, qd)
+                            results[s] = qd
                         else:
-                            self._cache_surveillance[s] = (now, qd)
-                        results[s] = qd
+                            display_candidates.setdefault(s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
-        # 4. Graceful safety net: serve cached stale surveillance quotes for any unresolved
-        for s in to_fetch:
-            if s not in results and not self._is_index(s):
-                st = self._stale_surveillance(s)
-                if st:
-                    results[s] = st
+        # 4. Graceful safety net: expose stale/invalid quotes for display only after every fresh
+        # provider failed validation. Callers that arm levels must still pass quote_triggerable().
+        for s in list(to_fetch):
+            if s in results:
+                continue
+            qd = display_candidates.get(s)
+            if qd is None and not self._is_index(s):
+                qd = self._stale_surveillance(s)
+            if qd is not None:
+                results[s] = qd
 
         # Map back to whatever symbol representation the caller provided (e.g. BRK.B or BRK/B)
         for s in symbols:
@@ -931,6 +1002,28 @@ class QuoteRouter:
         if q.is_extended_hours or not (q.low > 0 and q.high >= q.low):
             return True
         return q.low * 0.998 <= q.last_price <= q.high * 1.002
+
+    def quote_triggerable(self, q: Optional[QuoteData], now: Optional[float] = None) -> bool:
+        """Whether a quote may arm/trigger a level. Display may use a last-known price; a trigger may not.
+
+        A trigger needs a real fresh print/candle, or a tight two-sided book observed now. Hours-old
+        DXLink trades and wide after-hours midpoints are exactly the false-cross machine this gates out.
+        """
+        if not q or q.last_price <= 0 or not self._quote_consistent(q):
+            return False
+        if q.price_basis in ("quote_one_sided", "wide_mid"):
+            return False
+        if q.price_basis in ("quote_mid", "mark") and q.bid > 0 and q.ask > 0:
+            if q.ask < q.bid:
+                return False
+            mid = (q.bid + q.ask) / 2.0
+            if mid <= 0 or (q.ask - q.bid) / mid * 100.0 > self.trigger_max_spread_pct:
+                return False
+        if not q.price_time:
+            return False
+        now = now or time.time()
+        age = now - float(q.price_time)
+        return -30.0 <= age <= self.stale_max
 
     def format_quote_text(self, symbol: str) -> Optional[str]:
         """Format a comprehensive quote block for LLM prompts and deep research context."""
@@ -1017,16 +1110,28 @@ class QuoteRouter:
                 post_px = meta.get("postMarketPrice")
                 reg_px = meta.get("regularMarketPrice")
                 latest_close = None
+                latest_close_time = 0.0
                 try:
                     closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
-                    for c in reversed(closes):
+                    times = res.get("timestamp") or []
+                    for ts, c in reversed(list(zip(times, closes))):
                         if c is not None and float(c) > 0:
                             latest_close = float(c)
+                            latest_close_time = float(ts or 0.0)
                             break
                 except Exception:
                     pass
 
                 price = post_px or latest_close or reg_px
+                if post_px:
+                    price_time = _epoch_seconds(meta.get("postMarketTime") or latest_close_time or meta.get("regularMarketTime") or 0.0)
+                    price_basis = "post_market"
+                elif latest_close:
+                    price_time = _epoch_seconds(latest_close_time)
+                    price_basis = "candle"
+                else:
+                    price_time = _epoch_seconds(meta.get("regularMarketTime") or 0.0)
+                    price_basis = "regular_market"
                 is_ext = bool(post_px or (latest_close and reg_px and abs(latest_close - float(reg_px)) > 0.01))
                 if price is not None and float(price) > 0:
                     px = float(price)
@@ -1046,6 +1151,8 @@ class QuoteRouter:
                         net_percent_change=net_pct,
                         source="YAHOO_DIRECT",
                         timestamp=time.time(),
+                        price_time=price_time,
+                        price_basis=price_basis,
                         is_extended_hours=is_ext,
                     )
         except Exception as e:
@@ -1132,12 +1239,31 @@ class QuoteRouter:
                         daily = snap.get("dailyBar") or {}
                         prev = snap.get("prevDailyBar") or {}
 
-                        last_p = trade.get("p") or quote.get("ap") or quote.get("bp")
-                        if last_p and float(last_p) > 0:
-                            px = float(last_p)
-                            bp, ap = float(quote.get("bp") or 0.0), float(quote.get("ap") or 0.0)
-                            if bp > 0 and ap >= bp and not (bp * 0.98 <= px <= ap * 1.02):
-                                px = (bp + ap) / 2.0
+                        trade_px = float(trade.get("p") or 0.0)
+                        bp, ap = float(quote.get("bp") or 0.0), float(quote.get("ap") or 0.0)
+                        bs, asksz = float(quote.get("bs") or 0.0), float(quote.get("as") or 0.0)
+                        trade_ts = _iso_epoch_seconds(trade.get("t"))
+                        valid_book = bp > 0 and ap >= bp
+                        mid = (bp + ap) / 2.0 if valid_book else 0.0
+                        tight_book = bool(
+                            valid_book and mid > 0
+                            and (bs > 0 or not quote.get("bs")) and (asksz > 0 or not quote.get("as"))
+                            and (ap - bp) / mid * 100.0 <= self.trigger_max_spread_pct
+                        )
+                        now = time.time()
+                        fresh_trade = trade_px > 0 and trade_ts and now - trade_ts <= self.stale_max
+                        if fresh_trade:
+                            px, price_time, basis = trade_px, trade_ts, "trade"
+                        elif tight_book:
+                            px, price_time, basis = mid, now, "quote_mid"
+                        elif trade_px > 0:
+                            px, price_time, basis = trade_px, trade_ts, "stale_trade"
+                        elif valid_book:
+                            px, price_time, basis = mid, 0.0, "wide_mid"
+                        else:
+                            px, price_time, basis = float(quote.get("ap") or quote.get("bp") or 0.0), 0.0, "quote_one_sided"
+                        if px and float(px) > 0:
+                            px = float(px)
                             close_p = float(prev.get("c") or px)
                             net_c = round(px - close_p, 2)
                             net_p = round((net_c / close_p) * 100, 2) if close_p > 0 else 0.0
@@ -1146,8 +1272,8 @@ class QuoteRouter:
                             qd = QuoteData(
                                 symbol=clean_sym,
                                 last_price=px,
-                                bid=float(quote.get("bp") or 0.0),
-                                ask=float(quote.get("ap") or 0.0),
+                                bid=bp,
+                                ask=ap,
                                 open=float(daily.get("o") or 0.0),
                                 high=float(daily.get("h") or 0.0),
                                 low=float(daily.get("l") or 0.0),
@@ -1156,7 +1282,10 @@ class QuoteRouter:
                                 net_change=net_c,
                                 net_percent_change=net_p,
                                 source="ALPACA",
-                                timestamp=time.time(),
+                                timestamp=now,
+                                price_time=float(price_time or 0.0),
+                                price_basis=basis,
+                                is_extended_hours=_outside_rth(float(price_time or 0.0) or now),
                             )
                             results[clean_sym] = qd
                             if sym != clean_sym:
@@ -1250,6 +1379,9 @@ class QuoteRouter:
                         net_percent_change=round((px - prev) / prev * 100.0, 4) if prev else 0.0,
                         source="TASTYTRADE",
                         timestamp=time.time(),
+                        price_time=float(q.get("price_time") or 0.0),
+                        price_basis=str(q.get("price_basis") or ""),
+                        is_extended_hours=bool(q.get("is_extended_hours", False)),
                     )
                     out[orig_sym] = qd
                     if dx_sym != orig_sym:

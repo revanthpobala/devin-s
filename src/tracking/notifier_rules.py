@@ -235,7 +235,9 @@ def verdict_line(kind: str, message: str = "") -> str:
     if not v:
         return ""
     label, do = v
-    if kind == "ZONE_TOUCH" and not _touch_is_measured(message):
+    if kind == "ZONE_TOUCH" and re.search(r"no ticket|plan voided|no stored plan|stored levels invalid|zone failed|waiting for confirmation|dossier stale", message or "", re.I):
+        label, do = "CHECK", "not actionable: no valid ticket on the current plan"
+    elif kind == "ZONE_TOUCH" and not _touch_is_measured(message):
         label, do = "CHECK", TOUCH_CHECK
     m = re.search(r"R:R at market ([\d.]+)", message or "")
     t = rr_config.tier(float(m.group(1))) if m else None
