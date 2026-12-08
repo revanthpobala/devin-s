@@ -578,8 +578,7 @@ class TastytradeClient:
             mid = round((bid + ask) / 2.0, 4) if (bid and ask) else (bid or ask)
 
             tight_book = bool(
-                bid and ask and ask >= bid and mid
-                and (bid_sz is None or bid_sz > 0) and (ask_sz is None or ask_sz > 0)
+                bid and ask and ask >= bid and mid and bid_sz and ask_sz
                 and (ask - bid) / mid * 100.0 <= 0.5
             )
             fresh_trade = bool(last and trade_time and now - trade_time <= 180.0)

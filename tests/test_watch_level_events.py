@@ -33,7 +33,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr("src.config.BASE_DIR", tmp_path)
     # Prices come from get_current_price in these tests; keep the surveillance channel quiet.
     monkeypatch.setattr(
-        "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms: {}
+        "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms, **_kwargs: {}
     )
     monkeypatch.setattr(
         "src.clients.quote_router.quote_router.get_watchlist_quote", lambda sym: None

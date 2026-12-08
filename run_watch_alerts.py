@@ -1793,7 +1793,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
     from src.clients.quote_router import quote_router
 
     # Offload watchlist stalking to Surveillance Channel (Yahoo Direct REST / Alpaca) - zero Schwab calls
-    q_raw = quote_router.get_watchlist_quotes_batch(target_syms + coverage_syms)
+    q_raw = quote_router.get_watchlist_quotes_batch(target_syms + coverage_syms, include_invalid=True)
     q_batch = {sym: qd for sym, qd in q_raw.items() if quote_router.quote_triggerable(qd)}
     prices: Dict[str, float] = {
         sym: qd.last_price for sym, qd in q_batch.items() if qd and qd.last_price > 0
@@ -2321,7 +2321,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
     now_et8 = get_eastern_now()
     for t in targets:
         try:
-            lp = prices.get(t.get("ticker")) or t.get("last_price") or 0.0
+            lp = prices.get(t.get("ticker")) or 0.0
             if lp and lp > 0:
                 _evaluate_vehicle_opportunities(t, lp, now_et8)
         except Exception as e_veh:

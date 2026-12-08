@@ -73,7 +73,7 @@ def _isolate(tmp_path, monkeypatch):
     # No market data reachable from the test: quiet surveillance channel, no bars, no
     # intraday candles — each test injects exactly what it needs.
     monkeypatch.setattr(
-        "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms: {}
+        "src.clients.quote_router.quote_router.get_watchlist_quotes_batch", lambda syms, **_kwargs: {}
     )
     monkeypatch.setattr(
         "src.clients.quote_router.quote_router.get_watchlist_quote", lambda sym: None

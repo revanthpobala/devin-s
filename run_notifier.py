@@ -78,11 +78,6 @@ def check_positions() -> None:
         px = prices.get(t)
         if px is None:
             px = quote_router.get_price(t, context="execution") or quote_router.get_price(t, context="surveillance")
-        if px is None and rec.get("last_price"):
-            try:
-                px = float(rec["last_price"])
-            except (ValueError, TypeError):
-                px = None
         for ev in position_events(t, rec, px):
             _emit(ev)
         if px is not None or not market_open:

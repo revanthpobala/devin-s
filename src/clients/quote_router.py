@@ -616,7 +616,8 @@ class QuoteRouter:
     # =========================================================================
     # 2. BROAD MARKET INDEX CHANNEL (SCHWAB -> TASTYTRADE DXLINK -> YAHOO)
     # =========================================================================
-    def get_index_quote(self, symbol: str, prefer_schwab: bool = True) -> Optional[QuoteData]:
+    def get_index_quote(self, symbol: str, prefer_schwab: bool = True,
+                        include_invalid: bool = False) -> Optional[QuoteData]:
         """
         Fetch broad market indices (VIX, SPX, NDX, RUT, etc.).
         Hierarchy: Schwab ($SPX/$NDX/$VIX) -> Tastytrade DXLink (SPX/NDX/VIX) -> Yahoo Direct REST -> yfinance.
@@ -625,17 +626,22 @@ class QuoteRouter:
         clean_sym = self._clean_symbol(symbol)
         now = time.time()
 
+        display_qd = None
         with self._cache_lock:
             cached = self._cache_index.get(clean_sym)
             if cached and (now - cached[0] < self.ttl_index):
-                return cached[1]
+                if self.quote_triggerable(cached[1], now=now):
+                    return cached[1]
+                display_qd = cached[1]
 
         ticker_lock = self._get_ticker_lock(f"idx_{clean_sym}")
         with ticker_lock:
             with self._cache_lock:
                 cached = self._cache_index.get(clean_sym)
                 if cached and (now - cached[0] < self.ttl_index):
-                    return cached[1]
+                    if self.quote_triggerable(cached[1], now=now):
+                        return cached[1]
+                    display_qd = display_qd or cached[1]
 
             # 1. Schwab live index quote ($SPX / $NDX / $VIX) unless caller skipped it or screener holds Schwab
             if prefer_schwab and self.schwab_breaker.is_available():
@@ -665,67 +671,79 @@ class QuoteRouter:
                                 source="SCHWAB",
                                 timestamp=now,
                                 price_time=_epoch_seconds(sq.get("quote_time")),
-                                price_basis="mark",
+                                price_basis="index_value",
                                 is_extended_hours=bool(sq.get("is_extended_hours", False)),
                             )
-                            with self._cache_lock:
-                                self._cache_index[clean_sym] = (now, qd)
-                            self.schwab_breaker.record_success()
-                            return qd
+                            if self.quote_triggerable(qd, now=now):
+                                with self._cache_lock:
+                                    self._cache_index[clean_sym] = (now, qd)
+                                self.schwab_breaker.record_success()
+                                return qd
+                            display_qd = display_qd or qd
                     except Exception as e:
                         logger.debug(f"[IndexChannel:{clean_sym}] Schwab index quote failed: {e}")
 
-            # 2. Tastytrade DXLink live index quote (SPX / NDX / VIX)
-            if self.tastytrade_breaker.is_available():
-                qd_tt = self._fetch_tastytrade_quote(clean_sym)
-                if qd_tt and qd_tt.last_price > 0:
+            # 2. Tastytrade DXLink live index quote (SPX / NDX / VIX), then Yahoo. An invalid
+            # first-provider value is display-only and must not block a fresh fallback.
+            for fetcher in (
+                lambda s: self._fetch_tastytrade_quote(s) if self.tastytrade_breaker.is_available() else None,
+                lambda s: self._fetch_yahoo_direct(s, is_index=True),
+            ):
+                try:
+                    candidate = fetcher(clean_sym)
+                except Exception:
+                    candidate = None
+                if candidate and self.quote_triggerable(candidate, now=now):
                     with self._cache_lock:
-                        self._cache_index[clean_sym] = (now, qd_tt)
-                    return qd_tt
+                        self._cache_index[clean_sym] = (now, candidate)
+                    return candidate
+                if candidate and display_qd is None:
+                    display_qd = candidate
 
-            # 3. Yahoo Direct REST fallback
-            qd = self._fetch_yahoo_direct(clean_sym, is_index=True)
-            if qd:
-                with self._cache_lock:
-                    self._cache_index[clean_sym] = (now, qd)
-                return qd
-
-            # 4. yfinance fast_info last resort
+            # yfinance fast_info has no trustworthy print provenance; display-only.
             qd_yf = self._fetch_yfinance_fast(f"^{clean_sym}")
-            if qd_yf:
-                with self._cache_lock:
-                    self._cache_index[clean_sym] = (now, qd_yf)
-                return qd_yf
+            if qd_yf and display_qd is None:
+                display_qd = qd_yf
 
-        return None
+        return (display_qd if include_invalid else None)
 
     # =========================================================================
     # 3. SURVEILLANCE & WATCHLIST CHANNEL (SPLIT ACROSS NON-SCHWAB)
     # =========================================================================
-    def get_watchlist_quote(self, symbol: str, prefer_schwab: bool = False) -> Optional[QuoteData]:
-        """Fetch quote for watchlist stalking with high-fidelity real-time broker pricing."""
+    def get_watchlist_quote(self, symbol: str, prefer_schwab: bool = False,
+                            include_invalid: bool = False) -> Optional[QuoteData]:
+        """Fetch a surveillance quote. Invalid/stale quotes are omitted unless include_invalid=True."""
         clean_sym = self._clean_symbol(symbol)
         if not clean_sym:
             return None
 
         if self._is_index(clean_sym):
-            return self.get_index_quote(clean_sym)
+            q_idx = self.get_index_quote(clean_sym, include_invalid=include_invalid)
+            if include_invalid:
+                return q_idx
+            return q_idx if self.quote_triggerable(q_idx, now=time.time()) else None
 
         now = time.time()
         ttl = self.effective_surveillance_ttl
+        display_qd = None
         with self._cache_lock:
             cached = self._cache_surveillance.get(clean_sym)
             if cached and (now - cached[0] < ttl):
-                return cached[1]
+                if self.quote_triggerable(cached[1], now=now):
+                    return cached[1]
+                display_qd = cached[1]
 
         with self._cache_lock:
             neg_hit = now - self._neg_cache.get(clean_sym, 0.0) < self.ttl_negative
         if neg_hit:
-            return self._stale_surveillance(clean_sym)
+            if include_invalid:
+                return display_qd or self._stale_surveillance(clean_sym)
+            return None
 
         # This is a 23-hour market. A stale cached quote remains useful for display, but it must
         # not suppress fresh overnight provider checks or arm a level.
-        display_qd = self._stale_surveillance(clean_sym) if not self.is_market_hours() else None
+        if display_qd is None and not self.is_market_hours():
+            display_qd = self._stale_surveillance(clean_sym)
 
         # Primary Broker Real-Time Route (Schwab) for high precision when prefer_schwab=True
         if prefer_schwab:
@@ -800,13 +818,17 @@ class QuoteRouter:
                 self._neg_cache.pop(clean_sym, None)
             else:
                 self._neg_cache[clean_sym] = now
-        return qd or display_qd or self._stale_surveillance(clean_sym)
+        if include_invalid:
+            return qd or display_qd or self._stale_surveillance(clean_sym)
+        return qd
 
-    def get_watchlist_quotes_batch(self, symbols: List[str], prefer_schwab: bool = False) -> Dict[str, QuoteData]:
+    def get_watchlist_quotes_batch(self, symbols: List[str], prefer_schwab: bool = False,
+                                   include_invalid: bool = False) -> Dict[str, QuoteData]:
         """
         High-throughput batch quotes for watchlist stalking (10–100 tickers).
         Runs via concurrent Yahoo Direct REST workers, Alpaca snapshots, and Tastytrade.
         ZERO impact on Schwab connection unless prefer_schwab=True.
+        Invalid/stale quotes are omitted unless include_invalid=True for a display-aware caller.
         """
         results: Dict[str, QuoteData] = {}
         display_candidates: Dict[str, QuoteData] = {}
@@ -921,16 +943,17 @@ class QuoteRouter:
                             display_candidates.setdefault(s, qd)
                 to_fetch = [s for s in to_fetch if s not in results]
 
-        # 4. Graceful safety net: expose stale/invalid quotes for display only after every fresh
-        # provider failed validation. Callers that arm levels must still pass quote_triggerable().
-        for s in list(to_fetch):
-            if s in results:
-                continue
-            qd = display_candidates.get(s)
-            if qd is None and not self._is_index(s):
-                qd = self._stale_surveillance(s)
-            if qd is not None:
-                results[s] = qd
+        # 4. Display-aware callers may explicitly inspect stale/invalid quotes after every fresh
+        # provider failed validation. Default batch results stay safe for risk/order/trigger logic.
+        if include_invalid:
+            for s in list(to_fetch):
+                if s in results:
+                    continue
+                qd = display_candidates.get(s)
+                if qd is None and not self._is_index(s):
+                    qd = self._stale_surveillance(s)
+                if qd is not None:
+                    results[s] = qd
 
         # Map back to whatever symbol representation the caller provided (e.g. BRK.B or BRK/B)
         for s in symbols:
@@ -999,7 +1022,7 @@ class QuoteRouter:
     def _quote_consistent(q: QuoteData) -> bool:
         """A last price outside the day's own high-low is a stale or mislabelled field (e.g. yesterday's close
         served as last). Extended-hours prints legitimately trade outside the regular range."""
-        if q.is_extended_hours or not (q.low > 0 and q.high >= q.low):
+        if q.is_extended_hours or _outside_rth(q.price_time) or not (q.low > 0 and q.high >= q.low):
             return True
         return q.low * 0.998 <= q.last_price <= q.high * 1.002
 
@@ -1011,13 +1034,15 @@ class QuoteRouter:
         """
         if not q or q.last_price <= 0 or not self._quote_consistent(q):
             return False
-        if q.price_basis in ("quote_one_sided", "wide_mid"):
+        if q.price_basis not in ("trade", "candle", "post_market", "regular_market", "quote_mid", "mark", "index_value"):
             return False
-        if q.price_basis in ("quote_mid", "mark") and q.bid > 0 and q.ask > 0:
-            if q.ask < q.bid:
+        if q.price_basis in ("quote_mid", "mark"):
+            if not (q.bid > 0 and q.ask >= q.bid):
                 return False
             mid = (q.bid + q.ask) / 2.0
             if mid <= 0 or (q.ask - q.bid) / mid * 100.0 > self.trigger_max_spread_pct:
+                return False
+            if not (q.bid * 0.995 <= q.last_price <= q.ask * 1.005):
                 return False
         if not q.price_time:
             return False
@@ -1246,8 +1271,7 @@ class QuoteRouter:
                         valid_book = bp > 0 and ap >= bp
                         mid = (bp + ap) / 2.0 if valid_book else 0.0
                         tight_book = bool(
-                            valid_book and mid > 0
-                            and (bs > 0 or not quote.get("bs")) and (asksz > 0 or not quote.get("as"))
+                            valid_book and mid > 0 and bs > 0 and asksz > 0
                             and (ap - bp) / mid * 100.0 <= self.trigger_max_spread_pct
                         )
                         now = time.time()

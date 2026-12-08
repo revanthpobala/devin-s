@@ -1,5 +1,6 @@
 import threading
 import time
+from datetime import datetime, timezone
 
 from src.clients.quote_router import QuoteData, QuoteRouter
 
@@ -37,7 +38,8 @@ def test_stale_quote_served_when_providers_fail(monkeypatch):
     r._fetch_yahoo_direct = lambda s, is_index=False: None
     r._fetch_yfinance_fast = lambda s: None
     r._cache_surveillance["AAPL"] = (time.time() - 60, QuoteData(symbol="AAPL", last_price=200.0, source="YAHOO_DIRECT"))
-    q = r.get_watchlist_quote("AAPL")
+    assert r.get_watchlist_quote("AAPL") is None
+    q = r.get_watchlist_quote("AAPL", include_invalid=True)
     assert q and q.last_price == 200.0 and q.source.endswith("_STALE")
 
 
@@ -47,7 +49,7 @@ def test_yahoo_breaker_skips_calls_when_open():
     assert r._fetch_yahoo_direct("AAPL") is None
 
 
-def test_alpaca_bad_print_far_from_bid_ask_is_replaced_by_mid(monkeypatch):
+def test_alpaca_unknown_time_print_does_not_override_tight_mid(monkeypatch):
     from src.clients import quote_router
 
     r = QuoteRouter()
@@ -58,7 +60,7 @@ def test_alpaca_bad_print_far_from_bid_ask_is_replaced_by_mid(monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"AAPL": {"latestTrade": {"p": 361.26}, "latestQuote": {"bp": 342.8, "ap": 343.0},
+            return {"AAPL": {"latestTrade": {"p": 361.26}, "latestQuote": {"bp": 342.8, "bs": 2, "ap": 343.0, "as": 3},
                              "dailyBar": {}, "prevDailyBar": {"c": 341.27}}}
 
     monkeypatch.setattr(quote_router._ALPACA_SESSION, "get", lambda *a, **k: Resp())
@@ -72,13 +74,16 @@ def test_trigger_quotes_reject_stale_impossible_and_wide_mid():
     fresh = QuoteData(symbol="SPXC", last_price=140.6, low=140.1, high=145.8,
                       price_time=now, price_basis="trade")
     assert r.quote_triggerable(fresh, now=now)
+    rth_now = datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc).timestamp()  # Monday 15:00 ET
     assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=135.69, low=140.1, high=145.8,
-                                             price_time=now, price_basis="trade"), now=now)
+                                             price_time=rth_now, price_basis="trade"), now=rth_now)
     assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=140.6, low=140.1, high=145.8,
                                              price_time=now - 3600, price_basis="stale_trade"), now=now)
     assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=135.5, bid=132.0, ask=139.0,
                                              price_time=now, price_basis="quote_mid"), now=now)
     assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=140.6, price_basis="trade"), now=now)
+    assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=140.6, price_time=now, price_basis=""), now=now)
+    assert not r.quote_triggerable(QuoteData(symbol="SPXC", last_price=140.6, price_time=now, price_basis="stale_trade"), now=now)
 
 
 def test_stale_tastytrade_quote_does_not_block_fresh_yahoo_fallback(monkeypatch):
@@ -95,6 +100,50 @@ def test_stale_tastytrade_quote_does_not_block_fresh_yahoo_fallback(monkeypatch)
     monkeypatch.setattr(r, "_fetch_yahoo_direct_batch", lambda syms: {"SPXC": fresh_yahoo})
     out = r.get_watchlist_quotes_batch(["SPXC"])
     assert out["SPXC"].source == "YAHOO_DIRECT" and r.quote_triggerable(out["SPXC"], now=now)
+
+
+def test_stale_index_quote_does_not_block_fresh_fallback(monkeypatch):
+    r = QuoteRouter()
+    now = time.time()
+    stale_tt = QuoteData(symbol="SPX", last_price=7000.0, source="TASTYTRADE",
+                         price_time=now - 3600, price_basis="stale_trade")
+    fresh_yahoo = QuoteData(symbol="SPX", last_price=7001.0, source="YAHOO_DIRECT",
+                            price_time=now, price_basis="candle")
+    monkeypatch.setattr(r, "_fetch_tastytrade_quote", lambda sym: stale_tt)
+    monkeypatch.setattr(r, "_fetch_yahoo_direct", lambda sym, is_index=False: fresh_yahoo)
+    q = r.get_index_quote("SPX", prefer_schwab=False)
+    assert q and q.source == "YAHOO_DIRECT"
+
+
+def test_invalid_batch_quote_is_hidden_unless_explicitly_requested(monkeypatch):
+    r = QuoteRouter()
+    stale_tt = QuoteData(symbol="SPXC", last_price=140.62, low=140.1, high=145.8,
+                         source="TASTYTRADE", price_time=time.time() - 3600, price_basis="stale_trade")
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_KEY_ID", raising=False)
+    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+    monkeypatch.setattr(r, "_tastytrade_quotes_batch", lambda syms: {"SPXC": stale_tt})
+    monkeypatch.setattr(r, "_fetch_yahoo_direct_batch", lambda syms: {})
+    assert "SPXC" not in r.get_watchlist_quotes_batch(["SPXC"])
+    assert "SPXC" in r.get_watchlist_quotes_batch(["SPXC"], include_invalid=True)
+
+
+def test_alpaca_zero_size_book_is_not_a_fresh_mid(monkeypatch):
+    class Resp:
+        status_code = 200
+        def json(self):
+            return {"SPXC": {
+                "latestTrade": {},
+                "latestQuote": {"bp": 135.5, "bs": 0, "ap": 135.6, "as": 0},
+                "dailyBar": {}, "prevDailyBar": {},
+            }}
+
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    monkeypatch.setattr("src.clients.quote_router._ALPACA_SESSION.get", lambda *a, **k: Resp())
+    r = QuoteRouter()
+    q = r._fetch_alpaca_snapshots_batch(["SPXC"])["SPXC"]
+    assert q.price_basis == "wide_mid" and not r.quote_triggerable(q)
 
 
 def test_tastytrade_batch_is_first_source_and_maps_change(monkeypatch):

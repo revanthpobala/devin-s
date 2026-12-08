@@ -636,7 +636,8 @@ def test_check_positions_fallback_and_market_hours(monkeypatch, tmp_path):
     }
     monkeypatch.setattr("src.tracking.position_state.list_open", lambda: test_positions)
 
-    # 1. Batch returns None, but rec['last_price'] is available -> no NO_PRICE emitted, miss reset to 0
+    # 1. Batch returns None. rec['last_price'] is unvalidated and must not arm stops/targets;
+    # the miss counter increments and NO_PRICE fires at the third consecutive miss.
     monkeypatch.setattr("src.clients.price_client.get_current_prices_batch", lambda syms, context="execution": {})
     monkeypatch.setattr("src.clients.quote_router.quote_router.is_market_hours", lambda: True)
     monkeypatch.setattr("src.clients.quote_router.quote_router.get_price", lambda sym, context="execution": None)
@@ -644,10 +645,8 @@ def test_check_positions_fallback_and_market_hours(monkeypatch, tmp_path):
     nc.set_meta("noprice:AAPL", "2")  # was at 2 misses previously
     run_notifier.check_positions()
 
-    # noprice should be reset to 0 because last_price was resolved
-    assert nc.get_meta("noprice:AAPL") == "0"
-    # No NO_PRICE alert emitted
-    assert not any(e["kind"] == "NO_PRICE" for e in emitted)
+    assert nc.get_meta("noprice:AAPL") == "3"
+    assert any(e["kind"] == "NO_PRICE" for e in emitted)
 
     # 2. Outside market hours: even if price is completely missing, NO_PRICE must NOT fire
     test_positions_no_lp = {
@@ -656,6 +655,7 @@ def test_check_positions_fallback_and_market_hours(monkeypatch, tmp_path):
     monkeypatch.setattr("src.tracking.position_state.list_open", lambda: test_positions_no_lp)
     monkeypatch.setattr("src.clients.quote_router.quote_router.is_market_hours", lambda: False)
 
+    emitted.clear()
     nc.set_meta("noprice:AAPL", "5")
     run_notifier.check_positions()
     assert nc.get_meta("noprice:AAPL") == "0"
