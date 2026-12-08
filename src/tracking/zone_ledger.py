@@ -39,6 +39,8 @@ TOUCH_BELOW_PCT = 1.0
 REBOUND_PCT = 1.0
 REBOUND_DAYS = 10
 MIN_RISK_PCT = 0.5
+SPIKE_PCT = 3.0
+SPIKE_CONFIRM_PCT = 1.0
 
 
 def _f(v: Any) -> float:
@@ -188,6 +190,25 @@ def evaluate(ticker: str, price: float, today: str, zones: List[Dict[str, Any]],
     return list(best.values())
 
 
+def _confirmed(st: Dict[str, Any], price: float, today: str) -> bool:
+    """One bad poll (a wide-book midpoint, a stale print) must not fabricate a gap, touch or rebound.
+
+    A move of more than SPIKE_PCT from the last accepted price is held as pending and only accepted when the
+    next poll the same day agrees within SPIKE_CONFIRM_PCT; a snap back to the old price clears it. A real gap
+    costs one poll of delay."""
+    prev = st.get("prev_px")
+    if not prev or abs(price / prev - 1) * 100 <= SPIKE_PCT:
+        st.pop("pending", None)
+        return True
+    pend = st.get("pending")
+    if pend and pend.get("d") == today and abs(price / pend["p"] - 1) * 100 <= SPIKE_CONFIRM_PCT:
+        st.pop("pending", None)
+        return True
+    st["pending"] = {"p": round(price, 4), "d": today}
+    logger.info(f"[zone_ledger] {price:.2f} is {100 * (price / prev - 1):+.1f}% from {prev:.2f}; held until confirmed")
+    return False
+
+
 def _load_state() -> Dict[str, Any]:
     try:
         return json.loads(state_path().read_text(encoding="utf-8"))
@@ -222,7 +243,10 @@ def run_cycle(prices: Dict[str, float], today: str, emit: Callable[[str, str, st
         px = prices.get(tk)
         if not px or px <= 0:
             continue
-        evs = evaluate(tk, float(px), today, merge_zones(pl), state.setdefault(tk, {}))
+        st = state.setdefault(tk, {})
+        if not _confirmed(st, float(px), today):
+            continue
+        evs = evaluate(tk, float(px), today, merge_zones(pl), st)
         seen = set()
         for ev in evs:
             if ev["type"] in seen:

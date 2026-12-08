@@ -68,3 +68,33 @@ def test_low_rr_and_tight_stop_touches_are_not_warnings(tmp_path):
     ev = zl.evaluate("DUOL", 140.05, "2026-10-13", z, {})
     assert ev[0]["type"] == "ZONE_TOUCH_LOW_RR" and "below the floor" in ev[0]["message"]
     assert zl.evaluate("DUOL", 142.0, "2026-10-13", z, {}) == []
+
+
+def _cycle(zl_, tmp_path, px, got, day="2026-10-13"):
+    return zl_.run_cycle({"AMZN": px}, day, lambda *a: got.append(a) or True, None, tmp_path)
+
+
+def test_one_poll_spike_cannot_create_a_touch_or_rebound(tmp_path, monkeypatch):
+    _amzn(tmp_path)
+    monkeypatch.setattr(zl, "state_path", lambda: tmp_path / "zone_state.json")
+    got = []
+    _cycle(zl, tmp_path, 262.0, got)           # first sight, no previous price: accepted
+    got.clear()
+    _cycle(zl, tmp_path, 247.0, got)           # -5.7% for one poll only: held, no touch
+    assert got == []
+    _cycle(zl, tmp_path, 262.0, got)           # back to normal: pending cleared, still nothing
+    assert got == []
+    st = json.loads((tmp_path / "zone_state.json").read_text())["AMZN"]
+    assert st["touches"] == [] and "pending" not in st and st["prev_px"] == 262.0
+
+
+def test_a_real_gap_is_accepted_on_the_confirming_poll(tmp_path, monkeypatch):
+    _amzn(tmp_path)
+    monkeypatch.setattr(zl, "state_path", lambda: tmp_path / "zone_state.json")
+    got = []
+    _cycle(zl, tmp_path, 262.0, got)
+    got.clear()
+    _cycle(zl, tmp_path, 247.0, got)
+    assert got == []
+    _cycle(zl, tmp_path, 247.3, got)           # second poll agrees within 1%: the move is real
+    assert [g[1] for g in got] == ["ZONE_TOUCH"]
