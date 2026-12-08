@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from src.tracking import rr_config
 from typing import Any, Dict, Iterable, List, Optional
@@ -244,12 +244,37 @@ def verdict_line(kind: str, message: str = "") -> str:
     return f"{label}: {do}" + (f" (R:R {m.group(1)}{', ' + t if t else ''})" if m and kind.startswith("ZONE") else "")
 
 
+NO_TICKET_RE = re.compile(r"no ticket|plan voided|no stored plan|stored levels invalid", re.I)
+STALE_PLAN_DAYS = 14
+
+
+def _touch_is_noise(r: Dict[str, Any]) -> bool:
+    """A zone touch you cannot act on stays in the watch log but never reaches the inbox.
+
+    Noise: the plan has no valid ticket (levels failed the gate, superseded, voided), or the plan was named more
+    than STALE_PLAN_DAYS ago and the touch is only a CHECK (an ACT with a ticket is never dropped)."""
+    if r.get("trigger_type") != "ZONE_TOUCH":
+        return False
+    msg = str(r.get("message") or "")
+    if NO_TICKET_RE.search(msg):
+        return True
+    named = re.search(r"\(named ([0-9, -]+)\)", msg)
+    if not named or verdict_line("ZONE_TOUCH", msg).startswith("ACT"):
+        return False
+    try:
+        newest = max(datetime.strptime(d.strip(), "%Y-%m-%d") for d in named.group(1).split(",") if d.strip())
+        today = datetime.strptime(str(r.get("date"))[:10], "%Y-%m-%d")
+    except ValueError:
+        return False
+    return (today - newest).days > STALE_PLAN_DAYS
+
+
 def watch_alert_events(rows: Iterable[Dict[str, Any]], held: Optional[set] = None) -> List[Dict[str, Any]]:
     """Level and plan events from the watch loop. MOVING, THESIS_EXPIRED, MISSED_* and RUNNING_NO_ROOM are
     too repetitive to notify on; ZONE_TOUCH_LOW_RR stays in the watch log only. One notification per ticker, type and day,
     and one per ticker and day across the stop family (the most severe wins). With `held` known, stop and target
     events on names you do not hold are dropped, except a breached stop, which becomes a cancel notice."""
-    rows = [r for r in rows if r.get("trigger_type") not in SILENT]
+    rows = [r for r in rows if r.get("trigger_type") not in SILENT and not _touch_is_noise(r)]
     if held is not None:
         rows = [r for r in rows if r.get("trigger_type") not in HOLDER_ONLY or r.get("trigger_type") == "STOP_BREACHED"
                 or str(r.get("ticker") or "").upper() in held]

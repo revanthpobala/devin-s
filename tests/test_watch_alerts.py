@@ -18,8 +18,9 @@ from run_watch_alerts import evaluate_watch_cycle
 
 
 @pytest.fixture(autouse=True)
-def _mock_watch_alerts_network():
-    with patch("src.clients.quote_router.quote_router.get_watchlist_quotes_batch", return_value={}), \
+def _mock_watch_alerts_network(tmp_path):
+    with patch("src.config.BASE_DIR", tmp_path), \
+         patch("src.clients.quote_router.quote_router.get_watchlist_quotes_batch", return_value={}), \
          patch("src.clients.quote_router.quote_router.get_watchlist_quote", return_value=None), \
          patch("src.tracking.execution_validator.get_bars_since_date", return_value=None), \
          patch("src.clients.earnings_client.get_next_earnings_days", return_value=None), \

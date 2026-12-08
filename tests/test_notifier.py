@@ -572,35 +572,43 @@ def test_zone_touch_acts_only_in_zone_at_green_rr():
     assert ev["YEL"]["title"].startswith("CHECK YEL")
 
 
-def _touch(i, tk, tail):
-    return {"id": i, "trigger_type": "ZONE_TOUCH", "ticker": tk, "date": "d", "spot_price": 10.0,
-            "message": f"[{tk}] Touch #3 of tracked zone $9.90-$10.10 (named d) at $10.00; stop $9.50 (5.0% away). "
+def _touch(i, tk, tail="", at="10.00", named="2026-12-07", date="2026-12-08"):
+    return {"id": i, "trigger_type": "ZONE_TOUCH", "ticker": tk, "date": date, "spot_price": float(at),
+            "message": f"[{tk}] Touch #3 of tracked zone $9.90-$10.10 (named {named}) at ${at}; stop $9.50 (5.0% away). "
                        f"R:R at market 3.20 to T1 $12.00 (floor 1.0: meets). {tail}"}
 
 
-def test_digest_of_unticketed_touches_is_not_titled_act():
+def test_no_ticket_zone_touches_never_notify():
     from src.tracking.notifier_rules import watch_alert_events
-    rows = [_touch(i, t, f"| {t}: no ticket, levels failed the gate") for i, t in enumerate("ABCDE")]
-    ev = watch_alert_events(rows)
-    assert len(ev) == 1 and ev[0]["title"].startswith("CHECK 5 names") and "buy limit" not in ev[0]["title"]
+    for tail in ("| X: no ticket, levels failed the gate", "| X: no ticket, plan of d superseded by research of e",
+                 "| X: plan voided (VOID_TARGET: 132.44 at or above target 132.00)"):
+        assert watch_alert_events([_touch(1, "X", tail)]) == []
 
 
-def test_real_act_is_not_buried_in_a_check_digest():
+def test_ticketed_touch_still_notifies_and_acts():
     from src.tracking.notifier_rules import watch_alert_events
-    rows = [_touch(i, t, f"| {t}: no ticket, levels failed the gate") for i, t in enumerate("ABCDE")]
-    rows.append(_touch(9, "WIN", "-> BUY 10 sh limit $10.00 stop $9.50"))
+    ev = watch_alert_events([_touch(1, "WIN", "-> BUY 10 sh limit $10.00 stop $9.50")])
+    assert len(ev) == 1 and ev[0]["title"].startswith("ACT WIN") and ev[0]["push"] == "ENTRY"
+
+
+def test_stale_plan_check_touch_is_dropped_but_stale_act_is_kept():
+    from src.tracking.notifier_rules import watch_alert_events
+    stale = dict(named="2026-11-17")                       # 21 days before the alert
+    assert watch_alert_events([_touch(1, "OLD", at="10.30", **stale)]) == []     # out of zone => only a CHECK
+    assert len(watch_alert_events([_touch(2, "NEW", at="10.30", named="2026-12-04")])) == 1
+    act = watch_alert_events([_touch(3, "ACTV", "-> BUY 10 sh limit $10.00 stop $9.50", **stale)])
+    assert len(act) == 1 and act[0]["title"].startswith("ACT ACTV")
+
+
+def test_check_digest_is_titled_check_and_real_act_is_not_buried():
+    from src.tracking.notifier_rules import watch_alert_events
+    rows = [_touch(i, t, at="10.30") for i, t in enumerate("ABCDE")]          # five CHECKs
+    rows.append(_touch(9, "WIN", "-> BUY 10 sh limit $10.00 stop $9.50"))      # one real ACT
     ev = watch_alert_events(rows)
     win = next(e for e in ev if e.get("ticker") == "WIN")
     assert win["title"].startswith("ACT WIN") and win["push"] == "ENTRY"
-    assert sum(1 for e in ev if e["title"].startswith("CHECK 5 names")) == 1
-
-
-def test_no_ticket_zone_touch_never_reads_act():
-    from src.tracking.notifier_rules import watch_alert_events
-    rows = [{"id": 1, "trigger_type": "ZONE_TOUCH", "ticker": "SPXC", "date": "d", "spot_price": 135.69,
-             "message": "[SPXC] Touch #1 of tracked zone $134.89-$135.80 (named d) at $135.69. R:R at market 5.64 | SPXC: no ticket, plan superseded"}]
-    ev = watch_alert_events(rows)[0]
-    assert ev["title"].startswith("CHECK SPXC") and ev["severity"] == "INFO" and "push" not in ev
+    digest = [e for e in ev if e.get("ticker") is None]
+    assert len(digest) == 1 and digest[0]["title"].startswith("CHECK 5 names") and "buy limit" not in digest[0]["title"]
 
 
 def test_noise_is_silent_and_stops_on_unheld_names_become_cancels():
