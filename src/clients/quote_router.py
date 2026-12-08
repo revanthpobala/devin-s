@@ -57,6 +57,20 @@ def _epoch_seconds(v: Any) -> float:
     return x / 1000.0 if x > 1e11 else x
 
 
+def _schwab_provenance(sq: dict, index: bool = False) -> Dict[str, Any]:
+    """Map a Schwab quote dict to price_time/price_basis. Only a real print or a sized mark is a live price."""
+    qt, tt = _epoch_seconds(sq.get("quote_time")), _epoch_seconds(sq.get("trade_time"))
+    src = sq.get("price_source") or "mark"
+    if sq.get("stale") or src == "prev_close":
+        return {"price_time": 0.0 if src == "prev_close" else max(qt, tt), "price_basis": "stale_trade"}
+    if src in ("last", "regular_last", "ext_last"):
+        return {"price_time": tt or qt, "price_basis": "trade"}
+    if index:
+        return {"price_time": max(qt, tt), "price_basis": "index_value"}
+    zero_book = any(sq.get(k) is not None and not sq.get(k) for k in ("bid_size", "ask_size"))
+    return {"price_time": max(qt, tt), "price_basis": "wide_mid" if zero_book else "mark"}
+
+
 def _iso_epoch_seconds(v: Any) -> float:
     try:
         return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() if v else 0.0
@@ -330,8 +344,7 @@ class QuoteRouter:
                         net_percent_change=float(sq.get("net_percent_change") or 0.0),
                         source="SCHWAB",
                         timestamp=time.time(),
-                        price_time=_epoch_seconds(sq.get("quote_time")),
-                        price_basis="mark",
+                        **_schwab_provenance(sq),
                         is_extended_hours=bool(sq.get("is_extended_hours", False)),
                     )
             return out
@@ -449,8 +462,7 @@ class QuoteRouter:
                             net_percent_change=float(sq.get("net_percent_change") or 0.0),
                             source="SCHWAB",
                             timestamp=now,
-                            price_time=_epoch_seconds(sq.get("quote_time")),
-                            price_basis="mark",
+                            **_schwab_provenance(sq),
                             is_extended_hours=bool(sq.get("is_extended_hours", False)),
                         )
                         with self._cache_lock:
@@ -554,8 +566,7 @@ class QuoteRouter:
                                 net_percent_change=float(sq.get("net_percent_change") or 0.0),
                                 source="SCHWAB",
                                 timestamp=now,
-                                price_time=_epoch_seconds(sq.get("quote_time")),
-                                price_basis="mark",
+                                **_schwab_provenance(sq),
                                 is_extended_hours=bool(sq.get("is_extended_hours", False)),
                             )
                             self._cache_execution[orig_s] = (now, qd)
@@ -690,8 +701,7 @@ class QuoteRouter:
                                 net_percent_change=float(sq.get("net_percent_change") or 0.0),
                                 source="SCHWAB",
                                 timestamp=now,
-                                price_time=_epoch_seconds(sq.get("quote_time")),
-                                price_basis="index_value",
+                                **_schwab_provenance(sq, index=True),
                                 is_extended_hours=bool(sq.get("is_extended_hours", False)),
                             )
                             if self.quote_triggerable(qd, now=now):
@@ -799,8 +809,7 @@ class QuoteRouter:
                             net_percent_change=float(sq.get("net_percent_change") or 0.0),
                             source="SCHWAB",
                             timestamp=now,
-                            price_time=_epoch_seconds(sq.get("quote_time")),
-                            price_basis="mark",
+                            **_schwab_provenance(sq),
                             is_extended_hours=bool(sq.get("is_extended_hours", False)),
                         )
                         if self.quote_triggerable(qd, now=now):

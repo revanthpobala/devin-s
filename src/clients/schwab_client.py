@@ -325,13 +325,19 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                     # Determine true real-time price:
                     # In extended hours or active trading, quote.mark or quote.lastPrice gives current live auction/trade print.
                     # Fallback to regularMarketLastPrice or closePrice if mark/lastPrice are not populated.
-                    last_px = (
-                        q.get("mark")
-                        or q.get("lastPrice")
-                        or reg.get("regularMarketLastPrice")
-                        or q.get("closePrice")
-                        or ext.get("lastPrice")
-                    )
+                    # price_source records which field supplied the price: prev_close is never a live print.
+                    trade_ts = q.get("tradeTime")
+                    if q.get("mark"):
+                        price_source, last_px = "mark", q["mark"]
+                    elif q.get("lastPrice"):
+                        price_source, last_px = "last", q["lastPrice"]
+                    elif reg.get("regularMarketLastPrice"):
+                        price_source, last_px = "regular_last", reg["regularMarketLastPrice"]
+                        trade_ts = reg.get("regularMarketTradeTime") or trade_ts
+                    elif q.get("closePrice"):
+                        price_source, last_px = "prev_close", q["closePrice"]
+                    else:
+                        price_source, last_px = "ext_last", ext.get("lastPrice")
                     if last_px is not None and float(last_px) > 0:
                         is_extended = bool(q.get("postMarketChange") or q.get("postMarketPercentChange"))
                         f_raw = sym_val.get("fundamental") or {}
@@ -362,6 +368,10 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                             "close": float(q.get("closePrice") or 0.0),
                             "volume": int(q.get("totalVolume") or 0),
                             "quote_time": q.get("quoteTime"),
+                            "trade_time": trade_ts,
+                            "bid_size": q.get("bidSize"),
+                            "ask_size": q.get("askSize"),
+                            "price_source": price_source,
                             "is_extended_hours": is_extended,
                             "post_market_change": float(q.get("postMarketChange") or 0.0),
                             "post_market_percent_change": float(q.get("postMarketPercentChange") or 0.0),
