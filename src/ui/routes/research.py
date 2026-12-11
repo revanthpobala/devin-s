@@ -3777,9 +3777,13 @@ def trigger_research(req: ResearchRequest):
     active_local_count = get_active_local_research_count()
     active_deep_count = get_active_deep_research_count()
     active_cloud_count = get_active_cloud_research_count()
+    deep_gpu_used = (
+        (min(LLM_SLOTS - 1, active_deep_count * DEEP_SLOTS_PER_JOB) if LLM_SLOTS >= 2 else active_deep_count)
+        if is_local_job else active_deep_count
+    )
     total_slots_available = max(
         0,
-        LLM_SLOTS - chat_reserve_count() - (active_deep_count * DEEP_SLOTS_PER_JOB if is_local_job else active_deep_count) - active_local_count,
+        LLM_SLOTS - chat_reserve_count() - deep_gpu_used - active_local_count,
     )
 
     with get_db() as conn:

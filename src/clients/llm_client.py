@@ -201,7 +201,10 @@ def _ledger_lock():
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # PermissionError covers the Windows delete-pending / sharing-violation race:
+            # another process is in os.remove() or an AV scanner holds the file briefly.
+            # Same logical "lock held" state as FileExistsError -> retry, don't escape.
             try:
                 if time.time() - os.path.getmtime(lock) > 10:
                     os.remove(lock)

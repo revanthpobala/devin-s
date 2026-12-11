@@ -919,10 +919,11 @@ def dispatch_next_queued_job():
             active_deep = get_active_deep_research_count()
             active_local = get_active_local_research_count()
             cap = local_slot_cap(has_queued_deep=(remaining_deep_queued > 0), queued_deep_count=remaining_deep_queued)
+            deep_gpu_used = min(LLM_SLOTS - 1, active_deep * DEEP_SLOTS_PER_JOB) if LLM_SLOTS >= 2 else active_deep
             local_slots_available = min(
                 MAX_CONCURRENT_LOCAL - active_local,
                 cap - active_local,
-                max(0, LLM_SLOTS - chat_reserve_count() - (active_deep * DEEP_SLOTS_PER_JOB) - active_local)
+                max(0, LLM_SLOTS - chat_reserve_count() - deep_gpu_used - active_local)
             )
             if local_slots_available > 0:
                 queued_local = c.execute(
