@@ -382,6 +382,7 @@ def evaluate_setup_lifecycle_bars(
     unfilled_bars_count = 0
     scaled = False
     partial_px: Optional[float] = None
+    initial_risk: float = 0.0
     status = curr_st
     notes = ""
 
@@ -529,6 +530,10 @@ def evaluate_setup_lifecycle_bars(
                 # Order fills!
                 was_filled = True
                 fill_price = pot_fill
+                if stop_loss > 0:
+                    _init_rk = (fill_price - stop_loss) if side == "LONG" else (stop_loss - fill_price)
+                    if _init_rk > 0:
+                        initial_risk = _init_rk
                 if is_mean_rev and stop_loss > 0 and target_1 > 0:
                     from src.logic.actionable_gate import clamp_mean_reversion_t1
                     target_1 = clamp_mean_reversion_t1(fill_price, stop_loss, target_1, side)
@@ -540,6 +545,14 @@ def evaluate_setup_lifecycle_bars(
                 status = "IN_TRADE"
                 bars_held = 1
 
+                # Re-evaluate stop on fill bar when close_only_stop uses catastrophic_r
+                fill_stop_exit_px = b_close if close_only_stop else stop_loss
+                if close_only_stop and catastrophic_r and catastrophic_r > 0 and initial_risk > 0 and fill_price > 0:
+                    cat_stop_fill = (fill_price - catastrophic_r * initial_risk) if side == "LONG" else (fill_price + catastrophic_r * initial_risk)
+                    if (side == "LONG" and b_low <= cat_stop_fill) or (side == "SHORT" and b_high >= cat_stop_fill):
+                        bar_hit_stop = True
+                        fill_stop_exit_px = min(b_open, cat_stop_fill) if side == "LONG" else max(b_open, cat_stop_fill)
+
                 # Evaluate same-bar stop and target following fill
                 if bar_hit_stop and bar_hit_target:
                     # Path-accurate frozen convention: stop checked before target
@@ -547,7 +560,7 @@ def evaluate_setup_lifecycle_bars(
                     hit_stop = True
                     is_terminal = True
                     exit_date = b_date
-                    exit_price = stop_loss
+                    exit_price = fill_stop_exit_px
                     notes = f"Same-bar stop/target ambiguity on {b_date}: stop-first convention resolved to STOP_BREACHED"
                     continue
                 elif bar_hit_stop:
@@ -555,8 +568,8 @@ def evaluate_setup_lifecycle_bars(
                     hit_stop = True
                     is_terminal = True
                     exit_date = b_date
-                    exit_price = stop_loss
-                    notes = f"Stop breached (${stop_loss:.2f}) on entry bar {b_date}"
+                    exit_price = fill_stop_exit_px
+                    notes = f"Stop breached (${fill_stop_exit_px:.2f}) on entry bar {b_date}"
                     continue
                 elif bar_hit_target:
                     # Target on fill bar only if filled at open
@@ -621,23 +634,37 @@ def evaluate_setup_lifecycle_bars(
 
             # Check stop loss (including gap-through-stop and optional catastrophic_r intraday circuit breaker)
             bar_hit_stop = False
-            gap_through_stop = False
-            cat_stop = None
-            if close_only_stop and catastrophic_r and catastrophic_r > 0 and stop_loss > 0 and fill_price > 0:
-                rk_c = abs(fill_price - stop_loss)
-                if rk_c > 0:
-                    cat_stop = (fill_price - catastrophic_r * rk_c) if side == "LONG" else (fill_price + catastrophic_r * rk_c)
-            if stop_loss > 0:
-                if side == "LONG":
-                    if (b_close <= stop_loss if close_only_stop else b_low <= stop_loss) or (cat_stop is not None and b_low <= cat_stop):
-                        bar_hit_stop = True
-                        if b_open <= stop_loss:
-                            gap_through_stop = True
-                else:
-                    if (b_close >= stop_loss if close_only_stop else b_high >= stop_loss) or (cat_stop is not None and b_high >= cat_stop):
-                        bar_hit_stop = True
-                        if b_open >= stop_loss:
-                            gap_through_stop = True
+            stop_exit_px = stop_loss
+            stop_reason_note = ""
+            if close_only_stop:
+                cat_stop = None
+                if catastrophic_r and catastrophic_r > 0 and initial_risk > 0 and fill_price > 0:
+                    cat_stop = (fill_price - catastrophic_r * initial_risk) if side == "LONG" else (fill_price + catastrophic_r * initial_risk)
+                if cat_stop is not None and ((side == "LONG" and b_low <= cat_stop) or (side == "SHORT" and b_high >= cat_stop)):
+                    bar_hit_stop = True
+                    stop_exit_px = min(b_open, cat_stop) if side == "LONG" else max(b_open, cat_stop)
+                    stop_reason_note = f"emergency stop ${stop_exit_px:.2f}"
+                elif stop_loss > 0 and ((side == "LONG" and b_close <= stop_loss) or (side == "SHORT" and b_close >= stop_loss)):
+                    bar_hit_stop = True
+                    stop_exit_px = b_close
+                    stop_reason_note = f"close ${stop_exit_px:.2f}"
+            elif stop_loss > 0:
+                if side == "LONG" and b_low <= stop_loss:
+                    bar_hit_stop = True
+                    if b_open <= stop_loss:
+                        stop_exit_px = b_open
+                        stop_reason_note = f"gap open ${round(b_open, 2)}"
+                    else:
+                        stop_exit_px = stop_loss
+                        stop_reason_note = f"${round(stop_loss, 2)}"
+                elif side == "SHORT" and b_high >= stop_loss:
+                    bar_hit_stop = True
+                    if b_open >= stop_loss:
+                        stop_exit_px = b_open
+                        stop_reason_note = f"gap open ${round(b_open, 2)}"
+                    else:
+                        stop_exit_px = stop_loss
+                        stop_reason_note = f"${round(stop_loss, 2)}"
 
             # Check targets: T1 closes the trade
             bar_hit_t1 = target_1 > 0 and ((side == "LONG" and b_high >= target_1) or (side == "SHORT" and b_low <= target_1))
@@ -648,7 +675,7 @@ def evaluate_setup_lifecycle_bars(
                 hit_stop = True
                 is_terminal = True
                 exit_date = b_date
-                exit_price = b_open if gap_through_stop else stop_loss
+                exit_price = stop_exit_px
                 notes = f"Same-bar stop/target ambiguity on {b_date}: stop-first convention resolved to STOP_BREACHED"
                 continue
             elif bar_hit_stop:
@@ -656,8 +683,8 @@ def evaluate_setup_lifecycle_bars(
                 hit_stop = True
                 is_terminal = True
                 exit_date = b_date
-                exit_price = b_open if gap_through_stop else stop_loss
-                notes = f"Stop breached on {b_date} ({'gap open $' + str(round(b_open, 2)) if gap_through_stop else '$' + str(round(stop_loss, 2))})"
+                exit_price = stop_exit_px
+                notes = f"Stop breached on {b_date} ({stop_reason_note})"
                 continue
             elif bar_hit_t1:
                 status = "TARGET_HIT"
@@ -705,8 +732,13 @@ def evaluate_setup_lifecycle_bars(
 
     # Compute unrealized / realized PnL %
     unrealized_pnl_pct = 0.0
+    r_scaled: Optional[float] = None
     if scaled and partial_px and exit_price is not None:
         exit_price = round(0.5 * float(partial_px) + 0.5 * float(exit_price), 4)
+        if was_filled and fill_price > 0 and initial_risk > 0:
+            r_scaled = round(((exit_price - fill_price) if side == "LONG" else (fill_price - exit_price)) / initial_risk, 4)
+            if r_scaled >= 0.1 and status in ("STOP_BREACHED", "STOPPED"):
+                status = "COMPLETED"
     if was_filled and fill_price > 0:
         eval_px = exit_price if (is_terminal and exit_price is not None) else live_px
         if eval_px > 0:
@@ -731,6 +763,7 @@ def evaluate_setup_lifecycle_bars(
         "hit_stop": hit_stop,
         "hit_recovery": hit_recovery,
         "unrealized_pnl_pct": unrealized_pnl_pct,
+        "r_scaled": r_scaled,
         "bars_held": bars_held,
         "notes": notes,
         "is_terminal": is_terminal,

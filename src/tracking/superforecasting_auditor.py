@@ -54,7 +54,13 @@ def extract_predictions_from_report(report_path: Path) -> List[Dict[str, Any]]:
         return []
 
 
-def parse_event_condition(pred_item: Any) -> Tuple[Optional[str], Optional[float], str, Optional[float]]:
+_REPORT_CLOSE_CACHE: Dict[Tuple[str, str], Optional[float]] = {}
+
+
+def parse_event_condition(
+    pred_item: Any,
+    spot: Optional[float] = None,
+) -> Tuple[Optional[str], Optional[float], str, Optional[float]]:
     """
     Parses structured prediction dict or event text.
     Returns (direction 'ABOVE'|'BELOW', price_level, eval_type 'TOUCH'|'CLOSE', before_level).
@@ -68,8 +74,8 @@ def parse_event_condition(pred_item: Any) -> Tuple[Optional[str], Optional[float
                 lvl_f = float(level)
                 b_lvl_f = float(before_lvl) if before_lvl is not None else None
                 if ev_type in ("touch", "touches"):
-                    # Infer direction if not explicit
-                    return ("ABOVE", lvl_f, "TOUCH", b_lvl_f)
+                    direction = "BELOW" if (spot is not None and lvl_f < spot) else "ABOVE"
+                    return (direction, lvl_f, "TOUCH", b_lvl_f)
                 elif "close_below" in ev_type:
                     return ("BELOW", lvl_f, "CLOSE", b_lvl_f)
                 elif "close_above" in ev_type:
@@ -105,6 +111,69 @@ def parse_event_condition(pred_item: Any) -> Tuple[Optional[str], Optional[float
         return "BELOW", price, eval_type, before_level
 
     return None, price, eval_type, before_level
+
+
+def get_report_date_close(ticker: str, report_date_str: str) -> Optional[float]:
+    """Return closing price on or immediately before report_date_str."""
+    sym = (ticker or "").upper().strip()
+    rd = str(report_date_str)[:10]
+    cache_key = (sym, rd)
+    if cache_key in _REPORT_CLOSE_CACHE:
+        return _REPORT_CLOSE_CACHE[cache_key]
+
+    close_val: Optional[float] = None
+    raw_root = config.BASE_DIR / "data" / "raw"
+    if raw_root.exists():
+        # Prefer the exact report-date snapshot, then fall back to newest snapshot covering <= rd
+        exact = raw_root / rd
+        candidates = ([exact] if exact.is_dir() else []) + [
+            d for d in sorted(raw_root.glob("*/"), reverse=True) if d != exact
+        ]
+        for d in candidates:
+            cand = d / sym / f"{sym}_datawindow.csv"
+            if not cand.exists():
+                continue
+            try:
+                df = pd.read_csv(cand)
+                col_map = {c.lower(): c for c in df.columns}
+                time_col = col_map.get("time") or col_map.get("date")
+                close_col = col_map.get("close")
+                if time_col and close_col:
+                    df = df.assign(_d=df[time_col].astype(str).str.slice(0, 10))
+                    sub = df[df["_d"] <= rd].sort_values("_d")
+                    if not sub.empty:
+                        val = float(sub[close_col].dropna().iloc[-1])
+                        if val > 0:
+                            close_val = val
+                            break
+            except Exception:
+                continue
+
+    if close_val is None:
+        try:
+            yf_l = logging.getLogger("yfinance")
+            yf_l.setLevel(logging.CRITICAL)
+            yf_l.propagate = False
+            import yfinance as yf
+            rd_dt = datetime.strptime(rd, "%Y-%m-%d")
+            start_s = (rd_dt - timedelta(days=7)).strftime("%Y-%m-%d")
+            end_excl = (rd_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+            hist = yf.Ticker(sym).history(start=start_s, end=end_excl)
+            if not hist.empty:
+                idx_s = pd.Series([str(x)[:10] for x in hist.index], index=hist.index)
+                hist = hist[idx_s <= rd]
+                if not hist.empty:
+                    col_map = {c.lower(): c for c in hist.columns}
+                    close_col = col_map.get("close")
+                    if close_col:
+                        vals = hist[close_col].dropna()
+                        if len(vals) > 0 and float(vals.iloc[-1]) > 0:
+                            close_val = float(vals.iloc[-1])
+        except Exception as e:
+            logger.debug(f"yfinance report-date close fetch failed for {sym} @ {rd}: {e}")
+
+    _REPORT_CLOSE_CACHE[cache_key] = close_val
+    return close_val
 
 
 def get_historical_price_history(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -147,9 +216,13 @@ def get_historical_price_history(ticker: str, start_date: str, end_date: str) ->
         import yfinance as yf
         t = yf.Ticker(ticker)
         next_day = (datetime.strptime(start_date[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-        hist = t.history(start=next_day, end=end_date)
+        end_excl = (datetime.strptime(end_date[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        hist = t.history(start=next_day, end=end_excl)
         if not hist.empty:
-            return hist
+            idx_s = pd.Series([str(x)[:10] for x in hist.index], index=hist.index)
+            hist = hist[idx_s <= end_date[:10]]
+            if not hist.empty:
+                return hist
     except Exception as e:
         logger.debug(f"yfinance history fetch failed for {ticker}: {e}")
 
@@ -172,13 +245,15 @@ def evaluate_prediction_outcome(
     if today_str < target_date_str:
         return None, None
 
-    cond_type, target_price, eval_type, before_lvl = parse_event_condition(pred_data)
+    report_close: Optional[float] = None
+    if isinstance(pred_data, dict) and str(pred_data.get("type", "")).lower() in ("touch", "touches"):
+        report_close = get_report_date_close(ticker, report_date_str)
+    cond_type, target_price, eval_type, before_lvl = parse_event_condition(pred_data, spot=report_close)
     if not cond_type or target_price is None:
         return None, None
 
     try:
-        t_end = (datetime.strptime(target_date_str, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d")
-        hist = get_historical_price_history(ticker, report_date_str, t_end)
+        hist = get_historical_price_history(ticker, report_date_str, target_date_str)
         if hist.empty:
             return None, None
 

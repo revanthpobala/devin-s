@@ -446,6 +446,167 @@ def test_scale_at_15r_banks_half_and_moves_stop_to_be():
             entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
             live_price=100.0, scale_at_r=1.5,
         )
-        assert res["status"] == "STOP_BREACHED"
+        assert res["status"] == "COMPLETED"
         assert res["exit_price"] == 103.75  # 50% @ 107.5 + 50% @ 100.0 BE
+        assert res["r_scaled"] == 0.75
+
+
+def test_close_only_stop_long_repros():
+    """Bug 1 long repros: close below stop books close, emergency stop books min(open, cat_stop),
+    and opening below stop without hitting close or emergency stop is not an exit."""
+    # Repro 1: bar low 92.8 (> 92.5 emergency stop), close 93 (<= 95 stop) -> books 93.0
+    df1 = pd.DataFrame(
+        {"Open": [100.0, 98.0], "High": [101.0, 99.0], "Low": [99.5, 92.8], "Close": [100.0, 93.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df1):
+        res = evaluate_setup_lifecycle(
+            ticker="L1", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=93.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 93.0
+
+    # Repro 2: bar low 90 (<= 92.5 emergency stop), close 91, open 98 -> books min(98, 92.5) = 92.5
+    df2 = pd.DataFrame(
+        {"Open": [100.0, 98.0], "High": [101.0, 99.0], "Low": [99.5, 90.0], "Close": [100.0, 91.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df2):
+        res = evaluate_setup_lifecycle(
+            ticker="L2", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=91.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 92.5
+
+    # Gap open below emergency stop -> books min(open, cat_stop) = open (91.0)
+    df3 = pd.DataFrame(
+        {"Open": [100.0, 91.0], "High": [101.0, 94.0], "Low": [99.5, 90.0], "Close": [100.0, 93.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df3):
+        res = evaluate_setup_lifecycle(
+            ticker="L3", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=93.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 91.0
+
+    # Open below stop (94) but above emergency stop (92.5) and close recovers (96) -> NOT an exit
+    df4 = pd.DataFrame(
+        {"Open": [100.0, 94.0], "High": [101.0, 97.0], "Low": [99.5, 93.5], "Close": [100.0, 96.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df4):
+        res = evaluate_setup_lifecycle(
+            ticker="L4", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=96.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "IN_TRADE"
+
+
+def test_close_only_stop_short_repros():
+    """Bug 1 short mirror repros: close above stop books close, emergency stop books max(open, cat_stop),
+    and opening above stop without hitting close or emergency stop is not an exit."""
+    # Repro 1 short: high 107.2 (< 107.5 emergency stop), close 107 (>= 105 stop) -> books 107.0
+    df1 = pd.DataFrame(
+        {"Open": [100.0, 102.0], "High": [100.5, 107.2], "Low": [99.0, 101.0], "Close": [100.0, 107.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df1):
+        res = evaluate_setup_lifecycle(
+            ticker="S1", setup_date="2026-09-14", side="SHORT", entry_type="LIMIT",
+            entry_low=100.0, entry_high=101.0, stop_loss=105.0, target_1=85.0,
+            live_price=107.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 107.0
+
+    # Repro 2 short: high 110 (>= 107.5 emergency stop), close 109, open 102 -> books max(102, 107.5) = 107.5
+    df2 = pd.DataFrame(
+        {"Open": [100.0, 102.0], "High": [100.5, 110.0], "Low": [99.0, 101.0], "Close": [100.0, 109.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df2):
+        res = evaluate_setup_lifecycle(
+            ticker="S2", setup_date="2026-09-14", side="SHORT", entry_type="LIMIT",
+            entry_low=100.0, entry_high=101.0, stop_loss=105.0, target_1=85.0,
+            live_price=109.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 107.5
+
+    # Gap open above emergency stop -> books max(open, cat_stop) = open (109.0)
+    df3 = pd.DataFrame(
+        {"Open": [100.0, 109.0], "High": [100.5, 110.0], "Low": [99.0, 106.0], "Close": [100.0, 107.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df3):
+        res = evaluate_setup_lifecycle(
+            ticker="S3", setup_date="2026-09-14", side="SHORT", entry_type="LIMIT",
+            entry_low=100.0, entry_high=101.0, stop_loss=105.0, target_1=85.0,
+            live_price=107.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 109.0
+
+    # Open above stop (106) but below emergency stop (107.5) and close recovers (104) -> NOT an exit
+    df4 = pd.DataFrame(
+        {"Open": [100.0, 106.0], "High": [100.5, 106.5], "Low": [99.0, 103.0], "Close": [100.0, 104.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df4):
+        res = evaluate_setup_lifecycle(
+            ticker="S4", setup_date="2026-09-14", side="SHORT", entry_type="LIMIT",
+            entry_low=100.0, entry_high=101.0, stop_loss=105.0, target_1=85.0,
+            live_price=104.0, close_only_stop=True, catastrophic_r=1.5,
+        )
+        assert res["status"] == "IN_TRADE"
+
+
+def test_scaled_trade_breakeven_stays_stop_breached_and_keeps_emergency_stop():
+    """After scaling 50% at +1.5R (107.5) and moving runner stop to BE (100), initial risk stays
+    active for the emergency stop (92.5). Exiting runner at 92.5 blends to 100.0 (0.0R -> STOP_BREACHED)."""
+    df = pd.DataFrame(
+        {"Open": [100.0, 102.0, 99.0], "High": [101.0, 108.0, 101.5], "Low": [99.5, 101.0, 90.0], "Close": [100.5, 106.0, 101.0]},
+        index=pd.to_datetime(["2026-09-15", "2026-09-16", "2026-09-17"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df):
+        res = evaluate_setup_lifecycle(
+            ticker="SCLBE", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=115.0,
+            live_price=101.0, close_only_stop=True, scale_at_r=1.5, catastrophic_r=1.5,
+        )
+        assert res["status"] == "STOP_BREACHED"
+        assert res["exit_price"] == 100.0
+        assert res["r_scaled"] == 0.0
+
+
+def test_fill_three_days_after_report():
+    """Limit setup fills cleanly when price enters zone 3 sessions after the report date."""
+    df = pd.DataFrame(
+        {
+            "Open": [104.0, 103.5, 102.0, 100.5],
+            "High": [105.0, 104.0, 103.0, 111.0],
+            "Low": [103.0, 102.0, 99.5, 100.0],
+            "Close": [103.5, 102.5, 101.0, 110.5],
+        },
+        index=pd.to_datetime(["2026-09-15", "2026-09-16", "2026-09-17", "2026-09-18"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df):
+        res = evaluate_setup_lifecycle(
+            ticker="DAY3", setup_date="2026-09-14", side="LONG", entry_type="LIMIT",
+            entry_low=99.0, entry_high=100.0, stop_loss=95.0, target_1=110.0,
+            live_price=110.5,
+        )
+        assert res["was_filled"] is True
+        assert res["fill_date"] == "2026-09-17"
+        assert res["fill_price"] == 100.0
+        assert res["status"] == "TARGET_HIT"
+        assert res["exit_price"] == 110.0
 
