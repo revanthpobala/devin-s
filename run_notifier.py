@@ -136,8 +136,10 @@ def check_movers(date: str) -> None:
     from src.tracking import catalyst_ledger as cl, zone_ledger
     from src.tracking.candle_service import _schwab_daily_candles
 
+    from src.utils.market_calendar import ET, is_rth_et
+
     now_mt = datetime.now(ZoneInfo("America/Denver"))
-    if now_mt.weekday() >= 5 or not (7, 30) <= (now_mt.hour, now_mt.minute) < (14, 0):
+    if not is_rth_et(now_mt.astimezone(ET)):
         return
     if time.time() - float(nc.get_meta("movers_at") or 0) < MOVER_EVERY_S:
         return
@@ -176,8 +178,10 @@ def check_agent(date: str) -> None:
     from src.tracking import agent_trader as ag, catalyst_ledger as cl
     from src.tracking.schwab_portfolio_manager import get_portfolio_summary
 
+    from src.utils.market_calendar import ET, is_rth_et
+
     now_mt = datetime.now(ZoneInfo("America/Denver"))
-    if now_mt.weekday() >= 5 or not (7, 30) <= (now_mt.hour, now_mt.minute) < (14, 0):
+    if not is_rth_et(now_mt.astimezone(ET)):
         return
     if time.time() - float(nc.get_meta("agent_at") or 0) < AGENT_EVERY_S:
         return
@@ -224,8 +228,10 @@ def check_digest(date: str) -> None:
     from src.tracking.risk_snapshot import get_snapshot
     from src.ui.services.opportunity_service import collect_active_deep_research_opportunities
 
+    from src.utils.market_calendar import ET, is_trading_day
+
     now_mt = datetime.now(ZoneInfo("America/Denver"))
-    if now_mt.weekday() >= 5 or not 7 <= now_mt.hour < 12 or nc.get_meta("digest_date") == date:
+    if not is_trading_day(now_mt.astimezone(ET).date()) or not 7 <= now_mt.hour < 12 or nc.get_meta("digest_date") == date:
         return
     risk = get_snapshot()
     if not risk or risk.get("loading") or "book" not in risk:

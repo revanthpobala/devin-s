@@ -111,9 +111,12 @@ def fetch_chain(ticker: str, expiry: str) -> Optional[Dict[str, Any]]:
 
 
 def capture(now_et: datetime, suggestions: Optional[List[Dict[str, Any]]] = None, fetch=fetch_chain) -> int:
+    from src.utils.market_calendar import is_rth_et, is_trading_day, session_close_hm
+
     day = now_et.strftime("%Y-%m-%d")
-    rth = now_et.weekday() < 5 and (9, 30) <= (now_et.hour, now_et.minute) < (16, 0)
-    after_close = now_et.weekday() < 5 and (now_et.hour, now_et.minute) >= (16, 5)
+    rth = is_rth_et(now_et)
+    ch, cm = session_close_hm(now_et.date())
+    after_close = is_trading_day(now_et.date()) and (now_et.hour * 60 + now_et.minute) >= (ch * 60 + cm + 5)
     suggestions = live_suggestions(day) if suggestions is None else suggestions
     if not suggestions:
         return 0

@@ -57,27 +57,31 @@ def _parse_ts(ts: str) -> Optional[float]:
 
 
 def _is_regular_session(epoch: float) -> bool:
-    et = datetime.fromtimestamp(epoch, _ET)
-    mins = et.hour * 60 + et.minute
-    return et.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60
+    from src.utils.market_calendar import is_rth_et
+
+    return is_rth_et(datetime.fromtimestamp(epoch, _ET))
 
 
 def _session_windows(now_et: datetime) -> List[Tuple[str, Optional[str]]]:
-    """(start, end) windows to try, newest first. Live session: no end. Closed: prior regular close,
-    then up to 3 earlier weekdays (holidays)."""
+    """(start, end) windows to try, newest first. Holiday- and early-close-aware."""
+    from src.utils.market_calendar import is_rth_et, is_trading_day, session_close_hm
+
     mins = now_et.hour * 60 + now_et.minute
     d = now_et.date()
     out: List[Tuple[str, Optional[str]]] = []
-    if now_et.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60:
+    if is_rth_et(now_et):
         out.append((datetime(d.year, d.month, d.day, 4, 0, tzinfo=_ET).isoformat(), None))
         d = d - timedelta(days=1)
-    elif not (now_et.weekday() < 5 and mins >= 16 * 60):
-        d = d - timedelta(days=1)
+    else:
+        ch_today, cm_today = session_close_hm(d)
+        if not (is_trading_day(d) and mins >= ch_today * 60 + cm_today):
+            d = d - timedelta(days=1)
     tries = 0
     while tries < 4:
-        if d.weekday() < 5:
+        if is_trading_day(d):
+            ch, cm = session_close_hm(d)
             out.append((datetime(d.year, d.month, d.day, 4, 0, tzinfo=_ET).isoformat(),
-                        datetime(d.year, d.month, d.day, 16, 0, tzinfo=_ET).isoformat()))
+                        datetime(d.year, d.month, d.day, ch, cm, tzinfo=_ET).isoformat()))
             tries += 1
         d = d - timedelta(days=1)
     return out

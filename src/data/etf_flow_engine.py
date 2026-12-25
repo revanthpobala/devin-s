@@ -83,24 +83,21 @@ _OPTIONS_OFFHOURS_TTL_SEC: float = 900.0
 
 
 def _market_open_now() -> bool:
-    """NYSE RTH window (09:15-16:30 ET incl. settle); outside it option chains are static."""
+    """NYSE RTH window (09:15 to close+30m ET incl. settle); holiday- and early-close-aware."""
     try:
-        from zoneinfo import ZoneInfo
-        n = datetime.now(ZoneInfo("America/New_York"))
-        if n.weekday() >= 5:
-            return False
-        t = n.hour * 60 + n.minute
-        return 9 * 60 + 15 <= t <= 16 * 60 + 30
+        from src.utils.market_calendar import ET, is_rth_et
+
+        return is_rth_et(datetime.now(ET), start_hm=(9, 15), end_pad_min=30, include_close=True)
     except Exception:
         return True
 
 
 def _rth_now() -> bool:
-    """Strict NYSE regular session (09:30-16:00 ET Mon-Fri)."""
+    """Strict NYSE regular session (holiday- and early-close-aware)."""
     try:
-        from zoneinfo import ZoneInfo
-        n = datetime.now(ZoneInfo("America/New_York"))
-        return n.weekday() < 5 and 570 <= (n.hour * 60 + n.minute) < 960
+        from src.utils.market_calendar import ET, is_rth_et
+
+        return is_rth_et(datetime.now(ET))
     except Exception:
         return False
 
@@ -201,7 +198,7 @@ def _load_disk_cache(max_age: Optional[float] = None) -> Optional[Dict[str, Any]
                             data.setdefault("active_trades", _aggregate_active_trades(etfs_map))
                         if not data.get("as_of_et") and data.get("timestamp"):
                             data["as_of_et"] = _et_clock(str(data["timestamp"]))
-                        data.setdefault("is_rth", _rth_now())
+                        data["is_rth"] = _rth_now()
                         return data
     except Exception as e:
         logger.debug(f"Failed to read ETF matrix disk cache: {e}")

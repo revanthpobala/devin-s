@@ -212,14 +212,11 @@ _spy_cache: Dict[str, Any] = {"ts": 0.0, "dates": None}
 
 
 def last_session(now_et: datetime, spy_dates: Optional[Iterable[str]] = None) -> str:
-    """Date of the last completed session: today after the close on a weekday, else the previous weekday.
-    Holidays are handled by clamping to the latest SPY bar date when it is known."""
-    d = now_et.date()
-    if not (d.weekday() < 5 and (now_et.hour, now_et.minute) >= SESSION_CLOSE):
-        d -= timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    s = d.isoformat()
+    """Date of the last completed NYSE session (holiday- and early-close-aware).
+    Clamps to the latest SPY bar date when known."""
+    from src.utils.market_calendar import last_closed_session
+
+    s = last_closed_session(now_et, close_pad_min=10).isoformat()
     prior = [x for x in (spy_dates or []) if x <= s]
     return max(prior) if prior else s
 
@@ -260,8 +257,10 @@ def due_jobs(now_et: datetime, ctl: Dict[str, Any], session: Optional[str] = Non
         jobs.append("backup")
     if ctl.get("last_log_prune_date") != day:
         jobs.append("prune_logs")
+    from src.utils.market_calendar import is_trading_day
+
     # Chain quotes are live: only valid for the session while the market is closed since it.
-    quotes_current = day == session or now_et.weekday() >= 5 or (now_et.hour, now_et.minute) < MARKET_OPEN
+    quotes_current = day == session or not is_trading_day(now_et.date()) or (now_et.hour, now_et.minute) < MARKET_OPEN
     retry = lambda key: now_ts - float(ctl.get(key) or 0) > 3600
     if quotes_current and ctl.get("last_chain_date") != session and retry("last_chain_attempt_ts"):
         jobs.append("chain")

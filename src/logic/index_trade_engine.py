@@ -733,12 +733,22 @@ def timing_gate(now_et: datetime, trend_15m: Optional[str] = None, vol_expanding
                 range_pos_pct: Optional[float] = None) -> Dict[str, Any]:
     """skills/execution_timing_gates.md windows. `allowed` means entries are permitted in this
     window subject to the min_rvol/min_rr quality floors it returns."""
+    from src.utils.market_calendar import is_trading_day, session_close_hm
+
     is_opex = _is_monthly_opex(now_et.date())
     base = {"min_rvol": MIN_RVOL, "min_rr": MIN_RR, "is_monthly_opex": is_opex}
     if now_et.weekday() >= 5:
         return {**base, "code": "CLOSED", "label": "Weekend", "allowed": False,
                 "why": "Market closed (weekend)"}
+    if not is_trading_day(now_et.date()):
+        return {**base, "code": "CLOSED", "label": "Holiday", "allowed": False,
+                "why": "Market closed (NYSE holiday)"}
     hm = now_et.hour * 60 + now_et.minute
+    ch, cm = session_close_hm(now_et.date())
+    close_hm = ch * 60 + cm
+    if hm >= close_hm:
+        return {**base, "code": "CLOSED", "label": "After close", "allowed": False,
+                "why": f"Regular session closed at {ch:02d}:{cm:02d} ET"}
     if hm < 570:
         return {**base, "code": "PRE_MARKET", "label": "Pre-market", "allowed": False,
                 "why": "Waiting for 09:30 ET open"}
@@ -818,8 +828,9 @@ def _cap_t1(side: str, entry: float, raw_t1: float, em: Optional[Dict[str, Any]]
 
 
 def _is_rth(now_et: datetime) -> bool:
-    hm = now_et.hour * 60 + now_et.minute
-    return now_et.weekday() < 5 and 570 <= hm < 960
+    from src.utils.market_calendar import is_rth_et
+
+    return is_rth_et(now_et)
 
 
 def _next_session_plan(sym: str, spot: float, st: Dict[str, Any], gx: Dict[str, Any],

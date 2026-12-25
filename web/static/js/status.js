@@ -396,13 +396,13 @@ window.AppStatus = {
         }
       }
 
-      // 3. Tastytrade Status — compact ribbon label
+      // 3. Tastytrade Status — compact ribbon label + re-login warning when auth fails
       const tastyTxt = document.getElementById('txt-tasty');
       const tastyCount = Number(data.tasty_alert_count || 0);
-      if (tastyTxt) tastyTxt.innerText = tastyCount > 0 ? `TT ${tastyCount}` : 'TT';
+      const tastyOk = data.tasty_auth !== false && data.tasty_configured !== false && data.tasty_online !== false;
+      if (tastyTxt) tastyTxt.innerText = tastyOk ? (tastyCount > 0 ? `TT ${tastyCount}` : 'TT') : 'TT Re-login';
       const tastyPill = document.getElementById('pill-tasty');
       if (tastyPill) {
-        const tastyOk = data.tasty_configured !== false && data.tasty_online !== false;
         tastyPill.className = tastyOk
           ? `pill sys-pill ${tastyCount > 0 ? 'cyan' : 'green'}`
           : 'pill sys-pill red';
@@ -410,7 +410,27 @@ window.AppStatus = {
           ? (tastyCount > 0
             ? `Tastytrade cloud: ${tastyCount} active quote alert(s). Click to open settings.`
             : 'Tastytrade cloud connected, no active quote alerts. Click to open settings.')
-          : 'Tastytrade cloud unreachable. Click to open settings.';
+          : `Tastytrade re-login required${data.tasty_error ? `: ${data.tasty_error}` : ''}. Run python setup_tastytrade.py.`;
+      }
+      let tastyBanner = document.getElementById('tasty-auth-banner');
+      if (!tastyOk) {
+        if (!tastyBanner) {
+          const anchor = document.getElementById('schwab-expiry-banner');
+          if (anchor && anchor.parentNode) {
+            tastyBanner = document.createElement('div');
+            tastyBanner.id = 'tasty-auth-banner';
+            tastyBanner.className = anchor.className;
+            tastyBanner.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 14px; background:rgba(225,29,72,0.16); border:1px solid rgba(251,113,133,0.45); color:#fecdd3; font-size:12px;';
+            anchor.parentNode.insertBefore(tastyBanner, anchor.nextSibling);
+          }
+        }
+        if (tastyBanner) {
+          tastyBanner.style.display = 'flex';
+          const errSafe = String(data.tasty_error || 'Grant deactivated / refresh failed').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+          tastyBanner.innerHTML = `<span>🚨 <strong>Tastytrade Re-login Required:</strong> ${errSafe} — run <code>python setup_tastytrade.py</code></span>`;
+        }
+      } else if (tastyBanner) {
+        tastyBanner.style.display = 'none';
       }
 
       // 3b. Schwab OAuth 7-Day Lifecycle Indicator

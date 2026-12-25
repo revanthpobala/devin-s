@@ -119,6 +119,48 @@ def in_configured_market_hours(
     return start <= cur_mt <= end
 
 
+def is_rth_et(
+    now_et: Optional[datetime] = None,
+    *,
+    start_hm: Tuple[int, int] = (9, 30),
+    end_pad_min: int = 0,
+    include_close: bool = False,
+) -> bool:
+    """True during NYSE regular session on a trading day (holiday- and early-close-aware)."""
+    cur = to_et(now_et)
+    if not is_trading_day(cur.date()):
+        return False
+    ch, cm = session_close_hm(cur.date())
+    cur_m = cur.hour * 60 + cur.minute
+    start_m = start_hm[0] * 60 + start_hm[1]
+    end_m = ch * 60 + cm + end_pad_min
+    return start_m <= cur_m <= end_m if include_close else start_m <= cur_m < end_m
+
+
+def last_closed_session(now_et: Optional[datetime] = None, *, close_pad_min: int = 10) -> date:
+    """Most recent completed NYSE session (today once past close + pad on a trading day, else prior trading day)."""
+    cur = to_et(now_et)
+    d = cur.date()
+    if is_trading_day(d):
+        ch, cm = session_close_hm(d)
+        if (cur.hour * 60 + cur.minute) >= (ch * 60 + cm + close_pad_min):
+            return d
+    d -= timedelta(days=1)
+    while not is_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def add_sessions(start: date, n: int) -> date:
+    """Advance *start* by *n* NYSE trading days (skipping weekends and holidays)."""
+    d = start
+    while n > 0:
+        d += timedelta(days=1)
+        if is_trading_day(d):
+            n -= 1
+    return d
+
+
 def trading_days_between(start: date, end: date) -> int:
     """Trading days from *start* to *end*, exclusive of start (``bdate_range`` len - 1 semantics, holiday-aware)."""
     if end <= start:

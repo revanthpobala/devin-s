@@ -180,9 +180,11 @@ def _probe_llm_status() -> str:
 def _probe_tastytrade():
     try:
         from src.clients.tastytrade_client import TastytradeClient
-        return len(TastytradeClient().get_quote_alerts()), True
-    except Exception:
-        return 0, False
+        cl = TastytradeClient()
+        alerts = cl.get_quote_alerts()
+        return len(alerts), cl.last_auth_ok is True, cl.last_auth_error
+    except Exception as e:
+        return 0, False, str(e)[:160]
 
 
 def _probe_schwab_status():
@@ -199,7 +201,7 @@ HEALTH_MAX_AGE_S = 30.0
 
 def collect_slow_probes() -> Dict[str, Any]:
     """Every probe that shells out or hits the network. Run by run_health_worker.py, not by requests."""
-    tasty_count, tasty_auth = _probe_tastytrade()
+    tasty_count, tasty_auth, tasty_error = _probe_tastytrade()
     return {
         "llm_online": _probe_llm_online(),
         "llm_status": _probe_llm_status(),
@@ -209,6 +211,7 @@ def collect_slow_probes() -> Dict[str, Any]:
         "vix_price": _get_live_vix(),
         "tasty_count": tasty_count,
         "tasty_auth": tasty_auth,
+        "tasty_error": tasty_error,
         "schwab_status": _probe_schwab_status(),
     }
 
@@ -221,7 +224,7 @@ def _slow_probes() -> Dict[str, Any]:
             return snap["probes"]
     except Exception:
         pass
-    tasty_count, tasty_auth = _cached_probe("tasty", 15.0, _probe_tastytrade)
+    tasty_count, tasty_auth, tasty_error = _cached_probe("tasty", 15.0, _probe_tastytrade)
     return {
         "llm_online": _cached_probe("llm", 10.0, _probe_llm_online),
         "llm_status": _cached_probe("llm_status", 10.0, _probe_llm_status),
@@ -231,6 +234,7 @@ def _slow_probes() -> Dict[str, Any]:
         "vix_price": _cached_probe("vix", 15.0, _get_live_vix),
         "tasty_count": tasty_count,
         "tasty_auth": tasty_auth,
+        "tasty_error": tasty_error,
         "schwab_status": _cached_probe("schwab", 15.0, _probe_schwab_status),
     }
 
@@ -279,6 +283,7 @@ def get_system_status():
         pass
 
     tasty_count, tasty_auth = slow["tasty_count"], slow["tasty_auth"]
+    tasty_error = slow.get("tasty_error")
 
     open_pos_count = 0
     if POSITIONS_FILE.exists():
@@ -315,6 +320,7 @@ def get_system_status():
         "llm_online": llm_online,
         "llm_status": llm_status,
         "tasty_auth": tasty_auth,
+        "tasty_error": tasty_error,
         "schwab_status": schwab_status,
         "screener_gate": screener_gate,
         "leader_dip": leader_dip,

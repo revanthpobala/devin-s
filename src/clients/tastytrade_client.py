@@ -38,9 +38,13 @@ class TastytradeClient:
         self._lock = threading.RLock()
         self._quote_token: Optional[Dict[str, Any]] = None
         self._quote_token_at: float = 0.0
+        self.last_auth_ok: Optional[bool] = None
+        self.last_auth_error: Optional[str] = None
 
     def _load_tokens(self) -> bool:
         if not os.path.exists(self.token_path):
+            self.last_auth_ok = False
+            self.last_auth_error = "Token file not found. Run python setup_tastytrade.py."
             logger.warning(f"Tastytrade token file not found at {self.token_path}. Run setup_tastytrade.py first.")
             return False
 
@@ -73,6 +77,8 @@ class TastytradeClient:
         """Exchange refresh token for a fresh 15-minute access token."""
         if not self.refresh_token:
             if not self._load_tokens() or not self.refresh_token:
+                self.last_auth_ok = False
+                self.last_auth_error = "No refresh token available. Run python setup_tastytrade.py."
                 logger.error("No refresh token available to renew session.")
                 return False
 
@@ -94,9 +100,13 @@ class TastytradeClient:
                 if resp.status_code == 200:
                     data = resp.json()
                     self._save_tokens(data)
+                    self.last_auth_ok = True
+                    self.last_auth_error = None
                     logger.info("Successfully refreshed Tastytrade OAuth access token.")
                     return True
                 else:
+                    self.last_auth_ok = False
+                    self.last_auth_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
                     logger.error(f"Failed to refresh Tastytrade token (HTTP {resp.status_code}): {resp.text}")
                     return False
             except Exception as e:
@@ -104,6 +114,8 @@ class TastytradeClient:
                     logger.warning(f"Tastytrade token refresh attempt 1 failed ({e}); retrying in 1s...")
                     time.sleep(1.0)
                 else:
+                    self.last_auth_ok = False
+                    self.last_auth_error = str(e)[:160]
                     logger.error(f"Exception while refreshing Tastytrade token: {e}")
                     return False
         return False
@@ -138,9 +150,14 @@ class TastytradeClient:
         try:
             resp = requests.get(url, headers=headers, timeout=10)
             if resp.status_code == 200:
+                self.last_auth_ok = True
+                self.last_auth_error = None
                 data = resp.json()
                 return data.get("data", {}).get("items", [])
             else:
+                if resp.status_code in (401, 403):
+                    self.last_auth_ok = False
+                    self.last_auth_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
                 logger.warning(f"Tastytrade get_quote_alerts returned HTTP {resp.status_code}: {resp.text}")
                 return []
         except Exception as e:

@@ -79,13 +79,14 @@ def _iso_epoch_seconds(v: Any) -> float:
 
 
 def _outside_rth(epoch_s: float) -> bool:
-    """True when an epoch timestamp falls outside 09:30-16:00 ET weekdays."""
+    """True when an epoch timestamp falls outside NYSE regular hours (holiday- and early-close-aware)."""
     if not epoch_s:
         return False
     try:
-        from zoneinfo import ZoneInfo
-        dt = datetime.fromtimestamp(epoch_s, timezone.utc).astimezone(ZoneInfo("America/New_York"))
-        return dt.weekday() >= 5 or (dt.hour, dt.minute) < (9, 30) or (dt.hour, dt.minute) >= (16, 0)
+        from src.utils.market_calendar import ET, is_rth_et
+
+        dt = datetime.fromtimestamp(epoch_s, timezone.utc).astimezone(ET)
+        return not is_rth_et(dt)
     except Exception:
         return False
 

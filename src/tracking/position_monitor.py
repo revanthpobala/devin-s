@@ -567,6 +567,11 @@ class PositionMonitor(threading.Thread):
             strat = str(rec.get("strategy") or "").lower()
             opened_at_str = str(rec.get("opened_at") or "")
             opened_before_eod = True
+            from src.utils.market_calendar import is_trading_day as _is_td, session_close_hm as _sc_hm
+
+            _is_td_today = _is_td(now_et.date())
+            _ch, _cm = _sc_hm(now_et.date())
+            _flat_min = _ch * 60 + _cm - 15
             if opened_at_str:
                 try:
                     op_dt = datetime.fromisoformat(opened_at_str.replace("Z", "+00:00"))
@@ -574,15 +579,15 @@ class PositionMonitor(threading.Thread):
                         op_dt = op_dt.replace(tzinfo=ZoneInfo("America/New_York"))
                     else:
                         op_dt = op_dt.astimezone(ZoneInfo("America/New_York"))
-                    if op_dt.hour == 15 and op_dt.minute >= 45:
+                    if (op_dt.hour * 60 + op_dt.minute) >= _flat_min:
                         opened_before_eod = False
                 except Exception:
                     pass
 
-            if strat == "intraday" and opened_before_eod and now_et.weekday() < 5:
-                if now_et.hour > 15 or (now_et.hour == 15 and now_et.minute >= 45):
+            if strat == "intraday" and opened_before_eod and _is_td_today:
+                if (now_et.hour * 60 + now_et.minute) >= _flat_min:
                     logger.info(
-                        f"[monitor:{self.ticker}] ⏰ EOD FORCE-FLAT TRIGGERED (3:45 PM ET Rule) — closing position at ${price or entry:.2f}."
+                        f"[monitor:{self.ticker}] ⏰ EOD FORCE-FLAT TRIGGERED ({(_flat_min // 60 - 1) % 12 + 1}:{_flat_min % 60:02d} PM ET Rule) — closing position at ${price or entry:.2f}."
                     )
                     close_position(
                         self.ticker,
@@ -593,7 +598,7 @@ class PositionMonitor(threading.Thread):
                     return
 
             # 0b. Midday Chop Kill (Tier 4: scratch positions open ≥35 min in 11:15–12:45 MT without Target 1)
-            if strat == "intraday" and now_et.weekday() < 5:
+            if strat == "intraday" and _is_td_today:
                 now_mt = now_et.astimezone(ZoneInfo("America/Denver"))
                 if (now_mt.hour == 11 and now_mt.minute >= 15) or (now_mt.hour == 12 and now_mt.minute <= 45):
                     opened_at = rec.get("opened_at")

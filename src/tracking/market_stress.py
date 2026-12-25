@@ -852,7 +852,9 @@ def intraday_check(now_et: Optional[datetime] = None) -> Dict[str, Any]:
 
 
 def intraday_due(now_et: datetime, last_ts: Optional[float]) -> bool:
-    rth = now_et.weekday() < 5 and (9, 30 + ORB_MINUTES // 2) <= (now_et.hour, now_et.minute) < (16, 0)
+    from src.utils.market_calendar import is_rth_et
+
+    rth = is_rth_et(now_et, start_hm=(9, 30 + ORB_MINUTES // 2))
     return rth and (not last_ts or now_et.timestamp() - float(last_ts) >= INTRADAY_EVERY_S)
 
 

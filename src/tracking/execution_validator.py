@@ -22,23 +22,14 @@ _BARS_CACHE_TTL = 60.0  # seconds
 
 
 def _get_last_closed_session_date() -> str:
-    """Return YYYY-MM-DD of the most recent completed market session."""
-    from datetime import timedelta
-    from zoneinfo import ZoneInfo
+    """Return YYYY-MM-DD of the most recent completed NYSE session (holiday- and early-close-aware)."""
+    from src.utils.market_calendar import ET, last_closed_session
+
     try:
-        now_et = datetime.now(ZoneInfo("America/New_York"))
+        now_et = datetime.now(ET)
     except Exception:
         now_et = datetime.now()
-
-    # If today is Mon-Fri and past 16:15 ET, today's regular session has closed
-    if now_et.weekday() < 5 and (now_et.hour > 16 or (now_et.hour == 16 and now_et.minute >= 15)):
-        return now_et.strftime("%Y-%m-%d")
-
-    # Otherwise step back to previous weekday
-    d = now_et.date() - timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d.strftime("%Y-%m-%d")
+    return last_closed_session(now_et, close_pad_min=15).isoformat()
 
 
 def _fetch_alpaca_bars_batch(symbols: List[str], start_date: str) -> Dict[str, Any]:

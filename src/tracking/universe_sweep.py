@@ -55,9 +55,14 @@ def metrics(bars: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def completed(bars: Dict[str, List[Dict[str, Any]]], now_et: Optional[datetime] = None) -> Dict[str, List[Dict[str, Any]]]:
-    """Drops today's still-forming bar when the sweep runs during the session (catch-up after the machine was off)."""
-    now_et = now_et or datetime.now(ZoneInfo("America/New_York"))
-    if now_et.weekday() >= 5 or (now_et.hour, now_et.minute) >= (16, 10):
+    """Drops today's still-forming bar when the sweep runs during the session (holiday- and early-close-aware)."""
+    from src.utils.market_calendar import ET, is_trading_day, session_close_hm
+
+    now_et = now_et or datetime.now(ET)
+    if not is_trading_day(now_et.date()):
+        return bars
+    ch, cm = session_close_hm(now_et.date())
+    if (now_et.hour * 60 + now_et.minute) >= (ch * 60 + cm + 10):
         return bars
     today = now_et.strftime("%Y-%m-%d")
     return {t: [b for b in v if str(b["date"])[:10] != today] for t, v in bars.items()}

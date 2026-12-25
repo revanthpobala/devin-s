@@ -106,12 +106,9 @@ MOVE_ATR_TRIGGER = 1.0
 
 
 def _sessions_between(d0: date, d1: date) -> int:
-    n, d = 0, d0
-    while d < d1:
-        d = date.fromordinal(d.toordinal() + 1)
-        if d.weekday() < 5:
-            n += 1
-    return n
+    from src.utils.market_calendar import trading_days_between
+
+    return trading_days_between(d0, d1)
 
 
 def last_report_date(ticker: str, before: str) -> Optional[str]:

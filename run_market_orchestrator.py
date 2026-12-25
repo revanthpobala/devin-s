@@ -273,9 +273,11 @@ def main():
                 if now_mt.minute % 15 == 0 and now_mt.second < 30:
                     logger.info("Outside market hours. Orchestrator idling...")
 
-            # 7:45 AM MT Morning Executive Briefing Trigger (fires once per weekday morning)
+            # 7:45 AM MT Morning Executive Briefing Trigger (fires once per NYSE trading day morning)
+            from src.utils.market_calendar import ET as _ET, is_trading_day as _is_td, session_close_hm as _sc_hm
             now_mt = datetime.now(ZoneInfo("America/Denver"))
-            if now_mt.weekday() < 5 and ((now_mt.hour == 7 and now_mt.minute >= 45) or (7 < now_mt.hour < 15)):
+            now_et_orch = now_mt.astimezone(_ET)
+            if _is_td(now_et_orch.date()) and ((now_mt.hour == 7 and now_mt.minute >= 45) or (7 < now_mt.hour < 15)):
                 today_str = now_mt.strftime("%Y-%m-%d")
                 if morning_briefing_date != today_str:
                     logger.info(f"🌅 7:45 AM MT: Triggering Morning Executive Briefing for {today_str}...")
@@ -307,9 +309,11 @@ def main():
                     ).start()
                     logger.info(f"PAPER LEADER_DIP scan triggered for {today_et} (12:30 ET).")
 
-            # EOD autonomous dispatch — outside market-hours gate; fires once per calendar weekday
+            # EOD autonomous dispatch — outside market-hours gate; fires once per NYSE trading day (close + 30m ET)
             now_mt = datetime.now(ZoneInfo("America/Denver"))
-            if now_mt.weekday() < 5 and ((now_mt.hour > 14) or (now_mt.hour == 14 and now_mt.minute >= 30)):
+            now_et_eod = now_mt.astimezone(_ET)
+            _ch, _cm = _sc_hm(now_et_eod.date())
+            if _is_td(now_et_eod.date()) and (now_et_eod.hour * 60 + now_et_eod.minute) >= (_ch * 60 + _cm + 30):
                 today_str = now_mt.strftime("%Y-%m-%d")
                 if eod_screener_date != today_str:
                     try:

@@ -27,12 +27,9 @@ def _f(v: Any) -> float:
 
 
 def _add_sessions(start: date, n: int) -> date:
-    d = start
-    while n > 0:
-        d += timedelta(days=1)
-        if d.weekday() < 5:
-            n -= 1
-    return d
+    from src.utils.market_calendar import add_sessions
+
+    return add_sessions(start, n)
 
 
 def spread_math(structure: str, long_k: float, short_k: float, mid_long: float, mid_short: float, t1: float, stop: float):
