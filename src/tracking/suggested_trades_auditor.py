@@ -1431,7 +1431,10 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 notes = f"{status} with invalid geometry (risk <= 0)"
         else:
             r_mult = None
-            if status in ("INVALIDATED", "GAP_STOP", "NOT_FILLED", "MISSED_RUNAWAY"):
+            ev_notes = str(eval_res.get("notes") or "")
+            if ev_notes.startswith("Not taken:"):
+                notes = ev_notes
+            elif status in ("INVALIDATED", "GAP_STOP", "NOT_FILLED", "MISSED_RUNAWAY"):
                 notes = f"{status} before fill: no R (never filled)"
             else:
                 notes = f"Stalking: {dist_pct:+.1f}% from entry zone"

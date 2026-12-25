@@ -272,6 +272,34 @@ def test_auditor_spy_open_for_open_fills_and_clears_in_trade_option_exit_date():
     assert by_tk["INTC"]["exit_date"] is None
 
 
+def test_auditor_preserves_not_taken_stop_distance_reason():
+    """When execution_validator returns 'Not taken: stop distance ...', keep that exact reason in outcome_notes."""
+    reason = "Not taken: stop distance 0.08% (fill $100.00, stop $99.92) below minimum 0.5%"
+    with _db_lock, _get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO suggested_trades_audit (
+                ticker, date, side, trade_type, trade_structure, trade_label, status,
+                last_price, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                is_primary, evaluated_at, created_at
+            ) VALUES (
+                'TIGHT', '2026-12-28', 'LONG', 'EQUITY', 'SHARES', 'SHARES (test)', 'STALKING',
+                100.0, 100.0, 99.95, 100.0, 99.92, 102.0,
+                1, '2026-12-28T00:00:00', '2026-12-28T00:00:00'
+            )
+            """
+        )
+        conn.commit()
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle", return_value={
+        "status": "NOT_FILLED", "was_filled": False, "fill_price": 0.0, "notes": reason,
+    }):
+        evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+        res = get_audit_summary(tab="ALL", force_sync=False)
+    row = next(t for t in res["trades"] if t["ticker"] == "TIGHT")
+    assert row["status"] == "NOT_FILLED"
+    assert row["outcome_notes"] == reason
+
+
 def test_spot_zero_yields_no_quote():
     _insert_suggestion("PANW", "LONG", "EQUITY", "SHARES", "STALKING", spot=0.0, fill=250.0)
     evaluate_all_suggested_trades(refresh_quotes=False, window=10)
