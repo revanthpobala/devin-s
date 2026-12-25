@@ -41,34 +41,25 @@ _ALERTS_CACHE_TTL: float = 10.0
 
 def get_live_market_pulse() -> Dict[str, Any]:
     """Fetch live market phase, clocks, and quotes for SPY, QQQ, VIX."""
+    from src.utils.market_calendar import market_phase_et
+
     now_et = datetime.now(ZoneInfo("America/New_York"))
     now_mt = datetime.now(ZoneInfo("America/Denver"))
-    is_weekday = now_et.weekday() < 5
+    mp = market_phase_et(now_et)
+    market_phase = mp["market_phase"]
+    market_open = mp["market_open"]
 
-    rth_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
-    rth_close = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
-    pre_open = now_et.replace(hour=4, minute=0, second=0, microsecond=0)
-    post_close = now_et.replace(hour=20, minute=0, second=0, microsecond=0)
-
-    if not is_weekday:
-        market_phase = "WEEKEND_CLOSED"
-        market_open = False
+    if market_phase == "WEEKEND_CLOSED":
         market_status_text = "🔴 MARKET CLOSED (Weekend)"
-    elif rth_open <= now_et <= rth_close:
-        market_phase = "REGULAR_OPEN"
-        market_open = True
+    elif market_phase == "HOLIDAY_CLOSED":
+        market_status_text = "🔴 MARKET CLOSED (Holiday)"
+    elif market_phase == "REGULAR_OPEN":
         market_status_text = f"🟢 REGULAR MARKET OPEN ({now_mt.strftime('%I:%M %p').lstrip('0')} MT)"
-    elif rth_close < now_et <= post_close:
-        market_phase = "AFTER_HOURS"
-        market_open = False
+    elif market_phase == "AFTER_HOURS":
         market_status_text = f"🟡 AFTER-HOURS ({now_mt.strftime('%I:%M %p').lstrip('0')} MT)"
-    elif pre_open <= now_et < rth_open:
-        market_phase = "PRE_MARKET"
-        market_open = False
+    elif market_phase == "PRE_MARKET":
         market_status_text = f"🟠 PRE-MARKET ({now_mt.strftime('%I:%M %p').lstrip('0')} MT)"
     else:
-        market_phase = "OVERNIGHT_CLOSED"
-        market_open = False
         market_status_text = f"🔴 MARKET CLOSED ({now_mt.strftime('%I:%M %p').lstrip('0')} MT)"
 
     pulse_tickers = ["SPY", "QQQ", "^VIX"]

@@ -95,6 +95,120 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         f"CREATE TABLE IF NOT EXISTS leader_dip_trades ({cols}, PRIMARY KEY (ticker, signal_date))"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ldt_mature ON leader_dip_trades(mature)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS leader_dip_runs (
+            signal_date TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            candidates INTEGER,
+            universe_size INTEGER,
+            leaders INTEGER,
+            source TEXT,
+            error TEXT
+        )
+        """
+    )
+
+
+def is_scan_due(now_et: Optional[datetime] = None) -> bool:
+    cur_et = to_et(now_et)
+    return is_trading_day(cur_et.date()) and cur_et.hour == 12 and 30 <= cur_et.minute < 35
+
+
+def maybe_run_scheduled_scan(
+    *,
+    now_et: Optional[datetime] = None,
+    source: str = "manual",
+    scan_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Cross-process once-per-trading-day trigger for LEADER_DIP (SQLite PK lock in leader_dip_runs)."""
+    cur_et = to_et(now_et)
+    if not is_scan_due(cur_et):
+        return {"skipped": "outside_1230_et_window", "recorded": 0}
+    signal_date = cur_et.strftime("%Y-%m-%d")
+    started_at = cur_et.isoformat(timespec="seconds")
+    with _db_lock, _get_connection() as conn:
+        _init_schema(conn)
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO leader_dip_runs (signal_date, started_at, source) VALUES (?, ?, ?)",
+            (signal_date, started_at, source),
+        )
+        if cur.rowcount == 0:
+            # Allow retry inside the 12:30-12:34 ET window only if an earlier attempt finished with a transient error.
+            cur = conn.execute(
+                "UPDATE leader_dip_runs SET started_at = ?, completed_at = NULL, error = NULL, source = ? "
+                "WHERE signal_date = ? AND completed_at IS NOT NULL AND error IS NOT NULL AND COALESCE(candidates, 0) = 0",
+                (started_at, source, signal_date),
+            )
+        conn.commit()
+        if cur.rowcount == 0:
+            return {"skipped": "already_claimed", "signal_date": signal_date, "recorded": 0}
+    try:
+        res = (scan_fn or scan_and_record)(now_et=cur_et)
+        run_err = None if res.get("skipped") in (None, "all_leaders_open") else str(res.get("skipped"))
+        with _db_lock, _get_connection() as conn:
+            _init_schema(conn)
+            conn.execute(
+                "UPDATE leader_dip_runs SET completed_at = ?, candidates = ?, universe_size = ?, leaders = ?, error = ? "
+                "WHERE signal_date = ?",
+                (
+                    _now_iso(),
+                    int(res.get("recorded") or 0),
+                    int(res.get("universe_size") or 0),
+                    int(res.get("leaders") or 0),
+                    run_err,
+                    signal_date,
+                ),
+            )
+            conn.commit()
+        return res
+    except Exception as e:
+        with _db_lock, _get_connection() as conn:
+            _init_schema(conn)
+            conn.execute(
+                "UPDATE leader_dip_runs SET completed_at = ?, error = ? WHERE signal_date = ?",
+                (_now_iso(), str(e)[:200], signal_date),
+            )
+            conn.commit()
+        logger.warning("[LEADER_DIP] scheduled scan failed (%s): %s", source, e)
+        return {"error": str(e), "signal_date": signal_date, "recorded": 0}
+
+
+def last_run_status() -> Dict[str, Any]:
+    """Read-only status of the most recent LEADER_DIP run for /api/status."""
+    from src.tracking.watch_manager import DB_PATH
+
+    if not DB_PATH.exists():
+        return {"last_scan_at": None, "signal_date": None, "last_candidate_count": None}
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            has = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_dip_runs' LIMIT 1"
+            ).fetchone()
+            if not has:
+                return {"last_scan_at": None, "signal_date": None, "last_candidate_count": None}
+            row = conn.execute(
+                "SELECT * FROM leader_dip_runs ORDER BY signal_date DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return {"last_scan_at": None, "signal_date": None, "last_candidate_count": None}
+        return {
+            "last_scan_at": row["completed_at"] or row["started_at"],
+            "running": row["completed_at"] is None,
+            "signal_date": row["signal_date"],
+            "last_candidate_count": row["candidates"],
+            "universe_size": row["universe_size"],
+            "leaders": row["leaders"],
+            "source": row["source"],
+            "error": row["error"],
+        }
+    except Exception:
+        return {"last_scan_at": None, "signal_date": None, "last_candidate_count": None}
 
 
 def _finished_before(bars: List[Dict[str, Any]], signal_date: str) -> List[Dict[str, Any]]:

@@ -768,12 +768,14 @@ CHAIN_INDEX_SYMBOLS = SCHWAB_INDEX_SYMBOLS
 
 def _market_hours_now() -> bool:
     try:
-        import zoneinfo
-        n = datetime.now(zoneinfo.ZoneInfo("America/New_York"))
-        if n.weekday() >= 5:
+        from src.utils.market_calendar import ET, is_trading_day, session_close_hm
+
+        n = datetime.now(ET)
+        if not is_trading_day(n.date()):
             return False
+        ch, cm = session_close_hm(n.date())
         t = n.hour * 60 + n.minute
-        return 9 * 60 + 15 <= t <= 16 * 60 + 30
+        return (9 * 60 + 15) <= t <= (ch * 60 + cm + 30)
     except Exception:
         return True
 

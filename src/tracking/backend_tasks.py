@@ -430,6 +430,33 @@ def tick() -> None:
 
         threading.Thread(target=_work, name=f"task-{job}", daemon=True).start()
     _tick_intraday_stress(now)
+    _tick_leader_dip(now)
+
+
+_leader_dip_done_date: Optional[str] = None
+
+
+def _tick_leader_dip(now: datetime) -> None:
+    global _leader_dip_done_date
+    from src.tracking import leader_dip
+
+    day = now.strftime("%Y-%m-%d")
+    if _leader_dip_done_date == day or "leader_dip" in _running or not leader_dip.is_scan_due(now):
+        return
+    _running.add("leader_dip")
+
+    def _work():
+        global _leader_dip_done_date
+        try:
+            res = leader_dip.maybe_run_scheduled_scan(now_et=now, source="backend")
+            if res.get("skipped") in (None, "already_claimed", "all_leaders_open") and not res.get("error"):
+                _leader_dip_done_date = day
+        except Exception as e:
+            logger.warning("LEADER_DIP scan failed: %s", e)
+        finally:
+            _running.discard("leader_dip")
+
+    threading.Thread(target=_work, name="task-leader-dip", daemon=True).start()
 
 
 def _tick_intraday_stress(now: datetime) -> None:

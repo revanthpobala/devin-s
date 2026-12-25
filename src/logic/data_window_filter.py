@@ -1513,8 +1513,15 @@ def _plan(f: Dict[str, Optional[float]], side: str, lane: Optional[str] = None) 
         out_s["close_only_stop"] = True
         out_s["catastrophic_r"] = dyn_s["catastrophic_r"]
     return out_s
-def datawindow_gate(ticker: str, date_str: Optional[str] = None) -> Tuple[bool, List[str]]:
-    """Canonical gate on the Data Window's own Long Entry/Stop/Target (R:R derived at market)."""
+def datawindow_gate(
+    ticker: str,
+    date_str: Optional[str] = None,
+    dw: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, List[str]]:
+    """Canonical gate on the Data Window's own Long Entry/Stop/Target (R:R derived at market).
+
+    Pass an already-loaded *dw* (e.g. from load_fresh_datawindow) to avoid reloading a stale copy.
+    """
     from src.data.datawindow_loader import load_datawindow
     from src.logic.actionable_gate import (
         dw_long_levels,
@@ -1523,7 +1530,8 @@ def datawindow_gate(ticker: str, date_str: Optional[str] = None) -> Tuple[bool, 
         is_actionable,
     )
 
-    dw = load_datawindow(ticker, date_str)
+    if dw is None:
+        dw = load_datawindow(ticker, date_str)
     if not dw:
         return False, ["no Data Window"]
     lv = dw_long_levels(dw)

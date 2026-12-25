@@ -233,22 +233,17 @@ class QuoteRouter:
         self.slow_timeout = 3.0
 
     def is_market_hours(self) -> bool:
-        """Check if current Mountain Time is within configured market hours (Monday-Friday)."""
+        """Check if current Mountain Time is within configured market hours on an NYSE trading day."""
         from zoneinfo import ZoneInfo
-        now_mt = datetime.now(ZoneInfo("America/Denver"))
-        if now_mt.weekday() >= 5:  # Weekend
-            return False
-        start = now_mt.replace(
-            hour=getattr(config, "MARKET_OPEN_HOUR", 7),
-            minute=getattr(config, "MARKET_OPEN_MINUTE", 15),
-            second=0, microsecond=0,
+        from src.utils.market_calendar import in_configured_market_hours
+
+        return in_configured_market_hours(
+            datetime.now(ZoneInfo("America/Denver")),
+            getattr(config, "MARKET_OPEN_HOUR", 7),
+            getattr(config, "MARKET_OPEN_MINUTE", 15),
+            getattr(config, "MARKET_CLOSE_HOUR", 14),
+            getattr(config, "MARKET_CLOSE_MINUTE", 30),
         )
-        end = now_mt.replace(
-            hour=getattr(config, "MARKET_CLOSE_HOUR", 14),
-            minute=getattr(config, "MARKET_CLOSE_MINUTE", 30),
-            second=0, microsecond=0,
-        )
-        return start <= now_mt <= end
 
     @property
     def effective_surveillance_ttl(self) -> float:

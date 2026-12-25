@@ -504,14 +504,16 @@ def process_alert_enrichment(alert: dict, sheets=None):
 
     # 4. Daily measured/fresh-DW gate FIRST, then Local LLM Analysis (#ponytail triage)
     try:
+        daily_dw = None
         if strategy == "Daily":
             from src.tracking.auto_triage_daemon import handle_daily_alert
 
             daily_res = handle_daily_alert(alert)
             if daily_res and daily_res.get("handled"):
                 return daily_res
+            daily_dw = daily_res.get("dw") if daily_res else None
         from src.tracking.alert_evaluator import evaluate_alert_gated
-        eval_res = evaluate_alert_gated(alert, use_tools=False)
+        eval_res = evaluate_alert_gated(alert, use_tools=False, dw=daily_dw)
         llm_decision = eval_res.get("llm_decision", "")
         if llm_decision:
             logger.info(f"AI decision written to SQLite for {symbol}: {llm_decision}")
@@ -854,23 +856,16 @@ def _log_daily_neutral_digest():
 
 
 def is_market_hours() -> bool:
-    """Check if current Mountain Time is within configured market hours (Monday-Friday, 7:15 AM - 8:00 PM MT)."""
-    now_mt = datetime.now(ZoneInfo("America/Denver"))
-    if now_mt.weekday() >= 5:  # Saturday or Sunday
-        return False
-    start_time = now_mt.replace(
-        hour=getattr(config, "MARKET_OPEN_HOUR", 7),
-        minute=getattr(config, "MARKET_OPEN_MINUTE", 15),
-        second=0,
-        microsecond=0,
+    """Check if current Mountain Time is within configured market hours on an NYSE trading day."""
+    from src.utils.market_calendar import in_configured_market_hours
+
+    return in_configured_market_hours(
+        datetime.now(ZoneInfo("America/Denver")),
+        getattr(config, "MARKET_OPEN_HOUR", 7),
+        getattr(config, "MARKET_OPEN_MINUTE", 15),
+        getattr(config, "MARKET_CLOSE_HOUR", 20),
+        getattr(config, "MARKET_CLOSE_MINUTE", 0),
     )
-    end_time = now_mt.replace(
-        hour=getattr(config, "MARKET_CLOSE_HOUR", 20),
-        minute=getattr(config, "MARKET_CLOSE_MINUTE", 0),
-        second=0,
-        microsecond=0,
-    )
-    return start_time <= now_mt <= end_time
 
 
 def main():
@@ -924,7 +919,27 @@ def main():
         ingestor_thread.start()
 
         try:
+            last_ld_check = 0.0
+            last_ld_done_date = None
             while True:
+                now_mono = time.monotonic()
+                if now_mono - last_ld_check >= 30.0:
+                    last_ld_check = now_mono
+                    try:
+                        from src.tracking import leader_dip as _ld
+
+                        now_et_ld = datetime.now(ZoneInfo("America/New_York"))
+                        today_et_ld = now_et_ld.strftime("%Y-%m-%d")
+                        if last_ld_done_date != today_et_ld and _ld.is_scan_due(now_et_ld):
+                            def _run_ld(d_ld=today_et_ld, n_ld=now_et_ld):
+                                nonlocal last_ld_done_date
+                                r_ld = _ld.maybe_run_scheduled_scan(now_et=n_ld, source="main_loop")
+                                if r_ld.get("skipped") in (None, "already_claimed", "all_leaders_open") and not r_ld.get("error"):
+                                    last_ld_done_date = d_ld
+
+                            threading.Thread(target=_run_ld, daemon=True).start()
+                    except Exception as e_ld:
+                        logger.debug(f"LEADER_DIP check failed: {e_ld}")
                 time.sleep(1.0)
         except KeyboardInterrupt:
             logger.info("Keyboard interrupt received. Stopping threads...")

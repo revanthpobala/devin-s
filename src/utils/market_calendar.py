@@ -78,6 +78,47 @@ def daily_alert_window_open(alert_date_str: str, now_et: Optional[datetime] = No
     return alert_d >= last_completed_session(cur) and cur < next_session_open_et(alert_d)
 
 
+def market_phase_et(now_et: Optional[datetime] = None) -> dict:
+    """Holiday- and early-close-aware NYSE session phase in Eastern Time."""
+    cur = to_et(now_et)
+    if cur.weekday() >= 5:
+        return {"market_open": False, "market_phase": "WEEKEND_CLOSED", "early_close": False, "rth_close_hm": None}
+    if not is_trading_day(cur.date()):
+        return {"market_open": False, "market_phase": "HOLIDAY_CLOSED", "early_close": False, "rth_close_hm": None}
+    ch, cm = session_close_hm(cur.date())
+    rth_open = cur.replace(hour=9, minute=30, second=0, microsecond=0)
+    rth_close = cur.replace(hour=ch, minute=cm, second=0, microsecond=0)
+    pre_open = cur.replace(hour=4, minute=0, second=0, microsecond=0)
+    post_close = cur.replace(hour=20, minute=0, second=0, microsecond=0)
+    early = (ch, cm) != (16, 0)
+    if rth_open <= cur <= rth_close:
+        phase, is_open = "REGULAR_OPEN", True
+    elif rth_close < cur <= post_close:
+        phase, is_open = "AFTER_HOURS", False
+    elif pre_open <= cur < rth_open:
+        phase, is_open = "PRE_MARKET", False
+    else:
+        phase, is_open = "OVERNIGHT_CLOSED", False
+    return {"market_open": is_open, "market_phase": phase, "early_close": early, "rth_close_hm": (ch, cm)}
+
+
+def in_configured_market_hours(
+    now_mt: Optional[datetime],
+    open_hour: int,
+    open_minute: int,
+    close_hour: int,
+    close_minute: int,
+) -> bool:
+    """True on NYSE trading days (excluding weekends and holidays) within configured MT extended hours."""
+    mt = ZoneInfo("America/Denver")
+    cur_mt = datetime.now(mt) if now_mt is None else (now_mt.replace(tzinfo=mt) if now_mt.tzinfo is None else now_mt.astimezone(mt))
+    if not is_trading_day(cur_mt.astimezone(ET).date()):
+        return False
+    start = cur_mt.replace(hour=open_hour, minute=open_minute, second=0, microsecond=0)
+    end = cur_mt.replace(hour=close_hour, minute=close_minute, second=0, microsecond=0)
+    return start <= cur_mt <= end
+
+
 def trading_days_between(start: date, end: date) -> int:
     """Trading days from *start* to *end*, exclusive of start (``bdate_range`` len - 1 semantics, holiday-aware)."""
     if end <= start:

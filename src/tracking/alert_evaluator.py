@@ -1098,6 +1098,7 @@ def evaluate_batch_pending(
     for r in rows:
         try:
             alert_dict = dict(r)
+            daily_dw = None
             if not force_all and str(alert_dict.get("strategy") or "").strip() == "Daily":
                 from src.tracking.auto_triage_daemon import handle_daily_alert
 
@@ -1106,7 +1107,8 @@ def evaluate_batch_pending(
                     if daily_res.get("status") != "PENDING_SCRAPE":
                         evaluated_count += 1
                     continue
-            evaluate_alert_gated(alert_dict, use_tools=False)
+                daily_dw = daily_res.get("dw") if daily_res else None
+            evaluate_alert_gated(alert_dict, use_tools=False, dw=daily_dw)
             evaluated_count += 1
         except Exception as e:
             logger.warning(f"Batch evaluation failed for {r['symbol']}: {e}")
@@ -1308,13 +1310,17 @@ def notify_push(message: str) -> None:
 
 
 
-def evaluate_alert_gated(alert: Dict[str, Any], use_tools: bool = False) -> Dict[str, Any]:
+def evaluate_alert_gated(
+    alert: Dict[str, Any],
+    use_tools: bool = False,
+    dw: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """evaluate_alert_payload behind the Data Window gate; failures record a skip and cost no LLM call."""
     from src.tracking.auto_triage_daemon import _data_window_gate, _gate_exempt
 
     if _gate_exempt(alert):
         return evaluate_alert_payload(alert, use_tools=use_tools)
-    passed, fails = _data_window_gate(alert)
+    passed, fails = _data_window_gate(alert, dw=dw) if dw is not None else _data_window_gate(alert)
     if passed:
         return evaluate_alert_payload(alert, use_tools=use_tools)
     decision = f"SKIPPED (no LLM): Data Window gate: {'; '.join(fails)}"

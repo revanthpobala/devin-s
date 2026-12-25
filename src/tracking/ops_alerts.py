@@ -291,13 +291,15 @@ def _market_time() -> datetime:
 
 
 def _in_market_hours(now: Optional[datetime] = None) -> bool:
-    now = now or _market_time()
-    if now.weekday() >= 5:
-        return False
-    mins = now.hour * 60 + now.minute
-    start = config.MARKET_OPEN_HOUR * 60 + config.MARKET_OPEN_MINUTE
-    end = config.MARKET_CLOSE_HOUR * 60 + config.MARKET_CLOSE_MINUTE
-    return start <= mins <= end
+    from src.utils.market_calendar import in_configured_market_hours
+
+    return in_configured_market_hours(
+        now or _market_time(),
+        config.MARKET_OPEN_HOUR,
+        config.MARKET_OPEN_MINUTE,
+        config.MARKET_CLOSE_HOUR,
+        config.MARKET_CLOSE_MINUTE,
+    )
 
 
 def _read_missing_symbols() -> List[str]:

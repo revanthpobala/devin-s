@@ -48,23 +48,16 @@ def _get_llama_server_exe() -> str:
 
 
 def is_market_hours() -> bool:
-    """Check if current Mountain Time is within configured market hours (Monday-Friday)."""
-    now_mt = datetime.now(ZoneInfo("America/Denver"))
-    if now_mt.weekday() >= 5:  # Saturday or Sunday
-        return False
-    start_time = now_mt.replace(
-        hour=getattr(config, "MARKET_OPEN_HOUR", 7),
-        minute=getattr(config, "MARKET_OPEN_MINUTE", 15),
-        second=0,
-        microsecond=0,
+    """Check if current Mountain Time is within configured market hours on an NYSE trading day."""
+    from src.utils.market_calendar import in_configured_market_hours
+
+    return in_configured_market_hours(
+        datetime.now(ZoneInfo("America/Denver")),
+        getattr(config, "MARKET_OPEN_HOUR", 7),
+        getattr(config, "MARKET_OPEN_MINUTE", 15),
+        getattr(config, "MARKET_CLOSE_HOUR", 20),
+        getattr(config, "MARKET_CLOSE_MINUTE", 0),
     )
-    end_time = now_mt.replace(
-        hour=getattr(config, "MARKET_CLOSE_HOUR", 20),
-        minute=getattr(config, "MARKET_CLOSE_MINUTE", 0),
-        second=0,
-        microsecond=0,
-    )
-    return start_time <= now_mt <= end_time
 
 
 def _ping_llm_health(timeout: float = 5.0) -> bool:
@@ -300,21 +293,19 @@ def main():
                     except Exception as e_brief:
                         logger.error(f"Failed to launch morning briefing: {e_brief}")
 
-            # 12:30 ET PAPER-only LEADER_DIP scan (once per trading day, no real orders, no LLM)
-            from src.utils.market_calendar import ET as _ET, is_trading_day as _is_trading_day
-            now_et = datetime.now(_ET)
-            if _is_trading_day(now_et.date()) and now_et.hour == 12 and 30 <= now_et.minute < 35:
-                today_et = now_et.strftime("%Y-%m-%d")
+            # 12:30 ET PAPER-only LEADER_DIP scan (once per trading day across all processes)
+            from src.tracking import leader_dip as _ld
+            if _ld.is_scan_due():
+                today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
                 if leader_dip_date != today_et:
                     leader_dip_date = today_et
-                    try:
-                        subprocess.Popen(
-                            [python_exe, "-m", "src.tracking.leader_dip", "--scan"],
-                            cwd=config.BASE_DIR,
-                        )
-                        logger.info(f"PAPER LEADER_DIP scan launched for {today_et} (12:30 ET).")
-                    except Exception as e_ld:
-                        logger.error(f"Failed to launch LEADER_DIP scan: {e_ld}")
+                    import threading
+                    threading.Thread(
+                        target=_ld.maybe_run_scheduled_scan,
+                        kwargs={"source": "orchestrator"},
+                        daemon=True,
+                    ).start()
+                    logger.info(f"PAPER LEADER_DIP scan triggered for {today_et} (12:30 ET).")
 
             # EOD autonomous dispatch — outside market-hours gate; fires once per calendar weekday
             now_mt = datetime.now(ZoneInfo("America/Denver"))

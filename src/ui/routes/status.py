@@ -239,34 +239,25 @@ def _slow_probes() -> Dict[str, Any]:
 def get_system_status():
     """System heartbeat, market hours, GPU VRAM, active tasks, LLM health, orchestrator status, and active counts."""
     from src.ui.state import TRACKER_PROCESS
+    from src.utils.market_calendar import market_phase_et
+
     now_et = datetime.now(ZoneInfo("America/New_York"))
     now_mt = datetime.now(ZoneInfo("America/Denver"))
-    is_weekday = now_et.weekday() < 5
-
-    rth_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
-    rth_close = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
-    pre_open = now_et.replace(hour=4, minute=0, second=0, microsecond=0)
-    post_close = now_et.replace(hour=20, minute=0, second=0, microsecond=0)
-
-    if not is_weekday:
-        market_phase = "WEEKEND_CLOSED"
-        market_open = False
+    mp = market_phase_et(now_et)
+    market_phase = mp["market_phase"]
+    market_open = mp["market_open"]
+    if market_phase == "WEEKEND_CLOSED":
         market_status_text = "🔴 MARKET CLOSED (Weekend)"
-    elif rth_open <= now_et <= rth_close:
-        market_phase = "REGULAR_OPEN"
-        market_open = True
-        market_status_text = f"🟢 REGULAR MARKET OPEN ({now_mt.strftime('%I:%M %p')} MT / {now_et.strftime('%I:%M %p')} ET)"
-    elif rth_close < now_et <= post_close:
-        market_phase = "AFTER_HOURS"
-        market_open = False
+    elif market_phase == "HOLIDAY_CLOSED":
+        market_status_text = "🔴 MARKET CLOSED (Holiday)"
+    elif market_phase == "REGULAR_OPEN":
+        suffix = " · Early Close 1:00 PM ET" if mp["early_close"] else ""
+        market_status_text = f"🟢 REGULAR MARKET OPEN ({now_mt.strftime('%I:%M %p')} MT / {now_et.strftime('%I:%M %p')} ET{suffix})"
+    elif market_phase == "AFTER_HOURS":
         market_status_text = f"🟡 AFTER-HOURS ({now_mt.strftime('%I:%M %p')} MT / {now_et.strftime('%I:%M %p')} ET)"
-    elif pre_open <= now_et < rth_open:
-        market_phase = "PRE_MARKET"
-        market_open = False
+    elif market_phase == "PRE_MARKET":
         market_status_text = f"🟠 PRE-MARKET ({now_mt.strftime('%I:%M %p')} MT / {now_et.strftime('%I:%M %p')} ET)"
     else:
-        market_phase = "OVERNIGHT_CLOSED"
-        market_open = False
         market_status_text = f"🔴 MARKET CLOSED ({now_mt.strftime('%I:%M %p')} MT)"
 
     slow = _slow_probes()
@@ -311,7 +302,9 @@ def get_system_status():
     schwab_status = slow["schwab_status"]
 
     from src.tracking.screener_gate import get_screener_gate_status
+    from src.tracking.leader_dip import last_run_status as leader_dip_status
     screener_gate = get_screener_gate_status()
+    leader_dip = leader_dip_status()
 
     return {
         "time_mt": now_mt.strftime("%Y-%m-%d %I:%M:%S %p MT"),
@@ -324,6 +317,7 @@ def get_system_status():
         "tasty_auth": tasty_auth,
         "schwab_status": schwab_status,
         "screener_gate": screener_gate,
+        "leader_dip": leader_dip,
         "tracker_running": tracker_running,
         "tracker_pid": tracker_pid,
         "tasty_alert_count": tasty_count,

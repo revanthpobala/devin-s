@@ -321,11 +321,11 @@ def _gate_exempt(alert: Dict[str, Any]) -> bool:
     )
 
 
-def _data_window_gate(alert: Dict[str, Any]) -> tuple:
+def _data_window_gate(alert: Dict[str, Any], dw: Optional[Dict[str, Any]] = None) -> tuple:
     from src.logic.data_window_filter import datawindow_gate
 
     try:
-        return datawindow_gate((alert.get("symbol") or "").strip().upper(), alert.get("date"))
+        return datawindow_gate((alert.get("symbol") or "").strip().upper(), alert.get("date"), dw=dw)
     except Exception as e:
         return False, [f"gate error {type(e).__name__}"]
 
@@ -601,7 +601,7 @@ class AutoTriageDaemon(threading.Thread):
         logger.info("🤖 [AutoTriageDaemon] stopped.")
 
     def _process_batch(self, llm_online: bool = True):
-        """Evaluate pending alerts with attempt cap. Clears backlog and sets FAILED status on exhausted alerts."""
+        """Evaluate pending alerts with attempt cap and fair rotation across PENDING_SCRAPE backlogs."""
         try:
             from src.tracking.alert_db import get_eastern_date_str
 
@@ -619,11 +619,11 @@ class AutoTriageDaemon(threading.Thread):
                       AND COALESCE(status, '') NOT IN ('FAILED', 'EXPIRED_NO_DATA')
                       AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
                     ORDER BY timestamp DESC
-                    LIMIT ?
                 """
-                cur.execute(query, (today, self.batch_size))
-                rows = list(cur.fetchall())
-                if prev_daily and prev_daily != today and len(rows) < self.batch_size:
+                cur.execute(query, (today,))
+                all_rows = list(cur.fetchall())
+                seen_ids = {r["message_id"] for r in all_rows}
+                if prev_daily and prev_daily != today:
                     cur.execute(
                         """
                         SELECT * FROM alerts
@@ -635,50 +635,77 @@ class AutoTriageDaemon(threading.Thread):
                           AND COALESCE(status, '') NOT IN ('FAILED', 'EXPIRED_NO_DATA')
                           AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
                         ORDER BY timestamp DESC
-                        LIMIT ?
                         """,
-                        (prev_daily, self.batch_size - len(rows)),
+                        (prev_daily,),
                     )
-                    rows.extend(cur.fetchall())
-                if len(rows) < self.batch_size:
-                    seen_ids = {r["message_id"] for r in rows}
-                    cur.execute(
-                        """
-                        SELECT * FROM alerts
-                        WHERE strategy = 'Daily'
-                          AND status = 'PENDING_SCRAPE'
-                          AND date < ?
-                          AND (llm_decision IS NULL OR llm_decision = '')
-                          AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
-                        ORDER BY timestamp ASC
-                        LIMIT ?
-                        """,
-                        (today, self.batch_size - len(rows)),
-                    )
-                    rows.extend(r for r in cur.fetchall() if r["message_id"] not in seen_ids)
+                    for r in cur.fetchall():
+                        if r["message_id"] not in seen_ids:
+                            seen_ids.add(r["message_id"])
+                            all_rows.append(r)
+                cur.execute(
+                    """
+                    SELECT * FROM alerts
+                    WHERE strategy = 'Daily'
+                      AND status = 'PENDING_SCRAPE'
+                      AND date < ?
+                      AND (llm_decision IS NULL OR llm_decision = '')
+                      AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
+                    ORDER BY timestamp ASC
+                    """,
+                    (today,),
+                )
+                for r in cur.fetchall():
+                    if r["message_id"] not in seen_ids:
+                        seen_ids.add(r["message_id"])
+                        all_rows.append(r)
 
-            if not rows:
+            if not all_rows:
                 return
 
-            logger.info(f"🤖 [AutoTriageDaemon] Autonomously triaging batch of {len(rows)} pending alert(s)...")
+            checked_seq = getattr(self, "_checked_seq", None)
+            if checked_seq is None:
+                checked_seq = {}
+                self._checked_seq = checked_seq
+            for stale_id in list(checked_seq):
+                if stale_id not in seen_ids:
+                    checked_seq.pop(stale_id, None)
+            seq_num = getattr(self, "_seq_counter", 0)
+            # Rotate oldest-checked first (never starve rows 16+ behind PENDING_SCRAPE),
+            # keeping newly arrived non-PENDING_SCRAPE alerts ahead on ties.
+            ordered = sorted(
+                enumerate(all_rows),
+                key=lambda pair: (
+                    checked_seq.get(pair[1]["message_id"], 0),
+                    1 if str(pair[1]["status"] or "") == "PENDING_SCRAPE" else 0,
+                    pair[0],
+                ),
+            )
+            rows = [r for _, r in ordered[:self.batch_size]]
+
+            logger.info(f"🤖 [AutoTriageDaemon] Autonomously triaging batch of {len(rows)} pending alert(s) (pool={len(all_rows)})...")
             batch_count = 0
             for row in rows:
                 if self._stop_event.is_set():
                     break
                 alert_dict = dict(row)
                 msg_id = alert_dict.get("message_id")
+                seq_num += 1
+                checked_seq[msg_id] = seq_num
+                self._seq_counter = seq_num
                 raw_attempts = alert_dict.get("triage_attempts") or 0
                 try:
                     attempts = int(raw_attempts)
                 except (ValueError, TypeError):
                     attempts = 0
 
+                daily_dw = None
                 if str(alert_dict.get("strategy") or "").strip() == "Daily":
                     daily_res = handle_daily_alert(alert_dict)
                     if daily_res and daily_res.get("handled"):
                         if daily_res.get("status") != "PENDING_SCRAPE":
                             self.total_skipped += 1
                         continue
+                    daily_dw = daily_res.get("dw") if daily_res else None
 
                 if not llm_online:
                     continue
@@ -698,7 +725,7 @@ class AutoTriageDaemon(threading.Thread):
                     continue
 
                 if not _gate_exempt(alert_dict):
-                    gate_ok, gate_fails = _data_window_gate(alert_dict)
+                    gate_ok, gate_fails = _data_window_gate(alert_dict, dw=daily_dw) if daily_dw is not None else _data_window_gate(alert_dict)
                     if not gate_ok:
                         reason = "; ".join(gate_fails)
                         try:
