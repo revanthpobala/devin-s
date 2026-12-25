@@ -266,13 +266,15 @@ def atr_from_bars(bars: Optional[List[Dict[str, Any]]], n: int = 14) -> Optional
 
 
 def registry(dw: Dict[str, Any], atr: Optional[float],
-             bars: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
-    from src.logic.pine_levels import pine_long_plan, pine_short_plan, rsi2_order_live
+             bars: Optional[List[Dict[str, Any]]] = None,
+             forming: bool = False) -> Dict[str, Dict[str, Any]]:
+    from src.logic.pine_levels import closed_bar_pine_dw, pine_long_plan, pine_short_plan, rsi2_order_live
 
-    pine = pine_long_plan(dw) or {}
-    pine_s = pine_short_plan(dw) or {}
+    pine_dw, _ = closed_bar_pine_dw(dw, bars, forming)
+    pine = pine_long_plan(pine_dw) or {}
+    pine_s = pine_short_plan(pine_dw) or {}
     live = {"PINE_ZONE_LOW": pine.get("zone_low"), "PINE_ZONE_HIGH": pine.get("zone_high"), "PINE_STOP": pine.get("stop"),
-            "PINE_TARGET": pine.get("target"), "PINE_T1_WAYPOINT": pine and _f(dw.get("Long Target T1 Waypoint")),
+            "PINE_TARGET": pine.get("target"), "PINE_T1_WAYPOINT": pine and _f(pine_dw.get("Long Target T1 Waypoint")),
             "PINE_SHORT_ZONE_LOW": pine_s.get("zone_low"), "PINE_SHORT_ZONE_HIGH": pine_s.get("zone_high"),
             "PINE_SHORT_STOP": pine_s.get("stop"), "PINE_SHORT_TARGET": pine_s.get("target")}
     rsi2 = rsi2_order_live(dw)
@@ -438,15 +440,19 @@ def _dw_stage(dw: Dict[str, Any]) -> Optional[int]:
 
 
 def choose_side(dw: Dict[str, Any], setup_lane: Optional[str], held: bool = False,
-                allow_shadow_short: bool = False, force: bool = False) -> Optional[str]:
+                allow_shadow_short: bool = False, force: bool = False,
+                *, bars: Optional[List[Dict[str, Any]]] = None,
+                forming: bool = False) -> Optional[str]:
     """Document side, set before writing. Held names always run LONG (manage mode). Stage-4 names in
     SPY <= 20 EMA tape (or explicit SHADOW_SHORT / STAGE4_BEAR_PUT lanes) route to SHORT so defined-risk
     BEAR_PUT_SPREADs (80.8% live win rate) are researched instead of forcing doomed Stage-4 longs."""
-    from src.logic.pine_levels import pine_long_plan, pine_short_plan, rsi2_order_live
+    from src.logic.pine_levels import closed_bar_pine_dw, pine_long_plan, pine_short_plan, rsi2_order_live
 
     if held:
         return SIDE_LONG
-    pl, ps = pine_long_plan(dw), pine_short_plan(dw)
+    pine_dw, _ = closed_bar_pine_dw(dw, bars, forming)
+    pl, ps = pine_long_plan(pine_dw), pine_short_plan(pine_dw)
+    cur_px = (_f(dw.get("close") or dw.get("Close")) if forming else None)
     st_num = _dw_stage(dw)
     eff_short = bool(
         allow_shadow_short
@@ -457,14 +463,16 @@ def choose_side(dw: Dict[str, Any], setup_lane: Optional[str], held: bool = Fals
         # A zoned Pine LONG plan that price is still at/above is real structure: never discard it for a
         # bear-put lane. FCNCA 2026-11-24 was flipped to SHADOW_SHORT while both models published a valid
         # LONG pullback (zone 2059.01-2085.85, stop 2027.81), so 75k chars of LONG research were thrown away.
-        _pl_zoned = bool(pl and pl.get("zone_low") and pl.get("zone_high") and pl["close"] >= pl["zone_low"])
+        _pl_px = cur_px or (pl["close"] if pl else 0.0)
+        _ps_px = cur_px or (ps["close"] if ps else 0.0)
+        _pl_zoned = bool(pl and pl.get("zone_low") and pl.get("zone_high") and _pl_px >= pl["zone_low"])
         if setup_lane in ("SHADOW_SHORT", "STAGE4_BEAR_PUT") and (ps or not pl) and not _pl_zoned:
             return SIDE_SHORT
         if ps and st_num == 4:
             if not pl or not pl.get("zone_high") or (
-                pl.get("zone_low") and pl["close"] < pl["zone_low"]
+                pl.get("zone_low") and _pl_px < pl["zone_low"]
             ) or (
-                ps.get("zone_low") and abs(ps["zone_low"] - ps["close"]) <= abs(pl["close"] - pl["zone_high"])
+                ps.get("zone_low") and abs(ps["zone_low"] - _ps_px) <= abs(_pl_px - pl["zone_high"])
             ):
                 return SIDE_SHORT
     if pl:
@@ -1161,10 +1169,11 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
           dw: Dict[str, Any], live: Optional[float] = None,
           quant: Optional[Dict[str, Any]] = None,
           tape: Optional[Dict[str, Any]] = None,
-          manage: bool = False, has_entry_plan: bool = True) -> Tuple[Dict[str, Any], List[str]]:
+          manage: bool = False, has_entry_plan: bool = True,
+          setup_lane: Optional[str] = None) -> Tuple[Dict[str, Any], List[str]]:
     """Resolve level names to prices and assert the object. Returns (resolved, failures); nothing is modified."""
     from src.logic.scenario_plans import _rr_floor, normalize
-    from src.tracking.trade_rules import STOP_ATR_MIN, T1_MAX_EXPECTED_MOVE_MULT
+    from src.tracking.trade_rules import MIN_STOP_DIST_PCT, STOP_ATR_MIN, T1_MAX_EXPECTED_MOVE_MULT
 
     fails: List[str] = []
     if not isinstance(obj, dict):
@@ -1395,8 +1404,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 or (atr and p["stop"] > fill_high * 1.08 + PRICE_TOL and (p["stop"] - fill_high) > 2.5 * atr + PRICE_TOL)
             ):
                 fails.append(f"stop {p['stop']} too detached from short entry {fill_high} / close {close}")
-            if close > p["target_1"]:
-                res["rr_at_market"] = round((close - p["target_1"]) / (p["stop"] - close), 2)
+            _mkt_s = live if (forming and live) else close
+            if _mkt_s and _mkt_s > p["target_1"] and p["stop"] > _mkt_s:
+                res["rr_at_market"] = round((_mkt_s - p["target_1"]) / (p["stop"] - _mkt_s), 2)
         if live and not p["target_1"] < live < p["stop"]:
             fails.append(f"live quote {live} outside target_1 {p['target_1']} / stop {p['stop']}: the bar's levels are stale")
         elif live and kind in ("ZONE", "LIMIT") and live > fill_high + PRICE_TOL:
@@ -1512,8 +1522,9 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                 fails.append(f"stop {p['stop']} at or above close {close}")
             if p["stop"] < close * 0.65 - PRICE_TOL and (not atr or (fill_low - p["stop"]) > 3.5 * atr + PRICE_TOL):
                 fails.append(f"stop {p['stop']} too detached below entry {fill_low} / close {close}")
-            if close > p["stop"]:
-                res["rr_at_market"] = round((p["target_1"] - close) / (close - p["stop"]), 2)
+            _mkt_l = live if (forming and live) else close
+            if _mkt_l and _mkt_l > p["stop"]:
+                res["rr_at_market"] = round((p["target_1"] - _mkt_l) / (_mkt_l - p["stop"]), 2)
         if live and not p["stop"] < live < p["target_1"]:
             fails.append(f"live quote {live} outside stop {p['stop']} / target_1 {p['target_1']}: the bar's levels are stale")
         elif live and kind in ("ZONE", "LIMIT") and live < fill_low - PRICE_TOL:
@@ -1649,14 +1660,17 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
             fails.append(f"ENTER with entry kind {kind}")
         if forming:
             # A forming daily bar used to veto every market-hours ENTER. A live quote that still
-            # clears the R:R floor at the armed levels is the intraday confirmation that ban stood in for.
+            # clears the R:R floor (and minimum stop distance on R:R longs) at the armed levels
+            # is the intraday confirmation that ban stood in for.
             live_ok = False
             if live and p.get("stop") and p.get("target_1"):
                 if side == SIDE_SHORT:
                     live_ok = (p["target_1"] < live < p["stop"]
                                and (live - p["target_1"]) / (p["stop"] - live) >= floor - 1e-9)
                 else:
+                    _exempt_min_stop = kind == "NEXT_OPEN" or str(setup_lane or "").upper().strip() in ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
                     live_ok = (p["stop"] < live < p["target_1"]
+                               and (_exempt_min_stop or (live - p["stop"]) / live >= MIN_STOP_DIST_PCT)
                                and (p["target_1"] - live) / (live - p["stop"]) >= floor - 1e-9)
             if not live_ok:
                 fails.append("ENTER on a forming (not closed) daily bar with no live confirmation")
@@ -1670,8 +1684,10 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
             fails.append(f"ENTER while Pine state is {state}")
         elif res.get("rr_at_market") is None or res["rr_at_market"] < floor - 1e-9:
             fails.append(f"ENTER with R:R at market {res.get('rr_at_market')} below the floor {floor:g}")
-        elif close and not (p.get("entry_low") or 0) - PRICE_TOL <= close <= (p.get("entry_high") or 0) + PRICE_TOL:
-            fails.append(f"ENTER with close {close} outside the entry {p.get('entry_low')}-{p.get('entry_high')}")
+        else:
+            _px_chk = live if (forming and live) else close
+            if _px_chk and not (p.get("entry_low") or 0) - PRICE_TOL <= _px_chk <= (p.get("entry_high") or 0) + PRICE_TOL:
+                fails.append(f"ENTER with close {_px_chk} outside the entry {p.get('entry_low')}-{p.get('entry_high')}")
     res["scenarios"] = []
     main_fails, fails = fails, []
     for i, s in enumerate(obj.get("scenarios") or []):
@@ -2601,6 +2617,7 @@ def render(ticker: str, date_str: str, side: Optional[str], watch: Dict[str, Any
         "earnings_stance": e_stance,
         "earnings_rationale": e_rationale,
         "levels_source": watch.get("levels_source", "contract"),
+        "levels_bar_date": watch.get("levels_bar_date"),
         "setup_lane": watch.get("setup_lane", "WATCH_SHADOW"),
         "actionable": watch.get("actionable", 0),
         "shares_plan": sp,
@@ -3380,7 +3397,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     from src import config
     from src.logic.deep_research.arbitration import _record_research_completed
     from src.logic.order_ticket import EARNINGS_BLOCK_DAYS, void_ticket
-    from src.logic.pine_levels import pine_long_plan, pine_short_plan
+    from src.logic.pine_levels import closed_bar_pine_dw, pine_long_plan, pine_short_plan
     from src.logic.scenario_plans import _rr_floor, cancel_unfilled
     from src.logic.trade_state import trade_state
     from src.tracking.suggestions_ledger import append_suggestion, log_rejected_plan
@@ -3418,11 +3435,14 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
 
     gate_in = gate_inputs_from_datawindow(dw)
     short_doc = str(side or SIDE_LONG).upper() == SIDE_SHORT
-    pine = pine_short_plan(dw) if short_doc else pine_long_plan(dw)
+    pine_dw, levels_bar_date = closed_bar_pine_dw(dw, bars, forming)
+    live_px = live_last(sources)
+    pine = pine_short_plan(pine_dw) if short_doc else pine_long_plan(pine_dw)
+    _ts_px = (live_px or _f(dw.get("close") or dw.get("Close")) or pine["close"]) if (forming and pine) else (pine["close"] if pine else 0.0)
     ts = ({"state": "NO_TRADE", "label": "NO TRADE · short levels only",
            "detail": "short side is gated on its own geometry and R:R, not the long trade_state"}
           if short_doc else
-          trade_state(pine["close"], pine["zone_low"], pine["zone_high"], pine["stop"], pine["target"], atr,
+          trade_state(_ts_px, pine["zone_low"], pine["zone_high"], pine["stop"], pine["target"], atr,
                       fade=gate_in.get("fade_long")) if pine
           else {"state": "NO_TRADE", "label": "NO TRADE · no plan", "detail": ""})
     from src.logic.pine_levels import rsi2_order_live
@@ -3431,7 +3451,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     manage = str(kind or "").upper() == "MANAGE"
     has_entry_plan = bool(pine) or bool(rsi2_ready)
     block = RSI2_HOLD_DAYS if rsi2_ready else EARNINGS_BLOCK_DAYS
-    reg = registry(dw, atr, bars)
+    reg = registry(dw, atr, bars, forming=forming)
     try:
         from src.logic.deep_research import quant_facts as _quant_facts
 
@@ -3445,7 +3465,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     facts = _facts(dw, forming, atr, " — ".join(x for x in (ts.get("label"), ts.get("detail")) if x),
                    e_days, e_date, position_block)
     facts["earnings_reported"] = reported
-    facts["live"] = live_last(sources)
+    facts["live"] = live_px
     facts["quant"] = quant
     facts["fade"] = gate_in.get("fade_long")
     facts["source_links"] = source_links or []
@@ -3484,7 +3504,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     eff_setup_lane = ("SHADOW_SHORT" if (short_doc and str(setup_lane or "").upper() not in ("SHADOW_SHORT", "STAGE4_BEAR_PUT")) else setup_lane)
     watch: Dict[str, Any] = {"ticker": ticker, "date": date_str, "side": side, "engine": "contract",
                              "spot_price": _f(facts.get("close")),
-                             "setup_lane": eff_setup_lane, "kind": kind, "bar_forming": forming, "atr14": atr,
+                             "setup_lane": eff_setup_lane, "kind": kind, "bar_forming": forming,
+                             "levels_bar_date": levels_bar_date, "atr14": atr,
                              "next_earnings_date": e_date, "lane_prior_win": lane_prior_win, "lane_prior_ev": lane_prior_ev}
     obj, res, fails, adversary = None, {"levels": {}}, [], "NOT_RUN"
     if side is None:
@@ -3563,8 +3584,8 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         def _check(o):
             return check(o, side=side, reg=reg, atr=atr, em_pct=em_pct, forming=forming, state=ts["state"],
                          rsi2_ready=rsi2_ready, earnings_days=e_days, earnings_date=e_date, block_days=block, today=today,
-                         sections=sections, dw=dw, live=live_last(sources), quant=quant, tape=market_tape,
-                         manage=manage, has_entry_plan=has_entry_plan)
+                         sections=sections, dw=dw, live=live_px, quant=quant, tape=market_tape,
+                         manage=manage, has_entry_plan=has_entry_plan, setup_lane=setup_lane)
 
         def _retry_withheld(r: Dict[str, Any]) -> List[str]:
             # Mechanical rescues (stop snap, ENTER->ARMED, scenario normalize) are deliberate
@@ -4078,7 +4099,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                     void_ticket(ticker, date_str, "contract plan is not ENTER")
             except Exception as e:
                 logger.warning(f"[{ticker}] ticket build skipped: {e}")
-    _opp = pine_long_plan(dw) if (watch.get("side") or side) == SIDE_SHORT else pine_short_plan(dw)
+    _opp = pine_long_plan(pine_dw) if (watch.get("side") or side) == SIDE_SHORT else pine_short_plan(pine_dw)
     if _opp and (_opp.get("zone_low") or _opp.get("stop")):
         watch["secondary_trap"] = {"side": SIDE_LONG if (watch.get("side") or side) == SIDE_SHORT else SIDE_SHORT, **_opp}
     if manage and pine and not short_doc:

@@ -822,12 +822,17 @@ def evaluate_ticket(t: Dict[str, Any], price: float) -> Dict[str, Any]:
             verdict, why = "GO", f"buy at the open {price:.2f}, inside stop {stop:.2f} / target {t1:.2f}"
         return {"verdict": verdict, "why": why, "rr_now": round((t1 - price) / risk, 2)}
     limit, cap = float(t["limit_price"]), float(t["max_chase_price"])
+    lane_u = str(t.get("setup_lane") or "").upper().strip()
+    is_exempt_lane = lane_u in ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
     if price <= stop:
         verdict, why = "STAND DOWN", f"{price:.2f} at or through stop {stop:.2f}"
     elif price > cap:
         verdict, why = "STAND DOWN", f"{price:.2f} above chase cap {cap:.2f}; do not chase, limit {limit:.2f} stays resting"
     elif price <= limit:
-        verdict, why = "GO", f"{price:.2f} at or below limit {limit:.2f}, fills"
+        if not is_exempt_lane and price > 0 and (price - stop) / price < trade_rules.MIN_STOP_DIST_PCT:
+            verdict, why = "STAND DOWN", f"stop distance {(price - stop) / price:.2%} below minimum {trade_rules.MIN_STOP_DIST_PCT:.1%}"
+        else:
+            verdict, why = "GO", f"{price:.2f} at or below limit {limit:.2f}, fills"
     else:
         verdict, why = "RESTING", f"{price:.2f} above limit {limit:.2f}, inside chase cap {cap:.2f}; limit rests"
     return {"verdict": verdict, "why": why, "rr_now": round((t1 - price) / risk, 2)}
@@ -896,7 +901,8 @@ def plan_levels(wd: Dict[str, Any]) -> Optional[Dict[str, float]]:
         return None
     hi = _f(sp.get("entry_zone_high"))
     entry_max = _f(sp.get("entry_max")) or trade_rules.entry_max_for_rr(t1, stop)
-    return {"stop": stop, "target_1": t1, "limit": min(hi, entry_max) if hi > 0 else entry_max, "entry_max": entry_max}
+    return {"stop": stop, "target_1": t1, "limit": min(hi, entry_max) if hi > 0 else entry_max, "entry_max": entry_max,
+            "setup_lane": wd.get("setup_lane")}
 
 
 def classify_plan(plan: Dict[str, Any], last: float, day_low: float, quote_date: str, today: str, atr: float,
@@ -927,6 +933,9 @@ def classify_plan(plan: Dict[str, Any], last: float, day_low: float, quote_date:
         return out("VOID_RISK", f"risk {risk:.2f} at fill {fill:.2f} over cap", fill)
     if limit > 0 and last > limit:
         return out("RESTING", f"{last:.2f} above limit {limit:.2f}, limit rests", fill)
+    lane_u = str(plan.get("setup_lane") or "").upper().strip()
+    if lane_u not in ("RSI2", "RSI2_PULLBACK", "OVERSOLD") and fill > 0 and risk / fill < trade_rules.MIN_STOP_DIST_PCT:
+        return out("STAND_ASIDE", f"stop distance {risk / fill:.2%} below minimum {trade_rules.MIN_STOP_DIST_PCT:.1%}", fill)
     rr = (t1 - fill) / risk if risk > 0 else 0.0
     if rr < rr_config.min_rr():
         return out("STAND_ASIDE", f"R:R at fill {rr:.2f} below floor {rr_config.min_rr():.1f}", fill)
@@ -1077,7 +1086,8 @@ def run_preopen(quote_fn=None, max_measured: int = 3, now: Optional[datetime] = 
             continue
         last = q["last"]
         if t.get("entry_method") != "NEXT_OPEN":
-            plan = {"stop": t["stop"], "target_1": t["target_1"], "limit": t["limit_price"], "entry_max": t["max_chase_price"]}
+            plan = {"stop": t["stop"], "target_1": t["target_1"], "limit": t["limit_price"], "entry_max": t["max_chase_price"],
+                    "setup_lane": t.get("setup_lane")}
             c = classify_plan(plan, last, q.get("low", 0.0), q.get("date", today), today, _f(t.get("atr14")), is_etf(tk), now,
                               cap_risk=t.get("levels_source") in MEASURED_SOURCES)
             if c["cls"].startswith("VOID"):

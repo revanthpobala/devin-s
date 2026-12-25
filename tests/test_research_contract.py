@@ -1005,3 +1005,88 @@ def test_options_audit_ignores_zero_expiration_and_contract_defaults_not_run(tmp
     assert rep["sources"][0]["url"] == "https://example.com/article"
 
 
+def test_forming_bar_registry_and_watch_levels_bar_date(tmp_path, monkeypatch):
+    import csv as _csv
+    import json as _json
+
+    prev_bar = {
+        "time": "2026-12-23", "open": "99", "high": "101", "low": "95", "close": "96",
+        "Long Entry Zone Bot": "95", "Long Entry Zone Top": "97",
+        "Long Stop Loss": "92", "Long Target": "108",
+        "Short Entry Zone Bot": "102", "Short Entry Zone Top": "104",
+        "Short Stop Loss": "106", "Short Target": "90",
+    }
+    form_bar = {
+        "time": "2026-12-24", "open": "98", "high": "100", "low": "97", "close": "99",
+        "Long Entry Zone Bot": "97.5", "Long Entry Zone Top": "99.5",
+        "Long Stop Loss": "96", "Long Target": "115",
+        "Short Entry Zone Bot": "101", "Short Entry Zone Top": "103",
+        "Short Stop Loss": "105", "Short Target": "88",
+    }
+    dw_form = {**DW, **form_bar, "bar_date": "2026-12-24"}
+    reg_form = c.registry(dw_form, ATR, [prev_bar, form_bar], forming=True)
+    assert reg_form["PINE_STOP"]["price"] == 92.0 and reg_form["PINE_TARGET"]["price"] == 108.0
+    assert reg_form["PINE_ZONE_LOW"]["price"] == 95.0 and reg_form["PINE_ZONE_HIGH"]["price"] == 97.0
+    assert reg_form["PINE_SHORT_STOP"]["price"] == 106.0 and reg_form["PINE_SHORT_TARGET"]["price"] == 90.0
+
+    reg_closed = c.registry(dw_form, ATR, [prev_bar, form_bar], forming=False)
+    assert reg_closed["PINE_STOP"]["price"] == 96.0 and reg_closed["PINE_TARGET"]["price"] == 115.0
+
+    # _run_contract saves levels_bar_date of the closed bar in watch_levels.json when forming=True
+    csv_fp = tmp_path / "r" / "FM1" / "FM1_datawindow.csv"
+    csv_fp.parent.mkdir(parents=True, exist_ok=True)
+    with csv_fp.open("w", newline="", encoding="utf-8") as fh:
+        w = _csv.DictWriter(fh, fieldnames=list(prev_bar.keys()))
+        w.writeheader()
+        w.writerows([prev_bar, form_bar])
+    bad_obj = {
+        "side": "LONG", "verdict": "CASH_SKIP", "veto": "NONE", "veto_fact": "",
+        "entry": {"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "PINE_ZONE_HIGH"},
+        "stop": "PINE_STOP", "target_1": "PINE_TARGET", "target_2": "", "scenarios": [],
+        "earnings_stance": "NONE", "earnings_rationale": "", "thesis": ["x"], "case_against": ["y"],
+        "horizons": {k: {"stance": "FAVORABLE", "why": "ok"} for k in c.HORIZON_KEYS},
+    }
+    monkeypatch.setattr(c, "_writer", lambda *a, **kw: _json.dumps(bad_obj))
+    monkeypatch.setattr("src.tracking.watch_manager.upsert_watch_target", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.sync_suggested_trades_from_watch_targets", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.options_menu.attach_options_menu", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.scenario_plans.cancel_unfilled", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.order_ticket.void_ticket", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.log_rejected_plan", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.append_suggestion", lambda *a, **kw: None)
+    monkeypatch.setattr(c, "atr_from_bars", lambda *a, **kw: ATR)
+    monkeypatch.setattr("src.clients.earnings_client.resolve_next_earnings_date", lambda *a, **kw: (None, None))
+    monkeypatch.setattr("src.clients.earnings_client.trading_days_to_earnings", lambda *a, **kw: None, raising=False)
+    c._run_contract(
+        "FM1", "2026-12-24", dw_form, side="LONG", setup_lane="RR_SETUP", kind="NEW",
+        captured_at=datetime(2026, 12, 24, 11, 0), inputs_md="", sources=[], position_block="",
+        tdir=tmp_path / "t", raw_dir=tmp_path / "r", reports_dir=tmp_path / "rep", csv_path=csv_fp,
+    )
+    wl = _json.loads((tmp_path / "rep" / "FM1_watch_levels.json").read_text(encoding="utf-8"))
+    assert wl["bar_forming"] is True
+    assert wl["levels_bar_date"] == "2026-12-23"
+
+
+def test_live_ok_min_stop_distance_and_rsi2_exempt():
+    # Tight 0.08% stop: live=100.0, stop=99.92, target_1=105.0 (high R:R but < 0.5% stop distance)
+    dw_tight = {**DW, "close": 100.0, "Long Entry Zone Bot": 99.95, "Long Entry Zone Top": 100.1,
+                "Long Stop Loss": 99.92, "Long Target": 105.0}
+    reg_tight = c.registry(dw_tight, 0.05)
+    _, fails_tight = _check(_obj(verdict="ENTER"), reg=reg_tight, dw=dw_tight, atr=0.05,
+                            forming=True, state="ACTIONABLE", live=100.0, setup_lane="RR_SETUP")
+    assert any("forming" in f for f in fails_tight)
+
+    # 0.6% stop: live=100.0, stop=99.40, target_1=105.0 -> passes live_ok
+    dw_ok = {**DW, "close": 100.0, "Long Entry Zone Bot": 99.5, "Long Entry Zone Top": 100.1,
+             "Long Stop Loss": 99.40, "Long Target": 105.0}
+    reg_ok = c.registry(dw_ok, 0.4)
+    _, fails_ok = _check(_obj(verdict="ENTER"), reg=reg_ok, dw=dw_ok, atr=0.4,
+                         forming=True, state="ACTIONABLE", live=100.0, setup_lane="RR_SETUP")
+    assert not any("forming" in f for f in fails_ok)
+
+    # RSI2 (NEXT_OPEN / setup_lane="RSI2") is unaffected by the 0.5% minimum stop distance
+    _, fails_rsi2 = _check(_obj(verdict="ENTER"), reg=reg_tight, dw=dw_tight, atr=0.05,
+                           forming=True, state="ACTIONABLE", live=100.0, setup_lane="RSI2")
+    assert not any("forming" in f for f in fails_rsi2)
+
+

@@ -653,14 +653,18 @@ def run_deep_research(
         contract_mode = os.getenv("RESEARCH_ENGINE", "contract").strip().lower() != "legacy"
         resolved_lane = (triage_record.get("setup_lane") if isinstance(triage_record, dict) else None) or "RR_SETUP"
         from datetime import datetime as _dt
-        from src.logic.deep_research.deterministic import choose_side, run_contract
+        from src.logic.deep_research.deterministic import bar_is_forming, choose_side, load_bars, run_contract
 
+        captured_at = _dt.fromtimestamp(paths["dw_json"].stat().st_mtime) if paths["dw_json"].exists() else _dt.now()
+        _forming_side = bar_is_forming(dw_dict.get("bar_date") or dw_dict.get("time"), captured_at,
+                                       (config.MARKET_CLOSE_HOUR, config.MARKET_CLOSE_MINUTE))
+        _bars_side = load_bars(paths["dw_csv"]) if _forming_side else None
         doc_side = choose_side(dw_dict, resolved_lane, held=(kind == "MANAGE"),
-                               allow_shadow_short=short_candidate, force=bool(force_t))
+                               allow_shadow_short=short_candidate, force=bool(force_t),
+                               bars=_bars_side, forming=_forming_side)
         if doc_side == "SHORT":
             resolved_lane = "SHADOW_SHORT"
             logger.info(f"[{ticker}] SHADOW_SHORT: defined-risk put research (no live equity ticket)")
-        captured_at = _dt.fromtimestamp(paths["dw_json"].stat().st_mtime) if paths["dw_json"].exists() else _dt.now()
         flags = (triage_record.get("flags") if isinstance(triage_record, dict) else None) or []
 
         # No plan and nothing held: the contract can only write the NO TRADE stub,

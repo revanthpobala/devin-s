@@ -376,10 +376,20 @@ def run_arbitration(
 
     lane_prior_str = f"win={lane_prior_win:.0f}%, ev={lane_prior_ev:.2f}R" if lane_prior_win is not None and lane_prior_ev is not None else "N/A"
 
-    from src.logic.pine_levels import pine_long_plan
+    from datetime import datetime as _dt_arb
+    from src import config
+    from src.logic.deep_research.deterministic import bar_is_forming, load_bars
+    from src.logic.pine_levels import closed_bar_pine_dw, pine_long_plan
     from src.logic.trade_state import trade_state
 
-    _pine = pine_long_plan(dw_dict)
+    _arb_safe = ticker.replace(":", "_")
+    _arb_dw_json = raw_dir / _arb_safe / f"{_arb_safe}_datawindow.json"
+    _arb_csv = raw_dir / _arb_safe / f"{_arb_safe}_datawindow.csv"
+    _arb_cap = _dt_arb.fromtimestamp(_arb_dw_json.stat().st_mtime) if _arb_dw_json.exists() else _dt_arb.now()
+    _arb_forming = bar_is_forming(dw_bar_date, _arb_cap, (config.MARKET_CLOSE_HOUR, config.MARKET_CLOSE_MINUTE))
+    _arb_bars = load_bars(_arb_csv) if _arb_forming else None
+    _pine_dw_arb, _arb_lv_date = closed_bar_pine_dw(dw_dict, _arb_bars, _arb_forming)
+    _pine = pine_long_plan(_pine_dw_arb)
     if _pine:
         _ts = trade_state(_pine["close"], _pine["zone_low"], _pine["zone_high"], _pine["stop"], _pine["target"],
                           atr14_val if atr14_val != "N/A" else None, fade=dw_dict.get("fade_long"))
@@ -509,7 +519,7 @@ def run_arbitration(
 
         from src.logic.pine_levels import apply_pine_levels
 
-        discretionary = apply_pine_levels(watch_data, dw_dict) == "llm" and str(watch_data.get("side") or "LONG").upper() == "LONG"
+        discretionary = apply_pine_levels(watch_data, _pine_dw_arb) == "llm" and str(watch_data.get("side") or "LONG").upper() == "LONG"
         if discretionary and "CASH_SKIP" not in str(watch_data.get("verdict", "")).upper():
             triage_lane = "LLM_DISCRETIONARY"
             watch_data["setup_lane"] = triage_lane

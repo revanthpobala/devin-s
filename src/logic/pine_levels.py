@@ -8,7 +8,76 @@ narrative and target_2 above Pine's target.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+PINE_LONG_KEYS = (
+    "Long Entry Zone Bot",
+    "Long Entry Zone Top",
+    "Long Stop Loss",
+    "Long Target",
+    "Long Target T1 Waypoint",
+)
+PINE_SHORT_KEYS = (
+    "Short Entry Zone Bot",
+    "Short Entry Zone Top",
+    "Short Stop Loss",
+    "Short Target",
+    "Short Target T1 Waypoint",
+)
+_PINE_SNAKE_ALIASES = (
+    "long_entry_zone_bot",
+    "long_entry_zone_top",
+    "long_stop_loss",
+    "long_target",
+    "short_entry_zone_bot",
+    "short_entry_zone_top",
+    "short_stop_loss",
+    "short_target",
+)
+
+
+def _bar_date_str(row: Dict[str, Any]) -> str:
+    return str(row.get("bar_date") or row.get("time") or row.get("date") or "")[:10]
+
+
+def closed_bar_pine_dw(
+    dw: Dict[str, Any],
+    bars: Optional[List[Dict[str, Any]]] = None,
+    forming: bool = False,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Return (pine_dw, bar_date) for Pine's long/short zone, stop, and target.
+
+    When ``forming`` is True and ``bars`` contains a bar dated strictly before ``dw``'s bar date,
+    Pine's zone, stop, target, T1 waypoint (long and short), and close are replaced with that last
+    closed bar so Pine validates against that bar's own close. Leaves RSI2 fields untouched.
+    """
+    dw_date = _bar_date_str(dw) or None
+    if not forming or not bars:
+        return dw, dw_date
+    closed_bar: Optional[Dict[str, Any]] = None
+    for b in reversed(bars):
+        bd = _bar_date_str(b)
+        if not bd:
+            continue
+        if not dw_date or bd < dw_date:
+            closed_bar = b
+            break
+    if closed_bar is None:
+        return dw, dw_date
+    out = dict(dw)
+    for alias in _PINE_SNAKE_ALIASES:
+        out.pop(alias, None)
+    cb_close = _f(closed_bar, "close", "Close")
+    out["close"] = cb_close
+    out["Close"] = cb_close
+    for k in (*PINE_LONG_KEYS, *PINE_SHORT_KEYS):
+        if k in closed_bar:
+            out[k] = _f(closed_bar, k)
+        else:
+            out.pop(k, None)
+    cb_date = _bar_date_str(closed_bar)
+    out["bar_date"] = cb_date
+    return out, cb_date
 
 
 def _f(dw: Dict[str, Any], *keys: str) -> Optional[float]:
@@ -22,8 +91,14 @@ def _f(dw: Dict[str, Any], *keys: str) -> Optional[float]:
     return None
 
 
-def pine_long_plan(dw: Dict[str, Any]) -> Optional[Dict[str, float]]:
+def pine_long_plan(
+    dw: Dict[str, Any],
+    *,
+    bars: Optional[List[Dict[str, Any]]] = None,
+    forming: bool = False,
+) -> Optional[Dict[str, float]]:
     """Pine zone/stop/target when they form a usable long: stop < close < target, zone (if any) above stop."""
+    dw, _ = closed_bar_pine_dw(dw, bars, forming)
     close = _f(dw, "close", "Close")
     stop = _f(dw, "Long Stop Loss", "long_stop_loss")
     target = _f(dw, "Long Target", "long_target")
@@ -38,12 +113,19 @@ def pine_long_plan(dw: Dict[str, Any]) -> Optional[Dict[str, float]]:
     return {"close": close, "stop": stop, "target": target, "zone_low": lo, "zone_high": hi}
 
 
-def apply_pine_levels(watch_data: Dict[str, Any], dw: Dict[str, Any]) -> str:
+def apply_pine_levels(
+    watch_data: Dict[str, Any],
+    dw: Dict[str, Any],
+    *,
+    bars: Optional[List[Dict[str, Any]]] = None,
+    forming: bool = False,
+) -> str:
     """Overwrite shares_plan stop/target/zone with Pine's when valid. Returns 'pine' or 'llm'."""
     if str(watch_data.get("side") or "LONG").upper() != "LONG":
         watch_data["levels_source"] = "llm"
         return "llm"
-    pine = pine_long_plan(dw)
+    pine_dw, lv_date = closed_bar_pine_dw(dw, bars, forming)
+    pine = pine_long_plan(pine_dw)
     sp = watch_data.setdefault("shares_plan", {})
     if not pine:
         watch_data["levels_source"] = "llm"
@@ -72,11 +154,19 @@ def apply_pine_levels(watch_data: Dict[str, Any], dw: Dict[str, Any]) -> str:
     if isinstance(inv, dict):
         inv["price_level"] = sp["tactical_stop"]
     watch_data["levels_source"] = "pine"
+    if lv_date:
+        watch_data["levels_bar_date"] = lv_date
     return "pine"
 
 
-def pine_short_plan(dw: Dict[str, Any]) -> Optional[Dict[str, float]]:
+def pine_short_plan(
+    dw: Dict[str, Any],
+    *,
+    bars: Optional[List[Dict[str, Any]]] = None,
+    forming: bool = False,
+) -> Optional[Dict[str, float]]:
     """Pine short zone/stop/target when they form a usable short: target < close < stop, zone below stop."""
+    dw, _ = closed_bar_pine_dw(dw, bars, forming)
     close = _f(dw, "close", "Close")
     stop = _f(dw, "Short Stop Loss", "short_stop_loss")
     target = _f(dw, "Short Target", "short_target")
@@ -91,9 +181,16 @@ def pine_short_plan(dw: Dict[str, Any]) -> Optional[Dict[str, float]]:
     return {"close": close, "stop": stop, "target": target, "zone_low": lo, "zone_high": hi}
 
 
-def apply_pine_short_levels(watch_data: Dict[str, Any], dw: Dict[str, Any]) -> str:
+def apply_pine_short_levels(
+    watch_data: Dict[str, Any],
+    dw: Dict[str, Any],
+    *,
+    bars: Optional[List[Dict[str, Any]]] = None,
+    forming: bool = False,
+) -> str:
     """Overwrite a SHORT plan's stop/target/zone with Pine's when valid. Returns 'pine' or 'llm'."""
-    pine = pine_short_plan(dw)
+    pine_dw, lv_date = closed_bar_pine_dw(dw, bars, forming)
+    pine = pine_short_plan(pine_dw)
     sp = watch_data.setdefault("shares_plan", {})
     if not pine:
         watch_data["levels_source"] = "llm"
@@ -123,6 +220,8 @@ def apply_pine_short_levels(watch_data: Dict[str, Any], dw: Dict[str, Any]) -> s
         inv["price_level"] = sp["tactical_stop"]
         inv["condition"] = "DAILY_CLOSE_ABOVE"
     watch_data["levels_source"] = "pine"
+    if lv_date:
+        watch_data["levels_bar_date"] = lv_date
     return "pine"
 
 

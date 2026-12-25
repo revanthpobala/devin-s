@@ -290,3 +290,28 @@ def test_confirm_touch_uses_completed_rth_bars_only(monkeypatch):
     monkeypatch.setenv("TOUCH_CONFIRM", "0")
     assert ot.confirm_touch("TST", TODAY, 99.0, 101.0, now_ts)[0] == "NO_DATA"
 
+
+def test_min_stop_distance_classify_and_evaluate_ticket():
+    from src.tracking import trade_rules
+
+    assert trade_rules.MIN_STOP_DIST_PCT == 0.005
+
+    # 0.08% above stop (fill 100.00, stop 99.92): rejected in both classify_plan and evaluate_ticket
+    assert _classify(100.0, stop=99.92, t1=102.0, lo=99.95, hi=100.0, entry_max=101.0)["cls"] == "STAND_ASIDE"
+    tk_tight = {"limit_price": 100.0, "max_chase_price": 101.0, "stop": 99.92, "target_1": 102.0, "entry_method": "LIMIT"}
+    ev_tight = ot.evaluate_ticket(tk_tight, 100.0)
+    assert ev_tight["verdict"] == "STAND DOWN" and "stop distance" in ev_tight["why"]
+
+    # 0.6% above stop (fill 100.00, stop 99.40): passes both checks
+    assert _classify(100.0, stop=99.40, t1=102.0, lo=99.5, hi=100.0, entry_max=101.0)["cls"] == "FILL"
+    tk_ok = {"limit_price": 100.0, "max_chase_price": 101.0, "stop": 99.40, "target_1": 102.0, "entry_method": "LIMIT"}
+    assert ot.evaluate_ticket(tk_ok, 100.0)["verdict"] == "GO"
+
+    # RSI2 (NEXT_OPEN / setup_lane='RSI2') and OVERSOLD are unaffected
+    tk_rsi2 = {"limit_price": 100.0, "max_chase_price": 101.0, "stop": 99.92, "target_1": 102.0, "entry_method": "NEXT_OPEN", "setup_lane": "RSI2"}
+    assert ot.evaluate_ticket(tk_rsi2, 100.0)["verdict"] == "GO"
+    assert _classify(100.0, stop=99.92, t1=102.0, lo=99.95, hi=100.0, entry_max=101.0, setup_lane="RSI2")["cls"] == "FILL"
+    assert _classify(100.0, stop=99.92, t1=102.0, lo=99.95, hi=100.0, entry_max=101.0, setup_lane="OVERSOLD")["cls"] == "FILL"
+    tk_ovs = {**tk_tight, "setup_lane": "OVERSOLD"}
+    assert ot.evaluate_ticket(tk_ovs, 100.0)["verdict"] == "GO"
+

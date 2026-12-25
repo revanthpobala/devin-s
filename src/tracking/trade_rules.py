@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from src.tracking.rr_config import (  # noqa: F401  (single copy, re-exported)
     GREEN_RR,
+    MIN_STOP_DIST_PCT,
     STOP_ATR_MAX_SWING,
     STOP_ATR_MIN,
     STOP_ATR_MIN_CLOSE,
