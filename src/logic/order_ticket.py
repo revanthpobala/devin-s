@@ -822,7 +822,7 @@ def evaluate_ticket(t: Dict[str, Any], price: float) -> Dict[str, Any]:
             verdict, why = "GO", f"buy at the open {price:.2f}, inside stop {stop:.2f} / target {t1:.2f}"
         return {"verdict": verdict, "why": why, "rr_now": round((t1 - price) / risk, 2)}
     limit, cap = float(t["limit_price"]), float(t["max_chase_price"])
-    lane_u = str(t.get("setup_lane") or "").upper().strip()
+    lane_u = str(t.get("setup_lane") or t.get("lane") or "").upper().strip()
     is_exempt_lane = lane_u in ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
     if price <= stop:
         verdict, why = "STAND DOWN", f"{price:.2f} at or through stop {stop:.2f}"
@@ -933,7 +933,7 @@ def classify_plan(plan: Dict[str, Any], last: float, day_low: float, quote_date:
         return out("VOID_RISK", f"risk {risk:.2f} at fill {fill:.2f} over cap", fill)
     if limit > 0 and last > limit:
         return out("RESTING", f"{last:.2f} above limit {limit:.2f}, limit rests", fill)
-    lane_u = str(plan.get("setup_lane") or "").upper().strip()
+    lane_u = str(plan.get("setup_lane") or plan.get("lane") or "").upper().strip()
     if lane_u not in ("RSI2", "RSI2_PULLBACK", "OVERSOLD") and fill > 0 and risk / fill < trade_rules.MIN_STOP_DIST_PCT:
         return out("STAND_ASIDE", f"stop distance {risk / fill:.2%} below minimum {trade_rules.MIN_STOP_DIST_PCT:.1%}", fill)
     rr = (t1 - fill) / risk if risk > 0 else 0.0
@@ -1087,7 +1087,7 @@ def run_preopen(quote_fn=None, max_measured: int = 3, now: Optional[datetime] = 
         last = q["last"]
         if t.get("entry_method") != "NEXT_OPEN":
             plan = {"stop": t["stop"], "target_1": t["target_1"], "limit": t["limit_price"], "entry_max": t["max_chase_price"],
-                    "setup_lane": t.get("setup_lane")}
+                    "setup_lane": t.get("setup_lane") or t.get("lane")}
             c = classify_plan(plan, last, q.get("low", 0.0), q.get("date", today), today, _f(t.get("atr14")), is_etf(tk), now,
                               cap_risk=t.get("levels_source") in MEASURED_SOURCES)
             if c["cls"].startswith("VOID"):

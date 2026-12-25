@@ -1589,8 +1589,8 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     # Cross-field R:R quarantine (post-snap & post-manage): when the binding stop differs from the
     # engine Pine stop, DW's Long/Short RR At Market reflects the wrong risk denominator and cannot be cited.
     pine_stop_key = "PINE_SHORT_STOP" if side == SIDE_SHORT else "PINE_STOP"
-    pine_stop_px = (reg.get(pine_stop_key) or {}).get("price") or _f(
-        dw.get("Short Stop Loss" if side == SIDE_SHORT else "Long Stop Loss")
+    pine_stop_px = (reg.get(pine_stop_key) or {}).get("price") or (
+        None if forming else _f(dw.get("Short Stop Loss" if side == SIDE_SHORT else "Long Stop Loss"))
     )
     if plan_stop_name and p.get("stop") and pine_stop_px and abs(p["stop"] - pine_stop_px) > PRICE_TOL:
         eng_rr_val = _fnum(
@@ -3686,7 +3686,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
         fails.append(f"position held but kind {kind} (expected MANAGE): document closed rather than publish a new-entry plan")
     if not fails and not manage and not short_doc:
         _rescue_lazy_cash_skip(res, reg, ts, facts, e_days, block,
-                               dw=dw, quant=quant, ticker=ticker, date_str=date_str,
+                               dw=pine_dw, quant=quant, ticker=ticker, date_str=date_str,
                                setup_lane=setup_lane, kind=kind)
     doc_side = SIDE_SHORT if short_doc else SIDE_LONG
     if manage:
@@ -3725,18 +3725,19 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                         earnings_stance=cur_res.get("stance"), earnings_rationale=str(cur_obj.get("earnings_rationale") or ""),
                         thesis=cur_obj.get("thesis") or [], case_against=cur_obj.get("case_against") or [])
         _gf = list(cur_fails)
+        _mkt_spot = (live_px or facts["close"]) if forming else facts["close"]
         if not _gf and not short_doc and cur_res.get("verdict") == "ENTER" and cur_res.get("entry_kind") != "NEXT_OPEN":
             ok, why = is_actionable(gate_in, {**_sp, "ticker": ticker, "side": SIDE_LONG, "kind": kind, "setup_lane": setup_lane,
-                                              "earnings_stance": cur_res.get("stance"), "source": _lsrc, "spot": facts["close"]})
+                                              "earnings_stance": cur_res.get("stance"), "source": _lsrc, "spot": _mkt_spot})
             _gf += [f"actionable gate: {r}" for r in why] if not ok else []
         if not _gf and not short_doc and cur_res.get("entry_kind") != "NONE":
             from src.logic.level_validation import validate_levels
 
             _plan = {**copy.deepcopy(_sp), "ticker": ticker, "date": date_str, "side": SIDE_LONG, "kind": kind,
                      "setup_lane": setup_lane, "earnings_stance": cur_res.get("stance"), "source": _lsrc,
-                     "is_judge": _lsrc != "rsi2", "spot": facts["close"]}
+                     "is_judge": _lsrc != "rsi2", "spot": _mkt_spot}
             _before = {k: _plan.get(k) for k in _sp}
-            ok, why = validate_levels(_plan, dw, SIDE_LONG, ticker=ticker, date_str=date_str)
+            ok, why = validate_levels(_plan, pine_dw, SIDE_LONG, ticker=ticker, date_str=date_str)
             _gf += [f"level gate: {r}" for r in why] if not ok else []
             _changed = [k for k in _sp if _plan.get(k) != _before.get(k)]
             if _changed:

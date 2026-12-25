@@ -314,4 +314,10 @@ def test_min_stop_distance_classify_and_evaluate_ticket():
     assert _classify(100.0, stop=99.92, t1=102.0, lo=99.95, hi=100.0, entry_max=101.0, setup_lane="OVERSOLD")["cls"] == "FILL"
     tk_ovs = {**tk_tight, "setup_lane": "OVERSOLD"}
     assert ot.evaluate_ticket(tk_ovs, 100.0)["verdict"] == "GO"
+    # Persisted *_ticket.json stores "lane" (not "setup_lane"): verify both evaluate_ticket and classify_plan honor it
+    assert ot.evaluate_ticket({**tk_tight, "lane": "OVERSOLD"}, 100.0)["verdict"] == "GO"
+    assert ot.classify_plan({"stop": 99.92, "target_1": 102.0, "limit": 100.0, "entry_max": 101.0, "lane": "OVERSOLD"},
+                            100.0, 0.0, TODAY, TODAY, 0.0, False, _at(10, 0))["cls"] == "FILL"
+    assert ot.classify_plan({"stop": 99.92, "target_1": 102.0, "limit": 100.0, "entry_max": 101.0, "lane": "RSI2"},
+                            100.0, 0.0, TODAY, TODAY, 0.0, False, _at(10, 0))["cls"] == "FILL"
 
