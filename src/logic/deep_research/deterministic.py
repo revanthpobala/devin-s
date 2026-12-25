@@ -194,9 +194,12 @@ def _find(t: str, is_date: bool, sections: List[Tuple[str, str]], dw: Dict[str, 
 
 def _specific(seg: str, m: "re.Match[str]") -> bool:
     """Decimals, 3+-digit figures and $/%/B-scale amounts must live in the section they cite;
-    small structural numbers (21-bar, 200SMA) keep the cross-section fallback."""
+    small structural numbers (21-bar, 200SMA, 200-day) keep the cross-section fallback."""
     tok = m.group(1)
     i, j = m.start(), m.end()
+    if "." not in tok and not (i < len(seg) and seg[i] == "$") and not (j < len(seg) and seg[j] in "%BMKT"):
+        if re.match(r"[- ]?(?:sma|ema|ma|day|bar)s?\b", seg[j:], re.I):
+            return False
     return ("." in tok or len(re.sub(r"\D", "", tok)) >= 3
             or (i < len(seg) and seg[i] == "$")
             or (j < len(seg) and seg[j] in "%BMKT"))
@@ -352,13 +355,18 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
         r = _rr_floor()
         raw_rr_lim = round((tg + r * st) / (1 + r), 2)
         if not atr or st <= round(raw_rr_lim - _SAM_L * atr, 2) + PRICE_TOL:
-            reg["RR_FLOOR_LIMIT"] = {"price": raw_rr_lim,
-                                     "source": f"computed: (PINE_TARGET + {r:g} x ATR_FLOOR_STOP) / {1 + r:g}"}
+            if not close or raw_rr_lim <= close + PRICE_TOL:
+                reg["RR_FLOOR_LIMIT"] = {"price": raw_rr_lim,
+                                         "source": f"computed: (PINE_TARGET + {r:g} x ATR_FLOOR_STOP) / {1 + r:g}"}
         else:
             min_risk_l = _math.ceil(round(_SAM_L * atr * 100, 6)) / 100.0
             sim_lim = _math.floor(round((tg - r * min_risk_l) * 100, 6)) / 100.0
             sim_stp = round(sim_lim - min_risk_l, 2)
-            if sim_stp > 0 and sim_lim > sim_stp:
+            _l_base_px = (reg.get(base_name) or {}).get("price")
+            _l_floor_cap = max(st or 0.0, (_l_base_px - atr) if (_l_base_px and atr) else 0.0)
+            if (sim_stp > 0 and sim_lim > sim_stp
+                    and (not _l_floor_cap or sim_lim >= _l_floor_cap - PRICE_TOL)
+                    and (not close or sim_lim <= close + PRICE_TOL)):
                 reg["RR_FLOOR_LIMIT"] = {"price": sim_lim,
                                          "source": f"computed: PINE_TARGET - {r:g} x {_SAM_L:g} x ATR14"}
                 reg["RR_FLOOR_STOP"] = {"price": sim_stp,
@@ -401,13 +409,19 @@ def registry(dw: Dict[str, Any], atr: Optional[float],
         r_s = _floor_s()
         raw_rr_ceil = round((tg_s + r_s * st_s) / (1 + r_s), 2)
         if not atr or st_s >= round(raw_rr_ceil + _SAM_S * atr, 2) - PRICE_TOL:
-            reg["RR_CEILING_LIMIT"] = {"price": raw_rr_ceil,
-                                       "source": f"computed: (PINE_SHORT_TARGET + {r_s:g} x ATR_CEILING_STOP) / {1 + r_s:g}"}
+            if not close or raw_rr_ceil >= close - PRICE_TOL:
+                reg["RR_CEILING_LIMIT"] = {"price": raw_rr_ceil,
+                                           "source": f"computed: (PINE_SHORT_TARGET + {r_s:g} x ATR_CEILING_STOP) / {1 + r_s:g}"}
         else:
             min_risk_s = _math_s.ceil(round(_SAM_S * atr * 100, 6)) / 100.0
             sim_lim_s = _math_s.ceil(round((tg_s + r_s * min_risk_s) * 100, 6)) / 100.0
             sim_stp_s = round(sim_lim_s + min_risk_s, 2)
-            if sim_lim_s > tg_s:
+            _s_base_px = (reg.get(s_base_name) or {}).get("price")
+            _s_ceil_caps = [v for v in (st_s, (_s_base_px + atr) if (_s_base_px and atr) else None) if v]
+            _s_ceil_cap = min(_s_ceil_caps) if _s_ceil_caps else None
+            if (sim_lim_s > tg_s
+                    and (_s_ceil_cap is None or sim_lim_s <= _s_ceil_cap + PRICE_TOL)
+                    and (not close or sim_lim_s >= close - PRICE_TOL)):
                 reg["RR_CEILING_LIMIT"] = {"price": sim_lim_s,
                                            "source": f"computed: PINE_SHORT_TARGET + {r_s:g} x {_SAM_S:g} x ATR14"}
                 reg["RR_CEILING_STOP"] = {"price": sim_stp_s,
@@ -599,7 +613,7 @@ WRITER_SYS = """You write the research decision for {ticker}, side {side}. Code 
 the LEVEL LADDER in [S0] (Pine, options walls, conformal bands, HTF averages, key support/resistance, gaps, volume profile,
 daily highs/lows) and write the reasoning. Output one JSON object and nothing else:
 {{"side": "{side}",
- "verdict": "ENTER|ARMED|WATCH|WATCH (EVENT RISK)|CASH_SKIP — or HOLD|TRIM|EXIT when POSITION MODE is MANAGE",
+ "verdict": "ENTER|ARMED|WATCH|WATCH (EVENT RISK)|CASH_SKIP — or HOLD|TRIM|EXIT when POSITION MODE is MANAGE (core compounders >=10% book weight or GOOGL/GOOG/AMZN/MSFT/AAPL/META/NVDA: use HOLD with trim NONE unless business fundamentals break)",
  "veto": "NONE|EVENT_RISK|HARD_FUNDAMENTAL",
  "veto_fact": "dated fact behind a veto, else empty",
  "entry": {{"kind": "ZONE|LIMIT|BREAKOUT|NEXT_OPEN|NONE", "low": "<LEVEL or null>", "high": "<LEVEL or null>", "trigger": "<LEVEL or null>"}},
@@ -635,7 +649,7 @@ daily highs/lows) and write the reasoning. Output one JSON object and nothing el
  "risks": ["external, dated events and exposures (macro prints, legal, financing), 3-5 lines"],
  "wrong_if": "the single clearest falsifier of this thesis, 1-2 lines",
  "vs_alternatives": "versus doing nothing or holding SPY, weighing the quant base rates, 1-2 lines",
- "fundamentals": ["reported actuals, 4-6 lines, every figure cited ONLY to sections titled 'SEC ...' or 'Broker fundamentals' (NEVER cite a general 'Fundamentals' summary section): revenue and earnings growth, margins, free cash flow (OCF minus capex), balance sheet, P/E and EPS; analyst targets, ratings, guidance commentary and insider flow go in market_context"],
+ "fundamentals": ["reported actuals, 4-6 lines, every figure cited ONLY to sections titled 'SEC ...' or 'Broker fundamentals' (NEVER cite the Finnhub/AV 'Fundamentals' summary section here — put its P/E, ROE, Debt/Equity, and margin ratios in market_context instead, or code will strip the line): revenue and earnings growth, margins, free cash flow (OCF minus capex), balance sheet, EPS; analyst targets, ratings, guidance commentary and insider flow also go in market_context"],
  "thesis": ["the case FOR the trade, 3-5 lines, weighing fundamentals and news together with the technicals"], "case_against": ["the argument that this thesis is wrong: interpretation, positioning and valuation, 3-5 lines; never restate a figure already given in `risks`"],
  "news_synthesis": ["dated company, sector and macro news that moves the stock, 4-8 lines, each with an ISO date"],
  "concurrence": ["what Report A and Report B agree on, 1-2 lines"],
@@ -656,10 +670,10 @@ HARD RULES (code asserts every one; a violation in a level or plan field discard
    RSI2, Q3, 8-K need no citation.
 3. LONG geometry: stop < entry low <= entry high < target_1 < target_2; stop at DYNAMIC_STRUCTURAL_STOP or at/below ATR_FLOOR_STOP
    (NEVER pick PINE_STOP when PINE_STOP sits above ATR_FLOOR_STOP / DYNAMIC_STRUCTURAL_STOP; NEXT_OPEN is exempt: its RSI2_STOP is the
-   measured fixed stop); RR_FLOOR_LIMIT is the highest entry reaching the floor ({floor:g}) (pair RR_FLOOR_LIMIT with RR_FLOOR_STOP when present).
+   measured fixed stop); RR_FLOOR_LIMIT is the highest entry reaching the floor ({floor:g}) (use RR_FLOOR_LIMIT as BOTH entry low and high, paired with RR_FLOOR_STOP when present).
    SHORT geometry (when side is SHORT): target_2 < target_1 < entry low <= entry high < stop; stop at DYNAMIC_SHORT_STRUCTURAL_STOP or
    at/above ATR_CEILING_STOP (NEVER pick PINE_SHORT_STOP when tighter than ATR_CEILING_STOP); RR_CEILING_LIMIT is the lowest entry reaching
-   the floor ({floor:g}) (pair RR_CEILING_LIMIT with RR_CEILING_STOP when present). Never use a *_STOP or *_TARGET level as an entry. When no zone entry meets the floor: use entry kind NONE with a
+   the floor ({floor:g}) (use RR_CEILING_LIMIT as BOTH entry low and high, paired with RR_CEILING_STOP when present). Never use a *_STOP or *_TARGET level as an entry. When no zone entry meets the floor: use entry kind NONE with a
    PULLBACK/BREAKOUT scenario, or CASH_SKIP. The stop you name is the only "stop":
    PINE_STOP and ATR_FLOOR_STOP are reference levels — never call them "the stop", and cite ATR_FLOOR_STOP touch
    odds only when the stop field is ATR_FLOOR_STOP. Pivot levels (PIVOT_S1, PIVOT_S2, PIVOT_R1, PIVOT_R2) are also valid ladder anchors.
@@ -723,10 +737,10 @@ ADVERSARY_SYS = (
 
 def _llm(system: str, user: str, model_env: str, json_mode: bool, max_tokens: int,
          reasoning: Optional[str] = None) -> str:
-    from src.clients.llm_client import query_local_llm
+    from src.clients.llm_client import query_local_llm, should_use_local_judge
 
     model = os.getenv(model_env) or os.getenv("CHAT_MODEL") or None
-    use_openrouter = os.getenv("FORCE_LOCAL_WRITER", "0").lower() not in ("1", "true", "yes")
+    use_openrouter = not should_use_local_judge()
     try:
         return query_local_llm(system_prompt=system, user_prompt=user, json_mode=json_mode, use_openrouter=use_openrouter,
                                model=model, use_tools=False, max_tokens=max_tokens,
@@ -770,14 +784,15 @@ def _research_tool(name: str, a: Dict[str, Any], ticker: str) -> str:
 def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]], max_rounds: int = 5,
             reasoning: Optional[str] = None, max_tokens_cap: Optional[int] = None) -> str:
     """Writer with get_candles plus research tools. Each tool result is appended to `sections` so its numbers are citable and traced."""
-    from src.clients.llm_client import TOOLS, _build_client_and_model
+    from src.clients.llm_client import TOOLS, _build_client_and_model, _probe_local_is_glimmer, should_use_local_judge
     from src.tracking.candle_service import get_candles_tool
 
     tools = [CANDLES_TOOL] + [t for t in TOOLS if t.get("function", {}).get("name") in RESEARCH_TOOLS]
 
     try:
-        force_local_writer = os.getenv("FORCE_LOCAL_WRITER", "0").lower() in ("1", "true", "yes")
-        client, model, provider = _build_client_and_model(not force_local_writer, model=os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL"))
+        use_local_writer = should_use_local_judge()
+        logger.info(f"[{ticker}] writer arbitration routing: {'LOCAL (forced or GPU idle)' if use_local_writer else 'CLOUD'}")
+        client, model, provider = _build_client_and_model(not use_local_writer, model=os.getenv("WRITER_MODEL") or os.getenv("CHAT_MODEL"))
         client.max_retries = 0  # SDK's two slow retries become one fast manual retry below
     except Exception as e:
         logger.warning(f"writer client unavailable: {e}")
@@ -785,7 +800,9 @@ def _writer(system: str, user: str, ticker: str, sections: List[Tuple[str, str]]
     if provider == "openrouter":
         extra = {"reasoning": {"effort": reasoning or os.getenv("JUDGE_REASONING", "high")}}
     elif provider == "local":
-        extra = {"cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}}
+        extra = {"cache_prompt": True}
+        if not _probe_local_is_glimmer():
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         extra = {}
     timeout = float(os.getenv("WRITER_TIMEOUT", "180") or 180)
@@ -1230,11 +1247,15 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
     p = {k: (v or {}).get("price") for k, v in L.items()}
     zlo_px = p.get("entry_low")
     if kind in ("ZONE", "LIMIT") and zlo_px is not None:
-        wi_masked = _MASK.sub(lambda x: " " * len(x.group(0)), str(obj.get("wrong_if") or ""))
+        wi_masked = _CITE.sub(lambda x: " " * len(x.group(0)),
+                              _MASK.sub(lambda x: " " * len(x.group(0)), str(obj.get("wrong_if") or "")))
         for m in _NUM.finditer(wi_masked):
             if (m.end() < len(wi_masked) and wi_masked[m.end()] in "%BMKT-") \
                     or _NOT_PRICE.match(wi_masked, m.end()) \
-                    or re.search(r"\b(?:RVOL|R:R|RR|RSI\d*|ATR)\s*(?:[<>]=?|=|:|at)?\s*$", wi_masked[:m.start()], re.I):
+                    or re.match(r"w(?:k|eeks?)?\b", wi_masked[m.end():], re.I) \
+                    or re.search(r"\b(?:RVOL|R:R|RR|RSI\d*|ATR)\s*(?:above|below|over|under|[<>]=?|=|:|at)?\s*$", wi_masked[:m.start()], re.I) \
+                    or re.search(r"\b(?:Stage|Phase|Tier|Wave)[-\s]+$", wi_masked[:m.start()], re.I) \
+                    or re.search(r"\bStage[-\s]+\d+[-\s]+to[-\s]+$", wi_masked[:m.start()], re.I):
                 continue
             n = float(m.group(1).replace(",", ""))
             if side == SIDE_SHORT:
@@ -3068,6 +3089,8 @@ def audit_independent_narrative(
         if not struct or struct == "NONE":
             continue
         exp = str(tier.get("expiration") or "").strip()[:10]
+        if exp.lower() in ("0", "0.0", "1970-01-01", "none", "null", "n/a"):
+            exp = ""
         _ls_raw, _ss_raw = _fnum(tier.get("long_strike")), _fnum(tier.get("short_strike"))
         ls = _ls_raw if (_ls_raw is not None and _ls_raw > 0) else None
         ss = _ss_raw if (_ss_raw is not None and _ss_raw > 0) else None
@@ -3089,7 +3112,7 @@ def audit_independent_narrative(
             findings.append(
                 f"{label}: single-leg structure {struct} carries two strikes (long ${ls:g}, short ${ss:g}) — mislabelled two-leg vertical spread."
             )
-        if exp and ref_date:
+        if exp and ref_date and not is_deferred:
             try:
                 dte_cal = (date.fromisoformat(exp) - ref_date).days
                 if is_leaps and dte_cal < 180:
@@ -3463,7 +3486,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
                              "spot_price": _f(facts.get("close")),
                              "setup_lane": eff_setup_lane, "kind": kind, "bar_forming": forming, "atr14": atr,
                              "next_earnings_date": e_date, "lane_prior_win": lane_prior_win, "lane_prior_ev": lane_prior_ev}
-    obj, res, fails, adversary = None, {"levels": {}}, [], "FAIL"
+    obj, res, fails, adversary = None, {"levels": {}}, [], "NOT_RUN"
     if side is None:
         fails = ["no document: code pre-filter found no long plan (Pine stop < close < target fails, no RSI2 order)"]
     else:

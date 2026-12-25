@@ -39,8 +39,8 @@ START_DATE = "2026-08-01"
 RAN, FELL = 0.05, -0.05
 MIN_READ = 30
 B1_MIN = 3  # src.logic.b1_label.MIN_COUNT; frozen 2026-10-29
-FEE = 0.0
-SCORER_V = 3  # 3: contract/rsi2_scan/earnings_drift sources scored; SPY benchmark preserved
+FEE = 0.0005  # 5 bps per side = 10 bps round-trip friction (spread/slippage; matches UI subtitle)
+SCORER_V = 4  # 4: gap-open cat_stop fix, SHORT gate_matched mirror, shadow B2/C2 stops + spy_above_ema20
 
 _COLS = (
     "suggestion_id INTEGER PRIMARY KEY, ticker TEXT, date TEXT, source TEXT, lane TEXT, gate TEXT, verdict TEXT,"
@@ -57,7 +57,8 @@ def _init(conn: sqlite3.Connection) -> None:
     if "b1_n" not in cols:
         conn.execute("ALTER TABLE research_scorecard ADD COLUMN b1_n INTEGER")
     for col, typ in (("scorer_v", "INTEGER"), ("rr_mkt", "REAL"), ("side", "TEXT"),
-                     ("stance_1y", "TEXT"), ("stance_my", "TEXT")):
+                     ("stance_1y", "TEXT"), ("stance_my", "TEXT"),
+                     ("r_b2_2atr", "REAL"), ("r_c2_2close", "REAL"), ("spy_above_ema20", "INTEGER")):
         if col not in cols:
             conn.execute(f"ALTER TABLE research_scorecard ADD COLUMN {col} {typ}")
     for k in _LONG_HORIZONS:
@@ -100,34 +101,60 @@ def _net_short(fill: float, exit_px: float, stop: float) -> float:
 
 
 def _walk(after, i0: int, fill: float, stop: float, t1: float, short: bool = False,
-          close_only: bool = False, catastrophic_r: float = 1.5) -> float:
+          close_only: bool = False, catastrophic_r: float = 1.5, confirm_closes: int = 1) -> float:
     """Net R of one entry from bar i0 (the fill bar) to the end of the 21-bar window; stop first on a shared bar.
 
     `close_only` mirrors the live `close_only_stop` rule (DYNAMIC_STRUCTURAL_STOP): the plan exits on a
-    daily CLOSE through the stop, or intraday at `-catastrophic_r` risk. Scoring a close-only plan on
-    intraday wicks marked wick-only winners as -1R losers.
+    daily CLOSE through the stop, or intraday at `-catastrophic_r` risk (gap-open fill if overnight open
+    is already past the catastrophic price). `confirm_closes=2` requires two consecutive closes through stop.
     """
     end = min(len(after), HORIZON)
     risk = abs(fill - stop)
     cat_long = fill - catastrophic_r * risk if risk > 0 else stop
     cat_short = fill + catastrophic_r * risk if risk > 0 else stop
+    streak = 0
     for i, x in enumerate(after[i0:end]):
         if short:
-            if (x["close"] >= stop) if close_only else (x["high"] >= stop):
-                return _net_short(fill, stop if i == 0 else max(x["open"], stop), stop)
             if close_only and x["high"] >= cat_short:
-                return _net_short(fill, cat_short, stop)
+                exit_px = max(x["open"], cat_short) if i > 0 else cat_short
+                return _net_short(fill, exit_px, stop)
+            if (x["close"] >= stop) if close_only else (x["high"] >= stop):
+                streak += 1
+                if streak >= confirm_closes:
+                    exit_px = x["close"] if (close_only and confirm_closes > 1) else (stop if i == 0 else max(x["open"], stop))
+                    return _net_short(fill, exit_px, stop)
+            else:
+                streak = 0
             if x["low"] <= t1:
                 return _net_short(fill, t1, stop)
         else:
-            if (x["close"] <= stop) if close_only else (x["low"] <= stop):
-                return _net(fill, stop if i == 0 else min(x["open"], stop), stop)
             if close_only and x["low"] <= cat_long:
-                return _net(fill, cat_long, stop)
+                exit_px = min(x["open"], cat_long) if i > 0 else cat_long
+                return _net(fill, exit_px, stop)
+            if (x["close"] <= stop) if close_only else (x["low"] <= stop):
+                streak += 1
+                if streak >= confirm_closes:
+                    exit_px = x["close"] if (close_only and confirm_closes > 1) else (stop if i == 0 else min(x["open"], stop))
+                    return _net(fill, exit_px, stop)
+            else:
+                streak = 0
             if x["high"] >= t1:
                 return _net(fill, t1, stop)
     last = after[end - 1]["close"]
     return _net_short(fill, last, stop) if short else _net(fill, last, stop)
+
+
+def _spy_above_ema20(spy: Dict[str, float], spy_dates: List[str], d: str) -> Optional[int]:
+    """1 if SPY close on/before `d` >= its 20-day EMA, 0 if below, None if fewer than 20 bars."""
+    eligible = [x for x in spy_dates if x <= d and spy.get(x) is not None]
+    if len(eligible) < 20:
+        return None
+    ema = None
+    k = 2.0 / 21.0
+    for x in eligible:
+        c = float(spy[x])
+        ema = c if ema is None else c * k + ema * (1.0 - k)
+    return int(float(spy[eligible[-1]]) >= ema)
 
 
 def score_market(after, stop: float, t1: float, short: bool = False, close_only: bool = False) -> Optional[float]:
@@ -205,7 +232,8 @@ def score_layers(after, lay: Dict[str, Any], close_only: bool = False,
                 exit_px = min(x["open"], stop) if i > 0 else stop
                 break
             if close_only and risk > 0 and x["low"] <= filled[0][1] - catastrophic_r * risk:
-                exit_px = filled[0][1] - catastrophic_r * risk
+                cat_px = filled[0][1] - catastrophic_r * risk
+                exit_px = min(x["open"], cat_px) if i > 0 else cat_px
                 break
         if filled and x["high"] >= t1:
             exit_px = t1
@@ -275,8 +303,11 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
 
     zl, zh = float(r.get("entry_low") or 0), float(r.get("entry_high") or 0)
     stop, t1 = float(r.get("stop") or 0), float(r.get("target_1") or 0)
-    out.update(r_market=None, r_limit=None, r_layer=None, limit_filled=None, layer_fills=None, layer_mode=None,
+    out.update(r_market=None, r_limit=None, r_layer=None, r_b2_2atr=None, r_c2_2close=None,
+               spy_above_ema20=_spy_above_ema20(spy, spy_dates, d),
+               limit_filled=None, layer_fills=None, layer_mode=None,
                side="SHORT" if short else "LONG")
+    atr = float(r.get("atr_at_signal") or 0) or _atr14(before)
     if short:
         # Short geometry mirrors the long: target below the zone, stop above it.
         if not (0 < t1 < zl <= zh < stop) or not after:
@@ -284,13 +315,24 @@ def score_row(r: Dict[str, Any], bars: List[Dict[str, Any]], spy: Dict[str, floa
         out["r_market"] = score_market(after, stop, t1, short=True, close_only=close_only)
         lim = score_limit(after, zh, stop, t1, short=True, close_only=close_only)
         out["r_limit"], out["limit_filled"] = lim, int(lim is not None)
+        o0 = after[0]["open"]
+        if t1 < o0 < stop:
+            out["r_c2_2close"] = _walk(after, 0, o0, stop, t1, short=True, close_only=True, catastrophic_r=2.0, confirm_closes=2)
+            if atr > 0:
+                b2_stop = max(stop, o0 + 2.0 * atr)
+                out["r_b2_2atr"] = _walk(after, 0, o0, b2_stop, t1, short=True, close_only=True, catastrophic_r=1.5)
         return out
     if not (0 < stop < zl <= zh < t1) or not after:
         return out
     out["r_market"] = score_market(after, stop, t1, close_only=close_only)
     lim = score_limit(after, zh, stop, t1, close_only=close_only)
     out["r_limit"], out["limit_filled"] = lim, int(lim is not None)
-    atr = float(r.get("atr_at_signal") or 0) or _atr14(before)
+    o0 = after[0]["open"]
+    if stop < o0 < t1:
+        out["r_c2_2close"] = _walk(after, 0, o0, stop, t1, close_only=True, catastrophic_r=2.0, confirm_closes=2)
+        if atr > 0:
+            b2_stop = min(stop, o0 - 2.0 * atr)
+            out["r_b2_2atr"] = _walk(after, 0, o0, b2_stop, t1, close_only=True, catastrophic_r=1.5)
     saved_lay = meta.get("layers") if isinstance(meta.get("layers"), dict) else None
     lay = saved_lay or (build_layers(spot, zl, zh, stop, t1, atr, risk_budget_usd=500.0) if spot else None)
     if lay:
@@ -385,10 +427,10 @@ def run() -> Dict[str, int]:
                 # stored row before the replace -- a gap in the SPY series can never wipe
                 # a previously computed s5/s10/s21 or run_bucket.
                 prev_row = conn.execute(
-                    "SELECT s5, s10, s21, s63, s126, s252, rel10_pre, run_bucket FROM research_scorecard WHERE suggestion_id = ?",
+                    "SELECT s5, s10, s21, s63, s126, s252, rel10_pre, run_bucket, spy_above_ema20 FROM research_scorecard WHERE suggestion_id = ?",
                     (r["id"],)).fetchone()
                 if prev_row:
-                    for ci, cname in enumerate(("s5", "s10", "s21", "s63", "s126", "s252", "rel10_pre", "run_bucket")):
+                    for ci, cname in enumerate(("s5", "s10", "s21", "s63", "s126", "s252", "rel10_pre", "run_bucket", "spy_above_ema20")):
                         if res.get(cname) is None:
                             res[cname] = prev_row[ci]
                 long_vals = [res.get(f"{p}{k}") for k in _LONG_HORIZONS for p in ("h", "s")]
@@ -396,14 +438,16 @@ def run() -> Dict[str, int]:
                     "INSERT OR REPLACE INTO research_scorecard (suggestion_id, ticker, date, source, lane, gate, verdict,"
                     " spot, rel10_pre, run_bucket, h5, h10, h21, s5, s10, s21, r_market, r_limit, r_layer, limit_filled,"
                     " layer_fills, layer_mode, bars, mature, scored_at, b1_n, scorer_v, rr_mkt, side,"
-                    " h63, h126, h252, s63, s126, s252, stance_1y, stance_my) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-                    " (SELECT b1_n FROM research_scorecard WHERE suggestion_id = ?), ?, ?, ?, ?,?,?,?,?,?, ?, ?)",
+                    " h63, h126, h252, s63, s126, s252, stance_1y, stance_my, r_b2_2atr, r_c2_2close, spy_above_ema20)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+                    " (SELECT b1_n FROM research_scorecard WHERE suggestion_id = ?), ?, ?, ?, ?,?,?,?,?,?, ?, ?, ?,?,?)",
                     (r["id"], tk, str(r["date"])[:10], r["source"], r.get("setup_lane"), r.get("gate_status"), r.get("verdict"),
                      res["spot"], res["rel10_pre"], res["run_bucket"], res["h5"], res["h10"], res["h21"], res["s5"],
                      res["s10"], res["s21"], res["r_market"], res["r_limit"], res["r_layer"], res["limit_filled"],
                      res["layer_fills"], res["layer_mode"], res["bars"], res["mature"], _now_iso(), r["id"], SCORER_V,
                      r.get("rr_at_market_at_signal"), res.get("side"),
-                     *long_vals, res.get("stance_1y"), res.get("stance_my")))
+                     *long_vals, res.get("stance_1y"), res.get("stance_my"),
+                     res.get("r_b2_2atr"), res.get("r_c2_2close"), res.get("spy_above_ema20")))
                 conn.commit()
             scored += 1
             mature += res["mature"]
@@ -493,6 +537,8 @@ def _group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "fill_pct": round(100 * sum(r["limit_filled"] or 0 for r in planned) / len(planned), 1) if planned else None},
         "r_layer": {**_stats([r["r_layer"] for r in planned]),
                     "any_fill_pct": round(100 * sum((r["layer_fills"] or 0) > 0 for r in planned) / len(planned), 1) if planned else None},
+        "r_b2_2atr": _stats([r.get("r_b2_2atr") for r in planned]),
+        "r_c2_2close": _stats([r.get("r_c2_2close") for r in planned]),
     }
 
 
@@ -508,7 +554,8 @@ def _gate_matched(rows: List[Dict[str, Any]], horizon: str = "10") -> Dict[str, 
             continue
         if r.get(hk) is None or r.get(sk) is None:
             continue
-        cell.setdefault((r["ticker"], r["date"], r["gate"]), []).append(float(r[hk]) - float(r[sk]))
+        ex_v = (float(r[sk]) - float(r[hk])) if str(r.get("side") or "LONG").upper() == "SHORT" else (float(r[hk]) - float(r[sk]))
+        cell.setdefault((r["ticker"], r["date"], r["gate"]), []).append(ex_v)
     vals = {(tk, d, g): sum(v) / len(v) for (tk, d, g), v in cell.items()}
     pass_pairs = [(d, v) for (tk, d, g), v in vals.items() if g == "PASS"]
     rej_pairs = [(d, v) for (tk, d, g), v in vals.items() if g == "REJECTED_BY_GATE"]

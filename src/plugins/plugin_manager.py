@@ -19,6 +19,8 @@ from src.plugins.options_skew_gex_plugin import OptionsSkewGEXPlugin
 from src.plugins.conformal_prediction_plugin import ConformalPredictionPlugin
 from src.plugins.monte_carlo_plugin import MonteCarloPlugin
 from src.plugins.schwab_plugin import SchwabPlugin
+from src.plugins.valuation_plugin import ValuationPlugin
+from src.plugins.grounded_search_plugin import GroundedSearchPlugin
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,8 @@ class PluginManager:
         self.register_plugin(ConformalPredictionPlugin())
         self.register_plugin(MonteCarloPlugin())
         self.register_plugin(SchwabPlugin())
+        self.register_plugin(ValuationPlugin())
+        self.register_plugin(GroundedSearchPlugin())
 
     def register_plugin(self, plugin: BaseAnalyticsPlugin):
         self._plugins[plugin.name] = plugin
@@ -48,7 +52,7 @@ class PluginManager:
     def list_plugins(self) -> List[Dict[str, str]]:
         return [{"name": p.name, "description": p.description} for p in self._plugins.values()]
 
-    _CHAIN_PLUGINS = frozenset({"options_skew_gex", "schwab_analytics"})
+    _CHAIN_PLUGINS = frozenset({"options_skew_gex", "schwab_analytics", "valuation", "grounded_search"})
 
     def run_all(
         self,

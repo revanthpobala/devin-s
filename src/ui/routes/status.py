@@ -567,6 +567,115 @@ def get_logs(channel: str = "all", job_id: Optional[str] = None):
     return {"logs": list(LOG_BUFFER), "lines": list(LOG_BUFFER), "state": RESEARCH_STATE, "jobs": jobs_list, "channel": channel}
 
 
+def _read_gemini_grounding_costs() -> Dict[str, Any]:
+    """Read local Gemini grounding usage tracker + active cost-saving flags."""
+    usage_file = config.BASE_DIR / "data" / "gemini_grounding_usage.json"
+    now_month = datetime.now(timezone.utc).strftime("%Y-%m")
+    raw: Dict[str, Any] = {}
+    if usage_file.exists():
+        try:
+            raw = json.loads(usage_file.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+    same_month = raw.get("month") == now_month
+    try:
+        count = int(raw.get("count", 0)) if same_month else 0
+    except (TypeError, ValueError):
+        count = 0
+    try:
+        cap = int(os.getenv("GEMINI_GROUNDING_MONTHLY_CAP", "5000"))
+    except (TypeError, ValueError):
+        cap = 5000
+    def _env_on(name: str) -> bool:
+        return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+    disabled = _env_on("DISABLE_PAID_GROUNDING")
+    hybrid = _env_on("GROUNDED_HYBRID_MODE")
+    batch = _env_on("GROUNDED_PACK_BATCH")
+    mode = "free-only" if disabled else ("hybrid" if hybrid else ("batch" if batch else "full"))
+    return {
+        "month": now_month,
+        "count": count,
+        "monthly_cap": cap,
+        "est_floor_usd": round(count * 0.014, 2),
+        "spending_cap_exceeded": bool(same_month and raw.get("spending_cap_exceeded")),
+        "model": os.getenv("GEMINI_GROUNDING_MODEL", "gemini-flash-lite-latest"),
+        "mode": mode,
+        "hybrid_mode": hybrid,
+        "batch_mode": batch,
+        "disabled": disabled,
+        "billing_url": "https://aistudio.google.com/billing",
+    }
+
+
+def _probe_openrouter_costs() -> Dict[str, Any]:
+    """Fetch OpenRouter credit balance & monthly key usage (never returns or logs any key)."""
+    key = (
+        os.getenv("OPENROUTER_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("CHAT_OPEN_ROUTER_API_KEY")
+        or os.getenv("CHAT_OPENROUTER_API_KEY")
+        or ""
+    ).strip()
+    out: Dict[str, Any] = {
+        "configured": bool(key),
+        "total_credits": None,
+        "total_usage": None,
+        "remaining_usd": None,
+        "usage_monthly": None,
+        "key_limit": None,
+        "key_limit_remaining": None,
+        "error": None,
+        "activity_url": "https://openrouter.ai/activity",
+        "credits_url": "https://openrouter.ai/credits",
+    }
+    if not key:
+        return out
+    import requests
+    headers = {"Authorization": f"Bearer {key}"}
+    try:
+        rc = requests.get("https://openrouter.ai/api/v1/credits", headers=headers, timeout=4.0)
+        if rc.status_code == 200:
+            data = (rc.json() or {}).get("data") or {}
+            tc = data.get("total_credits")
+            tu = data.get("total_usage")
+            if isinstance(tc, (int, float)) and isinstance(tu, (int, float)):
+                out["total_credits"] = round(float(tc), 4)
+                out["total_usage"] = round(float(tu), 4)
+                out["remaining_usd"] = round(float(tc) - float(tu), 2)
+        elif rc.status_code in (401, 403):
+            out["error"] = f"HTTP {rc.status_code} (check key permissions)"
+        else:
+            out["error"] = f"credits HTTP {rc.status_code}"
+    except Exception as e:
+        out["error"] = type(e).__name__
+    try:
+        rk = requests.get("https://openrouter.ai/api/v1/key", headers=headers, timeout=4.0)
+        if rk.status_code == 200:
+            kd = (rk.json() or {}).get("data") or {}
+            if isinstance(kd.get("usage_monthly"), (int, float)):
+                out["usage_monthly"] = round(float(kd["usage_monthly"]), 2)
+            if isinstance(kd.get("limit"), (int, float)):
+                out["key_limit"] = round(float(kd["limit"]), 2)
+            if isinstance(kd.get("limit_remaining"), (int, float)):
+                out["key_limit_remaining"] = round(float(kd["limit_remaining"]), 2)
+    except Exception:
+        pass
+    return out
+
+
+@router.get("/api/costs")
+def get_api_costs(refresh: bool = False):
+    """Read-only API cost & quota snapshot for the Settings modal."""
+    if refresh:
+        _PROBE_CACHE.pop("openrouter_costs", None)
+    openrouter = _cached_probe("openrouter_costs", 300.0, _probe_openrouter_costs)
+    return {
+        "gemini": _read_gemini_grounding_costs(),
+        "openrouter": openrouter,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
 @router.get("/api/logs/raw/{job_id}")
 def get_raw_job_log(job_id: str):
     """Serve the full raw log file for a research job (plain text, opens in new tab)."""

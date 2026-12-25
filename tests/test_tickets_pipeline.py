@@ -146,6 +146,8 @@ def test_scorecard_rules_fire_on_veto_loss_and_weak_discretion(monkeypatch):
 
 def test_local_slot_cap_uses_idle_deep_slots(monkeypatch):
     from src.ui.services import research_queue as rq
+    monkeypatch.setattr(rq, "LLM_SLOTS", 3)
+    monkeypatch.setattr(rq, "DEEP_SLOTS_PER_JOB", 2)
     monkeypatch.setattr("src.data.tv_scraper.signed_in_profiles", lambda names=None: ["a", "b", "c"])
     monkeypatch.setattr(rq, "chat_reserve_count", lambda: 0)
     monkeypatch.setattr(rq, "get_active_deep_research_count", lambda: 0)

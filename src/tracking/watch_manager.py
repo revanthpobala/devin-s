@@ -572,8 +572,8 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                     logger.info(f"[watch_manager] Active IN_TRADE {ex_side} for {ticker}; skipping opposite-side ({side}) overwrite.")
                     return
                 same_day = str(ex_dict.get("date") or "")[:10] == date_str[:10]
-                # Preserve live stateful tranche progress (filled_shares > 0 or recalibrated_at) across same-date syncs
-                if same_day and ex_dict.get("raw_json"):
+                # Preserve live stateful tranche progress (filled_shares > 0 or recalibrated_at) across same-date, same-side syncs
+                if same_day and ex_side == side and ex_dict.get("raw_json"):
                     try:
                         ex_raw = json.loads(ex_dict["raw_json"]) if isinstance(ex_dict["raw_json"], str) else (ex_dict["raw_json"] or {})
                         ex_lay = (ex_raw.get("shares_plan") or {}).get("layers") or {}
@@ -686,24 +686,24 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                 ON CONFLICT(ticker) DO UPDATE SET
                     date=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.date ELSE excluded.date END,
                     verdict=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.verdict ELSE excluded.verdict END,
-                    conviction=excluded.conviction,
-                    actionable=excluded.actionable,
-                    side=excluded.side,
-                    entry_type=excluded.entry_type,
-                    entry_zone_low=excluded.entry_zone_low,
-                    entry_zone_high=excluded.entry_zone_high,
-                    breakout_level=excluded.breakout_level,
-                    breakout_stop=excluded.breakout_stop,
-                    tactical_stop=excluded.tactical_stop,
-                    target_1=excluded.target_1,
-                    target_2=excluded.target_2,
-                    options_structure=excluded.options_structure,
-                    options_summary=excluded.options_summary,
-                    options_actionable=excluded.options_actionable,
-                    options_entry_trigger=excluded.options_entry_trigger,
-                    invalidation_price=excluded.invalidation_price,
-                    invalidation_condition=excluded.invalidation_condition,
-                    invalidation_rationale=excluded.invalidation_rationale,
+                    conviction=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.conviction ELSE excluded.conviction END,
+                    actionable=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.actionable ELSE excluded.actionable END,
+                    side=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.side ELSE excluded.side END,
+                    entry_type=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.entry_type ELSE excluded.entry_type END,
+                    entry_zone_low=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.entry_zone_low ELSE excluded.entry_zone_low END,
+                    entry_zone_high=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.entry_zone_high ELSE excluded.entry_zone_high END,
+                    breakout_level=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.breakout_level ELSE excluded.breakout_level END,
+                    breakout_stop=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.breakout_stop ELSE excluded.breakout_stop END,
+                    tactical_stop=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.tactical_stop ELSE excluded.tactical_stop END,
+                    target_1=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.target_1 ELSE excluded.target_1 END,
+                    target_2=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.target_2 ELSE excluded.target_2 END,
+                    options_structure=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.options_structure ELSE excluded.options_structure END,
+                    options_summary=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.options_summary ELSE excluded.options_summary END,
+                    options_actionable=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.options_actionable ELSE excluded.options_actionable END,
+                    options_entry_trigger=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.options_entry_trigger ELSE excluded.options_entry_trigger END,
+                    invalidation_price=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.invalidation_price ELSE excluded.invalidation_price END,
+                    invalidation_condition=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.invalidation_condition ELSE excluded.invalidation_condition END,
+                    invalidation_rationale=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.invalidation_rationale ELSE excluded.invalidation_rationale END,
                     status=CASE 
                         WHEN watch_targets.status = 'IN_TRADE' AND (
                             watch_targets.user_taken = 1
@@ -728,18 +728,21 @@ def upsert_watch_target(data: Dict[str, Any]) -> None:
                         ELSE watch_targets.fill_price
                     END,
                     suggestion_id=COALESCE(excluded.suggestion_id, watch_targets.suggestion_id),
-                    thesis_id=excluded.thesis_id,
-                    created_date=excluded.created_date,
-                    expires_on=excluded.expires_on,
+                    thesis_id=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.thesis_id ELSE excluded.thesis_id END,
+                    created_date=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.created_date ELSE excluded.created_date END,
+                    expires_on=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.expires_on ELSE excluded.expires_on END,
+                    evaluation_verdict=CASE WHEN watch_targets.date != excluded.date AND NOT (watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN')) THEN NULL ELSE watch_targets.evaluation_verdict END,
+                    evaluation_playbook=CASE WHEN watch_targets.date != excluded.date AND NOT (watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN')) THEN NULL ELSE watch_targets.evaluation_playbook END,
+                    evaluation_time=CASE WHEN watch_targets.date != excluded.date AND NOT (watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN')) THEN NULL ELSE watch_targets.evaluation_time END,
                     updated_at=excluded.updated_at,
-                    raw_json=excluded.raw_json,
-                    signal_pack=excluded.signal_pack,
-                    fade=excluded.fade,
-                    action_long=excluded.action_long,
-                    ext_z=excluded.ext_z,
-                    atr_at_signal=excluded.atr_at_signal,
-                    zone_rr_flags=excluded.zone_rr_flags,
-                    rr_at_market_at_signal=excluded.rr_at_market_at_signal
+                    raw_json=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.raw_json ELSE excluded.raw_json END,
+                    signal_pack=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.signal_pack ELSE excluded.signal_pack END,
+                    fade=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.fade ELSE excluded.fade END,
+                    action_long=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.action_long ELSE excluded.action_long END,
+                    ext_z=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.ext_z ELSE excluded.ext_z END,
+                    atr_at_signal=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.atr_at_signal ELSE excluded.atr_at_signal END,
+                    zone_rr_flags=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.zone_rr_flags ELSE excluded.zone_rr_flags END,
+                    rr_at_market_at_signal=CASE WHEN watch_targets.status = 'IN_TRADE' AND excluded.status IN ('LONG_TERM_WATCH', 'SKIPPED_NO_PLAN') THEN watch_targets.rr_at_market_at_signal ELSE excluded.rr_at_market_at_signal END
                 """,
                 (
                     ticker,
@@ -1827,28 +1830,37 @@ def ensure_universe_prepopulated() -> int:
                     except Exception:
                         pass
 
+                card_side = str(card.get("side") or (raw_payload or {}).get("side") or "LONG").upper()
+                if card_side not in ("LONG", "SHORT"):
+                    card_side = "LONG"
                 cursor.execute(
                     """
                     INSERT INTO watch_targets (
                         ticker, date, verdict, conviction, actionable, side,
                         entry_type, entry_zone_low, entry_zone_high, tactical_stop,
                         target_1, target_2, options_summary, status, updated_at, is_active, raw_json
-                    ) VALUES (?, ?, ?, ?, 1, 'LONG', 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ) VALUES (?, ?, ?, ?, 1, ?, 'LIMIT', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     ON CONFLICT(ticker) DO UPDATE SET
-                        date=excluded.date,
-                        verdict=excluded.verdict,
-                        conviction=excluded.conviction,
-                        entry_zone_low=COALESCE(excluded.entry_zone_low, watch_targets.entry_zone_low),
-                        entry_zone_high=COALESCE(excluded.entry_zone_high, watch_targets.entry_zone_high),
-                        tactical_stop=COALESCE(excluded.tactical_stop, watch_targets.tactical_stop),
-                        target_1=COALESCE(excluded.target_1, watch_targets.target_1),
-                        target_2=COALESCE(excluded.target_2, watch_targets.target_2),
-                        options_summary=COALESCE(NULLIF(excluded.options_summary, ''), watch_targets.options_summary),
+                        date=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.date ELSE excluded.date END,
+                        verdict=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.verdict ELSE excluded.verdict END,
+                        conviction=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.conviction ELSE excluded.conviction END,
+                        side=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.side ELSE excluded.side END,
+                        entry_zone_low=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.entry_zone_low ELSE COALESCE(excluded.entry_zone_low, watch_targets.entry_zone_low) END,
+                        entry_zone_high=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.entry_zone_high ELSE COALESCE(excluded.entry_zone_high, watch_targets.entry_zone_high) END,
+                        tactical_stop=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.tactical_stop ELSE COALESCE(excluded.tactical_stop, watch_targets.tactical_stop) END,
+                        target_1=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.target_1 ELSE COALESCE(excluded.target_1, watch_targets.target_1) END,
+                        target_2=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.target_2 ELSE COALESCE(excluded.target_2, watch_targets.target_2) END,
+                        options_summary=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.options_summary WHEN watch_targets.date != excluded.date THEN excluded.options_summary ELSE COALESCE(NULLIF(excluded.options_summary, ''), watch_targets.options_summary) END,
+                        options_structure=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.options_structure WHEN watch_targets.date != excluded.date THEN NULL ELSE watch_targets.options_structure END,
+                        options_actionable=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.options_actionable WHEN watch_targets.date != excluded.date THEN 0 ELSE watch_targets.options_actionable END,
+                        evaluation_verdict=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.evaluation_verdict WHEN watch_targets.date != excluded.date THEN NULL ELSE watch_targets.evaluation_verdict END,
+                        evaluation_playbook=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.evaluation_playbook WHEN watch_targets.date != excluded.date THEN NULL ELSE watch_targets.evaluation_playbook END,
+                        evaluation_time=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.evaluation_time WHEN watch_targets.date != excluded.date THEN NULL ELSE watch_targets.evaluation_time END,
                         updated_at=excluded.updated_at,
-                        raw_json=COALESCE(excluded.raw_json, watch_targets.raw_json),
+                        raw_json=CASE WHEN watch_targets.status = 'IN_TRADE' THEN watch_targets.raw_json ELSE COALESCE(excluded.raw_json, watch_targets.raw_json) END,
                         is_active=1
                     """,
-                    (sym, date_str, verdict, conviction, ez_low, ez_high, stop, t1, t2, opt, status, res_time, raw_str),
+                    (sym, date_str, verdict, conviction, card_side, ez_low, ez_high, stop, t1, t2, opt, status, res_time, raw_str),
                 )
 
             # Insert the constituents into the universe table. Nothing here touches

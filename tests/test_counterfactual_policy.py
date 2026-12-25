@@ -42,3 +42,21 @@ def test_component_scorecard_groups_and_rates():
     out = component_scorecard(rows)
     assert len(out) == 1 and out[0]["n"] == 4 and out[0]["scored"] == 3
     assert out[0]["fill_rate_pct"] == 66.7 and out[0]["miss_rate_pct"] == 33.3 and out[0]["realized"]["sum_r"] == 0.0
+
+
+def test_trust_report_breaks_out_by_lane_and_skips_no_entry_pending():
+    from src.tracking.trust_report import build_trust_report
+
+    rows = [
+        {"ticker": "A", "verdict": "STALK", "gate_status": "PASS", "setup_lane": "RR_SETUP", "entry_type": "LIMIT", "r_net": 1.2},
+        {"ticker": "B", "verdict": "ENTER", "gate_status": "PASS", "setup_lane": "RSI2", "entry_type": "NEXT_OPEN", "r_net": -0.4},
+        {"ticker": "C", "verdict": "STALK", "gate_status": "PASS", "setup_lane": "RR_SETUP", "entry_type": "LIMIT"},
+        # NO_ENTRY placeholder (like SFD 2026-12-20) must not inflate pending_gated or lane pending.
+        {"ticker": "SFD", "verdict": "STALK", "gate_status": "PASS", "setup_lane": "RR_NO_PB", "entry_type": "NO_ENTRY"},
+    ]
+    rep = build_trust_report(rows)
+    assert rep["pending_gated"] == 1
+    lanes = {x["lane"]: x for x in rep["by_lane"]}
+    assert set(lanes) == {"RR_SETUP", "RSI2"}
+    assert lanes["RR_SETUP"]["n"] == 1 and lanes["RR_SETUP"]["pending"] == 1 and lanes["RR_SETUP"]["mean_r"] == 1.2
+    assert lanes["RSI2"]["n"] == 1 and lanes["RSI2"]["pending"] == 0 and lanes["RSI2"]["mean_r"] == -0.4

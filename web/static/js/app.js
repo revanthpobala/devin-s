@@ -172,10 +172,13 @@ window.App = {
     this.switchDesk(activeDesk);
 
     // 3. Fast Poll Loop (2.5s) for Live Status, Logs, and Active Desk Positions
+    let fastTick = 0;
     setInterval(() => {
       if (document.hidden) return;
+      fastTick += 1;
       const desk = window.AppState && window.AppState.currentDesk;
-      if (window.AppStatus) window.AppStatus.updateStatus();
+      const closedToday = desk === 'today' && window.AppDesk && window.AppDesk._lastPremarketMode === 'CLOSED';
+      if (window.AppStatus && (!closedToday || (fastTick % 2 === 1))) window.AppStatus.updateStatus();
       if (window.AppLogs && (desk === 'logs' || (desk !== 'today' && desk !== 'journal' && desk !== 'record' && desk !== 'rulelab'))) {
         window.AppLogs.loadLogs();
       }
@@ -205,7 +208,8 @@ window.App = {
         window.AppSwing.loadTastytradeAlerts();
       }
       if (desk === 'today' && window.AppDesk) {
-        window.AppDesk.loadToday(true);
+        const closed = window.AppDesk._lastPremarketMode === 'CLOSED';
+        if (!closed || (slowTick % 5 === 1)) window.AppDesk.loadToday(true);
       }
     }, 6000);
 

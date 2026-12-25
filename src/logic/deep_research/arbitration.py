@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.clients.llm_client import cloud_mode, query_local_llm
+from src.clients.llm_client import cloud_mode, query_local_llm, should_use_local_judge
 
 MAX_LIMIT_ATR_BELOW_SPOT = 2.0
 
@@ -194,7 +194,7 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         '    "target_credit": 0.0,\n'
         '    "max_loss": 0.0,\n'
         '    "max_profit": 0.0,\n'
-        '    "summary": "Short description of primary options play"\n'
+        '    "summary": "Primary options play — ONLY use an expiration present in the fetched option chain; leave long_strike=0.0 for single-leg CSP/CC; verify max_loss + max_profit = width * 100"\n'
         '  },\n'
         '  "options_menu": {\n'
         '    "tactical_spread": {\n'
@@ -203,14 +203,14 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         '      "long_strike": 0.0,\n'
         '      "short_strike": 0.0,\n'
         '      "target_debit": 0.0,\n'
-        '      "summary": "Tactical 30-45 DTE defined risk spread"\n'
+        '      "summary": "Tactical 30-45 DTE spread — ONLY use an expiration present in the fetched option chain; if unquoted set strikes/debit=0.0 and write skip"\n'
         '    },\n'
         '    "leaps": {\n'
         '      "structure": "LONG_CALL|LONG_PUT",\n'
         '      "expiration": "YYYY-MM-DD",\n'
         '      "long_strike": 0.0,\n'
         '      "target_debit": 0.0,\n'
-        '      "summary": "6-12 Month Deep ITM LEAPS (0.75-0.85 delta)"\n'
+        '      "summary": "6-12M deep ITM LEAPS (0.75-0.85 delta) — if no >=180 DTE chain was fetched, set long_strike=0.0, target_debit=0.0 and write deferred (do not guess an expiry)"\n'
         '    },\n'
         '    "income_or_csp": {\n'
         '      "structure": "COVERED_CALL|CASH_SECURED_PUT|BULL_PUT_SPREAD",\n'
@@ -218,7 +218,7 @@ def _build_judge_sys_prompt(ticker: str, prior_plan_outcome_block: str = "") -> 
         '      "short_strike": 0.0,\n'
         '      "long_strike": 0.0,\n'
         '      "target_credit": 0.0,\n'
-        '      "summary": "Yield/harvest below floor or against existing position"\n'
+        '      "summary": "Single-leg CSP/CC must keep long_strike=0.0 (use BULL_PUT_SPREAD for two strikes); short strike >= 1.25x expected move OTM in a fetched chain, else set strikes/credit=0.0 and write skip"\n'
         '    }\n'
         '  },\n'
         '  "invalidation": {\n'
@@ -449,7 +449,8 @@ def run_arbitration(
                 4. If USER ACTIVE BROKER POSITION is present, issue an explicit 'Active Holding Playbook' covering profit scale-out at Target 1, advancing stop to breakeven, and covered call yield tactics.
                 """
 
-    use_or_judge = force_remote or cloud_mode() or os.getenv("FORCE_LOCAL_JUDGE", "0").lower() not in ("1", "true", "yes")
+    use_or_judge = not should_use_local_judge(force_remote=force_remote)
+    logger.info(f"[{ticker}] Pass 2-JUDGE routing: {'CLOUD' if use_or_judge else 'LOCAL (forced or GPU idle)'}")
     judge_response = query_local_llm(
         system_prompt=judge_sys_prompt,
         user_prompt=judge_user_prompt,

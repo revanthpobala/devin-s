@@ -302,7 +302,71 @@ def test_enrich_income_attaches_live_ticket_without_breaking_honesty_contract():
     )
     body = income_body(sig)
     assert "Live deliverable ticket: sell 1x" in body
+    assert sig.live_cc is not None and sig.live_cc["structure"] == "COVERED_CALL"
     assert "touch probability, not an expectancy" in body
     assert "EXCLUSION, not an edge" in body
     for forbidden in ("expectancy of", "expected profit", "win rate", "edge of"):
         assert forbidden not in body.lower()
+
+
+def test_covered_call_audited_marked_and_scored_at_75_pct_btc(monkeypatch):
+    from datetime import date, timedelta
+    from unittest.mock import patch
+    from src.tracking import option_quote_log as oq
+    from src.tracking import suggested_trades_auditor as sta
+    from src.tracking.watch_manager import _db_lock, _get_connection
+
+    today = date.today().isoformat()
+    exp_future = (date.today() + timedelta(days=30)).isoformat()
+    cc = {"structure": "COVERED_CALL", "expiration": exp_future, "short_strike": 315.0,
+          "mid_credit": 2.0, "contracts": 1}
+
+    assert sta.record_covered_call_to_audit("GOOGL", today, 290.0, cc) is True
+    # Duplicate on same (ticker, date) preserves the first-trigger snapshot.
+    assert sta.record_covered_call_to_audit("GOOGL", today, 295.0, {**cc, "short_strike": 330.0}) is True
+    live = oq.live_suggestions(today)
+    assert any(r["ticker"] == "GOOGL" and r["trade_structure"] == "COVERED_CALL" and r["short_strike"] == 315.0 for r in live)
+
+    # Reset row to STALKING with pullback zone well below spot to confirm CCs never gate on zone entry.
+    with _db_lock, _get_connection() as conn:
+        conn.execute(
+            "UPDATE suggested_trades_audit SET status='STALKING', entry_zone_low=250.0, entry_zone_high=255.0 "
+            "WHERE ticker='GOOGL' AND trade_structure='COVERED_CALL'"
+        )
+        conn.commit()
+
+    # 60% captured ($0.80 buyback vs $2.00 credit): stays IN_TRADE because CCs harvest at 75%.
+    with patch.object(sta, "_option_structure_net", return_value=(-0.80, "test")):
+        sta.evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+    with _db_lock, _get_connection() as conn:
+        row = conn.execute(
+            "SELECT status, dollar_pnl, vehicle_tier FROM suggested_trades_audit WHERE ticker='GOOGL' AND trade_structure='COVERED_CALL'"
+        ).fetchone()
+    assert tuple(row) == ("IN_TRADE", 120.0, "income_digest")
+
+    # 80% captured ($0.40 buyback vs $2.00 credit): TARGET_HIT at +$160.
+    with patch.object(sta, "_option_structure_net", return_value=(-0.40, "test")):
+        sta.evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+    with _db_lock, _get_connection() as conn:
+        row = conn.execute(
+            "SELECT status, dollar_pnl FROM suggested_trades_audit WHERE ticker='GOOGL' AND trade_structure='COVERED_CALL'"
+        ).fetchone()
+    assert tuple(row) == ("TARGET_HIT", 160.0)
+
+
+def test_run_digest_audits_live_covered_call(quiet_channel, monkeypatch):
+    import src.tracking.income_digest as mod
+
+    _capture(monkeypatch)
+    monkeypatch.setattr(notify_mod, "_mountain_now", lambda: datetime(2026, 9, 28, 17, 30))
+    monkeypatch.setattr(mod, "load_onsets_for_date", lambda date: [_extended("HELD", ext_z=2.5, close=100.0)])
+
+    def _fake_enrich(signals, held_map=None, chain_loader=None):
+        for s in signals:
+            s.live_cc = {"structure": "COVERED_CALL", "expiration": "2026-10-30", "short_strike": 110.0,
+                         "mid_credit": 1.5, "contracts": 1}
+            s.live_ticket = "sell 1x 2026-10-30 110 call"
+
+    monkeypatch.setattr(mod, "enrich_income_with_live_chains", _fake_enrich)
+    out = run_digest(date="2026-09-28", holdings=["HELD"], notify_enabled=True)
+    assert out["income_audited"] == ["HELD"]

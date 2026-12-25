@@ -2272,6 +2272,8 @@ def _build_dual_lens_decision(
                 f"{'+' if unrl_pnl >= 0 else ''}${unrl_pnl:,.0f} / {unrl_pct:+.1f}%). "
                 f"Hold core unless thesis breaks; {acc_txt}.{lot_note}"
             )
+        if is_core and str((wl or {}).get("verdict") or "").upper() == "TRIM":
+            wp_summary += " Contract flagged TRIM, overridden by the core-compounder non-trim rule (no tax-triggering share trim at chart resistance)."
         with_pos = {
             "held": True,
             "is_core_compounder": is_core,

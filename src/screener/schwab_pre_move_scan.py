@@ -312,6 +312,10 @@ def stage1_fast_filter(
 
     for sym, val in raw_quotes.items():
         clean_sym = sym.replace("/", ".")
+        if clean_sym.upper() in biotech_set:
+            if funnel_tracker:
+                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
+            continue
 
         quote = val.get("quote") or {}
         fund = val.get("fundamental") or {}
@@ -425,6 +429,10 @@ def stage1_short_filter(
 
     for sym, val in raw_quotes.items():
         clean_sym = sym.replace("/", ".")
+        if clean_sym.upper() in biotech_set:
+            if funnel_tracker:
+                funnel_tracker["rejections"]["biotech_exclusion"] = funnel_tracker["rejections"].get("biotech_exclusion", 0) + 1
+            continue
 
         quote = val.get("quote") or {}
         fund = val.get("fundamental") or {}
@@ -502,10 +510,16 @@ def evaluate_technical_coiling(
     candles: List[Dict[str, Any]],
     spy_20d_return: float,
     lane: str = "BASING",
+    reject_out: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Evaluates 60-200 daily OHLCV bars for Pre-Move Coiling & Relative Strength vs SPY across Basing or Continuation lanes."""
-    if len(candles) < 50:
+    def _rej(reason: str) -> None:
+        if reject_out is not None:
+            reject_out.append(reason)
         return None
+
+    if len(candles) < 50:
+        return _rej("short_history")
 
     df = pd.DataFrame(candles)
     for col in ("open", "high", "low", "close", "volume"):
@@ -520,6 +534,8 @@ def evaluate_technical_coiling(
     last_high = float(highs.iloc[-1])
     last_low = float(lows.iloc[-1])
     last_vol = float(vols.iloc[-1])
+    if not np.isfinite(last_close) or last_close <= 0:
+        return _rej("invalid_price")
 
     # 1. Moving Averages
     ema20 = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
@@ -536,37 +552,37 @@ def evaluate_technical_coiling(
         # Stock was beaten down / in capitulation; price must be stabilizing at or above recent 10-bar swing low
         swing_lo_test = float(lows.iloc[-10:].min()) if len(lows) >= 10 else float(lows.min())
         if last_close < (swing_lo_test * 0.98):
-            return None
+            return _rej("trend_alignment")
     else:
         # Must be above rising 200 SMA (or within 2%)
         if last_close < (sma200 * 0.98):
-            return None
+            return _rej("trend_alignment")
 
         # Disqualify downtrend / relief-bounce traps:
         # Price must not be capped underneath a declining 50 SMA
         if last_close < (sma50 * 0.995):
-            return None
+            return _rej("trend_alignment")
 
         # 20 EMA must be above 50 SMA (bullish moving average alignment; no death crosses)
         if ema20 < (sma50 * 0.985):
-            return None
+            return _rej("trend_alignment")
 
         # 50 SMA must be healthy relative to 200 SMA (Stage 1 base or Stage 2 advance)
         if sma50 < (sma200 * 0.98):
-            return None
+            return _rej("trend_alignment")
 
     # Extension limits (25% for basing, 35% for continuation leaders, up to 45% for unmeasured movers)
     ext_200_pct = (last_close - sma200) / sma200 * 100
     max_ext = 45.0 if lane == "UNMEASURED" else (35.0 if lane == "CONTINUATION" else 25.0)
     if lane != "REVERSAL" and ext_200_pct > max_ext:
-        return None
+        return _rej("extended_200")
 
     # 2. Gate 2: Relative Strength vs SPY over 20 days
     ticker_20d_return = (last_close - float(closes.iloc[-21])) / float(closes.iloc[-21]) if len(closes) >= 21 else 0.0
     relative_strength = ticker_20d_return - spy_20d_return  # Excess return vs SPY
     min_rs = 0.0 if lane in ("CONTINUATION", "UNMEASURED") else (-0.75 if lane == "REVERSAL" else -0.10)
     if relative_strength < min_rs:
-        return None
+        return _rej("rs_lag")
 
     # 3. Support Proximity or Unmeasured Mover Breakout Gate
     dist_ema20_pct = abs(last_close - ema20) / last_close * 100
@@ -586,7 +602,7 @@ def evaluate_technical_coiling(
         move_ok = (move_above_ema20 >= 2.5 or move_3d_pct >= 2.5)
 
         if not (break_20d and rvol_ok and move_ok):
-            return None
+            return _rej("breakout_gate")
     elif lane == "REVERSAL":
         # Reversal & V-Bottom: price holds near recent swing low or lower BB / support
         pass
@@ -595,7 +611,7 @@ def evaluate_technical_coiling(
         near_ema20_lane = dist_ema20_pct <= max_dist and last_close >= (ema20 * 0.985)
         near_sma50_lane = dist_sma50_pct <= max_dist and last_close >= (sma50 * 0.985)
         if not (near_ema20_lane or near_sma50_lane):
-            return None
+            return _rej("support_distance")
 
     # 4. ATR & Bollinger / Keltner Squeeze
     tr1 = highs - lows
@@ -634,7 +650,7 @@ def evaluate_technical_coiling(
 
     # For basing lane, require at least 6.0% headroom to prior 60d resistance
     if lane == "BASING" and headroom_pct < 6.0:
-        return None
+        return _rej("headroom_under_6")
 
     # 8. Revanth Proxy R:R & Dynamic Structural + Vol-Regime Stop (with buffer below support):
     from src.tracking.trade_rules import dynamic_swing_atr_floor
@@ -654,7 +670,7 @@ def evaluate_technical_coiling(
     atrs_up = round(long_risk / atr20, 2) if atr20 > 0 else 0.0
 
     if long_rr < 1.5:
-        return None
+        return _rej("rr_under_1_5")
 
     # CONTINUATION exit target capped at 2.5R. 10-year verbatim IS/OOS: high_60d*1.12 was only reached
     # on 2.5-2.8% of trades (54% expired at the 21-bar timeout); capping the EXIT at 2.5R raised target-hit
@@ -693,24 +709,30 @@ def evaluate_technical_coiling(
     # Strict Quality Gate for Long Basing Setups:
     stage = pine_metrics.get("weinstein_stage")
     if stage is not None and stage in (3, 4) and lane not in ("UNMEASURED", "REVERSAL"):
-        return None  # Stage 4 is a declining falling knife; Stage 3 is topping distribution.
+        return _rej("stage_3_4")  # Stage 4 is a declining falling knife; Stage 3 is topping distribution.
 
     score = pine_metrics.get("priority_score")
     if score is not None and score < 50.0 and lane not in ("UNMEASURED", "REVERSAL"):
-        return None  # Weak setup below conviction threshold.
+        return _rej("score_below_50")  # Weak setup below conviction threshold.
 
     if lane == "REVERSAL":
         p_str = (bull_pattern or "").lower()
         has_rev_pattern = any(k in p_str for k in ("hammer", "harami", "engulfing", "star", "piercing", "doji", "reversal", "coil", "compression"))
-        rsi2_val = pine_metrics.get("connors_rsi_raw") or pine_metrics.get("connors_rsi3") or 50.0
+        _raw_rsi2 = pine_metrics.get("rsi2")
+        if _raw_rsi2 is None:
+            _raw_rsi2 = pine_metrics.get("connors_rsi_raw")
+        if _raw_rsi2 is None:
+            _raw_rsi2 = pine_metrics.get("connors_rsi3")
+        rsi2_val = float(_raw_rsi2) if _raw_rsi2 is not None else 50.0
         is_rsi_os = rsi2_val <= 25.0
         is_rev_zone = (pine_metrics.get("rev_zone_long") or 0.0) >= 2.0 or bool(pine_metrics.get("is_extreme_reversal"))
         if not (has_rev_pattern or is_rsi_os or is_rev_zone):
-            return None
+            return _rej("reversal_no_pattern")
 
 
 
     res = {
+        "bar_close": round(last_close, 2),
         "ema20": round(ema20, 2),
         "sma50": round(sma50, 2),
         "sma200": round(sma200, 2),
@@ -764,15 +786,27 @@ def print_funnel_summary(funnel_tracker: Dict[str, Any]):
     print(f"  Passed Stage 1 Fast Filter:        {sum(stg1.values()):>5}")
     print(f"    - Basing Lane:                   {stg1.get('basing', 0):>5}")
     print(f"    - Continuation Lane:             {stg1.get('continuation', 0):>5}")
+    print(f"    - Reversal Lane:                 {stg1.get('reversal', 0):>5}")
     print(f"    - Unmeasured Mover Lane:         {stg1.get('unmeasured', 0):>5}")
     if stg1.get('short', 0) > 0:
         print(f"    - Short Exhaustion Lane:         {stg1.get('short', 0):>5}")
     print(f"  ---------------------------------------------------------------------------------")
     print(f"  Stage 2 Technical Scanned:         {funnel_tracker.get('stage2_scanned', 0):>5}")
-    print(f"  • Rejected - Technical / MA / R:R: {stg2_rej.get('technical_filter_failed', 0):>5}")
-    print(f"  • Rejected - Data Fetch Error:     {stg2_rej.get('data_error', 0):>5}")
+    if stg2_rej:
+        for reason, cnt in sorted(stg2_rej.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  • Rejected - {reason:<22} {cnt:>5}")
+    else:
+        print(f"  • Rejected - Technical / MA / R:R: {0:>5}")
     print(f"  ---------------------------------------------------------------------------------")
     print(f"  Passed Stage 2 Final Survivors:    {stg2_pass:>5}")
+    short_scanned = funnel_tracker.get("stage2_short_scanned", 0)
+    if short_scanned:
+        short_rej = funnel_tracker.get("stage2_short_rejections", {})
+        print(f"  ---------------------------------------------------------------------------------")
+        print(f"  Stage 2 Short Scanned:             {short_scanned:>5}")
+        for reason, cnt in sorted(short_rej.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  • Short Rej - {reason:<21} {cnt:>5}")
+        print(f"  Passed Stage 2 Short Survivors:    {funnel_tracker.get('stage2_short_passed', 0):>5}")
     print("=" * 95 + "\n")
 
 
@@ -787,13 +821,10 @@ def run_stage2_technical_scan(
     survivors = []
     logger.info(f"Running Stage 2 Technical Compression scan across {len(candidates)} candidates...")
 
-    if funnel_tracker:
-        funnel_tracker["stage2_scanned"] = len(candidates)
-        funnel_tracker["stage2_rejections"] = funnel_tracker.get("stage2_rejections", {})
+    stage2_rej: Dict[str, int] = dict(funnel_tracker.get("stage2_rejections") or {}) if funnel_tracker is not None else {}
 
     def _eval_ticker(cand):
         schwab_sym = cand["schwab_symbol"]
-        clean_sym = cand["symbol"]
         cand_lane = cand.get("lane", "BASING")
         for attempt in range(3):
             try:
@@ -804,36 +835,35 @@ def run_stage2_technical_scan(
                 if r.status_code == 200:
                     data = r.json()
                     candles = data.get("candles") or []
-                    metrics = evaluate_technical_coiling(candles, spy_20d_return, lane=cand_lane)
+                    reasons: List[str] = []
+                    metrics = evaluate_technical_coiling(candles, spy_20d_return, lane=cand_lane, reject_out=reasons)
                     if metrics:
                         cand_copy = dict(cand)
+                        if metrics.get("bar_close") is not None:
+                            cand_copy["quote_price"] = cand_copy.get("price")
+                            cand_copy["price"] = float(metrics["bar_close"])
                         cand_copy.update(metrics)
                         cand_copy["side"] = "LONG"
                         cand_copy["lane"] = cand_lane
-                        return cand_copy
-                    else:
-                        if funnel_tracker:
-                            funnel_tracker["stage2_rejections"]["technical_filter_failed"] = (
-                                funnel_tracker["stage2_rejections"].get("technical_filter_failed", 0) + 1
-                            )
-                        return None
+                        return cand_copy, None
+                    return None, (reasons[0] if reasons else "technical_filter_failed")
             except Exception as e:
                 logger.debug(f"Error fetching candles for {schwab_sym}: {e}")
                 time.sleep(0.5)
-        if funnel_tracker:
-            funnel_tracker["stage2_rejections"]["data_error"] = (
-                funnel_tracker["stage2_rejections"].get("data_error", 0) + 1
-            )
-        return None
+        return None, "data_error"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(_eval_ticker, c): c for c in candidates}
         for future in concurrent.futures.as_completed(futures):
-            res = future.result()
+            res, rej_reason = future.result()
             if res:
                 survivors.append(res)
+            elif rej_reason:
+                stage2_rej[rej_reason] = stage2_rej.get(rej_reason, 0) + 1
 
-    if funnel_tracker:
+    if funnel_tracker is not None:
+        funnel_tracker["stage2_scanned"] = len(candidates)
+        funnel_tracker["stage2_rejections"] = stage2_rej
         funnel_tracker["stage2_passed"] = len(survivors)
 
     # Sort deterministically: Core lane tier (BASING 10y OOS PF 1.45 > CONTINUATION PF 1.21 > shadow)
@@ -930,9 +960,96 @@ def save_survivors_manifest(top_picks: List[Dict[str, Any]], date_str: str) -> P
     return schwab_file
 
 
+_ALL_SURVIVOR_FIELDS = (
+    "lane",
+    "price",
+    "pattern",
+    "squeeze_on",
+    "nr7",
+    "vol_dry",
+    "vol_declining_3d",
+    "weinstein_stage",
+    "priority_score",
+    "priority_tier",
+    "rev_zone_long",
+    "rev_zone_short",
+    "rsi2",
+    "is_extreme_reversal",
+    "pb_funnel",
+    "relative_strength_20d",
+    "rel_20d_vs_spy",
+    "long_rr",
+    "short_rr",
+    "proxy_rr",
+    "support_level",
+    "stop_level",
+    "target_level",
+    "ceiling_level",
+    "atr_pct",
+    "ext_200_pct",
+    "headroom_pct",
+)
+
+
+def save_all_survivors_snapshot(
+    long_survivors: List[Dict[str, Any]],
+    short_survivors: List[Dict[str, Any]],
+    date_str: str,
+) -> Path:
+    """Persist all scored Stage-2 survivors (not capped at top_n) for pattern forward-scoring.
+
+    Merges by (symbol, side) within the date-scoped file so intraday scans preserve earlier hits
+    and a long-only or short-only scan never wipes the other side.
+    """
+    out_dir = config.BASE_DIR / "data" / "raw" / date_str
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snap_file = out_dir / "schwab_survivors_all.json"
+
+    now_iso = datetime.now(ZoneInfo("America/Denver")).isoformat(timespec="seconds")
+    merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    if snap_file.exists():
+        try:
+            existing = json.loads(snap_file.read_text(encoding="utf-8"))
+            if isinstance(existing, list):
+                for row in existing:
+                    if isinstance(row, dict) and row.get("symbol"):
+                        key = (str(row["symbol"]).upper(), str(row.get("side") or "LONG").upper())
+                        merged[key] = row
+        except Exception as e_read:
+            logger.warning(f"Could not read existing {snap_file}; starting fresh: {e_read}")
+
+    incoming = [(p, str(p.get("side") or "LONG").upper()) for p in (long_survivors or [])]
+    incoming += [(p, "SHORT") for p in (short_survivors or [])]
+
+    for p, side in incoming:
+        sym = str(p.get("symbol") or p.get("Ticker") or "").strip().upper()
+        if not sym:
+            continue
+        key = (sym, side)
+        prev = merged.get(key) or {}
+        rec: Dict[str, Any] = {
+            "symbol": sym,
+            "side": side,
+            "scan_date": date_str,
+            "first_seen_at": prev.get("first_seen_at") or now_iso,
+            "captured_at": now_iso,
+        }
+        for field in _ALL_SURVIVOR_FIELDS:
+            rec[field] = p.get(field)
+        merged[key] = rec
+
+    ordered = [merged[k] for k in sorted(merged.keys(), key=lambda ks: (ks[1], ks[0]))]
+    tmp_file = snap_file.with_suffix(".json.tmp")
+    tmp_file.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    os.replace(tmp_file, snap_file)
+    logger.info(f"Saved {len(ordered)} total scored survivors ({len(incoming)} this scan) to {snap_file}")
+    return snap_file
+
+
 def evaluate_short_setup(
     candles: List[Dict[str, Any]],
     spy_ret_20d: Optional[float] = None,
+    reject_out: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Evaluates Mode A (Ceiling Exhaustion) short candidates.
 
@@ -942,8 +1059,13 @@ def evaluate_short_setup(
     shorting has no measured edge in any regime.
     `spy_ret_20d` is retained for signature compatibility (informational only).
     """
-    if len(candles) < 50:
+    def _rej(reason: str) -> None:
+        if reject_out is not None:
+            reject_out.append(reason)
         return None
+
+    if len(candles) < 50:
+        return _rej("short_history")
 
     df = pd.DataFrame(candles)
     for col in ("open", "high", "low", "close", "volume"):
@@ -959,8 +1081,8 @@ def evaluate_short_setup(
     last_high = float(highs.iloc[-1])
     last_low = float(lows.iloc[-1])
     last_vol = float(vols.iloc[-1])
-    if last_close <= 0:
-        return None
+    if not np.isfinite(last_close) or last_close <= 0:
+        return _rej("invalid_price")
 
     ema20 = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
     sma50 = float(closes.rolling(50).mean().iloc[-1])
@@ -982,7 +1104,7 @@ def evaluate_short_setup(
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     atr20 = float(tr.rolling(20).mean().iloc[-1])
     if not (atr20 > 0):
-        return None
+        return _rej("missing_atr")
 
     bb_mid = closes.rolling(20).mean().iloc[-1]
     bb_std = closes.rolling(20).std().iloc[-1]
@@ -1008,7 +1130,7 @@ def evaluate_short_setup(
     rel_20d = (stock_ret_20d - float(spy_ret_20d)) if spy_ret_20d is not None else stock_ret_20d
 
     if not mode_a:
-        return None
+        return _rej("not_mode_a")
 
     ceiling_level = round(high_60d, 2)
     stop_level = round(high_60d * 1.015, 2)
@@ -1017,7 +1139,7 @@ def evaluate_short_setup(
     reward = last_close - target_level
     rr_ratio = round(reward / risk, 1) if risk > 0 and reward > 0 else 1.0
     if rr_ratio < 1.5:
-        return None
+        return _rej("rr_under_1_5")
     posture_prefix = "Ceiling Rejection"
     headroom_out = round(headroom_60d, 1)
 
@@ -1032,13 +1154,14 @@ def evaluate_short_setup(
     stage = pine_metrics.get("weinstein_stage")
     is_extreme = pine_metrics.get("is_extreme_reversal", False)
     if stage == 2 and not is_extreme:
-        return None
+        return _rej("stage_2_not_extreme")
 
     score = pine_metrics.get("priority_score")
     if score is not None and score < 50.0:
-        return None
+        return _rej("score_below_50")
 
     res = {
+        "bar_close": round(last_close, 2),
         "ceiling_level": ceiling_level,
         "headroom_pct": headroom_out,
         "ext_200_pct": round(ext_200_pct, 1),
@@ -1064,14 +1187,15 @@ def evaluate_short_setup(
 def run_stage2_short_scan(
     client, candidates: List[Dict[str, Any]], max_workers: int = 4,
     spy_ret_20d: Optional[float] = None,
+    funnel_tracker: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Pulls historical daily candles for Stage 1 short candidates and scores Mode A ceiling exhaustion."""
     survivors = []
+    short_rej: Dict[str, int] = dict(funnel_tracker.get("stage2_short_rejections") or {}) if funnel_tracker is not None else {}
     logger.info(f"Running Stage 2 Short scan (Ceiling Exhaustion) across {len(candidates)} candidates...")
 
     def _eval_ticker(cand):
         schwab_sym = cand["schwab_symbol"]
-        clean_sym = cand["symbol"]
         for attempt in range(2):
             try:
                 r = client.get_price_history_every_day(schwab_sym)
@@ -1081,23 +1205,34 @@ def run_stage2_short_scan(
                 if r.status_code == 200:
                     data = r.json()
                     candles = data.get("candles") or []
-                    metrics = evaluate_short_setup(candles, spy_ret_20d=spy_ret_20d)
+                    reasons: List[str] = []
+                    metrics = evaluate_short_setup(candles, spy_ret_20d=spy_ret_20d, reject_out=reasons)
                     if metrics:
                         cand_copy = dict(cand)
+                        if metrics.get("bar_close") is not None:
+                            cand_copy["quote_price"] = cand_copy.get("price")
+                            cand_copy["price"] = float(metrics["bar_close"])
                         cand_copy.update(metrics)
-                        return cand_copy
-                    break
+                        return cand_copy, None
+                    return None, (reasons[0] if reasons else "technical_filter_failed")
             except Exception as e:
                 logger.debug(f"Error fetching candles for {schwab_sym}: {e}")
                 time.sleep(0.5)
-        return None
+        return None, "data_error"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(_eval_ticker, c): c for c in candidates}
         for future in concurrent.futures.as_completed(futures):
-            res = future.result()
+            res, rej_reason = future.result()
             if res:
                 survivors.append(res)
+            elif rej_reason:
+                short_rej[rej_reason] = short_rej.get(rej_reason, 0) + 1
+
+    if funnel_tracker is not None:
+        funnel_tracker["stage2_short_scanned"] = len(candidates)
+        funnel_tracker["stage2_short_rejections"] = short_rej
+        funnel_tracker["stage2_short_passed"] = len(survivors)
 
     # Sort deterministically: Priority score > Extreme reversal > Squeeze active > Short R:R
     survivors.sort(
@@ -1804,9 +1939,9 @@ def _run_schwab_pre_move_scan_inner(
     market_tide = check_market_tide(client)
     spy_20d_return = market_tide.get("spy_20d_return", 0.0)
 
-    # Biotech exclusion gate removed (EXCLUDE_BIOTECH was never enabled);
-    # param kept as empty set for filter signature/test compat.
-    biotech_set: set[str] = set()
+    # Exclude Biotechnology / clinical trial stocks across both Stage-1 filters
+    # (universe.py filters profiled biotech; this also catches unprofiled/EXTRA names).
+    biotech_set = load_biotech_exclusion_set()
 
     # 3. Load universe
     tickers = load_schwab_1000_tickers()
@@ -1822,6 +1957,8 @@ def _run_schwab_pre_move_scan_inner(
 
     long_top_picks = []
     short_top_picks = []
+    deduped_longs: List[Dict[str, Any]] = []
+    qualified_shorts: List[Dict[str, Any]] = []
 
     funnel_tracker = {
         "date": date_str,
@@ -1891,9 +2028,19 @@ def _run_schwab_pre_move_scan_inner(
     # PRIME SHORT SCAN
     # =========================================================================
     if scan_mode in ("short", "both"):
-        short_stage1 = stage1_short_filter(raw_quotes, biotech_set, funnel_tracker=funnel_tracker)
+        short_funnel = (
+            {"rejections": {}, "stage1_passed": {"short": 0}}
+            if scan_mode == "both"
+            else funnel_tracker
+        )
+        short_stage1 = stage1_short_filter(raw_quotes, biotech_set, funnel_tracker=short_funnel)
+        if scan_mode == "both":
+            funnel_tracker["short_stage1_rejections"] = short_funnel["rejections"]
+            funnel_tracker["stage1_passed"]["short"] = short_funnel["stage1_passed"].get("short", 0)
         short_survivors = run_stage2_short_scan(
-            client, short_stage1, spy_ret_20d=market_tide.get("spy_20d_return") if isinstance(market_tide, dict) else None
+            client, short_stage1,
+            spy_ret_20d=market_tide.get("spy_20d_return") if isinstance(market_tide, dict) else None,
+            funnel_tracker=funnel_tracker,
         )
         
         # Quality Gate: Never pad with junk or advancing momentum runners
@@ -1937,9 +2084,11 @@ def _run_schwab_pre_move_scan_inner(
 
         save_short_manifest(short_top_picks, date_str)
 
-    # Print and record scan funnel audit
+    # Print and record scan funnel audit + full scored survivor snapshot
     print_funnel_summary(funnel_tracker)
     save_scan_funnel(funnel_tracker, date_str)
+    if deduped_longs or qualified_shorts:
+        save_all_survivors_snapshot(deduped_longs, qualified_shorts, date_str)
 
     # Autonomous Execution Pathway
     if autonomous:

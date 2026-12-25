@@ -25,6 +25,7 @@ class LiveContext:
     social_block: str = ""
     earnings_fact_block: str = ""
     market_events_sections: list = None
+    source_links: list = None
     market_tape: dict = None
     market_tape_block: str = ""
     sec_sections: list = None
@@ -235,12 +236,29 @@ def fetch_live_context(
         fut_events = executor.submit(_fetch_safe, _market_events, date_str, raw_dir)
         fut_tape = executor.submit(_fetch_safe, _market_tape, ticker, raw_dir)
         fut_sec = executor.submit(_fetch_safe, _sec_sections, ticker)
-        fut_macro_ground = executor.submit(
-            _fetch_safe,
-            google_grounding_client.format_grounded_block,
-            "MACRO",
-            f"US Macroeconomic news today {date_str}, including any CPI, NFP, or FOMC data released",
-        )
+        def _macro_grounded_cached() -> str:
+            cache_file = raw_dir.parent / f"_macro_grounded_{date_str}.json" if date_str else None
+            if cache_file and cache_file.exists():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    txt = str(cached.get("text") or "").strip()
+                    if txt and "(unavailable)" not in txt:
+                        return txt
+                except Exception:
+                    pass
+            txt = google_grounding_client.format_grounded_block(
+                "MACRO",
+                f"US Macroeconomic news today {date_str}, including any CPI, NFP, or FOMC data released",
+            )
+            if cache_file and txt and "(unavailable)" not in txt:
+                try:
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_text(json.dumps({"date": date_str, "text": txt}, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+            return txt
+
+        fut_macro_ground = executor.submit(_fetch_safe, _macro_grounded_cached)
 
         ctx.fresh_news = fut_news.result() or "No fresh news could be retrieved via live search."
         av_txt = fut_av.result() or ""
@@ -258,6 +276,13 @@ def fetch_live_context(
 
         event_item = fut_events.result() or {}
         ctx.market_events_sections = _gp.pack_sections([event_item]) if event_item.get("text") else []
+        ctx.source_links = [
+            {"title": c.get("title") or "", "url": c.get("url") or "", "topic": item.get("topic") or ""}
+            for item in [*pack, *([event_item] if isinstance(event_item, dict) else [])]
+            if isinstance(item, dict)
+            for c in (item.get("citations") or [])
+            if isinstance(c, dict) and str(c.get("url") or "").lower().startswith(("https://", "http://"))
+        ]
         from src.logic.deep_research import market_events as _me
 
         ctx.market_tape = fut_tape.result() or {}

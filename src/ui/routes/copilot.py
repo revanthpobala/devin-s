@@ -31,6 +31,23 @@ router = APIRouter(tags=["copilot"])
 from src.ui.services.watchlist_intent import watchlist_query as _watchlist_query
 
 
+_FORCE_LIVE_TOOL_RE = re.compile(
+    r"\b(wrong|wrrong|mistake|missed|why did|what happened|today|latest|news|resign|earnings|yesterday|last week|broke|cross(?:ed)?|trigger(?:ed)?|stop(?:ped)?|target|5m|intraday)\b",
+    re.I,
+)
+_DEFINITION_Q_RE = re.compile(r"^\s*what (?:is|are) (?:a|an|the)\b", re.I)
+
+
+def _should_force_live_tools(question: str, ticker_u: str) -> bool:
+    tk = str(ticker_u or "").strip().upper()
+    if tk in ("", "GENERAL", "AUTO", "NONE", "ALL"):
+        return False
+    q = question or ""
+    if _DEFINITION_Q_RE.search(q):
+        return False
+    return bool(_FORCE_LIVE_TOOL_RE.search(q))
+
+
 def _watchlist_action_answer(question: str) -> Optional[str]:
     """Deterministic Watchlist answer — bypasses the LLM so the rows cannot be hallucinated."""
     filters = _watchlist_query(question)
@@ -728,7 +745,7 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                             {"type": "image_url", "image_url": {"url": req.image_data}}
                         ]
 
-            from src.clients.llm_client import TOOLS, execute_tool_call
+            from src.clients.llm_client import TOOLS, _probe_local_is_glimmer, execute_tool_call
 
             class _MockFunc:
                 def __init__(self, name: str, arguments: str):
@@ -794,7 +811,10 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                         "stream": True,
                     }
                     if not is_openrouter:
-                        create_kwargs["extra_body"] = {"cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}}
+                        _local_extra: Dict[str, Any] = {"cache_prompt": True}
+                        if not _probe_local_is_glimmer():
+                            _local_extra["chat_template_kwargs"] = {"enable_thinking": False}
+                        create_kwargs["extra_body"] = _local_extra
                     else:
                         create_kwargs["extra_body"] = {
                             "include_reasoning": True,
@@ -804,7 +824,17 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
 
                     if turn_tools_enabled:
                         create_kwargs["tools"] = TOOLS
-                        create_kwargs["tool_choice"] = "auto"
+                        if turn == 1 and _should_force_live_tools(question_text, ticker_u):
+                            _live_note = "Verify live bars, prior plan outcome, or fresh news via tools before answering — do not rely on cached report text alone."
+                            if messages and messages[-1].get("role") == "user":
+                                _last_c = messages[-1].get("content")
+                                if isinstance(_last_c, list):
+                                    messages[-1]["content"] = [*_last_c, {"type": "text", "text": _live_note}]
+                                elif isinstance(_last_c, str) and _live_note not in _last_c:
+                                    messages[-1]["content"] = f"{_last_c}\n\n[{_live_note}]"
+                            create_kwargs["tool_choice"] = "required"
+                        else:
+                            create_kwargs["tool_choice"] = "auto"
                     elif not is_openrouter:
                         # On local llama.cpp server, keep tools with tool_choice='none' so the prompt template at token 0 stays identical and prefix cache hits 100%
                         create_kwargs["tools"] = TOOLS
@@ -854,6 +884,15 @@ async def copilot_chat_stream_endpoint(req: CopilotChatRequest, request: Request
                                 stream_response = await _open_stream_with_retries(client, create_kwargs)
                             except Exception:
                                 create_kwargs.pop("extra_body", None)
+                                stream_response = await _open_stream_with_retries(client, create_kwargs)
+                        elif create_kwargs.get("tool_choice") == "required" and any(k in err_s for k in ("400", "404", "tool_choice", "required")):
+                            create_kwargs["tool_choice"] = "auto"
+                            try:
+                                stream_response = await _open_stream_with_retries(client, create_kwargs)
+                            except Exception:
+                                tools_enabled = False
+                                create_kwargs.pop("tools", None)
+                                create_kwargs.pop("tool_choice", None)
                                 stream_response = await _open_stream_with_retries(client, create_kwargs)
                         elif tools_enabled and ("400" in err_s or "tool" in err_s):
                             tools_enabled = False

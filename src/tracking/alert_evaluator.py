@@ -241,7 +241,7 @@ def build_live_market_context(symbol: str) -> Dict[str, Any]:
 
     # 3. Real Options Chain Snippet
     try:
-        oc = fetch_options_chain_tool(symbol)
+        oc = fetch_options_chain_tool(symbol, max_dte=60)
         if oc:
             lines = [l for l in oc.strip().splitlines() if l.strip()]
             context["options_snippet"] = "\n".join(lines[:6])

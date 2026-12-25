@@ -1997,6 +1997,12 @@
           <span id="copilot-float-badge" class="pill cyan" style="font-size:9px; padding:1px 5px; display:none;">FLOATING</span>
         </div>
         <div style="display:flex; align-items:center; gap:5px;" onclick="event.stopPropagation()">
+          <button class="btn-action btn-secondary" id="btn-copilot-chats" onclick="toggleResearchPriorChats(event)" style="padding:2px 7px; font-size:10.5px; display:inline-flex; align-items:center; gap:3px;" title="Browse prior chat sessions for this ticker and continue one">
+            <span>🕘</span> <span>Chats</span>
+          </button>
+          <button class="btn-action btn-secondary" id="btn-copilot-new-chat" onclick="startNewResearchChat(event)" style="padding:2px 7px; font-size:10.5px; display:inline-flex; align-items:center; gap:2px;" title="Start a fresh chat session">
+            <span>✚</span> <span>New</span>
+          </button>
           <button class="btn-action btn-secondary" id="btn-copilot-float" onclick="toggleCopilotFloat(event)" style="padding:2px 7px; font-size:10.5px; display:inline-flex; align-items:center; gap:3px;" title="Float as draggable window (or Dock back to right panel)">
             <span id="copilot-float-btn-icon">🗖</span> <span id="copilot-float-btn-txt">Float</span>
           </button>
@@ -2004,6 +2010,11 @@
             <span>⇥</span> <span>Hide</span>
           </button>
         </div>
+      </div>
+
+      <!-- Prior Chat Sessions Panel (15-day history, per-ticker) -->
+      <div id="research-prior-chats-panel" style="display:none; border-bottom:1px solid var(--border); background:var(--bg-surface); max-height:230px; overflow-y:auto; flex-shrink:0; padding:8px;">
+        <div id="research-prior-chats-list" style="display:flex; flex-direction:column; gap:5px;"></div>
       </div>
 
       <div class="copilot-messages" id="copilot-messages">
@@ -5434,11 +5445,222 @@
       } catch (e) {}
     }
 
+    // ---- Prior Chat Sessions: restore, browse, continue ----
+    const COPILOT_GREETING_HTML = '<div class="chat-bubble chat-assistant">👋 I\'m your Quant Research Copilot. Ask me anything about this ticker\'s arbitration verdict, trade plan, options structure, or risk profile.</div>';
+    let copilotSendStarted = false;
+    let copilotInFlight = 0;
+
+    function formatResearchRelativeTime(isoStr) {
+      if (!isoStr) return '';
+      try {
+        const d = new Date(isoStr);
+        const diffMins = Math.floor((new Date() - d) / 60000);
+        if (diffMins < 1) return 'Just now';
+        if (diffMins < 60) return `${diffMins}m ago`;
+        const diffHours = Math.floor(diffMins / 60);
+        if (diffHours < 24) return `${diffHours}h ago`;
+        const diffDays = Math.floor(diffHours / 24);
+        if (diffDays === 1) return 'Yesterday';
+        if (diffDays < 15) return `${diffDays}d ago`;
+        return d.toLocaleDateString();
+      } catch (e) { return ''; }
+    }
+
+    function sanitizeResearchChatContent(content) {
+      if (!content || typeof content !== 'string') return '';
+      let c = content;
+      c = c.replace(/<!--\s*tools:[\s\S]*?-->/gi, '');
+      c = c.replace(/<think>[\s\S]*?<\/think>/gi, '');
+      c = c.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
+      c = c.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '');
+      c = c.replace(/<function=[\s\S]*?<\/function>/gi, '');
+      c = c.replace(/<parameter=[\s\S]*?<\/parameter>/gi, '');
+      return c.trim();
+    }
+
+    // History sent to the backend: role/content only, no pending placeholders, no tool metadata noise.
+    function cleanResearchHistoryForSend() {
+      return (State.copilotHistory || [])
+        .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content && !m.pending)
+        .map(m => ({ role: m.role, content: sanitizeResearchChatContent(String(m.content)) }))
+        .filter(m => m.content.length > 0);
+    }
+
+    function renderCopilotChatHistory() {
+      const msgs = document.getElementById('copilot-messages');
+      if (!msgs) return;
+      const hist = State.copilotHistory || [];
+      if (!hist.length) {
+        msgs.innerHTML = COPILOT_GREETING_HTML;
+        return;
+      }
+      msgs.innerHTML = hist.map(m => {
+        if (m.role === 'user') {
+          return `<div class="chat-bubble chat-user">${escapeHtml(m.content).replace(/\n/g, '<br/>')}</div>`;
+        }
+        if (m.pending) {
+          return `<div class="chat-bubble chat-assistant"><span style="opacity:0.7; font-style:italic;">${escapeHtml(m.content)}</span></div>`;
+        }
+        return `<div class="chat-bubble chat-assistant">${parseMarkdown(m.content || '')}</div>`;
+      }).join('');
+      msgs.scrollTop = msgs.scrollHeight;
+    }
+
+    function adoptResearchSession(sessionId, messages) {
+      State.copilotSessionId = sessionId;
+      const hist = (messages || []).map(m => ({ role: m.role, content: m.content, date: m.date, created_at: m.created_at }));
+      if (hist.length && hist[hist.length - 1].role === 'user') {
+        // The server keeps generating after you leave the page; if the last turn is still the
+        // question, show a placeholder and pick the answer up from the database when it lands.
+        hist.push({ role: 'assistant', pending: true, content: '⏳ Still generating — the answer will appear here when it finishes.' });
+        pollResearchSessionAnswer(sessionId);
+      }
+      State.copilotHistory = hist;
+      renderCopilotChatHistory();
+    }
+
+    function pollResearchSessionAnswer(sid, tries = 0) {
+      if (tries > 120) return;
+      setTimeout(async () => {
+        if (State.copilotSessionId !== sid) return;
+        if (!(State.copilotHistory || []).some(m => m.pending)) return;
+        // A live send is streaming: defer the adoption (the full thread converges once it completes).
+        if (copilotInFlight > 0) { pollResearchSessionAnswer(sid, tries + 1); return; }
+        try {
+          const res = await fetch(`/api/copilot/chats/history?session_id=${encodeURIComponent(sid)}`);
+          const data = await res.json();
+          const messages = (data && data.messages) || [];
+          if (messages.length && messages[messages.length - 1].role === 'assistant') {
+            State.copilotHistory = messages.map(m => ({ role: m.role, content: m.content, date: m.date, created_at: m.created_at }));
+            renderCopilotChatHistory();
+            return;
+          }
+        } catch (e) { /* retry */ }
+        pollResearchSessionAnswer(sid, tries + 1);
+      }, 3000);
+    }
+
+    async function restoreResearchCopilotChat(force = false) {
+      const sym = (State.ticker || '').trim().toUpperCase();
+      if (!sym) return;
+      try {
+        const res = await fetch(`/api/copilot/chats/history?ticker=${encodeURIComponent(sym)}`);
+        const data = await res.json();
+        const messages = (data && data.messages) || [];
+        if (!messages.length || !data.session_id) return;
+        // Don't clobber a conversation the user started while the restore fetch was in flight
+        // (unless the ticker itself changed — then the old thread is irrelevant anyway).
+        if (!force && (copilotSendStarted || (State.copilotHistory || []).length > 0)) return;
+        adoptResearchSession(data.session_id, messages);
+      } catch (e) {
+        console.debug('Could not restore prior research chat:', e);
+      }
+    }
+
+    async function toggleResearchPriorChats(evt) {
+      if (evt) { evt.stopPropagation(); evt.preventDefault(); }
+      const panel = document.getElementById('research-prior-chats-panel');
+      const listEl = document.getElementById('research-prior-chats-list');
+      if (!panel || !listEl) return;
+      if (panel.style.display !== 'none') {
+        panel.style.display = 'none';
+        return;
+      }
+      panel.style.display = 'block';
+      listEl.innerHTML = '<div style="color:var(--text-muted); font-size:11.5px; text-align:center; padding:10px;">⏳ Loading prior chats...</div>';
+
+      const sym = (State.ticker || '').trim().toUpperCase();
+      let sessions = [];
+      try {
+        const res = await fetch(`/api/copilot/chats/sessions?days=15${sym ? `&ticker=${encodeURIComponent(sym)}` : ''}`);
+        const data = await res.json();
+        sessions = (data && data.sessions) || [];
+      } catch (e) {
+        listEl.innerHTML = `<div style="color:var(--rose); font-size:11.5px; text-align:center; padding:10px;">Failed to load sessions: ${escapeHtml(e.message)}</div>`;
+        return;
+      }
+
+      if (!sessions.length) {
+        listEl.innerHTML = `<div style="color:var(--text-muted); font-size:11.5px; text-align:center; padding:12px;">No prior chats for $${escapeHtml(sym || 'this ticker')} in the last 15 days. Ask a question below to start a thread!</div>`;
+        return;
+      }
+
+      listEl.innerHTML = sessions.map(s => {
+        const isCurrent = s.session_id === State.copilotSessionId;
+        const activeBorder = isCurrent ? 'border:1px solid var(--cyan); background:rgba(6,182,212,0.14);' : 'border:1px solid var(--border); background:var(--bg-subtle);';
+        const promptSnippet = escapeHtml((s.first_prompt || '').slice(0, 75));
+        const timeStr = formatResearchRelativeTime(s.updated_at || s.created_at);
+        const sidEsc = escapeHtml(s.session_id);
+        return `
+          <div style="display:flex; align-items:center; justify-content:space-between; padding:7px 9px; border-radius:6px; ${activeBorder} cursor:pointer; gap:8px;" onclick="selectResearchSession('${sidEsc}')">
+            <div style="display:flex; flex-direction:column; gap:2px; flex:1; min-width:0;">
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span class="pill cyan" style="font-size:9.5px; font-weight:700; padding:1px 5px;">${escapeHtml(s.ticker || 'STOCK')}</span>
+                <span style="font-size:10px; color:var(--text-muted);">${escapeHtml(s.date || '')}</span>
+                <span style="font-size:9.5px; color:var(--emerald); font-weight:600;">${s.message_count || 1} msgs</span>
+                ${isCurrent ? '<span style="font-size:9.5px; color:var(--cyan); font-weight:700;">● ACTIVE</span>' : ''}
+                <span style="font-size:9.5px; color:var(--text-muted); margin-left:auto;">${timeStr}</span>
+              </div>
+              <div style="font-size:11.5px; color:var(--text-main); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500;">
+                ${promptSnippet || 'Chat Session'}
+              </div>
+            </div>
+            <button class="btn-action btn-secondary" onclick="deleteResearchSession('${sidEsc}', event)" style="padding:2px 6px; font-size:10px; color:var(--rose); border-color:rgba(244,63,94,0.3); background:rgba(244,63,94,0.1); flex-shrink:0;" title="Delete session">🗑️</button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function selectResearchSession(sessionId) {
+      try {
+        const res = await fetch(`/api/copilot/chats/history?session_id=${encodeURIComponent(sessionId)}`);
+        const data = await res.json();
+        const messages = (data && data.messages) || [];
+        adoptResearchSession(sessionId, messages);
+        const panel = document.getElementById('research-prior-chats-panel');
+        if (panel) panel.style.display = 'none';
+        showNotification(`💬 Continuing prior chat session (${messages.length} messages loaded)`, 'success');
+      } catch (e) {
+        alert(`Failed to load session: ${e.message}`);
+      }
+    }
+
+    async function deleteResearchSession(sessionId, evt) {
+      if (evt) evt.stopPropagation();
+      if (!confirm('Permanently delete this saved chat session from database?')) return;
+      try {
+        await fetch(`/api/copilot/chats/session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+        if (State.copilotSessionId === sessionId) startNewResearchChat();
+        const panel = document.getElementById('research-prior-chats-panel');
+        if (panel && panel.style.display !== 'none') {
+          panel.style.display = 'none';
+          toggleResearchPriorChats();
+        }
+      } catch (e) {
+        alert(`Delete error: ${e.message}`);
+      }
+    }
+
+    function startNewResearchChat(evt) {
+      if (evt) { evt.stopPropagation(); evt.preventDefault(); }
+      State.copilotSessionId = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+      State.copilotHistory = [];
+      renderCopilotChatHistory();
+      const panel = document.getElementById('research-prior-chats-panel');
+      if (panel) panel.style.display = 'none';
+    }
+
     async function submitCopilotChat() {
       const input = document.getElementById('copilot-input');
       const q = (input.value || '').trim();
       if (!q) return;
       input.value = '';
+      copilotSendStarted = true;
+      // Capture the thread at send time: if the user switches/reset the session mid-stream,
+      // the completion must NOT push this exchange into the newly active thread's history
+      // (the server already saved it to the correct original thread in SQLite).
+      const sidAtSend = State.copilotSessionId;
+      const historyAtSend = cleanResearchHistoryForSend();
 
       // Reset textarea height back to compact if auto-grown
       if (parseInt(input.style.height) > 130 && !localStorage.getItem('research_copilot_input_h')) {
@@ -5459,6 +5681,7 @@
       const bodyEl = streamBubble.querySelector('.copilot-stream-body');
       let streamContent = '';
 
+      copilotInFlight++;
       try {
         const res = await fetch('/api/copilot/chat/stream', {
           method: 'POST',
@@ -5468,8 +5691,8 @@
             prompt: q,
             ticker: State.ticker,
             date: State.date,
-            session_id: State.copilotSessionId,
-            history: State.copilotHistory
+            session_id: sidAtSend,
+            history: historyAtSend
           })
         });
 
@@ -5559,8 +5782,10 @@
         } else if (bodyEl) {
           bodyEl.innerHTML = parseMarkdown(streamContent);
         }
-        State.copilotHistory.push({ role: 'user', content: q });
-        State.copilotHistory.push({ role: 'assistant', content: streamContent });
+        if (State.copilotSessionId === sidAtSend) {
+          State.copilotHistory.push({ role: 'user', content: q });
+          State.copilotHistory.push({ role: 'assistant', content: streamContent });
+        }
 
       } catch (streamErr) {
         // Fallback to non-streaming endpoint
@@ -5573,16 +5798,18 @@
               prompt: q,
               ticker: State.ticker,
               date: State.date,
-              session_id: State.copilotSessionId,
-              history: State.copilotHistory
+              session_id: sidAtSend,
+              history: historyAtSend
             })
           });
           if (fbRes.ok) {
             const fbAns = await fbRes.json();
             const ansText = fbAns.answer || fbAns.response || 'No response';
             streamBubble.innerHTML = parseMarkdown(ansText);
-            State.copilotHistory.push({ role: 'user', content: q });
-            State.copilotHistory.push({ role: 'assistant', content: ansText });
+            if (State.copilotSessionId === sidAtSend) {
+              State.copilotHistory.push({ role: 'user', content: q });
+              State.copilotHistory.push({ role: 'assistant', content: ansText });
+            }
           } else {
             throw new Error(`HTTP ${fbRes.status}`);
           }
@@ -5591,6 +5818,7 @@
         }
       }
       msgs.scrollTop = msgs.scrollHeight;
+      copilotInFlight = Math.max(0, copilotInFlight - 1);
     }
 
     function handleSwitcherKey(e) {
@@ -5712,6 +5940,7 @@
       initToolbarState();
       initCopilotUI();
       parseUrlParams();
+      restoreResearchCopilotChat();
       loadConstituentDatalist();
       loadReportBundle(State.ticker, State.date);
       checkLlmBanner();
@@ -5724,6 +5953,7 @@
         State.explicitTab = false;
         parseUrlParams();
         if (State.ticker !== prevSym || State.date !== prevDt) {
+          if (State.ticker !== prevSym) restoreResearchCopilotChat(true);
           loadReportBundle(State.ticker, State.date);
         } else {
           renderActiveTab();

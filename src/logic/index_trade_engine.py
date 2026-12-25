@@ -21,7 +21,7 @@ import math
 import os
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -47,6 +47,7 @@ EXPIRY_TTL_SEC = 600.0
 LABELS_TTL_SEC = 60.0
 
 MIN_RVOL = 1.2
+MIN_BREAKOUT_RVOL = 1.5  # same-time-of-day impulse on one of the last two completed 5m bars
 MIDDAY_MIN_RVOL = 1.5   # 11:00-14:45 ET quality floor (skills/execution_timing_gates.md rule 4.1 proxy for score>=85)
 MIDDAY_MIN_RR = 2.0
 MIN_RR = 1.5
@@ -111,15 +112,205 @@ def _atr(bars: List[Dict[str, Any]], n: int = 14) -> Optional[float]:
 # ---------------------------------------------------------------- data access
 
 def _m5_bars(sym: str, today_str: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """(today's RTH 5m bars, previous session's RTH 5m bars), oldest first."""
+    """(today's RTH 5m bars, all prior-session RTH 5m bars in the lookback), oldest first."""
     from src.clients.schwab_client import get_intraday_candles
     from src.tracking.candle_service import _normalize_intraday
 
-    raw = _normalize_intraday(get_intraday_candles(sym, frequency=5, lookback_bars=200))
+    raw = _normalize_intraday(get_intraday_candles(sym, frequency=5, lookback_bars=1000, lookback_days=10))
     today_bars = [b for b in raw if b["date"] == today_str and b["session"] == "RTH"]
-    prev_day = max((d for d in {b["date"] for b in raw} if d and d < today_str), default=None)
-    prev_bars = [b for b in raw if b["date"] == prev_day and b["session"] == "RTH"] if prev_day else []
-    return today_bars, prev_bars
+    prior_bars = [b for b in raw if b["date"] and b["date"] < today_str and b["session"] == "RTH"]
+    return today_bars, prior_bars
+
+
+def _completed_5m_bars(bars: List[Dict[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+    """Drop the still-forming 5m bar. Schwab/yfinance `datetime` is the bar start in epoch ms."""
+    cutoff_ms = now.timestamp() * 1000.0
+    out = []
+    for b in bars or []:
+        ms = b.get("datetime")
+        if not ms:
+            out.append(b)  # hand-built/test bars carry no provider timestamp
+            continue
+        try:
+            end_ms = float(ms) + 300000.0
+        except (TypeError, ValueError):
+            out.append(b)
+            continue
+        if end_ms <= cutoff_ms:
+            out.append(b)
+    return out
+
+
+def _bar_minute_of_day(b: Dict[str, Any]) -> Optional[int]:
+    ts = str(b.get("ts") or "")
+    if len(ts) >= 16:
+        try:
+            return int(ts[-5:-3]) * 60 + int(ts[-2:])
+        except ValueError:
+            pass
+    ms = b.get("datetime")
+    if ms:
+        try:
+            dt = datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc).astimezone(ET)
+            return dt.hour * 60 + dt.minute
+        except (TypeError, ValueError, OSError):
+            pass
+    return None
+
+
+def _median(vals: List[float]) -> Optional[float]:
+    xs = []
+    for v in vals or []:
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            continue
+        if x > 0:
+            xs.append(x)
+    xs.sort()
+    n = len(xs)
+    if not n:
+        return None
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
+def _volume_context(today_bars: List[Dict[str, Any]], prior_bars: List[Dict[str, Any]], now: datetime) -> Dict[str, Any]:
+    """Time-of-day volume baseline: cumulative participation plus the latest 5m impulse.
+
+    `rvol` is today's completed-bar cumulative volume divided by the *median* cumulative
+    volume through the same minute across prior sessions. `bar_rvol` is the latest completed
+    5m bar divided by the median volume of that exact minute-of-day. `breakout_rvol` is the
+    best of the last two completed bars, so one opening print cannot validate a later break.
+    """
+    done_today = _completed_5m_bars(today_bars, now)
+    if not done_today:
+        return {}
+    last = done_today[-1]
+    last_min = _bar_minute_of_day(last)
+    if last_min is None:
+        return {}
+
+    by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for b in prior_bars or []:
+        d = b.get("date")
+        if d:
+            by_date.setdefault(d, []).append(b)
+
+    cum_baselines, bar_baselines = [], []
+    profiles: Dict[str, Dict[int, float]] = {}
+    range_profiles: Dict[str, Dict[int, float]] = {}
+    for d, bars in by_date.items():
+        prof: Dict[int, float] = {}
+        rprof: Dict[int, float] = {}
+        for b in bars:
+            m = _bar_minute_of_day(b)
+            try:
+                v = float(b.get("volume") or 0.0)
+                rng = float(b.get("high") or 0.0) - float(b.get("low") or 0.0)
+            except (TypeError, ValueError):
+                v = rng = 0.0
+            if m is not None and v > 0:
+                prof[m] = v
+            if m is not None and rng > 0:
+                rprof[m] = rng
+        if not prof:
+            continue
+        profiles[d] = prof
+        range_profiles[d] = rprof
+        cum = sum(v for m, v in prof.items() if m <= last_min)
+        if cum > 0:
+            cum_baselines.append(cum)
+        if prof.get(last_min):
+            bar_baselines.append(prof[last_min])
+
+    out: Dict[str, Any] = {
+        "volume_bars": len(done_today),
+        "rvol_baseline_sessions": len(cum_baselines),
+    }
+    try:
+        today_cum = sum(float(b.get("volume") or 0.0) for b in done_today)
+        last_vol = float(last.get("volume") or 0.0)
+    except (TypeError, ValueError):
+        return out
+
+    med_cum = _median(cum_baselines)
+    if med_cum:
+        out["rvol"] = round(today_cum / med_cum, 2)
+        out["rvol_baseline_volume"] = int(round(med_cum))
+    med_bar = _median(bar_baselines)
+    if med_bar:
+        out["bar_rvol"] = round(last_vol / med_bar, 2)
+        out["bar_rvol_baseline"] = int(round(med_bar))
+
+    impulse_ratios, long_impulses, short_impulses = [], [], []
+    for tb in done_today[-2:]:
+        m = _bar_minute_of_day(tb)
+        if m is None:
+            continue
+        vals = [prof[m] for prof in profiles.values() if prof.get(m)]
+        med = _median(vals)
+        try:
+            v = float(tb.get("volume") or 0.0)
+            o, h, l, c = (float(tb.get(k) or 0.0) for k in ("open", "high", "low", "close"))
+        except (TypeError, ValueError):
+            continue
+        if not (med and v > 0):
+            continue
+        vratio = v / med
+        impulse_ratios.append(vratio)
+
+        rvals = [prof[m] for prof in range_profiles.values() if prof.get(m)]
+        rmed = _median(rvals)
+        rng = h - l
+        rratio = rng / rmed if rmed else None
+        close_pos = (c - l) / rng if rng > 0 else 0.5
+        directional_range = rratio is not None and rratio >= 1.2
+        if vratio >= MIN_BREAKOUT_RVOL and directional_range:
+            if c > o and close_pos >= 0.65:
+                long_impulses.append(vratio)
+            elif c < o and close_pos <= 0.35:
+                short_impulses.append(vratio)
+    if impulse_ratios:
+        out["breakout_rvol"] = round(max(impulse_ratios), 2)
+    out["long_impulse_rvol"] = round(max(long_impulses), 2) if long_impulses else None
+    out["short_impulse_rvol"] = round(max(short_impulses), 2) if short_impulses else None
+    return out
+
+
+def _annotate_or_event_volume(ev: Dict[str, Any], today_bars: List[Dict[str, Any]],
+                              prior_bars: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Attach same-time-of-day volume ratios to the exact OR break/reclaim/continuation bars."""
+    if not ev or "side" not in ev:
+        return ev or {"state": "NO_BREAK"}
+    minute_vols: Dict[int, List[float]] = {}
+    for b in prior_bars or []:
+        m = _bar_minute_of_day(b)
+        try:
+            v = float(b.get("volume") or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if m is not None and v > 0:
+            minute_vols.setdefault(m, []).append(v)
+    medians = {m: _median(vals) for m, vals in minute_vols.items()}
+    by_ts = {b.get("ts"): b for b in today_bars or [] if b.get("ts")}
+
+    out = dict(ev)
+    for ts_key, out_key in (("break_ts", "break_vol_rvol"),
+                            ("reclaim_ts", "reclaim_vol_rvol"),
+                            ("continuation_ts", "continuation_vol_rvol")):
+        b = by_ts.get(ev.get(ts_key))
+        if not b:
+            continue
+        m = _bar_minute_of_day(b)
+        med = medians.get(m)
+        try:
+            v = float(b.get("volume") or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if med and v > 0:
+            out[out_key] = round(v / med, 2)
+    return out
 
 
 def _yf_daily_bars(sym: str) -> List[Dict[str, Any]]:
@@ -397,6 +588,51 @@ def attach_measurement(plan: Dict[str, Any]) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- structure
 
+def _or_event_state(bars: List[Dict[str, Any]], or_high: Optional[float], or_low: Optional[float],
+                    now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Track the first post-OR close outside the range and whether it failed/reclaimed.
+
+    Pine-level events are close-based: a wick through the level is noise, a close outside
+    starts the break, and a close back inside converts it into a failed break. Once a
+    failed break makes a new extreme, continuation owns the state for the rest of the scan.
+    """
+    out: Dict[str, Any] = {"state": "NO_BREAK"}
+    if now is not None:
+        bars = _completed_5m_bars(bars, now)
+    if not or_high or not or_low or len(bars) <= 3:
+        return out
+    orh, orl = float(or_high), float(or_low)
+    for b in bars[3:]:
+        try:
+            c, h, l = float(b["close"]), float(b["high"]), float(b["low"])
+        except Exception:
+            continue
+        ts = b.get("ts")
+        if "side" not in out:
+            if c < orl:
+                out.update({"state": "BREAKDOWN_OPEN", "side": "SHORT", "level": orl,
+                            "break_close": round(c, 4), "break_ts": ts, "extreme": round(l, 4)})
+            elif c > orh:
+                out.update({"state": "BREAKOUT_OPEN", "side": "LONG", "level": orh,
+                            "break_close": round(c, 4), "break_ts": ts, "extreme": round(h, 4)})
+            continue
+        if out["side"] == "SHORT":
+            if out["state"] == "BREAKDOWN_OPEN":
+                out["extreme"] = round(min(float(out["extreme"]), l), 4)
+                if c >= float(out["level"]):
+                    out.update({"state": "FAILED_BREAKDOWN", "reclaim_close": round(c, 4), "reclaim_ts": ts})
+            elif out["state"] == "FAILED_BREAKDOWN" and c < float(out["extreme"]):
+                out.update({"state": "BREAKDOWN_CONTINUATION", "continuation_close": round(c, 4), "continuation_ts": ts})
+        else:
+            if out["state"] == "BREAKOUT_OPEN":
+                out["extreme"] = round(max(float(out["extreme"]), h), 4)
+                if c <= float(out["level"]):
+                    out.update({"state": "FAILED_BREAKOUT", "reclaim_close": round(c, 4), "reclaim_ts": ts})
+            elif out["state"] == "FAILED_BREAKOUT" and c > float(out["extreme"]):
+                out.update({"state": "BREAKOUT_CONTINUATION", "continuation_close": round(c, 4), "continuation_ts": ts})
+    return out
+
+
 def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dict[str, Any]:
     """5m session structure (30s cache): VWAP, 15m OR, HOD/LOD, RVOL, 15m trend, session EM."""
     hit = _STRUCT_CACHE.get(sym)
@@ -428,17 +664,15 @@ def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dic
         st["last_close"] = round(today_bars[-1]["close"], 4)
         day_range = st["hod"] - st["lod"]
         st["range_pos_pct"] = round(max(0.0, min(100.0, (spot - st["lod"]) / day_range * 100.0)), 1) if day_range > 0 else None
-        st["session_volume"] = int(sum(b["volume"] for b in today_bars))
+        volume_bars = _completed_5m_bars(today_bars, now)
+        st["session_volume"] = int(sum(b["volume"] for b in volume_bars))
         or_bars = today_bars[:3]  # 09:30, 09:35, 09:40 -> OR defined at 09:45 ET
         st["or_defined"] = len(or_bars) >= 3
         st["or_high"] = round(max(b["high"] for b in or_bars), 4) if or_bars else None
         st["or_low"] = round(min(b["low"] for b in or_bars), 4) if or_bars else None
-
-        n = len(today_bars)
-        prev_same = prev_bars[:n]
-        prev_vol = sum(b["volume"] for b in prev_same)
-        if prev_same and prev_vol > 0:
-            st["rvol"] = round(st["session_volume"] / prev_vol, 2)
+        ev = _or_event_state(today_bars, st.get("or_high"), st.get("or_low"), now=now)
+        st["or_event"] = _annotate_or_event_volume(ev, today_bars, prev_bars)
+        st.update(_volume_context(today_bars, prev_bars, now))
 
         closes = [b["close"] for b in today_bars]
         if len(closes) >= 4 and st.get("vwap"):
@@ -449,9 +683,9 @@ def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dic
                 st["trend_15m"] = "DOWN"
             else:
                 st["trend_15m"] = "FLAT"
-        if len(today_bars) >= 6:
-            recent = sum(b["volume"] for b in today_bars[-6:-1]) / 5.0
-            st["vol_expanding"] = bool(recent > 0 and today_bars[-1]["volume"] > 1.2 * recent)
+        if len(volume_bars) >= 6:
+            recent = sum(b["volume"] for b in volume_bars[-6:-1]) / 5.0
+            st["vol_expanding"] = bool(recent > 0 and volume_bars[-1]["volume"] > 1.2 * recent)
         seq_5m = (prev_bars[-12:] if prev_bars else []) + today_bars
         if len(seq_5m) >= 2:
             trs_5m = [
@@ -467,7 +701,9 @@ def _structure(sym: str, now: datetime, spot: float, force: bool = False) -> Dic
     elif hit and hit[1].get("session_date") == today_str and hit[1].get("or_high"):
         # Preserve same-day RTH structure across transient 5m bar timeouts instead of wiping OR/VWAP
         for k in ("vwap", "day_open", "hod", "lod", "last_close", "session_volume", "or_defined",
-                  "or_high", "or_low", "rvol", "trend_15m", "vol_expanding", "atr_5m", "session", "session_date"):
+                  "or_high", "or_low", "or_event", "rvol", "bar_rvol", "breakout_rvol",
+                  "long_impulse_rvol", "short_impulse_rvol",
+                  "rvol_baseline_sessions", "volume_bars", "trend_15m", "vol_expanding", "atr_5m", "session", "session_date"):
             if k in hit[1]:
                 st[k] = hit[1][k]
 
@@ -704,7 +940,10 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
         "verdict": "MEASURED" if measured else "UNMEASURED",
         "conviction": 8 if measured else 4, "state": "WAIT", "side": None,
         "vwap": st.get("vwap"), "or_high": st.get("or_high"), "or_low": st.get("or_low"),
-        "rvol": st.get("rvol"), "time_box": "Flat by 15:45 ET",
+        "rvol": st.get("rvol"), "bar_rvol": st.get("bar_rvol"), "breakout_rvol": st.get("breakout_rvol"),
+        "long_impulse_rvol": st.get("long_impulse_rvol"), "short_impulse_rvol": st.get("short_impulse_rvol"),
+        "rvol_baseline_sessions": st.get("rvol_baseline_sessions"), "volume_bars": st.get("volume_bars"),
+        "time_box": "Flat by 15:45 ET",
         "gex_bias": gx["bias"], "gamma_flip": gx["gamma_flip"],
         "call_wall": gx["call_wall"], "put_wall": gx["put_wall"],
         "kalshi_odds": kalshi_odds,
@@ -833,6 +1072,23 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
                         "option": _intraday_option(sym, "LONG", v_entry, v_t1, v_stop, exp, iv_rank),
                         "why": f"V-shaped recovery reclaim above VWAP ${vwap:.2f} off RSI(2)={float(sw_rsi2):.0f} washout (RVOL {rvol:.1f}x)",
                     }
+        ev = st.get("or_event") or {}
+        if ev.get("state") in ("FAILED_BREAKDOWN", "FAILED_BREAKOUT"):
+            failed_down = ev["state"] == "FAILED_BREAKDOWN"
+            level = float(ev.get("level") or (orl if failed_down else orh))
+            extreme = float(ev.get("extreme") or spot)
+            if failed_down:
+                why = (f"OR low ${level:.2f} broke to ${extreme:.2f} and price reclaimed the level; "
+                       f"the downside break is unconfirmed. Short continuation re-arms only below ${extreme:.2f}; "
+                       f"bounce confirmation is a VWAP reclaim at ${float(vwap):.2f}.")
+            else:
+                why = (f"OR high ${level:.2f} broke to ${extreme:.2f} and price fell back inside; "
+                       f"the upside break is unconfirmed. Long continuation re-arms only above ${extreme:.2f}; "
+                       f"bearish confirmation is losing VWAP at ${float(vwap):.2f}.")
+            return {**base, "state": "WAIT", "setup_type": ev["state"], "or_event": ev,
+                    "confirmation_level": round(float(vwap), 2), "invalidation_level": round(extreme, 2),
+                    "why": why}
+
         fav = gx["tailwind"] if gx["tailwind"] in ("LONG", "SHORT") else ("LONG" if spot >= or_mid else "SHORT")
         trig = round(orh if fav == "LONG" else orl, 2)
         if st.get("atr_5m"):
@@ -861,11 +1117,39 @@ def _intraday_plan(sym: str, spot: float, st: Dict[str, Any], gate: Dict[str, An
     # 2. Outside Opening Range: require RVOL + VWAP alignment
     side = "LONG" if spot > orh else "SHORT"
     base["side"] = side
-    if rvol is None:
-        return {**base, "state": "ARMED", "why": f"OR {side} cross but prior-day RVOL baseline unavailable"}
-    if rvol < gate["min_rvol"]:
+    ev = st.get("or_event") or {}
+    if ev.get("state") in ("FAILED_BREAKDOWN", "FAILED_BREAKOUT") and ev.get("extreme") is not None:
+        extreme = float(ev["extreme"])
+        return {**base, "state": "WAIT", "setup_type": ev["state"], "or_event": ev,
+                "confirmation_level": round(float(vwap), 2), "invalidation_level": round(extreme, 2),
+                "why": (f"Price is retesting the failed OR break, but has not closed a new {'low' if side == 'SHORT' else 'high'} "
+                        f"past ${extreme:.2f}; continuation is still unconfirmed.")}
+    breakout_rvol = st.get("breakout_rvol")
+    impulse_key = "long_impulse_rvol" if side == "LONG" else "short_impulse_rvol"
+    side_impulse = st.get(impulse_key)
+    has_directional_context = "long_impulse_rvol" in st or "short_impulse_rvol" in st
+    if rvol is None and breakout_rvol is None and side_impulse is None:
+        return {**base, "state": "ARMED", "why": f"OR {side} cross but time-of-day RVOL baseline unavailable"}
+    if has_directional_context:
+        impulse_ok = side_impulse is not None
+    elif breakout_rvol is not None:
+        # Legacy/stale structures without range/close-location context keep the coarser proxy.
+        impulse_ok = float(breakout_rvol) >= MIN_BREAKOUT_RVOL
+    else:
+        impulse_ok = False
+    volume_ok = impulse_ok or (
+        not has_directional_context and breakout_rvol is None and rvol is not None and float(rvol) >= gate["min_rvol"]
+    )
+    if not volume_ok:
+        sess = f"session RVOL {float(rvol):.1f}x" if rvol is not None else "session RVOL n/a"
+        if side_impulse is not None:
+            impulse = f"directional impulse RVOL {float(side_impulse):.1f}x"
+        elif breakout_rvol is not None:
+            impulse = f"no directional impulse (best 5m RVOL {float(breakout_rvol):.1f}x)"
+        else:
+            impulse = "directional impulse RVOL n/a"
         return {**base, "state": "ARMED",
-                "why": f"OR {side} cross on weak tape: RVOL {rvol:.1f}x < {gate['min_rvol']}x required"}
+                "why": f"OR {side} cross without volume confirmation: {sess}, {impulse}; need a range/close-confirmed directional impulse >= {MIN_BREAKOUT_RVOL}x"}
 
     vwap_ok = spot > vwap if side == "LONG" else spot < vwap
     if not vwap_ok:
@@ -2031,6 +2315,10 @@ def _plain_english_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
         context.append("Today's expected price move has already been used up, leaving little room for a fresh entry.")
     elif em_used is not None and em_used >= 50.0:
         context.append(f"About {em_used:.0f}% of today's expected price move has already happened, leaving less room for a fresh entry.")
+    if ip.get("setup_type") == "FAILED_BREAKDOWN":
+        context.append("The first opening-range downside break failed and price reclaimed the breakdown level, so downside continuation is not confirmed.")
+    elif ip.get("setup_type") == "FAILED_BREAKOUT":
+        context.append("The first opening-range upside break failed and price fell back inside the range, so upside continuation is not confirmed.")
     cap_verdict = str((cap or {}).get("verdict") or "").upper()
     if (cap or {}).get("direction") == "LONG_BOUNCE":
         context.append("Buyers have stepped in strongly enough to allow a defined-risk bounce.")
@@ -2343,9 +2631,16 @@ def get_index_setup(sym: str, spot: float = 0.0, now: Optional[datetime] = None,
         "vwap": st.get("vwap"),
         "or_high": st.get("or_high"), "or_low": st.get("or_low"),
         "or_defined": bool(st.get("or_defined")),
+        "or_event": st.get("or_event"),
         "hod": st.get("hod"), "lod": st.get("lod"),
         "day_open": st.get("day_open"),
         "rvol": st.get("rvol"),
+        "bar_rvol": st.get("bar_rvol"),
+        "breakout_rvol": st.get("breakout_rvol"),
+        "long_impulse_rvol": st.get("long_impulse_rvol"),
+        "short_impulse_rvol": st.get("short_impulse_rvol"),
+        "rvol_baseline_sessions": st.get("rvol_baseline_sessions"),
+        "volume_bars": st.get("volume_bars"),
         "trend_15m": st.get("trend_15m"),
         "vol_expanding": bool(st.get("vol_expanding")),
         "em": st.get("em"),

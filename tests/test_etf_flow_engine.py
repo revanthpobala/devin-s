@@ -226,6 +226,26 @@ def test_split_index_gamma_is_not_market_wide_downside_expansion():
     assert code == "MIXED_GAMMA" and "SPY SHORT_GAMMA vs QQQ LONG_GAMMA" in txt
 
 
+def test_intraday_or_event_confirms_or_vetoes_downside_expansion():
+    base = {
+        "SPY": {"spot": 720.0, "intraday_gex": {"regime": "SHORT_GAMMA", "gamma_flip": 730.0},
+                "index_setup": {"or_event": {"state": "FAILED_BREAKDOWN"}, "intraday_plan": {"state": "WAIT"}}},
+        "QQQ": {"spot": 645.0, "intraday_gex": {"regime": "SHORT_GAMMA", "gamma_flip": 660.0},
+                "index_setup": {"or_event": {"state": "NO_BREAK"}, "intraday_plan": {"state": "ARMED"}}},
+    }
+    code, txt = etf_flow_engine._classify_intraday_regime(base, spy_chg=-1.0, qqq_chg=-1.0)
+    assert code == "DEFENSIVE_PULLBACK" and "not confirmed" in txt
+
+    # Even a close-based breakdown is not volatility expansion when the break bar is weak.
+    base["SPY"]["index_setup"]["or_event"] = {"state": "BREAKDOWN_OPEN", "break_vol_rvol": 0.52}
+    code, txt = etf_flow_engine._classify_intraday_regime(base, spy_chg=-1.0, qqq_chg=-1.0)
+    assert code == "DEFENSIVE_PULLBACK" and "not confirmed" in txt
+
+    base["SPY"]["index_setup"]["or_event"]["break_vol_rvol"] = 1.8
+    code, txt = etf_flow_engine._classify_intraday_regime(base, spy_chg=-1.0, qqq_chg=-1.0)
+    assert code == "EXPANSION_BEARISH" and "bearish momentum" in txt
+
+
 def test_two_speed_cache_invalidation():
     """Verify flow updates every 60s while GEX reuses cached data up to 180s."""
     mock_quotes_1 = {

@@ -470,7 +470,7 @@ def test_spy_regime_from_closes_and_report_flags(tmp_path, monkeypatch):
 
     # 3. get_report_json backfills flags from watch_levels.json (HTML-escaped) for older dossiers
     monkeypatch.setattr(rr.config, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(rr, "_build_dual_lens_decision", lambda tk, px, wl: {"live_used": px})
+    monkeypatch.setattr(rr, "_build_dual_lens_decision", lambda tk, px, wl, report=None: {"live_used": px})
     d_dir = tmp_path / "reports" / "2026-11-20"
     d_dir.mkdir(parents=True)
     (d_dir / "VICR_report.json").write_text(json.dumps({"ticker": "VICR", "kind": "computed", "as_of": {"close": 50.0}}))

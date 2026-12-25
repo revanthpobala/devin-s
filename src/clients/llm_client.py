@@ -170,10 +170,59 @@ def _is_connection_error(exc: BaseException) -> bool:
 _LOCAL_LLM_CONCURRENCY = max(1, int(getattr(config, "LLM_LOCAL_CONCURRENCY", 3)))
 _local_llm_semaphore = threading.Semaphore(_LOCAL_LLM_CONCURRENCY)
 
+_LOCAL_IS_GLIMMER: bool | None = None
+_LOCAL_IS_GLIMMER_TS: float = 0.0
+_LOCAL_IS_GLIMMER_TTL_S: float = 15.0
+
+
+def _probe_local_is_glimmer() -> bool:
+    """Detect whether the local llama-server is serving Muse Glimmer (vs Qwen etc.)
+    by scanning /v1/models ids+aliases. Cached briefly so model swaps on port 8000
+    take effect without restarting long-lived Python services."""
+    global _LOCAL_IS_GLIMMER, _LOCAL_IS_GLIMMER_TS
+    now = time.monotonic()
+    if _LOCAL_IS_GLIMMER is not None and (now - _LOCAL_IS_GLIMMER_TS) < _LOCAL_IS_GLIMMER_TTL_S:
+        return _LOCAL_IS_GLIMMER
+    try:
+        import httpx
+        import json as _json
+        r = httpx.get(f"{API_URL}/models", timeout=5)
+        r.raise_for_status()
+        _LOCAL_IS_GLIMMER = "glimmer" in _json.dumps(r.json()).lower()
+        _LOCAL_IS_GLIMMER_TS = now
+    except Exception:
+        return bool(_LOCAL_IS_GLIMMER)
+    return _LOCAL_IS_GLIMMER
+
 
 def _wait_for_spare_slot(max_wait_s: float = 90.0) -> None:
     """No slot reserved for chat: all 3 GPU slots serve research (2 Deep + 1 Local, or 3 Local when Deep is empty)."""
     return
+
+
+def _local_slots_idle(timeout_s: float = 2.0) -> bool:
+    """True when the local llama-server /slots endpoint responds with 0 processing slots."""
+    try:
+        import httpx
+
+        root = API_URL.rstrip("/").removesuffix("/v1")
+        r = httpx.get(f"{root}/slots", timeout=timeout_s)
+        r.raise_for_status()
+        slots = r.json()
+        return isinstance(slots, list) and bool(slots) and not any(s.get("is_processing") for s in slots if isinstance(s, dict))
+    except Exception:
+        return False
+
+
+def should_use_local_judge(force_remote: bool = False) -> bool:
+    """Route arbitration to local GPU when forced or when llama-server is reachable and idle."""
+    if force_remote or cloud_mode():
+        return False
+    if os.getenv("FORCE_LOCAL_JUDGE", "0").lower() in ("1", "true", "yes") or os.getenv("FORCE_LOCAL_WRITER", "0").lower() in ("1", "true", "yes"):
+        return True
+    if os.getenv("LOCAL_JUDGE_WHEN_IDLE", "1").lower() in ("0", "false", "no"):
+        return False
+    return _local_slots_idle()
 
 
 # llama-server with -kvu shares ONE KV cache across all slots: when the in-flight requests together pass -c,
@@ -723,7 +772,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_options_chain",
-            "description": "Fetches live options chain data with unified CALL and PUT quotes, bid/ask spreads, mids, and Greeks across liquid near-the-money strikes in a single call. Default direction is 'BOTH'.",
+            "description": "Fetches live options chain data (Schwab primary) with unified CALL and PUT quotes, bid/ask spreads, mids, and Greeks. Returns front + ~35 DTE + 6-12M LEAPS + 1.5-3Y LEAPS (2028/2029) when present in range, with 0.60-0.85 |delta| ITM strikes included for >=180 DTE, or pass exact `expiration` ('YYYY-MM-DD') for one specific date.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -750,7 +799,11 @@ TOOLS = [
                     },
                     "max_dte": {
                         "type": "integer",
-                        "description": "Maximum days to expiry (default 120, or 365-730 for long-term LEAPS)",
+                        "description": "Maximum days to expiry (default 300; pass 800-1100 to compare 2027 vs 2028/2029 LEAPS — auto-widens strike window to 0.65-1.35x spot for >=180 DTE)",
+                    },
+                    "expiration": {
+                        "type": "string",
+                        "description": "Optional exact expiration date (YYYY-MM-DD) to fetch that single chain from Schwab (e.g. '2027-01-22' or '2027-06-17').",
                     },
                 },
                 "required": ["ticker"],
@@ -823,7 +876,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "run_quantitative_plugin",
-            "description": "Runs a specialized quantitative market analytics plugin ('order_flow', 'earnings_history', 'squeeze_expansion', 'htf_confluence', 'candlestick_patterns', 'tastytrade_volatility', 'schwab_analytics', or 'all') on the trailing 1-year data and Data Window.",
+            "description": "Runs a specialized quantitative market analytics plugin ('order_flow', 'earnings_history', 'squeeze_expansion', 'htf_confluence', 'candlestick_patterns', 'tastytrade_volatility', 'schwab_analytics', 'valuation', 'grounded_search', or 'all') on the trailing 1-year data and Data Window.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -833,8 +886,8 @@ TOOLS = [
                     },
                     "plugin_name": {
                         "type": "string",
-                        "enum": ["all", "order_flow", "earnings_history", "squeeze_expansion", "htf_confluence", "candlestick_patterns", "tastytrade_volatility", "schwab_analytics", "options_skew_gex", "monte_carlo"],
-                        "description": "The specific analytics plugin to execute. Use 'options_skew_gex' for Net Dealer Gamma Exposure (GEX), 25-delta skew, call/put walls, and gamma flip; 'schwab_analytics' for active broker holdings & 90d unusual options sweeps; 'tastytrade_volatility' for IV Rank and borrow rates; 'monte_carlo' for 20,000-path simulation.",
+                        "enum": ["all", "order_flow", "earnings_history", "squeeze_expansion", "htf_confluence", "candlestick_patterns", "tastytrade_volatility", "schwab_analytics", "options_skew_gex", "monte_carlo", "valuation"],
+                        "description": "The specific analytics plugin to execute. Use 'grounded_search' for free web + Alpaca/Finnhub news grounding with local citations; 'valuation' for SEC XBRL core EPS/P/E, reverse-DCF implied 5Y growth, Bear/Base/Bull fair value, and 20%-discount buy price; 'options_skew_gex' for Net Dealer Gamma Exposure (GEX), 25-delta skew, call/put walls, and gamma flip; 'schwab_analytics' for active broker holdings & 90d unusual options sweeps; 'tastytrade_volatility' for IV Rank and borrow rates; 'monte_carlo' for 20,000-path simulation.",
                     },
                 },
                 "required": ["ticker"],
@@ -1538,9 +1591,13 @@ def run_quantitative_plugin_tool(ticker: str, plugin_name: str = "all", date_str
         p_key = "schwab_analytics"
     elif p_key in ("options_skew_gex", "skew_gex", "gex", "gamma", "options_gex", "options_skew", "options_skew_gex_plugin"):
         p_key = "options_skew_gex"
+    elif p_key in ("valuation", "fair_value", "dcf", "valuation_plugin"):
+        p_key = "valuation"
+    elif p_key in ("grounded", "web_grounding", "grounded_search", "grounded_search_plugin", "search_ground"):
+        p_key = "grounded_search"
 
     if not csv_path.exists():
-        if p_key in ("options_skew_gex", "tastytrade_volatility", "schwab_analytics"):
+        if p_key in ("options_skew_gex", "tastytrade_volatility", "schwab_analytics", "valuation", "grounded_search"):
             df = pd.DataFrame()
             dw = {}
         else:
@@ -3101,6 +3158,7 @@ def _build_client_and_model(use_openrouter: bool, model: str | None = None):
                 pool=10.0,
             ),
         )
+        _probe_local_is_glimmer()
         try:
             models = client.models.list()
             model = models.data[0].id
@@ -3158,6 +3216,7 @@ def _build_client_and_model(use_openrouter: bool, model: str | None = None):
         api_key="sk-no-key-required",
         timeout=600,
     )
+    _probe_local_is_glimmer()
     try:
         models = client.models.list()
         model = models.data[0].id
@@ -3265,7 +3324,21 @@ def query_local_llm(
             extra_body = kwargs.setdefault("extra_body", {})
             extra_body["cache_prompt"] = True
             template_kwargs = {}
-            if disable_thinking:
+            _model_l = (model or "").lower()
+            _is_glimmer = (
+                _probe_local_is_glimmer()
+                or "glimmer" in _model_l
+                or os.getenv("LOCAL_LLM_IS_GLIMMER", "").lower() in ("1", "true", "yes")
+            )
+            if _is_glimmer:
+                # Muse Glimmer template uses named reasoning_effort levels
+                # (low/medium/high/xhigh) — Qwen's enable_thinking is ignored.
+                # "none"/disable maps to "low" (the minimum; cannot fully disable).
+                if reasoning_effort and reasoning_effort != "none":
+                    template_kwargs["reasoning_effort"] = reasoning_effort
+                elif disable_thinking or reasoning_effort == "none":
+                    template_kwargs["reasoning_effort"] = "low"
+            elif disable_thinking:
                 template_kwargs["enable_thinking"] = False
             if template_kwargs:
                 extra_body["chat_template_kwargs"] = template_kwargs

@@ -199,6 +199,47 @@ def record_index_trade_to_audit(sym: str, today: str, setup: Dict[str, Any], pla
         return False
 
 
+def record_covered_call_to_audit(sym: str, today: str, spot: float, cc: Dict[str, Any]) -> bool:
+    """Persist an auto-suggested COVERED_CALL ticket into `suggested_trades_audit` so option_quote_log
+    marks it daily and evaluate_all_suggested_trades scores it from suggestion-time credit to expiry."""
+    if not isinstance(cc, dict) or str(cc.get("structure") or "").upper() != "COVERED_CALL":
+        return False
+    strike = float(cc.get("short_strike") or 0.0)
+    exp = str(cc.get("expiration") or "")[:10]
+    credit = float(cc.get("mid_credit") or 0.0)
+    if not sym or strike <= 0 or not exp or credit <= 0 or spot <= 0:
+        return False
+
+    from src.tracking.watch_manager import init_watch_db
+    init_watch_db()
+    contracts = max(1, int(cc.get("contracts") or 1))
+    lbl = f"COVERED CALL ({strike:g}C · {exp} · {contracts}x)"
+    try:
+        with _db_lock:
+            with _get_connection() as conn:
+                conn.cursor().execute(
+                    """
+                    INSERT INTO suggested_trades_audit (
+                        ticker, date, side, trade_type, trade_structure, trade_label,
+                        entry_type, entry_price, entry_zone_low, entry_zone_high,
+                        tactical_stop, target_1, target_2, options_expiration,
+                        long_strike, short_strike, target_debit, max_profit, max_loss,
+                        last_price, distance_to_entry_pct, status, is_primary, vehicle_tier, created_at
+                    ) VALUES (?, ?, 'LONG', 'INCOME', 'COVERED_CALL', ?, 'INCOME_ENTRY', ?, ?, ?, 0.0, 0.0, 0.0, ?, NULL, ?, ?, ?, 0.0, ?, 0.0, 'IN_TRADE', 0, 'income_digest', ?)
+                    ON CONFLICT(ticker, date, trade_type, trade_structure) DO NOTHING
+                    """,
+                    (
+                        sym.upper(), today, lbl, spot, spot, spot, exp,
+                        strike, credit, round(credit * _MULTIPLIER, 2), spot, _now_iso(),
+                    ),
+                )
+                conn.commit()
+        return True
+    except Exception as e:
+        logger.debug(f"[{sym}] record_covered_call_to_audit skipped: {e}")
+        return False
+
+
 _EXPIRY_CLOSE_MEMO: Dict[tuple, Optional[float]] = {}
 
 
@@ -707,7 +748,7 @@ def sync_suggested_trades_from_watch_targets(ticker: Optional[str] = None) -> in
                 alt = raw.get("option_alternative") or (raw.get("ticket") or {}).get("option_alternative") or {}
                 menu_items = [
                     (tier, om[tier]) for tier in
-                    ("tactical_spread", "leaps", "income_or_csp", "covered_call")
+                    ("tactical_spread", "leaps", "income_or_csp", "covered_call", "weekly_covered_call")
                     if isinstance(om.get(tier), dict)
                     and str(om[tier].get("structure") or "").upper() not in ("", "NONE")
                 ]
@@ -1211,7 +1252,8 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         else:
             risk_amt = None
 
-        was_filled = bool(eval_res.get("was_filled")) or (str(t.get("status") or "").upper() == "IN_TRADE")
+        is_cc_overwrite = is_income and struct.startswith("COVERED_CALL")
+        was_filled = is_cc_overwrite or bool(eval_res.get("was_filled")) or (str(t.get("status") or "").upper() == "IN_TRADE")
         if was_filled and status in ("IN_TRADE", "IN_ZONE") and not is_dr_vertical and not is_leaps and not is_income and spot > 0:
             if stop > 0 and ((side == "LONG" and spot <= stop) or (side == "SHORT" and spot >= stop)):
                 status = "STOP_BREACHED"
@@ -1273,7 +1315,8 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
             elif buyback is not None and credit > 0:
                 gain = credit - buyback
                 captured = round(100.0 * gain / credit, 1) if credit else 0.0
-                if captured >= 50.0:
+                btc_pct = 75.0 if is_cc_overwrite else 50.0
+                if captured >= btc_pct:
                     status = "TARGET_HIT"
                 elif captured <= -100.0 or (status in ("STOP_BREACHED", "STOPPED", "GAP_STOP") and captured < 0):
                     status = "STOP_BREACHED"

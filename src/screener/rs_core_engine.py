@@ -219,7 +219,13 @@ def _sub_industry_clusters(leaders: List[Dict[str, Any]], sale: List[Dict[str, A
         sub_map = _gics_sub_industry_map()
     except Exception:
         sub_map = {}
-    pool = list(leaders or []) + list(sale or [])
+    seen_tk = set()
+    pool = []
+    for item in list(leaders or []) + list(sale or []):
+        tk = str(item.get("ticker") or "").upper()
+        if tk and tk not in seen_tk:
+            seen_tk.add(tk)
+            pool.append(item)
 
     def _bucket(level: str) -> List[Dict[str, Any]]:
         groups: Dict[str, List[Dict[str, Any]]] = {}

@@ -132,10 +132,10 @@ def test_tier_aware_slot_constants_and_counts(tmp_path, monkeypatch):
         _score_and_sort_queued_jobs,
     )
 
-    assert MAX_CONCURRENT_FULL == 1
-    assert MAX_CONCURRENT_MID == 1
+    assert MAX_CONCURRENT_FULL == 2
+    assert MAX_CONCURRENT_MID == 2
     assert MAX_CONCURRENT_LOCAL == 3
-    assert MAX_CONCURRENT_DEEP == 1
+    assert MAX_CONCURRENT_DEEP == 2
 
 
 def test_qbf_exempt_from_falling_knife_penalty_and_idle_queue_fixes(tmp_path, monkeypatch):
@@ -340,6 +340,34 @@ def test_idle_gpu_backfill_prioritizes_ready_pass_and_schwab_holdings(tmp_path, 
         conn.commit()
     r2 = backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
     assert len(r2) == 1 and r2[0]["ticker"] == "NVDA" and r2[0]["tier"] == "MID"
+
+    # 5. Priority 4: ignores local_only rows in already_today, skips biotech (hardcoded & profiles.json),
+    #    picks survivors.json first then schwab_survivors_all.json by (pb_funnel, priority_score).
+    raw_today = tmp_path / "data" / "raw" / today_str
+    raw_today.mkdir(parents=True, exist_ok=True)
+    (raw_today / "survivors.json").write_text(json.dumps([{"Ticker": "MRNA"}, {"Ticker": "MU"}]), encoding="utf-8")
+    (raw_today / "schwab_survivors_all.json").write_text(json.dumps([
+        {"symbol": "IONS", "pb_funnel": True, "priority_score": 90.0, "proxy_rr": 4.0},
+        {"symbol": "DELL", "pb_funnel": True, "priority_score": 60.0, "proxy_rr": 2.5},
+    ]), encoding="utf-8")
+    univ_dir = tmp_path / "data" / "universe"
+    univ_dir.mkdir(parents=True, exist_ok=True)
+    (univ_dir / "profiles.json").write_text(json.dumps({"IONS": [0, {"industry": "Biotechnology"}]}), encoding="utf-8")
+    with get_db() as conn:
+        conn.cursor().execute("UPDATE active_research_jobs SET status = 'COMPLETED'")
+        conn.cursor().execute(
+            "INSERT INTO active_research_jobs (job_id, ticker, mode, tier, stage, status, started_at, target_date) "
+            "VALUES ('auto-MU', 'MU', 'local_only', 'MID', 'LOCAL_DONE', 'COMPLETED', ?, ?)",
+            (f"{today_str}T10:00:00+00:00", today_str),
+        )
+        conn.commit()
+    r3 = backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
+    assert len(r3) == 1 and r3[0]["ticker"] == "MU" and r3[0]["mode"] == "full"
+    with get_db() as conn:
+        conn.cursor().execute("UPDATE active_research_jobs SET status = 'COMPLETED'")
+        conn.commit()
+    r4 = backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
+    assert len(r4) == 1 and r4[0]["ticker"] == "DELL" and r4[0]["mode"] == "full"
 
 
 

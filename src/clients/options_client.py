@@ -166,27 +166,70 @@ def _render_chain(ticker, grid, all_expiries, direction, explicit_exp, spot, sou
     if sink is not None and grid:
         sink.update(grid=grid, spot=spot, source=source)
     if not grid:
-        logger.warning(f"[{ticker}] {source} chain came back empty after parsing.")
+        logger.debug(f"[{ticker}] {source} chain came back empty after parsing.")
         return None
 
-    # Filter expiries: pick the front 1-2 standard expiries unless explicit_exp is given
+    # Filter expiries: exact match (or closest within the fetched window) when explicit_exp is
+    # given; otherwise pick up to 4 spanning expiries (front, ~35 DTE, 6-12M LEAPS, 1.5-3Y LEAPS).
     sorted_exp = sorted(list(all_expiries))
-    if explicit_exp and explicit_exp in all_expiries:
-        selected_exp = [explicit_exp]
+    if not sorted_exp:
+        return None
+    exp_dte = {}
+    for v in grid.values():
+        exp_dte.setdefault(v["exp"], int(v.get("dte") or 0))
+    exp_clean = str(explicit_exp).strip()[:10] if explicit_exp else None
+    if exp_clean and exp_clean in all_expiries:
+        selected_exp = [exp_clean]
+    elif exp_clean:
+        try:
+            target_d = date.fromisoformat(exp_clean)
+            selected_exp = [min(sorted_exp, key=lambda e: abs((date.fromisoformat(e) - target_d).days))]
+        except ValueError:
+            selected_exp = sorted_exp[:2]
     else:
-        selected_exp = sorted_exp[:2]
+        picks = [sorted_exp[0]]
+        tac = [e for e in sorted_exp if 28 <= exp_dte.get(e, 0) <= 50]
+        if tac:
+            t_pick = min(tac, key=lambda e: abs(exp_dte.get(e, 0) - 35))
+            if t_pick != sorted_exp[0]:
+                picks.append(t_pick)
+            elif len(sorted_exp) > 1:
+                picks.append(sorted_exp[1])
+        elif len(sorted_exp) > 1:
+            picks.append(sorted_exp[1])
+        leaps_1y = [e for e in sorted_exp if 180 <= exp_dte.get(e, 0) <= 420]
+        if leaps_1y:
+            picks.append(min(leaps_1y, key=lambda e: abs(exp_dte.get(e, 0) - 270)))
+        leaps_far = [e for e in sorted_exp if exp_dte.get(e, 0) >= 450]
+        if leaps_far:
+            picks.append(min(leaps_far, key=lambda e: abs(exp_dte.get(e, 0) - 730)))
+        selected_exp = sorted(set(picks))
 
 
-    # Build rows for selected expiries, prioritizing strikes nearest spot
+    # Build rows per expiry: short-dated keeps 12 strikes nearest spot; LEAPS (>=180 DTE)
+    # blends ATM + ITM strikes near 0.60-0.85 |delta| so 2027 vs 2028/2029 LEAPS are comparable.
     final_rows = []
     for exp in selected_exp:
         exp_rows = [v for v in grid.values() if v["exp"] == exp]
-        if spot:
-            exp_rows.sort(key=lambda r: abs(r["strike"] - spot))
+        by_spot = sorted(exp_rows, key=lambda r: abs(r["strike"] - spot)) if spot else sorted(exp_rows, key=lambda r: r["strike"])
+        if exp_dte.get(exp, 0) >= 180 and len(exp_rows) > 12:
+            chosen, seen_k = [], set()
+            def _add(row):
+                if row["strike"] not in seen_k and len(chosen) < 12:
+                    chosen.append(row)
+                    seen_k.add(row["strike"])
+            for td in (0.85, 0.80, 0.70, 0.60):
+                cands_c = [r for r in exp_rows if isinstance((r.get("calls") or {}).get("delta"), (int, float))]
+                if cands_c:
+                    _add(min(cands_c, key=lambda r: abs(float(r["calls"]["delta"]) - td)))
+                cands_p = [r for r in exp_rows if isinstance((r.get("puts") or {}).get("delta"), (int, float))]
+                if cands_p:
+                    _add(min(cands_p, key=lambda r: abs(abs(float(r["puts"]["delta"])) - td)))
+            for r in by_spot:
+                _add(r)
+            exp_rows = chosen
         else:
-            exp_rows.sort(key=lambda r: r["strike"])
-        # Cap to top 12 most liquid/relevant strikes per expiry
-        exp_rows = exp_rows[:12]
+            exp_rows = by_spot[:12]
         exp_rows.sort(key=lambda r: r["strike"])
         final_rows.extend(exp_rows)
 
@@ -467,7 +510,7 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
         schwab_sym = _to_schwab(ticker)
         min_d = max(int(intent.get("min_dte", 14)), 0)
         max_d = max(int(intent.get("max_dte", 120)), min_d)
-        s_count = 60 if min_d == max_d else 40
+        s_count = 60 if (min_d == max_d or max_d >= 180) else 40
         import concurrent.futures
         def _call_schwab_chain():
             # Schwab /chains rejects fromDate <= today with HTTP 400 (see schwab_client.py:559);
@@ -482,7 +525,7 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
             return client.get_option_chain(schwab_sym, **kw)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            r = ex.submit(_call_schwab_chain).result(timeout=2.5)
+            r = ex.submit(_call_schwab_chain).result(timeout=5.0)
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
         if r.status_code != 200:
@@ -770,7 +813,7 @@ def fetch_options_chain_tool(
     strike_low: float = None,
     strike_high: float = None,
     min_dte: int = 14,
-    max_dte: int = 120,
+    max_dte: int = 300,
     expiration: Optional[str] = None,
     **kwargs,
 ) -> Optional[str]:
@@ -812,10 +855,11 @@ def fetch_options_chain_tool(
             except Exception:
                 spot = None
         if spot:
+            lo_mult, hi_mult = (0.65, 1.35) if int(max_dte or 0) >= 180 else (0.88, 1.12)
             if strike_low is None:
-                strike_low = round(spot * 0.88, 2)
+                strike_low = round(spot * lo_mult, 2)
             if strike_high is None:
-                strike_high = round(spot * 1.12, 2)
+                strike_high = round(spot * hi_mult, 2)
 
     intent = {
         "direction": direction,

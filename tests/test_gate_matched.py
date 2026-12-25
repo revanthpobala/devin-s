@@ -41,3 +41,15 @@ def test_missing_horizons_skipped():
 def test_matched_diff_read_uses_the_shared_bars():
     out = _gate_matched(_rows())  # 12 matched dates: below MIN_READ=30, so not readable however clean the diff
     assert out["matched_diff"]["n_dates"] == 12 and out["matched_diff"]["read"] is False
+
+
+def test_gate_matched_mirrors_short_alpha():
+    rows = [
+        {"ticker": "SH1", "date": "2026-10-01", "gate": "PASS", "side": "SHORT", "h10": -0.05, "s10": 0.01},
+        {"ticker": "LG1", "date": "2026-10-01", "gate": "REJECTED_BY_GATE", "side": "LONG", "h10": -0.01, "s10": 0.01},
+    ]
+    out = _gate_matched(rows)
+    # SHORT alpha = s10 - h10 = +0.06; LONG alpha = h10 - s10 = -0.02; diff = +0.08
+    assert round(out["pass"]["mean"], 4) == 0.06
+    assert round(out["rejected"]["mean"], 4) == -0.02
+    assert round(out["matched_diff"]["mean"], 4) == 0.08

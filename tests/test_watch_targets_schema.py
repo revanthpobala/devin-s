@@ -236,3 +236,39 @@ def test_the_two_new_tables_are_part_of_the_schema(watch_db):
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     for expected in ("tracked_universe", "watch_targets_backup_placeholders"):
         assert expected in tables, f"{expected} missing from init_watch_db()"
+
+
+def test_upsert_preserves_in_trade_levels_on_skip_overwrite(watch_db):
+    wm.upsert_watch_target({
+        "ticker": "NVDA", "date": "2026-12-18", "verdict": "ENTER", "conviction": 8,
+        "actionable": True, "side": "LONG", "status": "IN_TRADE",
+        "shares_plan": {
+            "side": "LONG", "entry_type": "LIMIT", "entry_zone_low": 130.0,
+            "entry_zone_high": 132.0, "tactical_stop": 126.0, "target_1": 144.0, "target_2": 150.0,
+        },
+        "keep": True,
+    })
+    with _get_connection() as conn:
+        before = dict(conn.execute("SELECT * FROM watch_targets WHERE ticker='NVDA'").fetchone())
+    wm.upsert_watch_target({
+        "ticker": "NVDA", "date": "2026-12-20", "verdict": "CASH_SKIP", "conviction": 2,
+        "actionable": False, "side": "SHORT", "status": "SKIPPED_NO_PLAN",
+        "shares_plan": {
+            "side": "SHORT", "entry_type": "NO_ENTRY", "entry_zone_low": 0.0,
+            "entry_zone_high": 0.0, "tactical_stop": 0.0, "target_1": 0.0, "target_2": 0.0,
+        },
+        "keep": False,
+    })
+    with _get_connection() as conn:
+        row = dict(conn.execute("SELECT * FROM watch_targets WHERE ticker='NVDA'").fetchone())
+    assert row["status"] == "IN_TRADE"
+    assert row["date"] == "2026-12-18"
+    assert row["verdict"] == "ENTER"
+    assert row["side"] == "LONG"
+    assert row["entry_zone_low"] == 130.0
+    assert row["tactical_stop"] == 126.0
+    assert row["target_1"] == 144.0
+    assert row["conviction"] == 8
+    assert row["actionable"] == before["actionable"]
+    assert '"keep": true' in row["raw_json"].lower()
+

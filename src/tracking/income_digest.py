@@ -66,6 +66,7 @@ class IncomeSignal:
     blocked: bool = False
     reasons: List[str] = None
     live_ticket: Optional[str] = None
+    live_cc: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         if self.reasons is None:
@@ -205,6 +206,7 @@ def enrich_income_with_live_chains(
             )
             if cc.get("structure") == "COVERED_CALL" and cc.get("summary"):
                 sig.live_ticket = cc["summary"]
+                sig.live_cc = cc
         except Exception as ce:
             logger.debug(f"[{sig.ticker}] live income ticket skipped: {ce}")
 
@@ -667,6 +669,17 @@ def run_digest(
 
     income_signals = collect_income(onsets, holdings=holdings)
     enrich_income_with_live_chains(income_signals)
+    income_audited: List[str] = []
+    for sig in income_signals:
+        if sig.blocked or not sig.live_cc:
+            continue
+        try:
+            from src.tracking.suggested_trades_auditor import record_covered_call_to_audit
+
+            if record_covered_call_to_audit(sig.ticker, date, float(sig.close or 0.0), sig.live_cc):
+                income_audited.append(sig.ticker)
+        except Exception as ae:
+            logger.debug(f"[{sig.ticker}] covered call audit persist skipped: {ae}")
     # Only deliver out-of-window when the digest itself is actually due.
     after_close = is_digest_time()
     income_pushed = fire_income(income_signals, date, force=after_close) if notify_enabled else []
@@ -689,6 +702,7 @@ def run_digest(
         "non_pb_onsets": [c["ticker"] for c in entry["digest_candidates"] if not c.get("pb")],
         "income_candidates": [s.ticker for s in income_signals],
         "income_blocked_climax": [s.ticker for s in income_signals if s.blocked],
+        "income_audited": income_audited,
         "income_pushed": income_pushed,
         "digest_sent": digest_sent,
         "after_close": after_close,

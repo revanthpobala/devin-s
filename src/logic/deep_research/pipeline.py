@@ -978,7 +978,7 @@ def run_deep_research(
                 logger.info(f"[{ticker}] Model A/B predate the current Data Window scrape; re-running them instead of reusing.")
                 has_valid_dual = needs_arb_only = False
 
-            if needs_arb_only and not os.getenv("FORCE_REDO_MODELS"):
+            if needs_arb_only and not os.getenv("FORCE_REDO_MODELS") and not is_cloud:
                 logger.info(
                     f"[{ticker}] ⚡ Valid Model A & Model B reports already exist on disk. "
                     f"Skipping expensive pass 2 tool loops and proceeding directly to Stage 5: Senior PM Arbitration!"
@@ -1109,7 +1109,8 @@ def run_deep_research(
                              market_tape=ctx.market_tape,
                              position=active_pos,
                              tier=chosen_tier,
-                             precomputed_quant=_qf_ind)
+                             precomputed_quant=_qf_ind,
+                             source_links=ctx.source_links)
             else:
                 run_arbitration(
                     ticker=ticker, date_str=date_str,

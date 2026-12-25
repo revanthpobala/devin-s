@@ -446,13 +446,60 @@ def _names(db: str, sql: str) -> List[str]:
         return []
 
 
+def _whipsaw_same_side_block(ticker: str, today: date, lookback_days: int = 21, min_stops: int = 2) -> str:
+    """Flag >= min_stops consecutive STOP_BREACHED outcomes on the same side in suggestions."""
+    import sqlite3
+
+    p = config.research_watch_db_path()
+    if not p.is_file():
+        return ""
+    cutoff = (today - timedelta(days=lookback_days)).isoformat()
+    alerts: List[str] = []
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+        try:
+            for side in ("LONG", "SHORT"):
+                rows = conn.execute(
+                    "SELECT date, exit_reason FROM suggestions "
+                    "WHERE UPPER(ticker) = ? AND UPPER(side) = ? AND date >= ? AND exit_reason IS NOT NULL "
+                    "AND exit_reason NOT IN ('NOT_FILLED', 'MISSED_RUNAWAY', 'EXPIRED_CEILING') "
+                    "ORDER BY date DESC, id DESC LIMIT 10",
+                    (ticker.upper(), side, cutoff),
+                ).fetchall()
+                streak = 0
+                latest_dt = ""
+                for r_date, r_exit in rows:
+                    if r_exit == "STOP_BREACHED":
+                        streak += 1
+                        latest_dt = latest_dt or str(r_date or "")
+                    else:
+                        break
+                if streak >= min_stops:
+                    opp = "LONG (reclaim/reversal)" if side == "SHORT" else "SHORT / stand aside"
+                    alerts.append(
+                        f"WHIPSAW_SAME_SIDE ({ticker.upper()}): {streak} consecutive {side} STOP_BREACHED outcomes "
+                        f"(latest {latest_dt}). Do not repeat the same-side thesis blindly — evaluate {opp} "
+                        f"and verify fundamental confirmation before arming another {side}."
+                    )
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    return "\n".join(alerts)
+
+
 def recent_card_block(ticker: str, today: Optional[date] = None, days: int = 30, max_chars: int = 1500) -> str:
-    """Latest post-mortem text for the ticker in the last `days` days, for the judge's prior-plan context."""
+    """Latest post-mortem text + consecutive-stopout whipsaw warning for the judge's prior-plan context."""
     today = today or date.today()
+    parts: List[str] = []
+    whipsaw = _whipsaw_same_side_block(ticker, today=today)
+    if whipsaw:
+        parts.append(whipsaw)
     for back in range(days + 1):
         d = today - timedelta(days=back)
         md = REPORTS / d.isoformat() / f"{ticker.upper()}_postmortem.md"
         if md.is_file():
-            return ("RECENT POST-MORTEM (measured context and filing text; not a veto):\n"
-                    + md.read_text(encoding="utf-8")[:max_chars])
-    return ""
+            parts.append("RECENT POST-MORTEM (measured context and filing text; not a veto):\n"
+                         + md.read_text(encoding="utf-8")[:max_chars])
+            break
+    return "\n\n".join(parts)

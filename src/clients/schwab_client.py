@@ -334,12 +334,16 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                     elif reg.get("regularMarketLastPrice"):
                         price_source, last_px = "regular_last", reg["regularMarketLastPrice"]
                         trade_ts = reg.get("regularMarketTradeTime") or trade_ts
+                    elif ext.get("lastPrice") and ext.get("tradeTime"):
+                        price_source, last_px = "ext_last", ext["lastPrice"]
+                        trade_ts = ext.get("tradeTime") or trade_ts
                     elif q.get("closePrice"):
                         price_source, last_px = "prev_close", q["closePrice"]
                     else:
                         price_source, last_px = "ext_last", ext.get("lastPrice")
                     if last_px is not None and float(last_px) > 0:
-                        is_extended = bool(q.get("postMarketChange") or q.get("postMarketPercentChange"))
+                        book = ext if price_source == "ext_last" else q
+                        is_extended = bool(q.get("postMarketChange") or q.get("postMarketPercentChange") or price_source == "ext_last")
                         f_raw = sym_val.get("fundamental") or {}
                         is_etf_sym = (
                             str(sym_val.get("assetSubType") or "").upper() in ("ETF", "ETN", "CEF")
@@ -358,8 +362,8 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                         q_dict = {
                             "symbol": sym_key,
                             "last_price": float(last_px),
-                            "bid": float(q.get("bidPrice") or 0.0),
-                            "ask": float(q.get("askPrice") or 0.0),
+                            "bid": float(book.get("bidPrice") or 0.0),
+                            "ask": float(book.get("askPrice") or 0.0),
                             "net_change": float(q.get("netChange") or q.get("markChange") or 0.0),
                             "net_percent_change": float(q.get("netPercentChange") or q.get("markPercentChange") or 0.0),
                             "high": float(q.get("highPrice") or 0.0),
@@ -369,8 +373,8 @@ def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
                             "volume": int(q.get("totalVolume") or 0),
                             "quote_time": q.get("quoteTime"),
                             "trade_time": trade_ts,
-                            "bid_size": q.get("bidSize"),
-                            "ask_size": q.get("askSize"),
+                            "bid_size": book.get("bidSize"),
+                            "ask_size": book.get("askSize"),
                             "price_source": price_source,
                             "is_extended_hours": is_extended,
                             "post_market_change": float(q.get("postMarketChange") or 0.0),
@@ -417,7 +421,7 @@ def get_last_price(symbol: str) -> Optional[float]:
     return None
 
 
-def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 30) -> list[dict]:
+def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 30, lookback_days: int = 2) -> list[dict]:
     """
     Fetch recent fine-grained intraday candles from Schwab API (frequency=1 for 1m, frequency=5 for 5m).
     Returns list of candle dicts: [{"open": float, "high": float, "low": float, "close": float, "volume": int, "datetime": int}, ...]
@@ -431,7 +435,7 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
     try:
         import concurrent.futures
         client = get_schwab_client()
-        start_dt = datetime.now() - timedelta(days=2)
+        start_dt = datetime.now() - timedelta(days=max(2, int(lookback_days or 2)))
         def _fetch_schwab():
             if frequency == 1:
                 return client.get_price_history_every_minute(schwab_sym, start_datetime=start_dt)
@@ -455,7 +459,8 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
         yf_sym = f"^{canon}" if canon in SCHWAB_INDEX_SYMBOLS else canon.replace("/", "-")
         interval = "1m" if frequency == 1 else "5m"
         def _fetch_yf():
-            return yf.download(yf_sym, period="2d", interval=interval, progress=False)
+            days = max(2, min(int(lookback_days or 2), 59))
+            return yf.download(yf_sym, period=f"{days}d", interval=interval, progress=False)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             f = ex.submit(_fetch_yf)
             df = f.result(timeout=5.0)

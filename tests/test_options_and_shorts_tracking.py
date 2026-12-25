@@ -368,9 +368,11 @@ def test_scorecard_run_writes_long_horizon_columns(audit_db, monkeypatch):
 
 
 def test_executive_brief_buckets_never_mix_stage4_into_compounders(audit_db, tmp_path, monkeypatch):
+    from datetime import date
     from src.tracking import income_digest
 
-    rep = tmp_path / "reports" / "2026-11-19"
+    today_str = date.today().isoformat()
+    rep = tmp_path / "reports" / today_str
     rep.mkdir(parents=True)
     rows = {
         "STAGE2": ({"1W": "NEUTRAL", "1M": "FAVORABLE", "3M": "FAVORABLE", "6M": "FAVORABLE",
@@ -380,7 +382,7 @@ def test_executive_brief_buckets_never_mix_stage4_into_compounders(audit_db, tmp
     }
     for sym, (hz, stop) in rows.items():
         (rep / f"{sym}_report.json").write_text(json.dumps({
-            "ticker": sym, "date": "2026-11-19", "side": "LONG", "verdict": "STALK",
+            "ticker": sym, "date": today_str, "side": "LONG", "verdict": "STALK",
             "as_of": {"live_price": stop + 6},
             "horizons": {k: {"stance": v} for k, v in hz.items()},
             "plan": {"entry_zone_low": stop + 5, "entry_zone_high": stop + 7,
@@ -400,12 +402,15 @@ def test_executive_brief_buckets_never_mix_stage4_into_compounders(audit_db, tmp
 def test_executive_brief_reprices_from_live_batch_and_drops_old_reports(audit_db, tmp_path, monkeypatch):
     """The brief must not serve a signal-day price as today's: the live batch re-prices every row,
     and a dossier older than the lookback window is not a today plan."""
+    from datetime import date, timedelta
     from src.tracking import income_digest
     import src.clients.price_client as price_client
 
+    today_str = date.today().isoformat()
+    old_str = (date.today() - timedelta(days=90)).isoformat()
     hz = {"1W": "NEUTRAL", "1M": "FAVORABLE", "3M": "FAVORABLE", "6M": "FAVORABLE",
           "1Y": "FAVORABLE", "MULTI_YEAR": "FAVORABLE"}
-    for date_dir, sym, live_px in (("2026-11-19", "LIVE", 100.0), ("2026-01-05", "OLD", 100.0)):
+    for date_dir, sym, live_px in ((today_str, "LIVE", 100.0), (old_str, "OLD", 100.0)):
         rep = tmp_path / "reports" / date_dir
         rep.mkdir(parents=True)
         (rep / f"{sym}_report.json").write_text(json.dumps({

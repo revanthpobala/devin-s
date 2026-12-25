@@ -169,12 +169,14 @@ window.AppDesk = {
       return `<div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:3px 0; border-top:1px dashed var(--border);"><b style="min-width:190px;">${esc(k)}</b><span>n ${e.n || 0}${extras ? ` (${extras})` : ''}</span><span>R ${f(e.mean_r)} / med ${f(e.median_r)}</span><span style="color:${col};">vs tape ${f(e.mean_r_rel)}</span><span>win ${f(e.win_pct, 0)}%</span><span>breadth ${f(e.breadth_pct, 0)}% of ${e.tickers || 0}</span><span style="color:${e.status === 'MEASURED' ? 'var(--green)' : 'var(--amber)'};">${esc(e.status || 'UNMEASURED')}</span></div>`;
     };
     return `
-    <div class="station-card" style="padding:10px 18px; border-left:4px solid var(--amber);">
-      <div style="font-size:12px; font-weight:900; letter-spacing:0.7px; margin-bottom:4px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE${d.as_of ? ` <span style="font-weight:600; font-size:10px; color:var(--text-muted);">· as of ${esc(d.as_of)}</span>` : ''}</div>
-      ${names.map(row).join('')}
-      ${d.error ? `<div style="margin-top:4px; font-size:10px; color:var(--amber);">⚠️ Last refresh warning: ${esc(d.error)}</div>` : ''}
-      <div style="margin-top:5px; font-size:10px; color:var(--text-dim);">${esc(d.note || '')}</div>
-    </div>`;
+    <details class="station-card" style="padding:10px 18px; border-left:4px solid var(--amber);">
+      <summary style="cursor:pointer; font-size:12px; font-weight:900; letter-spacing:0.7px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE${d.as_of ? ` <span style="font-weight:600; font-size:10px; color:var(--text-muted);">· as of ${esc(d.as_of)}</span>` : ''}</summary>
+      <div style="margin-top:6px;">
+        ${names.map(row).join('')}
+        ${d.error ? `<div style="margin-top:4px; font-size:10px; color:var(--amber);">⚠️ Last refresh warning: ${esc(d.error)}</div>` : ''}
+        <div style="margin-top:5px; font-size:10px; color:var(--text-dim);">${esc(d.note || '')}</div>
+      </div>
+    </details>`;
   },
 
   _refreshAlertSetups() {
@@ -195,10 +197,11 @@ window.AppDesk = {
 
   _restoreSide() {
     const side = this._side || {};
-    for (const id of ['desk-macro', 'desk-deploy-plan', 'desk-alert-setups', 'desk-thesis', 'desk-regime-lane']) {
+    for (const id of ['desk-premarket', 'desk-macro', 'desk-deploy-plan', 'desk-alert-setups', 'desk-thesis', 'desk-regime-lane']) {
       const el = document.getElementById(id);
       if (el && side[id] !== undefined) el.innerHTML = side[id];
     }
+    this._refreshPremarket();
     this._refreshMacro();
     this._refreshDeployPlan();
     this._refreshAlertSetups();
@@ -207,6 +210,140 @@ window.AppDesk = {
     if (document.getElementById('desk-bench-chart') && window.AppWatchlist && typeof window.AppWatchlist.loadBenchmarkChart === 'function') {
       window.AppWatchlist.loadBenchmarkChart('desk-bench-chart');
     }
+  },
+
+  renderPremarket(d) {
+    const idx = (d && d.indexes) || [];
+    const gaps = (d && d.gap_watch) || [];
+    const earns = (d && d.earnings_soon) || [];
+    if (!idx.length && !gaps.length && !earns.length) return '';
+    const px = (v) => (v !== null && v !== undefined && Number(v) > 0) ? `$${Number(v).toFixed(2)}` : '–';
+    const pct = (v) => {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return '–';
+      const n = Number(v);
+      const col = n > 0 ? 'var(--green)' : (n < 0 ? 'var(--rose-light)' : 'var(--text-dim)');
+      return `<span style="color:${col}; font-weight:700;">${n > 0 ? '+' : ''}${n.toFixed(2)}%</span>`;
+    };
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const idxRows = idx.map(r => {
+      const regCol = r.regime === 'LONG_GAMMA' ? 'var(--green)' : (r.regime === 'SHORT_GAMMA' ? 'var(--rose-light)' : 'var(--text-dim)');
+      const emTxt = r.em_dollar ? `±$${Number(r.em_dollar).toFixed(2)} (${px(r.em_low)}–${px(r.em_high)})` : '–';
+      const maTxt = `${px(r.ema20)} / ${px(r.sma50)} / ${px(r.sma200)}`;
+      return `<tr style="border-top:1px dashed var(--border); font-family:var(--font-mono); font-size:11px;">
+        <td style="padding:4px 8px 4px 0; font-weight:800;">${esc(r.symbol)}</td>
+        <td style="padding:4px 8px;">${px(r.spot)} ${pct(r.gap_pct)}</td>
+        <td style="padding:4px 8px; color:var(--text-dim);">${px(r.pdl)} – ${px(r.pdh)}</td>
+        <td style="padding:4px 8px;">${emTxt}</td>
+        <td style="padding:4px 8px;">${px(r.gamma_flip)}</td>
+        <td style="padding:4px 8px;">${px(r.put_wall)} / ${px(r.call_wall)}</td>
+        <td style="padding:4px 8px; color:var(--text-dim);">${maTxt}</td>
+        <td style="padding:4px 0 4px 8px; color:${regCol}; font-weight:700;">${esc(r.regime || '–')}</td>
+      </tr>`;
+    }).join('');
+    const flagStyle = (f) => f === 'GAP_THROUGH_STOP' ? 'color:var(--rose-light); font-weight:800;'
+      : f === 'GAPPING_INTO_ZONE' ? 'color:var(--green); font-weight:800;'
+      : f === 'GAP_THROUGH_T1' ? 'color:var(--cyan-glow); font-weight:800;'
+      : f === 'GAP_PAST_ZONE' ? 'color:var(--amber, #f59e0b); font-weight:800;'
+      : 'color:var(--amber, #f59e0b); font-weight:700;';
+    const fmtZone = (z) => {
+      if (!z || z[0] === null || z[0] === undefined) return '';
+      return (z[1] !== undefined && Number(z[1]) !== Number(z[0])) ? `${px(z[0])}–${px(z[1])}` : px(z[0]);
+    };
+    const gapHtml = gaps.length ? `<div style="margin-top:8px; padding-top:6px; border-top:1px dashed var(--border);">
+      <div style="font-size:10.5px; font-weight:800; color:var(--text-dim); margin-bottom:4px;">PRE-OPEN GAP &amp; TRIGGER RADAR</div>
+      <div style="display:flex; flex-wrap:wrap; gap:6px;">${gaps.map(g => {
+        const ref = g.flag === 'GAP_THROUGH_STOP' ? `stop ${px(g.stop)}`
+          : g.flag === 'GAP_THROUGH_T1' ? `T1 ${px(g.target_1)}`
+          : g.zone ? `zone ${fmtZone(g.zone)}` : '';
+        const zdist = (g.gap_to_zone_pct !== null && g.gap_to_zone_pct !== undefined && g.gap_to_zone_pct !== 0)
+          ? ` (${g.gap_to_zone_pct > 0 ? '+' : ''}${Number(g.gap_to_zone_pct).toFixed(1)}% vs zone)` : '';
+        const heldTag = g.held ? `<span style="background:rgba(59,130,246,0.18); color:#60a5fa; border-radius:3px; padding:0 4px; font-size:9px; font-weight:800; margin-right:3px;">HELD</span>` : '';
+        return `<span onclick="window.open('/research/${encodeURIComponent(g.ticker)}','_blank')" style="cursor:pointer; font-family:var(--font-mono); font-size:10.5px; padding:3px 8px; border:1px solid var(--border); border-radius:5px; background:var(--bg-main);">${heldTag}<b>${esc(g.ticker)}</b> <span style="${flagStyle(g.flag)}">${esc(g.flag.replace(/_/g,' '))}</span> ${px(g.price)} (${pct(g.gap_pct)})${ref ? ` · ${ref}${zdist}` : ''}</span>`;
+      }).join('')}</div></div>` : '';
+    const tickets = (d && d.tickets) || [];
+    const tkBadge = (a) => {
+      if (!a || a === 'REST_LIMIT') return `<span style="color:var(--green); font-weight:800;">[REST LIMIT]</span>`;
+      if (a === 'FILL_READY') return `<span style="color:var(--cyan-glow); font-weight:800;">[FILL READY]</span>`;
+      return `<span style="color:var(--rose-light); font-weight:800;">[${esc(a.replace(/_/g, ' '))}]</span>`;
+    };
+    const ticketsHtml = tickets.length ? `<div style="margin-top:8px; padding-top:6px; border-top:1px dashed var(--border);">
+      <div style="font-size:10.5px; font-weight:800; color:var(--green); margin-bottom:4px;">ARMED ORDER TICKETS (${tickets.length})</div>
+      <div style="display:flex; flex-direction:column; gap:4px;">${tickets.map(t => `<div onclick="window.open('/research/${encodeURIComponent(t.ticker)}','_blank')" style="cursor:pointer; font-family:var(--font-mono); font-size:10.5px; padding:4px 8px; border:1px solid ${String(t.open_action || '').startsWith('CANCEL') ? 'rgba(244,63,94,0.45)' : 'rgba(16,185,129,0.28)'}; border-radius:5px; background:rgba(16,185,129,0.05);">${tkBadge(t.open_action)} <b>${esc(t.ticker)}</b> ${esc(t.side)} ${esc(t.qty || '')} sh (${esc(t.order_type)})${(t.rungs || []).length ? ` · ${esc(t.rungs.join(' / '))}` : (t.limit_price ? ` @ ${px(t.limit_price)}` : '')} · stop ${px(t.stop)} · T1 ${px(t.target_1)}${t.rr_at_limit ? ` · ${Number(t.rr_at_limit).toFixed(2)}R` : ''}${t.risk_usd ? ` · risk $${Number(t.risk_usd).toFixed(0)}` : ''}${t.live_price ? ` · mkt ${px(t.live_price)}` : ''}${t.premarket_vol ? ` · vol ${Number(t.premarket_vol).toLocaleString()}` : ''}</div>`).join('')}</div></div>` : '';
+    const cross = (d && d.cross_assets) || [];
+    const crossHtml = cross.length ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">${cross.map(c => {
+      const val = c.unit === 'bps' ? `${Number(c.price).toFixed(2)}%` : Number(c.price).toFixed(2);
+      const chg = c.unit === 'bps'
+        ? (c.change_bps !== null && c.change_bps !== undefined ? `<span style="color:${c.change_bps > 0 ? 'var(--rose-light)' : 'var(--green)'}; font-weight:700;">${c.change_bps > 0 ? '+' : ''}${Number(c.change_bps).toFixed(1)}bp</span>` : '–')
+        : pct(c.change_pct);
+      return `<span style="font-family:var(--font-mono); font-size:10.5px; padding:2px 7px; border:1px solid var(--border); border-radius:4px; background:var(--bg-main);"><b>${esc(c.label)}</b> ${val} ${chg}</span>`;
+    }).join('')}</div>` : '';
+    const heldTop = (d && d.held_top) || [];
+    const scRisks = (d && d.short_call_risks) || [];
+    const heldHtml = heldTop.length ? `<div style="margin-top:6px; font-family:var(--font-mono); font-size:10.5px; color:var(--text-dim);"><b style="color:var(--text-main);">OPEN BOOK RISK:</b> ${heldTop.slice(0, 4).map(h => {
+      const pl = h.pl_pct !== null && h.pl_pct !== undefined ? ` (${h.pl_pct > 0 ? '+' : ''}${h.pl_pct}%)` : '';
+      const sb = h.stop_buf_pct !== null && h.stop_buf_pct !== undefined ? ` · stop ${h.stop_buf_pct > 0 ? '' : ''}${h.stop_buf_pct}%` : '';
+      const lots = h.lots > 1 ? ` [${h.lots} lots]` : '';
+      return `<b>${esc(h.ticker)}</b> ${h.weight_pct != null ? `${h.weight_pct}%` : `$${Math.round(h.market_value || 0).toLocaleString()}`}${lots}${pl}${sb}`;
+    }).join(' · ')}${scRisks.length ? ` · <span style="color:var(--rose-light); font-weight:800;">SHORT CALL NEAR STRIKE: ${scRisks.map(s => `${esc(s.ticker)} ${s.strike}C (${s.dist_to_strike_pct}%)`).join(', ')}</span>` : ''}</div>` : '';
+    const earnHtml = earns.length ? `<div style="margin-top:8px; padding-top:6px; border-top:1px dashed var(--border); font-size:11px;">
+      <b style="color:var(--amber, #f59e0b);">EARNINGS (NEXT 7D):</b> ${earns.map(e => `<b>${esc(e.ticker)}</b> (${esc(e.date)}, ${e.days_away === 0 ? 'TODAY' : e.days_away < 0 ? 'printed' : `in ${e.days_away}d`})`).join(' · ')}
+    </div>` : '';
+    const briefObj = (d && d.brief) || {};
+    const briefRaw = String(briefObj.text || '').trim();
+    const fmtBrief = (txt) => esc(txt)
+      .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+      .replace(/`([^`]+)`/g, '<code style="font-family:var(--font-mono); font-size:10.5px;">$1</code>')
+      .replace(/\n/g, '<br>');
+    const briefBadge = briefObj.source === 'local_llm' ? 'LOCAL QWEN4'
+      : (d && d.brief_generating ? 'UPDATING BRIEF...' : 'LIVE SUMMARY');
+    const briefHtml = briefRaw ? `<div style="margin:6px 0 10px; padding:10px 12px; border-radius:6px; background:var(--bg-main); border:1px solid var(--border); font-size:12px; line-height:1.55; color:var(--text-main);">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; font-size:10px; font-family:var(--font-mono); color:var(--text-dim);">
+        <span><b>${esc(briefBadge)}</b>${briefObj.generated_at ? ` · ${esc(briefObj.generated_at)}` : ''}${briefObj.has_news ? ' · headlines included' : ''}</span>
+        <button class="btn secondary" style="font-size:10px; padding:2px 8px;" onclick="AppDesk._refreshPremarket(true)">↻ Refresh Brief</button>
+      </div>
+      <div>${fmtBrief(briefRaw)}</div>
+    </div>` : '';
+    const tag = d.session_mode === 'PREMARKET' ? 'PRE-MARKET LIVE'
+      : d.session_mode === 'RTH' ? 'LIVE SESSION LEVELS'
+      : (d.is_premarket ? 'PRE-MARKET LIVE' : 'NEXT-OPEN LEVELS');
+    return `<div class="station-card" style="padding:12px 18px; border-left:4px solid ${gaps.some(g => g.flag === 'GAP_THROUGH_STOP') ? 'var(--rose-light)' : 'var(--cyan-glow)'};">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+        <div style="font-size:13px; font-weight:900; letter-spacing:0.7px;">PRE-MARKET GAME PLAN · ${tag}</div>
+        <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-dim);">Updated ${esc(d.generated_at || '')}${d.matrix_as_of ? ` · Walls ${esc(d.matrix_as_of)}` : ''}</div>
+      </div>
+      ${crossHtml}
+      ${briefHtml}
+      ${ticketsHtml}
+      ${gapHtml}
+      ${heldHtml}
+      ${earnHtml}
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer; font-size:10.5px; font-weight:800; color:var(--text-dim); margin-bottom:6px;">KEY LEVELS TABLE (SPY / QQQ / IWM / SMH)</summary>
+        <div style="overflow-x:auto;">
+          <table style="width:100%; border-collapse:collapse; text-align:left;">
+            <thead><tr style="font-size:9.5px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px;">
+              <th style="padding:0 8px 4px 0;">Sym</th><th style="padding:0 8px 4px;">Spot / Gap</th><th style="padding:0 8px 4px;">PDL – PDH</th>
+              <th style="padding:0 8px 4px;">1D Exp Move</th><th style="padding:0 8px 4px;">Flip</th><th style="padding:0 8px 4px;">Put / Call Wall</th>
+              <th style="padding:0 8px 4px;">20E / 50S / 200S</th><th style="padding:0 0 4px 8px;">Gamma</th>
+            </tr></thead>
+            <tbody>${idxRows}</tbody>
+          </table>
+        </div>
+      </details>
+    </div>`;
+  },
+
+  _refreshPremarket(refreshBrief = false) {
+    const el = document.getElementById('desk-premarket');
+    if (!el) return;
+    if (!refreshBrief && (Date.now() - (this._premarketAt || 0)) < 120000) return;
+    this._premarketAt = Date.now();
+    const qs = refreshBrief ? '?force=true&refresh_brief=true' : '';
+    fetch(`/api/desk/premarket${qs}`).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(d => {
+      this._lastPremarketMode = (d && d.session_mode) || '';
+      this._fillSide('desk-premarket', this.renderPremarket(d));
+      if (d && d.brief_generating) setTimeout(() => { this._premarketAt = 0; this._refreshPremarket(false); }, 10000);
+    }).catch(() => { this._premarketAt = 0; });
   },
 
   renderMacro(d) {
@@ -1978,7 +2115,13 @@ window.AppDesk = {
       if (idx && idx.or_defined && idx.or_low != null && idx.or_high != null) structBits.push(`OR ${f2(idx.or_low)}-${f2(idx.or_high)}`);
       if (idx && (idx.pdl != null || idx.pdh != null)) structBits.push(`PDL/PDH ${f2(idx.pdl) || '–'}/${f2(idx.pdh) || '–'}`);
       if (idx && (idx.lod != null || idx.hod != null)) structBits.push(`LOD/HOD ${f2(idx.lod) || '–'}/${f2(idx.hod) || '–'}`);
-      if (idx && idx.rvol != null) structBits.push(`RVOL ${Number(idx.rvol).toFixed(1)}x`);
+      if (idx && idx.rvol != null) {
+        let rvolBit = `RVOL ${Number(idx.rvol).toFixed(1)}x`;
+        if (idx.bar_rvol != null) rvolBit += `/5m ${Number(idx.bar_rvol).toFixed(1)}x`;
+        if (idx.long_impulse_rvol != null) rvolBit += `/Limp ${Number(idx.long_impulse_rvol).toFixed(1)}x`;
+        else if (idx.short_impulse_rvol != null) rvolBit += `/Simp ${Number(idx.short_impulse_rvol).toFixed(1)}x`;
+        structBits.push(rvolBit);
+      }
       if (idx && idx.trend_15m) structBits.push(`15m ${idx.trend_15m}`);
       if (idx && idx.iv_rank != null) structBits.push(`IVR ${Number(idx.iv_rank).toFixed(1)}%`);
       if (idx && idx.em && idx.em.priced && idx.em.dollar != null) {
@@ -2612,8 +2755,8 @@ window.AppDesk = {
         ${cashStripHtml}
 
         <!-- Institutional Cheat Sheet -->
-        <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:14px 18px; font-size:11.5px; color:var(--text-muted); line-height:1.6;">
-          <b style="color:var(--text-main); font-size:12px;">Institutional Dealer Mechanics:</b>
+        <details style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:10px 18px; font-size:11.5px; color:var(--text-muted); line-height:1.6;">
+          <summary style="cursor:pointer; color:var(--text-main); font-size:12px; font-weight:700;">Institutional Dealer Mechanics (Glossary)</summary>
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px; margin-top:8px;">
             <div>
               <b style="color:var(--green);">• +GEX (Long Gamma):</b> Market makers buy dips and sell rips to re-hedge delta. Dampens volatility. High failure rate for aggressive breakout scalps; favors mean-reversion at Put Walls.
@@ -2625,7 +2768,7 @@ window.AppDesk = {
               <b style="color:var(--cyan-light);">• Semi Lead / Divergence:</b> When SMH leads QQQ (${semiLead >= 0 ? 'Currently Leading' : 'Currently Lagging'}), tech setups have institutional backing. When SMH lags, tech rallies are fragile distribution.
             </div>
           </div>
-        </div>
+        </details>
       </div>
     `;
   },
@@ -3796,6 +3939,7 @@ window.AppDesk = {
       // every cycle, and a changed payload updates the div without rebuilding the desk.
       html += `<div id="desk-regime-strip">${this.memoRender('regime_strip', regime, (r) => this.renderRegimeStrip(r))}</div>`;
       html += `<div id="desk-bat-signal">${this.memoRender('bat_signal', actionPanel, (p) => this.renderBatSignal(p))}</div>`;
+      html += `<div id="desk-premarket"></div>`;
       html += `<div id="desk-exec-brief" style="display:contents;">${this.memoRender('exec_brief', todayData.executive_brief || null, (b) => this.renderExecutiveBrief(b))}</div>`;
       html += `<div id="desk-macro-flow">${this.renderEtfFlowBar(todayData.etf_flow)}</div>`;
       html += `<div id="desk-macro"></div>`;

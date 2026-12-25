@@ -191,7 +191,7 @@ if __name__ == "__main__":
         "--local",
         dest="force_local",
         action="store_true",
-        help="100% local inference (local GPU only, no remote API calls).",
+        help="100%% local inference (local GPU only, no remote API calls).",
     )
 
     args = parser.parse_args()

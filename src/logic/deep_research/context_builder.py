@@ -273,6 +273,9 @@ def build_preloaded_block(pre_ctx: dict) -> str:
         [TASTYTRADE VOLATILITY & IV RANK / HV SPREAD]:
         {pre_ctx.get('tastytrade_volatility')}
 
+        [CORE-EARNINGS VALUATION & BUY PRICE (SEC XBRL, NO MARK-TO-MARKET NOISE)]:
+        {pre_ctx.get('valuation')}
+
         [HISTORICAL REGIME & STATE ANALYTICS (60 BARS)]:
         {pre_ctx.get('historical_analytics')}
 
@@ -523,7 +526,7 @@ def sanitize_dw_for_independent(dw: dict) -> str:
             elif diff > 8:
                 cleaned["vrp_regime"] = "MODERATE_VOLATILITY_INFLATION (Credit Spreads favored over outright Long calls/puts)"
             elif diff < -8:
-                cleaned["vrp_regime"] = "CHEAP_VOLATILITY (Options underpriced vs realized movement — Favor Debit Spreads / LEAPS)"
+                cleaned["vrp_regime"] = "NEGATIVE_VRP (IV below realized HV20 — Favor Debit Spreads / LEAPS)"
             else:
                 cleaned["vrp_regime"] = "FAIRLY_PRICED_VOLATILITY (Balanced Debit / Credit Regime)"
     except (TypeError, ValueError):
@@ -793,7 +796,7 @@ Data Window below; never conclude a level was untriggered from the spot price al
 
         LIVE TOOLS: `detect_candlestick_patterns` (1y OHLCV patterns), `fetch_finnhub_news`, `fetch_alpaca_news`,
         `search_web`, `fetch_options_chain` (Greeks, short-dated + LEAPS strikes, real contract quotes),
-        `run_quantitative_plugin` ('monte_carlo','candlestick_patterns','order_flow','earnings_history','squeeze_expansion','htf_confluence','all'),
+        `run_quantitative_plugin` ('monte_carlo','candlestick_patterns','order_flow','earnings_history','squeeze_expansion','htf_confluence','valuation','all'),
         `fetch_prior_research` (most recent prior report, last 14 days — audit thesis drift and stalk states; never copy or anchor to its levels: all tactical levels come strictly from the CURRENT Pine Data Window),
         `execute_python_code` (bespoke quant only — Monte Carlo, IV/HV and MA extensions in 2g are already pre-computed; use them directly).
 

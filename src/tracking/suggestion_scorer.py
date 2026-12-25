@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 SCORER_VERSION = 2
 MAX_HOLDING_BARS = 21
-ROUND_TRIP_FEES_BPS = 0  # commission-free brokers
+ROUND_TRIP_FEES_BPS = 10  # 5 bps/side spread & slippage (matches research_scorecard.FEE & UI subtitle)
 
 
 def _load_suggestions(

@@ -125,6 +125,9 @@ def ask_grounded(question: str, model: str | None = None) -> dict[str, Any]:
     Includes concurrency throttling via semaphore, exponential backoff on 429/rate limits, and
     records quota usage only on successful non-empty text responses.
     """
+    if os.getenv("DISABLE_PAID_GROUNDING", "").strip().lower() in ("1", "true", "yes", "on"):
+        logger.debug("DISABLE_PAID_GROUNDING enabled — skipping Google Grounding call.")
+        return {"text": "", "citations": []}
     if not _has_quota():
         return {"text": "", "citations": []}
     api_key = os.getenv("GEMINI_API_KEY")
@@ -171,12 +174,22 @@ def ask_grounded(question: str, model: str | None = None) -> dict[str, Any]:
                     return {"text": "", "citations": []}
             except Exception as e:
                 err_str = str(e).lower()
-                # A rate-limit 429 is NOT a billing cap: never let it poison grounding for the month.
-                is_rate_limit = any(x in err_str for x in ("429", "rate", "resourceexhausted", "too_many_requests", "quota exceeded"))
-                if not is_rate_limit and any(x in err_str for x in ("spending cap", "spend cap", "project has exceeded", "billing")):
+                # Check payment/billing depletion before rate-limit: Google 402 messages mention
+                # "higher rate limits", which previously masked prepayment depletion and retried 3x.
+                is_payment_required = any(
+                    x in err_str
+                    for x in ("402", "payment_required", "credits are depleted", "prepayment credits")
+                )
+                is_rate_limit = not is_payment_required and any(
+                    x in err_str for x in ("429", "rate", "resourceexhausted", "too_many_requests", "quota exceeded")
+                )
+                if is_payment_required or (
+                    not is_rate_limit
+                    and any(x in err_str for x in ("spending cap", "spend cap", "project has exceeded", "billing"))
+                ):
                     logger.warning(
-                        f"Gemini project monthly spending cap exceeded: {e}. "
-                        "Fast-failing future grounding calls. (Manage spend cap at https://ai.studio/spend)"
+                        f"Gemini grounding billing/credit cap reached: {e}. "
+                        "Fast-failing future grounding calls. (Manage billing at https://aistudio.google.com/billing)"
                     )
                     _record_spending_cap_exceeded()
                     return {"text": "", "citations": []}

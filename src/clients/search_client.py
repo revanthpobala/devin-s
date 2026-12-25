@@ -33,6 +33,8 @@ def ask_brave_answers(question: str) -> dict:
     Used as an AI search grounding engine alongside Google Grounding.
     """
     global _BRAVE_ANSWERS_LIMIT_EXCEEDED
+    if os.getenv("DISABLE_PAID_GROUNDING", "").strip().lower() in ("1", "true", "yes", "on"):
+        return {"text": "", "citations": []}
     if _BRAVE_ANSWERS_LIMIT_EXCEEDED:
         return {"text": "", "citations": []}
     key = os.getenv("BRAVE_ANSWERS_SEARCH_KEY")
@@ -304,15 +306,18 @@ def search_web(query: str, max_results: int = 3, backend: str = "auto") -> list:
                 aggregated_results.append(r)
 
     # Concurrently query available search backends in parallel
+    free_only = os.getenv("DISABLE_PAID_GROUNDING", "").strip().lower() in ("1", "true", "yes", "on")
+    if free_only and backend == "auto":
+        backend = "ddgs"
     with ThreadPoolExecutor(max_workers=4) as executor:
         future_to_engine = {}
-        if backend in ("auto", "brave", "all") and os.getenv("BRAVE_SEARCH_API_KEY") and not _BRAVE_LIMIT_EXCEEDED:
+        if not free_only and backend in ("auto", "brave", "all") and os.getenv("BRAVE_SEARCH_API_KEY") and not _BRAVE_LIMIT_EXCEEDED:
             future_to_engine[executor.submit(_search_brave, query, max_results)] = "Brave"
-        if backend in ("auto", "brave_answers", "all") and os.getenv("BRAVE_ANSWERS_SEARCH_KEY") and not _BRAVE_ANSWERS_LIMIT_EXCEEDED:
+        if not free_only and backend in ("auto", "brave_answers", "all") and os.getenv("BRAVE_ANSWERS_SEARCH_KEY") and not _BRAVE_ANSWERS_LIMIT_EXCEEDED:
             future_to_engine[executor.submit(_search_brave_answers, query, max_results)] = "BraveAnswers"
         if backend in ("auto", "ddgs", "all"):
             future_to_engine[executor.submit(_search_ddgs, query, max_results)] = "DDGS"
-        if backend in ("auto", "parallel", "all") and os.getenv("PARALLEL_API_KEY") and not _PARALLEL_CREDITS_EXHAUSTED:
+        if not free_only and backend in ("auto", "parallel", "all") and os.getenv("PARALLEL_API_KEY") and not _PARALLEL_CREDITS_EXHAUSTED:
             future_to_engine[executor.submit(_search_parallel, query, max_results)] = "Parallel"
 
         for future in as_completed(future_to_engine):

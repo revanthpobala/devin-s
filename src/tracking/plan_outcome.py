@@ -331,7 +331,12 @@ def _level_outcome(
     }
 
 
-def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG") -> Dict[str, Any]:
+def judge_at_market(
+    plan: Dict[str, Any],
+    live_price: float,
+    side: str = "LONG",
+    level_results: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Judge the position at the live price against the plan's levels.
 
     Reports in-zone / above / below, R:R at market to T1 and T2 (the best of the two is
@@ -381,6 +386,31 @@ def judge_at_market(plan: Dict[str, Any], live_price: float, side: str = "LONG")
     floor = min_rr()
     stop_is_real = (0 < stop < px) if is_long else (stop > px > 0)
     stop_side = "below" if is_long else "above"
+    breached = next(
+        (r for r in (level_results or []) if r.get("outcome") in (OUT_STOPPED, OUT_INVALIDATED)),
+        None,
+    )
+    if breached is not None:
+        position = "STOPPED_OUT"
+        actionable = False
+        outcome = "STOPPED_OUT"
+        verdict = (
+            f"Prior {side_u} plan {breached.get('outcome')} ({breached.get('kind')} ${breached.get('level')}, "
+            f"first cross {breached.get('first_cross')}) — STOPPED_OUT (no longer armed). Rebuild levels before acting."
+        )
+        return {
+            "live_price": round(px, 4),
+            "position": position,
+            "stop": stop or None,
+            "target_1": t1 or None,
+            "target_2": t2 or None,
+            "rr_at_market_to_t1": rr_t1,
+            "rr_at_market_to_t2": rr_t2,
+            "best_rr_at_market": best_rr,
+            "rr_floor": floor,
+            "outcome": outcome,
+            "verdict": verdict,
+        }
     actionable = bool(stop_is_real and best_rr is not None and best_rr >= floor)
     outcome = "RUNNING_ACTIONABLE" if actionable else "RUNNING_NO_ROOM"
 
@@ -613,7 +643,7 @@ def build_prior_plan_outcome(
             live_price = get_current_price(ticker)
         except Exception:
             live_price = None
-    judgment = judge_at_market(plan, _f(live_price), side=side) if live_price else None
+    judgment = judge_at_market(plan, _f(live_price), side=side, level_results=level_results) if live_price else None
 
     def _trigger_outcome() -> Optional[str]:
         bo = next((r for r in level_results if r["kind"] == KIND_BREAKOUT), None)

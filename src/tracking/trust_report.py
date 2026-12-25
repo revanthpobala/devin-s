@@ -117,7 +117,27 @@ def build_trust_report(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     gated = [r for r in scored if r.get("gate_status") == "PASS"]
     rejected = [r for r in scored if r.get("gate_status") == "REJECTED_BY_GATE"]
     taken = [r for r in scored if r.get("taken")]
-    pending = [r for r in live if r.get("r_net") is None and not r.get("scored_at") and r.get("gate_status") == "PASS"]
+    pending = [
+        r for r in live
+        if r.get("r_net") is None
+        and not r.get("scored_at")
+        and r.get("gate_status") == "PASS"
+        and str(r.get("entry_type") or "").upper() != "NO_ENTRY"
+    ]
+
+    gated_summary = summarize(r["r_net"] for r in gated)
+    lane_groups: Dict[str, List[float]] = {}
+    lane_pending: Dict[str, int] = {}
+    for r in gated:
+        ln = str(r.get("setup_lane") or "UNKNOWN")
+        lane_groups.setdefault(ln, []).append(r["r_net"])
+    for r in pending:
+        ln = str(r.get("setup_lane") or "UNKNOWN")
+        lane_pending[ln] = lane_pending.get(ln, 0) + 1
+    by_lane = []
+    for ln in sorted(set(lane_groups) | set(lane_pending), key=lambda k: (-len(lane_groups.get(k, [])), -lane_pending.get(k, 0), k)):
+        s = summarize(lane_groups.get(ln, []))
+        by_lane.append({"lane": ln, "pending": lane_pending.get(ln, 0), "readiness": delegation_readiness(s), **s})
 
     names: Dict[str, int] = {}
     for r in gated:
@@ -125,14 +145,15 @@ def build_trust_report(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     repeats = {t: c for t, c in names.items() if c >= 3}
 
     return {
-        "gated": summarize(r["r_net"] for r in gated),
+        "gated": gated_summary,
         "rejected": summarize(r["r_net"] for r in rejected),
         "taken": summarize(r["r_net"] for r in taken),
         "pending_gated": len(pending),
         "taken_total": sum(1 for r in live if r.get("taken")),
         "repeat_tickers": repeats,
         "funnel": pipeline_funnel(live),
-        "readiness": delegation_readiness(summarize(r["r_net"] for r in gated)),
+        "by_lane": by_lane,
+        "readiness": delegation_readiness(gated_summary),
         "note": "Only trades that hit a stop or target before 21 bars are scored early; pending trades are excluded.",
     }
 
@@ -188,7 +209,7 @@ def load_rows() -> List[Dict[str, Any]]:
     with no_lock:
         with readonly_connection(config.research_watch_db_path(), timeout=2.0) as conn:
             raw = [dict(r) for r in conn.execute(
-                "SELECT id, ticker, date, source, verdict, gate_status, taken, r_net, exit_reason, fill_price, scored_at "
+                "SELECT id, ticker, date, source, verdict, gate_status, setup_lane, entry_type, taken, r_net, exit_reason, fill_price, scored_at "
                 "FROM suggestions "
                 "WHERE source IN ('contract', 'judge', 'rsi2_scan', 'earnings_drift') AND COALESCE(kind, 'NEW') = 'NEW'"
             ).fetchall()]

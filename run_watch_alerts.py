@@ -1812,6 +1812,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
             return float(qd.last_price) if quote_router.quote_triggerable(qd) else None
         return get_current_price(sym)
 
+    skipped_no_quote: List[str] = []
     for t in targets:
         ticker = t["ticker"]
         side = str(t.get("side") or "LONG").upper()
@@ -1827,7 +1828,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         # 1. Fetch a fresh triggerable quote (from parallel pre-fetch or the single-symbol path)
         live_price = prices.get(ticker) or _trigger_price(ticker)
         if not live_price or live_price <= 0:
-            logger.warning(f"[{ticker}] No fresh triggerable quote; skipping level evaluation.")
+            skipped_no_quote.append(ticker)
             continue
 
         # 2. Compute Distance to Entry Zone
@@ -1990,6 +1991,10 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         if hit_in_zone and len(sig_day) == 10 and not entry_open_passed(sig_day, now_et):
             hit_in_zone = False
 
+        # Quarantined rows (LONG_TERM_WATCH / SKIPPED_NO_PLAN) stay quarantined across non-stop polls
+        # so a CASH_SKIP compounder (e.g. ORLY) is never flipped back into the live Stalking tab.
+        _quarantined = old_status in ("LONG_TERM_WATCH", "SKIPPED_NO_PLAN")
+
         # A. Invalidation / Hard Stop Breach Check
         if is_stop_breached:
             new_status = "INVALIDATED"
@@ -2016,7 +2021,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
             alert_fired = _rr["alert_fired"]
 
         # C. Target Reached Check (Differentiate IN_TRADE vs STALKING with bar verification; IN_ZONE is NOT filled)
-        elif hit_t2:
+        elif hit_t2 and not _quarantined:
             if old_status in ("IN_TRADE",):
                 new_status = "TARGET_HIT"
                 if old_status != "TARGET_HIT":
@@ -2055,7 +2060,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                     new_status = _rr["new_status"]
                     alert_fired = _rr["alert_fired"]
 
-        elif hit_t1:
+        elif hit_t1 and not _quarantined:
             if old_status in ("IN_TRADE",):
                 new_status = "TARGET_HIT"
                 if old_status != "TARGET_HIT":
@@ -2094,7 +2099,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                     alert_fired = _rr["alert_fired"]
 
         # D. Entry Zone Stalking Trigger Check (With Real-Time On-Arrival Local Evaluation)
-        elif hit_in_zone:
+        elif hit_in_zone and not _quarantined:
             new_status = "IN_ZONE"
             # Trigger On-Arrival Real-Time Local Evaluation & Tactical Triage only on status transition
             if old_status != "IN_ZONE":
@@ -2158,7 +2163,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                 ((side == "LONG") and ((not target_1) or live_price < float(target_1)))
                 or ((side == "SHORT") and ((not target_1) or live_price > float(target_1)))
             )
-            if _above_zone and _below_t1 and old_status != "IN_TRADE":
+            if _above_zone and _below_t1 and old_status != "IN_TRADE" and not _quarantined:
                 _rr = _apply_running_rescore(
                     ticker, live_price, t, side, now_et, cross_kinds, today_str,
                     reached_target=bool(hit_t1 or hit_t2),
@@ -2193,7 +2198,7 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
                                 is_expired = True
                     except Exception:
                         pass
-                new_status = "EXPIRED" if is_expired else "STALKING"
+                new_status = old_status if _quarantined else ("EXPIRED" if is_expired else "STALKING")
 
         # Never let IN_ZONE downgrade a newly filled stateful tranche back from IN_TRADE
         if tranche_target_done:
@@ -2210,6 +2215,9 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
         elif new_status in ("INVALIDATED", "STOP_BREACHED", "STOPPED", "EXPIRED", "REJECTED_BY_GATE"):
             target_actionable = 0
             eval_verdict = "STAND_ASIDE"
+        elif new_status in ("LONG_TERM_WATCH", "SKIPPED_NO_PLAN"):
+            target_actionable = 0
+            eval_verdict = new_status
         elif new_status != "IN_ZONE":
             target_actionable = 0
             eval_verdict = "STALKING"
@@ -2269,6 +2277,15 @@ def evaluate_watch_cycle(sync_sheets: bool = True, ticker_filter: Optional[str] 
             f"[{ticker}] ({side}) Spot: ${live_price:.2f} | Dist: {dist_str} | "
             f"Status: {status_icon} {new_status} | Verdict: {t_copy['verdict_line']}"
         )
+
+    if skipped_no_quote:
+        _now_q = get_eastern_now()
+        _sample_q = ", ".join(skipped_no_quote[:10]) + ("..." if len(skipped_no_quote) > 10 else "")
+        _msg_q = f"No fresh triggerable quote for {len(skipped_no_quote)} ticker(s) ({_sample_q}); skipping level evaluation."
+        if _now_q.weekday() < 5 and 9 <= _now_q.hour < 17:
+            logger.warning(_msg_q)
+        else:
+            logger.debug(_msg_q)
 
     # A5: armed-but-unstored names (dossiers from the last 21 sessions). They alert
     # through the level engine like any stored row; their status is not persisted

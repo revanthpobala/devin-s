@@ -128,6 +128,35 @@
           </section>
 
           <section class="settings-section">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <div class="settings-section-title" style="margin-bottom:0;">API Costs</div>
+              <button type="button" class="btn secondary" data-settings-action="refreshCosts" style="padding:2px 8px; font-size:11px;">Refresh</button>
+            </div>
+            <div class="settings-service-list" style="margin-top:8px;">
+              <div class="settings-service-row">
+                <div>
+                  <div class="settings-service-name">Gemini Grounding</div>
+                  <div class="settings-service-copy" id="cost-gemini-detail">Loading…</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                  <span class="pill" id="cost-gemini-pill">–</span>
+                  <a class="btn secondary" href="https://aistudio.google.com/billing" target="_blank" rel="noopener noreferrer" style="padding:2px 8px; font-size:11px;">Billing</a>
+                </div>
+              </div>
+              <div class="settings-service-row">
+                <div>
+                  <div class="settings-service-name">OpenRouter</div>
+                  <div class="settings-service-copy" id="cost-or-detail">Loading…</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                  <span class="pill" id="cost-or-pill">–</span>
+                  <a class="btn secondary" href="https://openrouter.ai/activity" target="_blank" rel="noopener noreferrer" style="padding:2px 8px; font-size:11px;">Activity</a>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <div class="settings-section-title">Appearance</div>
             <div class="settings-appearance-row">
               <div><div class="settings-service-name">Terminal theme</div><div class="settings-service-copy">Shared across every desk and report view.</div></div>
@@ -164,6 +193,10 @@
         const action = actionEl.dataset.settingsAction;
         if (action === 'toggleTheme') {
           window.AppShell.toggleTheme();
+          return;
+        }
+        if (action === 'refreshCosts') {
+          window.AppSettings.loadCosts(true);
           return;
         }
         if (window.AppStatus && typeof window.AppStatus[action] === 'function') {
@@ -232,6 +265,53 @@
       modal.style.display = 'flex';
       this._startClock();
       if (hasStatusController) window.AppStatus.updateStatus();
+      this.loadCosts(false);
+    },
+
+    async loadCosts(refresh) {
+      const gDetail = document.getElementById('cost-gemini-detail');
+      const gPill = document.getElementById('cost-gemini-pill');
+      const oDetail = document.getElementById('cost-or-detail');
+      const oPill = document.getElementById('cost-or-pill');
+      if (!gDetail || !oDetail) return;
+      if (refresh) {
+        gDetail.innerText = 'Refreshing…';
+        oDetail.innerText = 'Refreshing…';
+      }
+      try {
+        const res = await fetch(refresh ? '/api/costs?refresh=true' : '/api/costs');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const g = data.gemini || {};
+        if (gPill) {
+          gPill.innerText = `${g.count ?? 0} / ${g.monthly_cap ?? 5000}`;
+          gPill.className = 'pill' + (g.spending_cap_exceeded ? ' red' : ((g.count || 0) >= (g.monthly_cap || 5000) * 0.8 ? ' amber' : ''));
+        }
+        gDetail.innerText = `${g.month || ''} • mode: ${g.mode || 'full'} • ${g.model || ''} • est. floor $${Number(g.est_floor_usd || 0).toFixed(2)}` + (g.spending_cap_exceeded ? ' • CAP HIT' : '');
+
+        const o = data.openrouter || {};
+        if (!o.configured) {
+          if (oPill) { oPill.innerText = 'No key'; oPill.className = 'pill'; }
+          oDetail.innerText = 'Not configured in env.';
+        } else if (o.error && o.remaining_usd == null) {
+          if (oPill) { oPill.innerText = 'Error'; oPill.className = 'pill amber'; }
+          oDetail.innerText = o.error;
+        } else {
+          if (oPill) {
+            oPill.innerText = o.remaining_usd != null ? `$${Number(o.remaining_usd).toFixed(2)} left` : 'Connected';
+            oPill.className = 'pill' + (o.remaining_usd != null && o.remaining_usd < 5 ? ' amber' : '');
+          }
+          const parts = [];
+          if (o.usage_monthly != null) parts.push(`month: $${Number(o.usage_monthly).toFixed(2)}`);
+          if (o.total_usage != null) parts.push(`total used: $${Number(o.total_usage).toFixed(2)}`);
+          if (o.total_credits != null) parts.push(`credits: $${Number(o.total_credits).toFixed(2)}`);
+          if (o.key_limit != null) parts.push(`key limit: $${Number(o.key_limit).toFixed(2)}`);
+          oDetail.innerText = parts.length ? parts.join(' • ') : 'Connected (check Activity for usage)';
+        }
+      } catch (e) {
+        gDetail.innerText = 'Could not load costs.';
+        oDetail.innerText = e.message || 'Unavailable';
+      }
     },
 
     close() {

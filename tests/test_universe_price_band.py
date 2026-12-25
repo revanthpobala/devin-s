@@ -56,6 +56,6 @@ def test_quality_gate_and_filtered_universe(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(universe, "_all_constituents", lambda: full)
     monkeypatch.setattr(universe, "_profiles", lambda: prof)
-    assert set(universe.load_constituents()) == {"GOOD", "BIO", "AAOI"}
+    assert set(universe.load_constituents()) == {"GOOD", "AAOI"}
     monkeypatch.setattr(universe, "_profiles", lambda: {})
     assert set(universe.load_constituents()) == {"AAOI"}

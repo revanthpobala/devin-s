@@ -176,7 +176,7 @@ def _fetch_finnhub_news(symbol: str, days: int = 2) -> str:
         return ""
 
 
-def get_alpaca_news_window(symbol: str, start_date: str, end_date: str, limit: int = 15) -> list:
+def get_alpaca_news_window(symbol: str, start_date: str, end_date: str, limit: int = 15, sort: str = "asc") -> list:
     """Historical Alpaca news for an explicit [start_date, end_date] window (YYYY-MM-DD).
 
     Alpaca's /v1beta1/news accepts RFC3339 start/end, so an evaluation can request exactly
@@ -200,7 +200,7 @@ def get_alpaca_news_window(symbol: str, start_date: str, end_date: str, limit: i
         "start": s.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "end": e.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "limit": max(1, min(int(limit), 50)),
-        "sort": "asc",
+        "sort": "desc" if str(sort).lower() == "desc" else "asc",
     }
     try:
         r = requests.get(f"{DATA_HOST}/v1beta1/news", headers=headers, params=params, timeout=(4, 10))
@@ -439,10 +439,121 @@ def _yahoo_news_text(symbol: str, limit: int = 10) -> str:
         return ""
 
 
+def _fetch_rss_items(
+    url: str,
+    source_label: str,
+    limit: int = 8,
+    days: Optional[int] = None,
+) -> List[Dict[str, str]]:
+    """Fetch and parse standard RSS 2.0 items using stdlib XML (zero extra dependencies)."""
+    import email.utils
+    import html
+    import re
+    import xml.etree.ElementTree as ET
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = None
+    if days is not None and int(days) > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%d")
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; StockResearch/1.0)"},
+            timeout=(3, 6),
+        )
+        if r.status_code != 200 or not r.content:
+            return []
+        root = ET.fromstring(r.content)
+        out: List[Dict[str, str]] = []
+        for item in root.findall(".//item"):
+            title = html.unescape((item.findtext("title") or "").strip())
+            if not title:
+                continue
+            link = (item.findtext("link") or "").strip()
+            pub_raw = (item.findtext("pubDate") or "").strip()
+            date_str = ""
+            if pub_raw:
+                try:
+                    date_str = email.utils.parsedate_to_datetime(pub_raw).strftime("%Y-%m-%d")
+                except Exception:
+                    date_str = pub_raw[:10]
+            if cutoff and date_str and len(date_str) == 10 and date_str < cutoff:
+                continue
+            desc_raw = (item.findtext("description") or "").strip()
+            summary = re.sub(r"<[^>]+>", " ", html.unescape(desc_raw))
+            summary = re.sub(r"\s+", " ", summary).strip()[:400]
+            # Google News RSS descriptions normally just repeat "Title Publisher"
+            nt, ns = _norm(title), _norm(summary)
+            if ns and nt and (ns == nt or ns.startswith(nt[: min(len(nt), 24)]) and len(ns) <= len(nt) + 25):
+                summary = ""
+            out.append({
+                "date": date_str,
+                "title": title,
+                "url": link,
+                "summary": summary,
+                "source": source_label,
+            })
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+    except Exception as e:
+        logger.debug(f"RSS fetch failed ({source_label}): {e}")
+        return []
+
+
+def get_google_news_rss(query: str, limit: int = 8, days: Optional[int] = None) -> List[Dict[str, str]]:
+    """Free, keyless Google News RSS search."""
+    from urllib.parse import quote_plus
+
+    q = (query or "").strip()
+    if not q:
+        return []
+    url = f"https://news.google.com/rss/search?q={quote_plus(q)}&hl=en-US&gl=US&ceid=US:en"
+    return _fetch_rss_items(url, "google_news_rss", limit=limit, days=days)
+
+
+def get_yahoo_finance_rss(symbol: str, limit: int = 8, days: Optional[int] = None) -> List[Dict[str, str]]:
+    """Free, keyless Yahoo Finance ticker headline RSS."""
+    from urllib.parse import quote_plus
+
+    sym = (symbol or "").upper().strip()
+    if not sym:
+        return []
+    url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote_plus(sym)}&region=US&lang=en-US"
+    return _fetch_rss_items(url, "yahoo_finance_rss", limit=limit, days=days)
+
+
+def _format_rss_text(items: List[Dict[str, str]]) -> str:
+    return "".join(
+        f"[{it.get('date') or ''}] {it.get('title') or ''}\n"
+        + (f"Summary: {it['summary']}\n\n" if it.get("summary") else "\n")
+        for it in items
+        if it.get("title")
+    )
+
+
 def get_fresh_news(ticker: str, date_str: Optional[str] = None, days: int = 3) -> str:
-    """Ticker news for deep research: Finnhub + Alpaca, Yahoo only when both are empty."""
+    """Ticker news for deep research: Finnhub + Alpaca + free Yahoo/Google News RSS."""
     sym = (ticker or "").upper().strip()
     parts = [t for t in (_fetch_finnhub_news(sym, days), _alpaca_news_text(sym, days)) if t]
+    yf_items = get_yahoo_finance_rss(sym, limit=4, days=days)
+    gn_items = get_google_news_rss(f"{sym} stock", limit=4, days=days)
+    rss_items = yf_items + gn_items
+    if rss_items:
+        seen = set()
+        deduped = []
+        for it in rss_items:
+            k = (it.get("title") or "").strip().lower()
+            if k and k not in seen:
+                seen.add(k)
+                deduped.append(it)
+        rss_txt = _format_rss_text(deduped[:8])
+        if rss_txt:
+            parts.append(rss_txt)
     if not parts:
         y = _yahoo_news_text(sym)
         parts = [y] if y else []

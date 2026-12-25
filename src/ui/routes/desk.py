@@ -325,6 +325,18 @@ def get_macro_board():
         return {"releases": [], "error": f"{type(e).__name__}: {e}"}
 
 
+@router.get("/premarket")
+def get_premarket_board(force: bool = False, refresh_brief: bool = False):
+    """Compact Pre-Market Game Plan: local-LLM morning brief, index walls/EM/MAs, gap alerts, and earnings."""
+    from src.ui.services.premarket_service import build_premarket_game_plan
+
+    try:
+        return build_premarket_game_plan(force=force, refresh_brief=refresh_brief)
+    except Exception as e:
+        logger.error(f"premarket board failed: {type(e).__name__} {e}")
+        return {"indexes": [], "gap_watch": [], "earnings_soon": [], "error": f"{type(e).__name__}: {e}"}
+
+
 @router.get("/regime-lane")
 def get_regime_lane():
     """Today's breadth quintile with measured lane expectancy, plus index protection on event days."""

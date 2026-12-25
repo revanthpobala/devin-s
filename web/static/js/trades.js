@@ -184,6 +184,37 @@ window.AppTrades = {
         </div>
       `;
 
+      const byLane = (trust && Array.isArray(trust.by_lane)) ? trust.by_lane : [];
+      if (byLane.length > 0) {
+        const laneCards = byLane.map((l) => {
+          const mr = l.mean_r;
+          const color = mr == null ? 'var(--text-muted)' : (mr > 0 ? '#10b981' : (mr < 0 ? '#f43f5e' : 'var(--text-main)'));
+          const ci = Array.isArray(l.mean_ci) ? `[${l.mean_ci[0]}, ${l.mean_ci[1]}]` : 'n/a';
+          const badge = (l.readiness && l.readiness.ready) ? 'green' : (mr > 0 ? 'amber' : 'red');
+          const label = (l.readiness && l.readiness.ready) ? 'READY' : (mr > 0 ? 'EARLY +' : (l.n > 0 ? 'NEGATIVE' : 'PENDING'));
+          return `
+            <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:6px; padding:8px 10px; min-width:170px; flex:1 1 170px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span style="font-size:10px; font-weight:800; color:var(--text-main); letter-spacing:0.3px;">${l.lane}</span>
+                <span class="pill ${badge}" style="font-size:9px; font-weight:800; padding:1px 5px;">${label}</span>
+              </div>
+              <div style="font-size:15px; font-weight:800; font-family:var(--font-mono); color:${color}; margin-top:3px;">
+                ${sgn(mr)}R <span style="font-size:10.5px; color:var(--text-muted); font-weight:600;">· ${l.n}/200${l.pending ? ' (+' + l.pending + ' pend)' : ''}</span>
+              </div>
+              <div style="font-size:10px; color:var(--text-muted); margin-top:2px;">
+                Win ${l.win_rate != null ? num(l.win_rate, 1) + '%' : 'n/a'} · CI ${ci}
+              </div>
+            </div>`;
+        }).join('');
+        html += `
+          <div style="margin-bottom:12px;">
+            <div style="font-size:10px; font-weight:800; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.4px; margin-bottom:6px;">
+              Readiness by lane (do not judge blended 200-trade total)
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px;">${laneCards}</div>
+          </div>`;
+      }
+
       if (sources && sources.length > 0) {
         html += `
           <details style="background:var(--bg-surface); border:1px solid var(--border); border-radius:8px; padding:8px 12px;">

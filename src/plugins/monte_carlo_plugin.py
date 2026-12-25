@@ -151,7 +151,7 @@ class MonteCarloPlugin(BaseAnalyticsPlugin):
             elif iv_hv_diff > 8:
                 vrp_regime = "MODERATE_VOLATILITY_INFLATION (Credit Spreads favored over outright Long calls/puts)"
             elif iv_hv_diff < -8:
-                vrp_regime = "CHEAP_VOLATILITY (Options underpriced vs realized movement — Favor Debit Spreads / LEAPS)"
+                vrp_regime = "NEGATIVE_VRP (IV below realized HV20 — Favor Debit Spreads / LEAPS)"
             else:
                 vrp_regime = "FAIRLY_PRICED_VOLATILITY (Balanced Debit / Credit Regime)"
             if vol_regime_source == "energy_proxy":

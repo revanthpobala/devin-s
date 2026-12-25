@@ -84,7 +84,7 @@ Before recommending any trade, stop at the first rung that holds:
       "target_credit": 0.0,
       "max_loss": 0.0,
       "max_profit": 0.0,
-      "summary": "Primary tactical options structure"
+      "summary": "Primary options play — ONLY use an expiration present in the fetched option chain; leave long_strike=0.0 for single-leg CSP/CC; verify max_loss + max_profit = width * 100"
     },
     "options_menu": {
       "tactical_spread": {
@@ -93,14 +93,14 @@ Before recommending any trade, stop at the first rung that holds:
         "long_strike": 0.0,
         "short_strike": 0.0,
         "target_debit": 0.0,
-        "summary": "Tactical 30-45 DTE defined risk spread"
+        "summary": "Tactical 30-45 DTE spread — ONLY use an expiration present in the fetched option chain; if unquoted set strikes/debit=0.0 and write skip"
       },
       "leaps": {
         "structure": "LONG_CALL|LONG_PUT",
         "expiration": "YYYY-MM-DD",
         "long_strike": 0.0,
         "target_debit": 0.0,
-        "summary": "6-12 Month Deep ITM LEAPS (0.75-0.85 delta)"
+        "summary": "6-12M deep ITM LEAPS (0.75-0.85 delta) — if no >=180 DTE chain was fetched, set expiration=\"\", long_strike=0.0, target_debit=0.0 and write deferred (do not guess an expiry)"
       },
       "income_or_csp": {
         "structure": "COVERED_CALL|CASH_SECURED_PUT|BULL_PUT_SPREAD",
@@ -108,7 +108,7 @@ Before recommending any trade, stop at the first rung that holds:
         "short_strike": 0.0,
         "long_strike": 0.0,
         "target_credit": 0.0,
-        "summary": "Yield/harvest below floor or against existing position"
+        "summary": "Single-leg CSP/CC must keep long_strike=0.0 (use BULL_PUT_SPREAD for two strikes); short strike >= 1.25x expected move OTM in a fetched chain, else set strikes/credit=0.0 and write skip"
       }
     },
     "invalidation": {

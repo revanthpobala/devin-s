@@ -25,7 +25,7 @@ def test_stop_first_on_a_shared_bar_and_limit_fill():
     after = [b("2026-10-27", 54.0, 54.2, 53.0, 53.2), b("2026-10-28", 53.1, 70.0, 50.0, 52.0)]
     assert rs.score_limit(after, 53.37, 51.04, 63.12) == rs._net(53.37, 51.04, 51.04)   # stop and T1 same bar
     assert rs.score_market(after, 51.04, 63.12) == rs._net(54.0, 51.04, 51.04)
-    assert rs._net(54.0, 51.04, 51.04) == -1.0
+    assert rs._net(54.0, 51.04, 51.04) < -1.0  # -1R plus round-trip friction (rs.FEE > 0)
 
 
 def test_gap_through_stop_exits_at_the_open():
@@ -56,3 +56,39 @@ def test_score_row_buckets_and_spot_guard():
     assert out["run_bucket"] == "RAN" and round(out["rel10_pre"], 3) == 0.1
     assert round(out["h5"], 4) == round(111 / 110 - 1, 4) and out["s5"] == 0.0
     assert out["limit_filled"] == 0 and out["layer_mode"] == "STARTER_PLUS_LIMITS"
+    assert out["r_b2_2atr"] is not None and out["r_c2_2close"] is not None
+    assert out["spy_above_ema20"] is None  # fewer than 20 SPY bars in this synthetic fixture
+
+
+def test_catastrophic_gap_open_and_two_close_shadow_stop():
+    # Gap down below cat_long on day 2 must exit at the actual open (85.0), not cat_long (94.0).
+    bars_gap = [b("2026-10-01", 100.0, 101.0, 99.0, 100.0), b("2026-10-02", 85.0, 88.0, 84.0, 86.0)]
+    assert rs._walk(bars_gap, 0, 100.0, 96.0, 112.0, close_only=True, catastrophic_r=1.5) == rs._net(100.0, 85.0, 96.0)
+    lay = build_layers(100.0, 98.0, 100.0, 96.0, 112.0, atr=2.0, risk_budget_usd=500.0)
+    res_l = rs.score_layers(bars_gap, lay, close_only=True, catastrophic_r=1.5)
+    assert res_l["fills"] >= 1 and res_l["r"] < -1.5
+
+    # confirm_closes=2 survives a 1-day dip below stop that recovers on day 2 and hits T1 on day 3.
+    bars_shake = [
+        b("2026-10-01", 100.0, 100.5, 95.0, 95.5),  # 1st close < 96 stop (survives; low 95 > cat 92)
+        b("2026-10-02", 96.0, 101.0, 95.8, 100.5),  # recovers -> streak resets
+        b("2026-10-03", 101.0, 113.0, 100.5, 112.0),  # hits T1 112
+    ]
+    assert rs._walk(bars_shake, 0, 100.0, 96.0, 112.0, close_only=True, catastrophic_r=2.0, confirm_closes=2) == rs._net(100.0, 112.0, 96.0)
+
+    # Two consecutive closes below stop must exit on the second close.
+    bars_2c = [
+        b("2026-10-01", 100.0, 100.5, 95.0, 95.5),
+        b("2026-10-02", 95.5, 96.0, 94.0, 94.5),
+        b("2026-10-03", 95.0, 113.0, 94.5, 112.0),
+    ]
+    assert rs._walk(bars_2c, 0, 100.0, 96.0, 112.0, close_only=True, catastrophic_r=2.0, confirm_closes=2) == rs._net(100.0, 94.5, 96.0)
+
+
+def test_spy_above_ema20_helper():
+    dates = [f"2026-10-{d:02d}" for d in range(1, 26)]
+    up_spy = {d: 500.0 + i for i, d in enumerate(dates)}
+    dn_spy = {d: 550.0 - i for i, d in enumerate(dates)}
+    assert rs._spy_above_ema20(up_spy, dates, dates[-1]) == 1
+    assert rs._spy_above_ema20(dn_spy, dates, dates[-1]) == 0
+    assert rs._spy_above_ema20(up_spy, dates[:10], dates[9]) is None

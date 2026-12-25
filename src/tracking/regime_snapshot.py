@@ -21,7 +21,47 @@ from src.tracking.watch_manager import _get_connection, _db_lock, _now_iso
 logger = logging.getLogger(__name__)
 
 
-def current_context(ticker: Optional[str] = None, allow_live_flow: bool = False) -> Dict[str, Any]:
+def _parse_cached_flow_sentiment(ticker: str, date_str: Optional[str] = None) -> Optional[str]:
+    """Read newest cached *_schwab_flow_*.json for (ticker, date_str) — zero HTTP calls."""
+    import re
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src import config
+
+    tk_u = str(ticker).upper().strip()
+    day = (date_str or "").strip()[:10] or datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
+    raw_dir = config.BASE_DIR / "data" / "raw" / day / tk_u
+    if not raw_dir.is_dir():
+        return None
+    sent_re = re.compile(r"Chain-Wide Sentiment[^:\n]*:\*?\*?\s*([^\n(]+)", re.I)
+    files = sorted(raw_dir.glob(f"{tk_u}_schwab_flow_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for fp in files:
+        try:
+            raw_text = str(json.loads(fp.read_text(encoding="utf-8", errors="replace")).get("data") or "")
+        except Exception:
+            continue
+        m = sent_re.search(raw_text)
+        label = (m.group(1) if m else raw_text).strip().lower()
+        if m:
+            if "bullish call activity" in label:
+                return "BULLISH_SWEEPS"
+            if "heavy put activity" in label:
+                return "BEARISH_SWEEPS"
+            if "balanced / two-way chain" in label:
+                return "MIXED"
+            if "no unusual flow" in label:
+                return "NEUTRAL"
+        elif "no unusual options flow detected" in label:
+            return "NEUTRAL"
+    return None
+
+
+def current_context(
+    ticker: Optional[str] = None,
+    allow_live_flow: bool = False,
+    date_str: Optional[str] = None,
+) -> Dict[str, Any]:
     """Snapshot macro regime + intraday 0DTE regime + SPY GEX + SPY>20EMA (+ cached flow sentiment).
 
     Uses a 24h disk-cache tolerance + etf_regime_daily fallback so CLI/subprocess suggestion writes
@@ -50,6 +90,9 @@ def current_context(ticker: Optional[str] = None, allow_live_flow: bool = False)
                 ctx["options_flow_sentiment"] = of.get("sentiment")
     except Exception as e:
         logger.debug(f"[regime_snapshot] matrix read failed: {e}")
+
+    if ticker and not ctx["options_flow_sentiment"]:
+        ctx["options_flow_sentiment"] = _parse_cached_flow_sentiment(ticker, date_str=date_str)
 
     # Fallback to persisted etf_regime_daily if disk cache wasn't present (e.g. cold CLI worker)
     if not ctx["macro_regime"]:

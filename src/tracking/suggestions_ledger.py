@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import statistics
 from datetime import datetime
@@ -451,6 +452,22 @@ def append_suggestion(data: Dict[str, Any]) -> int:
         entry_low or 0.0, entry_high or 0.0, stop or 0.0, target_1 or 0.0, target_2 or 0.0
     )
 
+    # Snapshot regime/flow OUTSIDE _db_lock so live Schwab HTTP never stalls SQLite writers.
+    _ctx = {"macro_regime": None, "intraday_regime": None, "spy_gex_regime": None,
+            "spy_above_ema20": None, "options_flow_sentiment": None}
+    try:
+        from src.tracking.regime_snapshot import current_context
+        _allow_live_flow = (
+            source == "contract"
+            and not data.get("options_flow_sentiment")
+            and os.getenv("SUGGESTIONS_LIVE_FLOW", "1").lower() not in ("0", "false", "no")
+        )
+        _ctx.update(current_context(ticker, allow_live_flow=_allow_live_flow, date_str=date_str) or {})
+    except Exception:
+        pass
+    _ctx = {k: (data[k] if data.get(k) is not None else v) for k, v in _ctx.items()}
+    _spy_i = (1 if _ctx.get("spy_above_ema20") is True else (0 if _ctx.get("spy_above_ema20") is False else None))
+
     with _db_lock:
         with _get_connection() as conn:
             cursor = conn.cursor()
@@ -525,18 +542,7 @@ def append_suggestion(data: Dict[str, Any]) -> int:
                         live_spot, move_since_bar_pct, _now_iso(),
                     ),
                 )
-                # Market-context snapshot: stamp regime/flow the moment the
-                # suggestion is written. NULL-safe: a cold cache keeps prior
-                # values rather than wiping them.
-                _ctx = {"macro_regime": None, "intraday_regime": None, "spy_gex_regime": None,
-                        "spy_above_ema20": None, "options_flow_sentiment": None}
-                try:
-                    from src.tracking.regime_snapshot import current_context
-                    _ctx.update(current_context(ticker) or {})
-                except Exception:
-                    pass
-                _ctx = {k: (data[k] if data.get(k) is not None else v) for k, v in _ctx.items()}
-                _spy_i = (1 if _ctx.get("spy_above_ema20") is True else (0 if _ctx.get("spy_above_ema20") is False else None))
+                # Market-context snapshot computed above (outside _db_lock). NULL-safe.
                 cursor.execute(
                     """UPDATE suggestions SET breakout_target_1 = ?, breakout_target_2 = ?, judge_verdict = ?,
                        macro_regime = COALESCE(?, macro_regime),

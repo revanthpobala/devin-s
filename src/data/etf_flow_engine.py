@@ -469,11 +469,28 @@ def _classify_intraday_regime(
     qqq_below_flip = qqq_flip is not None and qqq_spot > 0 and qqq_spot < float(qqq_flip)
     spy_hard_dn = spy_reg == "SHORT_GAMMA" and spy_ip.get("state") == "TRIGGERED" and spy_ip.get("side") == "SHORT"
     qqq_hard_dn = qqq_reg == "SHORT_GAMMA" and qqq_ip.get("state") == "TRIGGERED" and qqq_ip.get("side") == "SHORT"
+
+    def _downside_confirmed(idx: Dict[str, Any]) -> Optional[bool]:
+        ev = ((idx or {}).get("or_event") or {})
+        state = ev.get("state")
+        if state in ("BREAKDOWN_OPEN", "BREAKDOWN_CONTINUATION"):
+            ratio = ev.get("continuation_vol_rvol") if state == "BREAKDOWN_CONTINUATION" else None
+            if ratio is None:
+                ratio = ev.get("break_vol_rvol")
+            if ratio is not None:
+                return float(ratio) >= 1.5
+            return False  # break exists, but without volume evidence it is not proven expansion
+        if state in ("NO_BREAK", "FAILED_BREAKDOWN"):
+            return False
+        return None  # legacy/stale matrix or bars unavailable: keep the prior day-change heuristic
+
+    spy_struct_dn = _downside_confirmed(spy_idx)
+    qqq_struct_dn = _downside_confirmed(qqq_idx)
     spy_dn = spy_reg == "SHORT_GAMMA" and (
-        spy_hard_dn or ((spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25)
+        spy_hard_dn or ((spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25 and spy_struct_dn is not False)
     )
     qqq_dn = qqq_reg == "SHORT_GAMMA" and (
-        qqq_hard_dn or ((qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35)
+        qqq_hard_dn or ((qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35 and qqq_struct_dn is not False)
     )
     if spy_hard_dn or qqq_hard_dn:
         return (
@@ -547,6 +564,14 @@ def _classify_intraday_regime(
         return (
             "EXPANSION_BULLISH",
             "0DTE +GEX trend support: SPY & QQQ in 0-1 DTE positive gamma with directional travel (descriptive, unmeasured).",
+        )
+
+    spy_unconfirmed_dn = spy_reg == "SHORT_GAMMA" and (spy_flip is None or spy_below_flip) and spy_chg is not None and spy_chg <= -0.25
+    qqq_unconfirmed_dn = qqq_reg == "SHORT_GAMMA" and (qqq_flip is None or qqq_below_flip) and qqq_chg is not None and qqq_chg <= -0.35
+    if spy_unconfirmed_dn or qqq_unconfirmed_dn:
+        return (
+            "DEFENSIVE_PULLBACK",
+            "0DTE downside risk below the Gamma Flip in -GEX, but Opening-Range continuation is not confirmed (unbroken or failed breakdown) — treat the gap-down as context, not proven expansion (descriptive, unmeasured).",
         )
 
     why = "one index gamma sign is low-confidence" if "LOW_CONFIDENCE" in (spy_reg, qqq_reg) else "mixed 0-1 DTE gamma across SPY & QQQ"

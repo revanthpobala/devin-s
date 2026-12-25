@@ -208,14 +208,14 @@ def test_ex_earnings_lane_snaps_slightly_tight_stop_and_reports_unavailable_reas
 
 
 def test_ex_earnings_lane_dynamic_stop_uses_regime_floor_like_main_plan():
-    # a close-confirmed DYNAMIC_* stop is judged by the regime floor off the zone midpoint (squeeze 0.9 ATR here:
-    # 96 - 1.8 = 94.2), a plain stop by the legacy 1.25 ATR wick floor off the fill (95 - 2.5 = 92.5)
+    # a close-confirmed DYNAMIC_* stop is judged by the regime floor off the zone midpoint (squeeze 1.75 ATR here:
+    # 96 - 3.5 = 92.5), a plain stop by the legacy 1.25 ATR wick floor off the fill (95 - 2.5 = 92.5)
     reg = c.registry(DW, ATR)
-    reg["DYNAMIC_STRUCTURAL_STOP"] = {"price": 93.0, "source": "dynamic: test"}
-    reg["PINE_STOP"] = {"price": 93.0, "source": "Long Stop Loss"}
+    reg["DYNAMIC_STRUCTURAL_STOP"] = {"price": 92.5, "source": "dynamic: test"}
+    reg["OPT_PUT_WALL"] = {"price": 93.5, "source": "put wall"}
     res, fails = _xe_check(_xe_lane(stop="DYNAMIC_STRUCTURAL_STOP"), reg=reg)
-    assert fails == [] and res["ex_earnings"]["levels"]["stop"]["price"] == 93.0
-    res, _ = _xe_check(_xe_lane(stop="PINE_STOP"), reg=reg)
+    assert fails == [] and res["ex_earnings"]["levels"]["stop"]["price"] == 92.5
+    res, _ = _xe_check(_xe_lane(stop="OPT_PUT_WALL"), reg=reg)
     assert "ex_earnings" not in res and "noise floor" in res["ex_earnings_unavailable"]
 
 
@@ -841,6 +841,167 @@ def test_sequencing_invariants_no_bogus_retry_post_snap_vs_alt_and_no_1m_badge_o
     assert w2["verdict"] == "CASH_SKIP" and not w2.get("horizon_1m_conflict")
 
 
+def test_synthetic_rr_limit_not_emitted_past_setup_stop():
+    # SPY 2026-12-19 case: real short stop (ATR_CEILING_STOP 750.27) sits below
+    # PINE_SHORT_TARGET + 2 * 1.25 * ATR (752.18) — do not invent a fake short past the stop.
+    dw_spy = {
+        "close": 727.39,
+        "Short Entry Zone Bot": 729.85,
+        "Short Entry Zone Top": 733.25,
+        "Short Stop Loss": 740.06,
+        "Short Target": 718.12,
+    }
+    reg_s = c.registry(dw_spy, 13.6161)
+    assert reg_s["ATR_CEILING_STOP"]["price"] == 750.27
+    assert "RR_CEILING_LIMIT" not in reg_s and "RR_CEILING_STOP" not in reg_s
 
+    # Symmetric LONG case: target too close to zone low for 2:1 with a 1.25-ATR stop.
+    dw_l = {
+        "close": 100.0,
+        "Long Entry Zone Bot": 98.0,
+        "Long Entry Zone Top": 99.0,
+        "Long Stop Loss": 96.0,
+        "Long Target": 103.0,
+    }
+    reg_l = c.registry(dw_l, 5.0)
+    assert "RR_FLOOR_LIMIT" not in reg_l and "RR_FLOOR_STOP" not in reg_l
+
+    # AMZN borderline case: RR_CEILING_LIMIT (276.98) sits >1.0 ATR above short zone top (266.54).
+    dw_amzn = {
+        "close": 264.38,
+        "Short Entry Zone Bot": 264.44,
+        "Short Entry Zone Top": 266.54,
+        "Short Stop Loss": 270.75,
+        "Short Target": 255.96,
+    }
+    reg_a = c.registry(dw_amzn, 8.41)
+    assert reg_a["PINE_SHORT_TARGET"]["price"] == 255.96
+    assert reg_a["ATR_CEILING_STOP"]["price"] == 277.05
+    assert "RR_CEILING_LIMIT" not in reg_a and "RR_CEILING_STOP" not in reg_a
+
+    # LNG case: raw RR_FLOOR_LIMIT (307.36) above close (306.63) must not emit a LONG LIMIT above spot.
+    dw_lng = {
+        "close": 306.63,
+        "Long Stop Loss": 296.16,
+        "Long Target": 329.99,
+    }
+    reg_lng = c.registry(dw_lng, 8.47)
+    assert reg_lng["PINE_TARGET"]["price"] == 329.99
+    assert reg_lng["ATR_FLOOR_STOP"]["price"] == 296.04
+    assert "RR_FLOOR_LIMIT" not in reg_lng
+
+
+def test_wrong_if_ignores_stage_rvol_52w_and_dw_cites():
+    dw_s = {
+        "close": 50.0,
+        "Short Entry Zone Bot": 50.5,
+        "Short Entry Zone Top": 51.5,
+        "Short Stop Loss": 55.0,
+        "Short Target": 42.0,
+        "RSI2 ATR14": 2.0,
+    }
+    reg_s = c.registry(dw_s, 2.0)
+    for wi in (
+        "Daily close above L:PINE_SHORT_STOP on RVOL >= 1.5 signals a Stage-4-to-Stage-1 transition",
+        "Daily close above [L:PINE_SHORT_STOP] on RVOL above 1.0 proves Stage 4-to-1 repair",
+        "Daily close above $55.00 (52W high) proves Stage-2 recovery [DW:MA 20 Fast]",
+    ):
+        o = {
+            "side": "SHORT", "verdict": "ARMED", "veto": "NONE", "veto_fact": "",
+            "entry": {"kind": "ZONE", "low": "PINE_SHORT_ZONE_LOW", "high": "PINE_SHORT_ZONE_HIGH"},
+            "stop": "PINE_SHORT_STOP", "target_1": "PINE_SHORT_TARGET", "target_2": "",
+            "scenarios": [], "earnings_stance": "NONE", "earnings_rationale": "",
+            "thesis": ["fade bounce"], "case_against": ["squeeze risk"], "wrong_if": wi,
+            "horizons": {k: {"stance": "FAVORABLE", "why": "short context"} for k in c.HORIZON_KEYS},
+        }
+        _, fails = _check(o, side="SHORT", dw=dw_s, reg=reg_s, sections=[("Quote", "close 50.0")], atr=2.0)
+        assert not any("wrong_if" in f for f in fails), f"{wi!r} -> {fails}"
+
+    # Real price below the short zone must still fail.
+    o_bad = {
+        "side": "SHORT", "verdict": "ARMED", "veto": "NONE", "veto_fact": "",
+        "entry": {"kind": "ZONE", "low": "PINE_SHORT_ZONE_LOW", "high": "PINE_SHORT_ZONE_HIGH"},
+        "stop": "PINE_SHORT_STOP", "target_1": "PINE_SHORT_TARGET", "target_2": "",
+        "scenarios": [], "earnings_stance": "NONE", "earnings_rationale": "",
+        "thesis": ["fade bounce"], "case_against": ["squeeze risk"],
+        "wrong_if": "Daily close above $49.00 invalidates short.",
+        "horizons": {k: {"stance": "FAVORABLE", "why": "short context"} for k in c.HORIZON_KEYS},
+    }
+    _, fails_bad = _check(o_bad, side="SHORT", dw=dw_s, reg=reg_s, sections=[("Quote", "close 50.0, low 49.0")], atr=2.0)
+    assert any("wrong_if 49.0" in f for f in fails_bad)
+
+
+def test_options_audit_ignores_zero_expiration_and_contract_defaults_not_run(tmp_path, monkeypatch):
+    import json as _json
+
+    md = (
+        "```json:watch_levels\n"
+        '{"options_menu": {"leaps": {"structure": "BULL_CALL_SPREAD", "expiration": "0.0", "summary": "deferred"},'
+        ' "income_or_csp": {"structure": "CSP", "expiration": "1970-01-01", "summary": "deferred"}}}\n'
+        "```"
+    )
+    findings = c.audit_independent_narrative(md, date_str="2026-12-21", dw={})
+    assert not any("invalid expiration date" in f for f in findings)
+    assert not any("< 180 DTE" in f for f in findings)
+
+    # Deferred LEAPS with placeholder short expiry (e.g. 2027-02-19, 60 DTE) must not trigger < 180 DTE false alarm.
+    md_def = (
+        "```json:watch_levels\n"
+        '{"options_menu": {"leaps": {"structure": "LONG_CALL", "expiration": "2027-02-19",'
+        ' "long_strike": 0.0, "target_debit": 0.0, "summary": "deferred — no >=180 DTE chain fetched"}}}\n'
+        "```"
+    )
+    assert not any("< 180 DTE" in f for f in c.audit_independent_narrative(md_def, date_str="2026-12-21", dw={}))
+
+    # Non-deferred 60-DTE LEAPS with real strike/debit must still be flagged.
+    md_bad_leaps = (
+        "```json:watch_levels\n"
+        '{"options_menu": {"leaps": {"structure": "LONG_CALL", "expiration": "2027-02-19",'
+        ' "long_strike": 100.0, "target_debit": 5.0, "summary": "active LEAPS"}}}\n'
+        "```"
+    )
+    assert any("< 180 DTE" in f for f in c.audit_independent_narrative(md_bad_leaps, date_str="2026-12-21", dw={}))
+
+    # Structural 200-day / 200 SMA numbers keep cross-section fallback (matching _specific docstring).
+    rows_200, fails_200 = c.trace(
+        "vs_alternatives", "above the 200-day average [S1]",
+        [("Code facts", "MA 200 Slow 90.00"), ("Fundamentals", "Q3 revenue $1,234.5M")],
+        DW, c.registry(DW, ATR),
+    )
+    assert fails_200 == [] and rows_200[0]["number"] == "200" and rows_200[0]["fell_back"] is True
+
+    # Deterministic failure before adversary runs -> adversary must be NOT_RUN (not fake FAIL)
+    # and passed source_links must populate report.json["sources"].
+    bad_obj = {
+        "side": "LONG", "verdict": "CASH_SKIP", "veto": "NONE", "veto_fact": "",
+        "entry": {"kind": "ZONE", "low": "PINE_ZONE_LOW", "high": "PINE_ZONE_HIGH"},
+        "stop": "PINE_STOP", "target_1": "PINE_TARGET", "target_2": "", "scenarios": [],
+        "earnings_stance": "NONE", "earnings_rationale": "", "thesis": ["x"], "case_against": ["y"],
+        "horizons": {k: {"stance": "FAVORABLE", "why": "ok"} for k in c.HORIZON_KEYS},
+    }
+    monkeypatch.setattr(c, "_writer", lambda *a, **kw: _json.dumps(bad_obj))
+    monkeypatch.setattr(c, "_llm", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("adversary must not run")))
+    monkeypatch.setattr("src.tracking.watch_manager.upsert_watch_target", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.sync_suggested_trades_from_watch_targets", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.options_menu.attach_options_menu", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.scenario_plans.cancel_unfilled", lambda *a, **kw: None)
+    monkeypatch.setattr("src.logic.order_ticket.void_ticket", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.log_rejected_plan", lambda *a, **kw: None)
+    monkeypatch.setattr("src.tracking.suggestions_ledger.append_suggestion", lambda *a, **kw: None)
+    monkeypatch.setattr(c, "atr_from_bars", lambda *a, **kw: ATR)
+    monkeypatch.setattr("src.clients.earnings_client.resolve_next_earnings_date", lambda *a, **kw: (None, None))
+    monkeypatch.setattr("src.clients.earnings_client.trading_days_to_earnings", lambda *a, **kw: None, raising=False)
+
+    links = [{"title": "Example News", "url": "https://example.com/article", "topic": "results"}]
+    c._run_contract(
+        "NR1", "2026-12-21", DW, side="LONG", setup_lane="RR_SETUP", kind="SWING",
+        captured_at=datetime(2026, 12, 21, 9, 0), inputs_md="", sources=[], position_block="",
+        tdir=tmp_path / "t", raw_dir=tmp_path / "r", reports_dir=tmp_path / "rep",
+        source_links=links,
+    )
+    rep = _json.loads((tmp_path / "rep" / "NR1_report.json").read_text(encoding="utf-8"))
+    assert rep["audit"]["adversary"] == "NOT_RUN"
+    assert len(rep["sources"]) == 1
+    assert rep["sources"][0]["url"] == "https://example.com/article"
 
 

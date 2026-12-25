@@ -401,10 +401,17 @@ def _detect_ticker_metadata(question: str, explicit_ticker: str = None, history:
         "FINE", "BACK", "STAY", "WAIT", "JUMP", "SEND", "WISH", "MEET", "GAIN", "LOSS", "HERE"
     }
 
+    _case_sensitive_tickers = {
+        "AGO", "YET", "GOT", "BIT", "HIT", "NET", "MET", "SET", "END", "TOP", "BAD", "BIG",
+        "FAR", "FEW", "OWN", "OFF", "PER", "VIA", "SAW", "YES", "TRY", "WIN", "WON", "ADD",
+        "CUT", "FIT", "FIX", "LED", "RAN", "SUM", "SIX", "TEN", "ASK", "BID",
+    }
     # 5a. First check standalone known ticker tokens (e.g. WMT, AAPL, NVDA, GOOGL)
     tokens = re.findall(r'\b[A-Za-z]{3,5}\b', q_clean)
     for t in tokens:
         tu = t.upper()
+        if tu in _case_sensitive_tickers and t != tu:
+            continue
         if tu in known and tu not in acronym_blacklist and tu not in detected:
             detected.append(tu)
             matched_by[tu] = "standalone"
@@ -1734,11 +1741,13 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     deb_text: str = ""
 
     options_menu_data: Dict[str, Any] = {}
+    wl_top_side: str = ""
     if local_wl:
         shares_plan = dict(local_wl.get("shares_plan") or {})
         options_plan = dict(local_wl.get("options_plan") or {})
         options_menu_data = dict(local_wl.get("options_menu") or {})
         invalidation_rule = dict(local_wl.get("invalidation") or {})
+        wl_top_side = str(local_wl.get("side") or "")
         verdict = local_wl.get("verdict") or verdict
         conviction = local_wl.get("conviction") or conviction
         scenarios_list = list(local_wl.get("scenarios") or [])
@@ -1771,11 +1780,12 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
                 options_plan = wl_data.get("options_plan") or {}
                 options_menu_data = wl_data.get("options_menu") or options_menu_data
                 invalidation_rule = wl_data.get("invalidation") or {}
+                wl_top_side = str(wl_data.get("side") or wl_top_side)
                 verdict = wl_data.get("verdict") or verdict
                 conviction = wl_data.get("conviction") or conviction
                 scenarios_list = list(wl_data.get("scenarios") or scenarios_list)
-                if wl_data.get("last_price"):
-                    report_spot = float(wl_data["last_price"])
+                if wl_data.get("last_price") or wl_data.get("spot_price"):
+                    report_spot = float(wl_data.get("last_price") or wl_data.get("spot_price"))
             except Exception:
                 pass
 
@@ -1805,6 +1815,7 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
                             shares_plan = shares_plan or wl_raw.get("shares_plan") or {}
                             options_plan = options_plan or wl_raw.get("options_plan") or {}
                             invalidation_rule = invalidation_rule or wl_raw.get("invalidation") or {}
+                            wl_top_side = wl_top_side or str(wl_raw.get("side") or "")
                             scenarios_list = scenarios_list or list(wl_raw.get("scenarios") or [])
                         except Exception:
                             pass
@@ -2349,6 +2360,8 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     stop_p = _to_pos_float(shares_plan.get("tactical_stop") or invalidation_rule.get("price_level"))
     t1_p = _to_pos_float(shares_plan.get("target_1"))
     breakout_p = _to_pos_float(shares_plan.get("breakout_level"))
+    plan_side = str(shares_plan.get("side") or wl_top_side or "LONG").upper()
+    is_short_plan = plan_side == "SHORT"
 
     calendar_today = datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
     status_badge = "📊 ACTIVE LIVE TAPE"
@@ -2356,25 +2369,46 @@ def _build_single_ticker_context(ticker_u: str, date_str: str, question: str, hi
     copilot_instruction = ""
 
     if live_spot is not None and live_spot > 0:
-        if stop_p is not None and live_spot <= stop_p:
+        stop_hit = stop_p is not None and ((live_spot >= stop_p) if is_short_plan else (live_spot <= stop_p))
+        t1_hit = t1_p is not None and ((live_spot <= t1_p) if is_short_plan else (live_spot >= t1_p))
+        if stop_hit:
             status_badge = "🛑 STOP BREACHED / THESIS INVALIDATED"
-            status_desc = f"Live spot ({_fmt(live_spot)}) has breached the tactical stop / invalidation floor ({_fmt(stop_p)})."
-            copilot_instruction = f"The trade setup is INVALIDATED because live spot ({_fmt(live_spot)}) is at or below the stop ({_fmt(stop_p)}). Do not enter long."
-        elif t1_p is not None and live_spot >= t1_p:
+            if is_short_plan:
+                status_desc = f"Live spot ({_fmt(live_spot)}) broke above the SHORT tactical stop / invalidation ({_fmt(stop_p)})."
+                copilot_instruction = f"The SHORT setup is INVALIDATED because live spot ({_fmt(live_spot)}) is at or above the short stop ({_fmt(stop_p)}). Do NOT call Target 1 reached and do not enter short — rebuild from current structure (check opposite-side reclaim)."
+            else:
+                status_desc = f"Live spot ({_fmt(live_spot)}) has breached the tactical stop / invalidation floor ({_fmt(stop_p)})."
+                copilot_instruction = f"The trade setup is INVALIDATED because live spot ({_fmt(live_spot)}) is at or below the stop ({_fmt(stop_p)}). Do not enter long."
+        elif t1_hit:
             status_badge = "🏁 TARGET 1 REACHED"
-            status_desc = f"Live spot ({_fmt(live_spot)}) reached Target 1 ({_fmt(t1_p)}). Consider taking partial profits."
+            status_desc = f"Live spot ({_fmt(live_spot)}) reached {'SHORT ' if is_short_plan else ''}Target 1 ({_fmt(t1_p)}). Consider taking partial profits."
             copilot_instruction = f"Live spot ({_fmt(live_spot)}) is in the profit target zone (T1 {_fmt(t1_p)}). Advise locking in gains or trailing stop."
         elif ez_low is not None and ez_high is not None and ez_low <= live_spot <= ez_high:
             status_badge = "🎯 IN MANDATED ENTRY ZONE RIGHT NOW"
-            status_desc = f"Live spot ({_fmt(live_spot)}) is INSIDE the suggested entry limit zone [{_fmt(ez_low)} – {_fmt(ez_high)}]. Orders are filling live."
-            copilot_instruction = f"The stock is ACTIVELY IN THE ENTRY ZONE ({_fmt(ez_low)}–{_fmt(ez_high)}). The pullback to {_fmt(ez_high)} has already occurred. Setup is buyable/executable here with stop at {_fmt(stop_p, default='tactical stop')}."
-        elif ez_low is not None and stop_p is not None and stop_p > 0 and stop_p < live_spot < ez_low:
+            status_desc = f"Live spot ({_fmt(live_spot)}) is INSIDE the suggested {plan_side} entry limit zone [{_fmt(ez_low)} – {_fmt(ez_high)}]. Orders are filling live."
+            copilot_instruction = f"The stock is ACTIVELY IN THE {plan_side} ENTRY ZONE ({_fmt(ez_low)}–{_fmt(ez_high)}). Setup is executable here with stop at {_fmt(stop_p, default='tactical stop')}."
+        elif not is_short_plan and ez_low is not None and stop_p is not None and stop_p > 0 and stop_p < live_spot < ez_low:
             dist_to_stop = ((live_spot - stop_p) / stop_p) * 100
             status_badge = "⚡ TESTING POC STRUCTURAL FLOOR (PULLBACK COMPLETE)"
             ceiling_str = _fmt(ez_high, default="entry ceiling")
             status_desc = f"Live spot ({_fmt(live_spot)}) pulled back through the limit ceiling ({ceiling_str}) down to the structural floor (+{dist_to_stop:.1f}% above {_fmt(stop_p)} stop)."
             copilot_instruction = f"The stock HAS ALREADY PULLED BACK from {_fmt(report_spot, default='prior highs')} to {_fmt(live_spot)}. It is testing the POC structural floor above the {_fmt(stop_p)} stop. DO NOT tell the user to wait for a pullback to {ceiling_str}—the pullback has already completed! Evaluate whether support is defending above {_fmt(stop_p)}."
-        elif ez_high is not None and ez_high > 0 and live_spot > ez_high:
+        elif is_short_plan and ez_high is not None and stop_p is not None and ez_high < live_spot < stop_p:
+            dist_to_stop = ((stop_p - live_spot) / live_spot) * 100
+            status_badge = "⚡ TESTING SHORT CEILING ABOVE ENTRY ZONE"
+            status_desc = f"Live spot ({_fmt(live_spot)}) is above the SHORT zone ({_fmt(ez_high)}) and {dist_to_stop:.1f}% below the short stop ({_fmt(stop_p)})."
+            copilot_instruction = f"Live spot ({_fmt(live_spot)}) is between the short zone ceiling ({_fmt(ez_high)}) and short stop ({_fmt(stop_p)}). Do not chase shorts — confirm rejection before acting."
+        elif is_short_plan and ez_low is not None and ez_low > 0 and live_spot < ez_low:
+            dist_below = ((ez_low - live_spot) / ez_low) * 100
+            status_badge = f"⏳ WAITING ({dist_below:.1f}% BELOW SHORT ZONE)"
+            status_desc = f"Live spot ({_fmt(live_spot)}) is trading below the short entry zone floor ({_fmt(ez_low)}). Awaiting rally into [{_fmt(ez_low)}–{_fmt(ez_high)}]."
+            copilot_instruction = f"Price ({_fmt(live_spot)}) is {dist_below:.1f}% below the short entry zone ({_fmt(ez_low)}–{_fmt(ez_high)}). Do not chase downside at market; await a bounce into resistance."
+        elif is_short_plan and ez_high is not None and live_spot > ez_high:
+            dist_above = ((live_spot - ez_high) / ez_high) * 100
+            status_badge = f"🛑 ABOVE SHORT ZONE (+{dist_above:.1f}%)"
+            status_desc = f"Live spot ({_fmt(live_spot)}) is above the SHORT entry zone ceiling ({_fmt(ez_high)}) with no active stop recorded."
+            copilot_instruction = f"Price ({_fmt(live_spot)}) is {dist_above:.1f}% above the SHORT entry zone ({_fmt(ez_low)}–{_fmt(ez_high)}). Do not enter short from this stale plan; rebuild levels from current structure."
+        elif not is_short_plan and ez_high is not None and ez_high > 0 and live_spot > ez_high:
             dist_above = ((live_spot - ez_high) / ez_high) * 100
             status_badge = f"⏳ WAITING (+{dist_above:.1f}% ABOVE ENTRY ZONE)"
             res_str = _fmt(breakout_p, default="resistance")
@@ -3698,7 +3732,8 @@ def _build_copilot_context_and_tools(question: str, explicit_ticker: str = None,
     # 0b. Ticker Verification Directive for Inferred / Unconfirmed Symbols
     # Only fire when a ticker was inferred from an ambiguous word/alias in the CURRENT prompt text.
     # NEVER fire for history continuity (the user already discussed this ticker earlier; asking "I detected $XYZ" is jarring and incorrect).
-    if has_specific_ticker and not is_explicit and not has_explicit_dossier and match_type in ("standalone", "alias"):
+    _real_detected = [t for t in detected_tickers if t not in ("GENERAL", "AUTO", "NONE", "ALL", "")]
+    if has_specific_ticker and not is_explicit and not has_explicit_dossier and match_type in ("standalone", "alias") and len(_real_detected) == 1:
         ticker_confirmation_block = f"""### 🎯 MANDATORY TICKER VERIFICATION & CONFIRMATION DIRECTIVE:
 The ticker '${primary_ticker}' was INFERRED from the user's conversational text ("{question}"), NOT from an explicit '$' symbol or active modal selection.
 The user may be asking about {company_name} (${primary_ticker}), or they might be speaking colloquially, using a typo, or asking a general question.

@@ -42,6 +42,7 @@ def prefetch_deep_research_context(ticker: str, date_str: str) -> dict:
         ("candlestick_patterns", run_quantitative_plugin_tool, tkr_u, "candlestick_patterns", date_str),
         ("tastytrade_volatility", run_quantitative_plugin_tool, tkr_u, "tastytrade_volatility", date_str),
         ("schwab_analytics", run_quantitative_plugin_tool, tkr_u, "schwab_analytics", date_str),
+        ("valuation", run_quantitative_plugin_tool, tkr_u, "valuation", date_str),
         ("prior_research", fetch_prior_research_tool, tkr_u, 14, date_str),
         ("historical_analytics", fetch_historical_zone_and_regime_analytics_tool, tkr_u, 60, date_str),
     ]

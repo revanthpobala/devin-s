@@ -65,6 +65,30 @@ def test_intraday_armed_inside_or():
     assert plan["stop"] == 100.0 and plan["target_1"] == 103.0
 
 
+def test_failed_or_breakdown_reclaim_waits_instead_of_rearming_short():
+    bars = [
+        {"close": 100.0, "high": 101.0, "low": 99.2, "ts": "09:30"},
+        {"close": 100.2, "high": 100.8, "low": 99.0, "ts": "09:35"},
+        {"close": 100.1, "high": 100.7, "low": 99.4, "ts": "09:40"},
+        {"close": 98.8, "high": 99.1, "low": 98.7, "ts": "09:45"},
+        {"close": 99.4, "high": 99.5, "low": 98.5, "ts": "09:50"},
+    ]
+    ev = eng._or_event_state(bars, 101.0, 99.0)
+    assert ev["state"] == "FAILED_BREAKDOWN" and ev["extreme"] == 98.5
+    assert ev["break_close"] == 98.8 and ev["reclaim_close"] == 99.4
+
+    plan = eng._intraday_plan("SPY", 99.6, _st(or_event=ev), _morning_gate())
+    assert plan["state"] == "WAIT" and plan["setup_type"] == "FAILED_BREAKDOWN"
+    assert plan.get("armed_entry") is None and plan["invalidation_level"] == 98.5
+    assert "reclaimed" in plan["why"] and "VWAP" in plan["why"]
+
+    retest = eng._intraday_plan("SPY", 98.9, _st(or_event=ev), _morning_gate())
+    assert retest["state"] == "WAIT" and "new low" in retest["why"]
+    continuation_ev = {**ev, "state": "BREAKDOWN_CONTINUATION"}
+    continuation = eng._intraday_plan("SPY", 98.4, _st(or_event=continuation_ev), _morning_gate())
+    assert continuation["state"] == "TRIGGERED" and continuation["side"] == "SHORT"
+
+
 def test_intraday_pinned_wall_fade_and_anti_chase_retest():
     # +GEX PINNED at put wall inside OR -> GEX_WALL_FADE LONG toward VWAP
     gex_pin = {"regime": "LONG_GAMMA", "gamma_flip": 98.0, "call_wall": 103.0, "put_wall": 99.2}
@@ -95,6 +119,41 @@ def test_intraday_triggered_or_break():
 def test_intraday_volume_fail_stays_armed():
     plan = eng._intraday_plan("SPY", 101.5, _st(rvol=1.0), _morning_gate())
     assert plan["state"] == "ARMED" and "RVOL" in plan["why"]
+
+
+def test_intraday_breakout_impulse_not_open_volume_confirms_or_break():
+    # Low cumulative participation can still be confirmed by a real same-time directional impulse.
+    plan = eng._intraday_plan("SPY", 101.5, _st(rvol=0.8, bar_rvol=1.6, long_impulse_rvol=1.7), _morning_gate())
+    assert plan["state"] == "TRIGGERED" and plan["side"] == "LONG"
+
+    # A large opposite-direction or non-directional volume print must not validate a LONG break.
+    dead = eng._intraday_plan("SPY", 101.5, _st(rvol=0.8, bar_rvol=0.7, breakout_rvol=3.0,
+                                                long_impulse_rvol=None, short_impulse_rvol=3.0), _morning_gate())
+    assert dead["state"] == "ARMED" and "without volume confirmation" in dead["why"]
+
+
+def test_volume_context_uses_completed_bars_and_multiday_time_of_day_median():
+    def bar(d, h, m, volume):
+        dt = datetime.strptime(f"{d} {h:02d}:{m:02d}", "%Y-%m-%d %H:%M").replace(tzinfo=ET)
+        return {"date": d, "session": "RTH", "ts": f"{d} {h:02d}:{m:02d}",
+                "datetime": int(dt.timestamp() * 1000), "volume": volume,
+                "open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0}
+
+    today = [bar("2026-01-07", 9, 30, 100), bar("2026-01-07", 9, 35, 100),
+             bar("2026-01-07", 10, 5, 160), bar("2026-01-07", 10, 10, 1000)]
+    today[2].update({"open": 99.5, "high": 101.0, "low": 99.0, "close": 100.8})  # bullish range/close-confirmed impulse
+    prior = []
+    for d, scale in (("2026-01-06", 1), ("2026-01-05", 2), ("2026-01-02", 4)):
+        prior.extend([bar(d, 9, 30, 100 * scale), bar(d, 9, 35, 100 * scale), bar(d, 10, 5, 40 * scale)])
+
+    out = eng._volume_context(today, prior, datetime(2026, 1, 7, 10, 11, tzinfo=ET))
+    assert out["volume_bars"] == 3  # the forming 10:10 bar is excluded
+    assert out["rvol_baseline_sessions"] == 3
+    assert out["rvol"] == pytest.approx(360 / 480, abs=0.01)  # median prior cumulative, not just yesterday
+    assert out["bar_rvol"] == pytest.approx(160 / 80, abs=0.01)
+    assert out["breakout_rvol"] == pytest.approx(160 / 80, abs=0.01)
+    assert out["long_impulse_rvol"] == pytest.approx(2.0, abs=0.01)
+    assert out["short_impulse_rvol"] is None
 
 
 def test_intraday_blocked_or_forming():

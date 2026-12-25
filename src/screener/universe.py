@@ -167,8 +167,10 @@ def refresh_profiles(symbols: Optional[List[str]] = None, workers: int = 12) -> 
 
 
 def quality_ok(p: dict) -> bool:
+    ind = str(p.get("industry") or "").lower()
     return (
         p.get("sector") not in EXCLUDED_SECTORS
+        and "biotech" not in ind
         and bool(p.get("sector"))
         and p.get("mcap", 0.0) >= MIN_MCAP
         and p.get("dollar_vol", 0.0) >= MIN_DOLLAR_VOL

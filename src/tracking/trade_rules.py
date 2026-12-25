@@ -245,7 +245,7 @@ def compute_dynamic_stop(
     lane_u = str(lane or "").upper()
     is_mean_rev = lane_u in ("RSI2", "OVERSOLD", "CODE20", "REVERSAL")
     k_min = 1.25 if (is_mean_rev and close_only) else dynamic_swing_atr_floor(atr_pct, hv20_low=compressed, close_only=close_only)
-    k_max = 2.50 if atr_pct >= 0.04 else STOP_ATR_MAX_SWING
+    k_max = (STOP_ATR_MAX_SWING + 0.25) if atr_pct >= 0.04 else STOP_ATR_MAX_SWING
 
     if side_u == "SHORT":
         z_hi = float(zone_high or 0.0) or (_dw_get_num(dw, "short_ztop", "Short Entry Zone Top") or 0.0)

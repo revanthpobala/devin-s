@@ -925,6 +925,7 @@ class ContinuousScreenerDaemon(threading.Thread):
                 except (ValueError, TypeError):
                     pass
 
+                live_rr = None
                 if stop_flt is not None and target_flt is not None and live_p > stop_flt:
                     try:
                         live_rr = (target_flt - live_p) / (live_p - stop_flt)
@@ -936,11 +937,28 @@ class ContinuousScreenerDaemon(threading.Thread):
                 if stop_flt is not None and target_flt is not None:
                     levels_str = f" | stop ${stop_flt:.2f} | T1 ${target_flt:.2f} | R:R at live price {rr_str}"
 
+                try:
+                    from src.tracking.rr_config import min_rr as _min_rr
+                    _rr_floor = float(_min_rr())
+                except Exception:
+                    _rr_floor = 1.5
+                buy_ok = (
+                    target_flt is not None
+                    and target_flt > live_p
+                    and live_rr is not None
+                    and live_rr >= _rr_floor
+                )
+                if buy_ok:
+                    mover_action = "BUY 100 at market"
+                elif stop_flt is not None and live_p <= stop_flt:
+                    mover_action = "stop breached — re-evaluating"
+                else:
+                    mover_action = "no room / T1 passed — re-evaluating"
                 msg = (
                     f"ZONE ARRIVAL: {sym} pulled into STALK zone (${e_low_flt:.2f}-${e_high_flt:.2f}), refreshing Data Window "
                     f"| now ${live_p:.2f}{levels_str} | lane {setup_lane} [{lane_label}]"
                     if is_arrival else
-                    f"MOVING: {sym} {move_pct:+.1f}% since dossier, BUY 100 at market "
+                    f"MOVING: {sym} {move_pct:+.1f}% since dossier, {mover_action} "
                     f"| now ${live_p:.2f}{levels_str} | lane {setup_lane} [{lane_label}]"
                 )
 

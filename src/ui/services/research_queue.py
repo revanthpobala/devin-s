@@ -217,11 +217,11 @@ def rehydrate_active_jobs():
         logger.warning(f"Error rehydrating jobs from DB: {e}")
 
 
-MAX_CONCURRENT_FULL = int(os.getenv("MAX_CONCURRENT_FULL", "1"))
-MAX_CONCURRENT_MID = int(os.getenv("MAX_CONCURRENT_MID", "1"))
+MAX_CONCURRENT_FULL = int(os.getenv("MAX_CONCURRENT_FULL", "2"))
+MAX_CONCURRENT_MID = int(os.getenv("MAX_CONCURRENT_MID", "2"))
 MAX_CONCURRENT_CLOUD = int(os.getenv("MAX_CONCURRENT_CLOUD", "3"))
 MAX_CONCURRENT_LOCAL = int(os.getenv("MAX_CONCURRENT_LOCAL", "3"))
-LLM_SLOTS = int(os.getenv("LLM_LOCAL_CONCURRENCY", "3"))
+LLM_SLOTS = int(os.getenv("LLM_LOCAL_CONCURRENCY", "4"))
 DEEP_SLOTS_PER_JOB = int(os.getenv("DEEP_SLOTS_PER_JOB", "2"))
 
 
@@ -256,8 +256,8 @@ def local_slot_cap(has_queued_deep: bool = False, queued_deep_count: int = 0) ->
     return max(0, min(idle, profiles_count, MAX_CONCURRENT_LOCAL))
 
 
-# 1 Deep Research ticker at a time using 2 concurrent GPU slots (Model A || Model B) + 1 Local slot = 3 slots total.
-MAX_CONCURRENT_DEEP = int(os.getenv("MAX_CONCURRENT_DEEP", "1"))
+# Up to 2 Deep Research tickers concurrently (2 x 2 = 4 GPU slots matching llama-server --parallel 4).
+MAX_CONCURRENT_DEEP = int(os.getenv("MAX_CONCURRENT_DEEP", "2"))
 
 
 def get_active_full_research_count() -> int:
@@ -624,7 +624,9 @@ def backfill_idle_gpu_queue(
         already_today = {
             str(r[0] or "").upper()
             for r in c.execute(
-                "SELECT ticker FROM active_research_jobs WHERE target_date = ? OR substr(started_at, 1, 10) = ?",
+                "SELECT ticker FROM active_research_jobs "
+                "WHERE (target_date = ? OR substr(started_at, 1, 10) = ?) "
+                "AND COALESCE(mode, '') != 'local_only'",
                 (today_str, today_str),
             ).fetchall()
         }
@@ -751,6 +753,60 @@ def backfill_idle_gpu_queue(
             candidates.append((sym, _mode_for(sym), f"Idle-GPU backfill: stale watch target ({wr[1]})"))
     except Exception:
         pass
+
+    # Priority 4: Unresearched non-biotech queue/screener names (survivors.json first, then schwab_survivors_all.json).
+    if len(candidates) < max_enqueue:
+        biotech_syms: set[str] = set()
+        try:
+            from src.screener.schwab_pre_move_scan import load_biotech_exclusion_set
+            biotech_syms.update(s.upper() for s in load_biotech_exclusion_set())
+        except Exception:
+            pass
+        try:
+            prof_path = config.BASE_DIR / "data" / "universe" / "profiles.json"
+            if prof_path.exists():
+                prof_data = json.loads(prof_path.read_text(encoding="utf-8")) or {}
+                for k, v in prof_data.items():
+                    ind = str((v[1] if isinstance(v, list) and len(v) > 1 and isinstance(v[1], dict) else {}).get("industry") or "").lower()
+                    if "biotech" in ind:
+                        biotech_syms.add(str(k).replace("-", ".").upper())
+        except Exception:
+            pass
+
+        def _p4_add(rows: list[dict], label: str) -> None:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol") or row.get("Ticker") or row.get("Symbol") or "").strip().upper()
+                if (
+                    not sym or sym in seen or sym in skip_syms or sym in biotech_syms
+                    or _has_report_today(sym) or _fresh_report_within(sym, 5)
+                ):
+                    continue
+                seen.add(sym)
+                candidates.append((sym, _mode_for(sym), f"Idle-GPU backfill: {label}"))
+
+        surv_path = raw_today / "survivors.json"
+        if surv_path.exists():
+            try:
+                _p4_add(json.loads(surv_path.read_text(encoding="utf-8")) or [], "survivors.json")
+            except Exception:
+                pass
+        all_surv_path = raw_today / "schwab_survivors_all.json"
+        if all_surv_path.exists():
+            try:
+                all_rows = [r for r in (json.loads(all_surv_path.read_text(encoding="utf-8")) or []) if isinstance(r, dict)]
+                all_rows.sort(
+                    key=lambda r: (
+                        bool(r.get("pb_funnel")),
+                        float(r.get("priority_score") or 0.0),
+                        float(r.get("proxy_rr") or r.get("long_rr") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                _p4_add(all_rows, "schwab_survivors_all.json")
+            except Exception:
+                pass
 
     if not candidates:
         return []
@@ -1052,6 +1108,8 @@ def run_research_worker(
         env = os.environ.copy()
         env["RESEARCH_JOB_ID"] = job_id
         env["RESEARCH_TICKER"] = ticker_u
+        if str(job_id or "").startswith("idle-"):
+            env["DISABLE_PAID_GROUNDING"] = "1"
         if tier_u == "FULL":
             env["DEEP_RESEARCH_VISION"] = "1"
         if force:

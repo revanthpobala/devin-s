@@ -15,8 +15,8 @@ class _Resp:
         return self._body
 
 
-def _fetch(monkeypatch, quote, regular=None):
-    body = {"SPXC": {"quote": quote, "regular": regular or {}, "extended": {}}}
+def _fetch(monkeypatch, quote, regular=None, extended=None):
+    body = {"SPXC": {"quote": quote, "regular": regular or {}, "extended": extended or {}}}
     client = type("C", (), {"get_quotes": lambda self, chunk: _Resp(body)})()
     monkeypatch.setattr(sc, "get_schwab_client", lambda force_new=False: client)
     monkeypatch.setattr("src.clients.net_health.link_up", lambda: True)
@@ -45,6 +45,18 @@ def test_prev_close_fallback_is_labelled_and_never_triggers(monkeypatch):
 def test_regular_last_uses_the_regular_trade_time(monkeypatch):
     q = _fetch(monkeypatch, {"quoteTime": 1}, regular={"regularMarketLastPrice": 140.1, "regularMarketTradeTime": 99})
     assert q["price_source"] == "regular_last" and q["trade_time"] == 99
+
+
+def test_extended_last_beats_prev_close_and_uses_extended_book_and_time(monkeypatch):
+    q = _fetch(
+        monkeypatch,
+        {"closePrice": 140.0, "quoteTime": 1, "bidPrice": 139.9, "askPrice": 140.1},
+        extended={"lastPrice": 141.2, "tradeTime": 55, "bidPrice": 141.1, "askPrice": 141.3,
+                  "bidSize": 2, "askSize": 3},
+    )
+    assert q["price_source"] == "ext_last" and q["trade_time"] == 55
+    assert (q["bid"], q["ask"], q["bid_size"], q["ask_size"]) == (141.1, 141.3, 2, 3)
+    assert q["is_extended_hours"] is True
 
 
 def test_zero_size_mark_is_not_a_price_and_sized_mark_is():

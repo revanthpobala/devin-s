@@ -674,6 +674,133 @@ def test_scan_returns_picks_without_autonomous_flags(monkeypatch):
     monkeypatch.setattr(sc, "save_survivors_manifest", lambda *a, **k: None)
     monkeypatch.setattr(sc, "save_short_manifest", lambda *a, **k: None)
     monkeypatch.setattr(sc, "save_scan_funnel", lambda *a, **k: None)
+    monkeypatch.setattr(sc, "save_all_survivors_snapshot", lambda *a, **k: None)
     monkeypatch.setattr("src.screener.continuous_screener_daemon.enrich_candidates_with_tastytrade", lambda *a, **k: None)
     res = sc.run_schwab_pre_move_scan(top_n=5, side="both", target_date="2026-10-16", autonomous=False, auto_scrape=False)
     assert [p["symbol"] for p in res["long"]] == ["QCOM"] and res["short"] == []
+
+
+def test_all_survivors_snapshot_merge_and_rsi2_zero(tmp_path, monkeypatch):
+    import json
+    from src.screener import schwab_pre_move_scan as sc
+
+    monkeypatch.setattr(sc.config, "BASE_DIR", tmp_path)
+    long_row = {
+        "symbol": "AAPL", "side": "LONG", "lane": "BASING", "price": 200.0,
+        "pattern": "Hammer", "rsi2": 0.0, "relative_strength_20d": 2.5, "long_rr": 2.4,
+    }
+    short_row = {
+        "symbol": "XYZ", "side": "SHORT", "lane": "SHORT_EXHAUSTION", "price": 90.0,
+        "pattern": "Shooting Star", "rel_20d_vs_spy": 8.0, "short_rr": 2.1,
+    }
+    p1 = sc.save_all_survivors_snapshot([long_row], [], "2026-12-20")
+    first = json.loads(p1.read_text(encoding="utf-8"))
+    assert len(first) == 1 and first[0]["rsi2"] == 0.0
+    first_seen = first[0]["first_seen_at"]
+
+    # Short-only pass with duplicate symbol must keep AAPL and dedupe XYZ.
+    sc.save_all_survivors_snapshot([], [short_row, short_row], "2026-12-20")
+    merged = json.loads(p1.read_text(encoding="utf-8"))
+    assert [(r["symbol"], r["side"]) for r in merged] == [("AAPL", "LONG"), ("XYZ", "SHORT")]
+    assert merged[0]["first_seen_at"] == first_seen
+    assert merged[1]["rel_20d_vs_spy"] == 8.0 and merged[1]["long_rr"] is None
+
+    # Re-check rsi2=0.0 isn't swallowed by `or 50.0`, and reject_out records granular reasons.
+    reasons = []
+    assert sc.evaluate_technical_coiling([{"close": 10}] * 10, 0.0, reject_out=reasons) is None
+    assert reasons == ["short_history"]
+
+    bars = [
+        {"open": 100.0 - i * 0.2, "high": 101.0 - i * 0.2, "low": 99.0 - i * 0.2, "close": 100.0 - i * 0.2, "volume": 1_000_000}
+        for i in range(60)
+    ]
+    monkeypatch.setattr(sc, "detect_candlestick_pattern_talib", lambda *a, **k: "None")
+    monkeypatch.setattr(
+        "src.screener.pine_screener_engine.evaluate_pine_screener_model",
+        lambda df, side="LONG": {"weinstein_stage": 4, "priority_score": 10.0, "rev_zone_long": 0.0, "rsi2": 0.0, "is_extreme_reversal": False},
+    )
+    res_rev = sc.evaluate_technical_coiling(bars, -0.05, lane="REVERSAL")
+    assert res_rev is not None and res_rev["rsi2"] == 0.0
+    assert res_rev["bar_close"] == round(bars[-1]["close"], 2)
+
+    # Biotech exclusion must fire in both Stage-1 filters and record biotech_exclusion.
+    q_bio = {
+        "MRNA": {"quote": {"lastPrice": 40.0, "52WeekHigh": 80.0, "52WeekLow": 30.0, "totalVolume": 2_000_000, "netPercentChange": -1.0}, "fundamental": {"avg10DaysVolume": 2_000_000}},
+    }
+    f_l = {"rejections": {}, "stage1_passed": {}}
+    f_s = {"rejections": {}, "stage1_passed": {}}
+    assert sc.stage1_fast_filter(q_bio, {"MRNA"}, funnel_tracker=f_l) == []
+    assert f_l["rejections"]["biotech_exclusion"] == 1
+    assert sc.stage1_short_filter(q_bio, {"MRNA"}, funnel_tracker=f_s) == []
+    assert f_s["rejections"]["biotech_exclusion"] == 1
+
+
+def test_should_use_local_judge_respects_idle_and_flags(monkeypatch):
+    from src.clients import llm_client as lc
+
+    monkeypatch.delenv("DEEP_RESEARCH_CLOUD", raising=False)
+    monkeypatch.delenv("FORCE_LOCAL_JUDGE", raising=False)
+    monkeypatch.delenv("FORCE_LOCAL_WRITER", raising=False)
+    monkeypatch.delenv("LOCAL_JUDGE_WHEN_IDLE", raising=False)
+
+    monkeypatch.setattr(lc, "_local_slots_idle", lambda: True)
+    assert lc.should_use_local_judge() is True
+    assert lc.should_use_local_judge(force_remote=True) is False
+
+    monkeypatch.setattr(lc, "_local_slots_idle", lambda: False)
+    assert lc.should_use_local_judge() is False
+
+    monkeypatch.setenv("FORCE_LOCAL_JUDGE", "1")
+    assert lc.should_use_local_judge() is True
+
+    monkeypatch.setenv("DEEP_RESEARCH_CLOUD", "1")
+    assert lc.should_use_local_judge() is False
+
+
+def test_axon_fixes_plan_outcome_whipsaw_and_watch_clear(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import date
+    from src.tracking import plan_outcome as po, watch_manager as wm
+    from src.logic import postmortem as pm
+
+    # 1. plan_outcome marks a stopped-out SHORT as STOPPED_OUT (not ABOVE_ZONE_RUNNING / stays armed).
+    plan = {"entry_zone_low": 360.41, "entry_zone_high": 384.43, "tactical_stop": 395.77, "target_1": 289.69, "target_2": 271.7}
+    lvl_res = [{"kind": "STOP", "level": 395.77, "outcome": po.OUT_STOPPED, "first_cross": "2026-12-08"}]
+    j = po.judge_at_market(plan, 440.89, side="SHORT", level_results=lvl_res)
+    assert j["position"] == "STOPPED_OUT" and j["outcome"] == "STOPPED_OUT" and "no longer armed" in j["verdict"]
+
+    # 2. _whipsaw_same_side_block flags >=2 consecutive STOP_BREACHED on the same side.
+    db = tmp_path / "research_watch.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE suggestions (id INTEGER PRIMARY KEY, ticker TEXT, side TEXT, date TEXT, exit_reason TEXT)")
+    conn.executemany(
+        "INSERT INTO suggestions (ticker, side, date, exit_reason) VALUES (?, ?, ?, ?)",
+        [
+            ("AXON", "SHORT", "2026-11-19", "STOP_BREACHED"),
+            ("AXON", "SHORT", "2026-11-20", "STOP_BREACHED"),
+            ("AXON", "SHORT", "2026-11-24", "STOP_BREACHED"),
+            ("AXON", "SHORT", "2026-11-27", "NOT_FILLED"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(pm.config, "research_watch_db_path", lambda: db)
+    blk = pm._whipsaw_same_side_block("AXON", today=date(2026, 12, 1))
+    assert "WHIPSAW_SAME_SIDE (AXON): 3 consecutive SHORT STOP_BREACHED" in blk
+
+    # 2b. 20+ recent LONG exits must not mask SHORT stopouts (per-side LIMIT 10).
+    conn = sqlite3.connect(str(db))
+    conn.executemany(
+        "INSERT INTO suggestions (ticker, side, date, exit_reason) VALUES (?, ?, ?, ?)",
+        [("AXON", "LONG", f"2026-11-{d:02d}", "TARGET_HIT") for d in range(1, 26)],
+    )
+    conn.commit()
+    conn.close()
+    assert "3 consecutive SHORT STOP_BREACHED" in pm._whipsaw_same_side_block("AXON", today=date(2026, 12, 1))
+
+    # 3. Verify copilot_context SHORT stop check branch is present and side-aware.
+    from pathlib import Path
+    src = Path(wm.__file__).resolve().parents[1] / "ui" / "services" / "copilot_context.py"
+    txt = src.read_text(encoding="utf-8")
+    assert "is_short_plan = plan_side == \"SHORT\"" in txt
+    assert "((live_spot >= stop_p) if is_short_plan else (live_spot <= stop_p))" in txt
