@@ -164,13 +164,26 @@ window.AppDesk = {
     const f = (v, dp = 2) => (v === null || v === undefined ? '–' : Number(v).toFixed(dp));
     const row = (k) => {
       const e = setups[k] || {};
-      const col = (e.mean_r_rel || 0) > 0 ? 'var(--green)' : 'var(--rose-light)';
-      const extras = [e.pending ? `+${e.pending} pending` : '', e.skipped ? `${e.skipped} skipped` : ''].filter(Boolean).join(', ');
-      return `<div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:3px 0; border-top:1px dashed var(--border);"><b style="min-width:190px;">${esc(k)}</b><span>n ${e.n || 0}${extras ? ` (${extras})` : ''}</span><span>R ${f(e.mean_r)} / med ${f(e.median_r)}</span><span style="color:${col};">vs tape ${f(e.mean_r_rel)}</span><span>win ${f(e.win_pct, 0)}%</span><span>breadth ${f(e.breadth_pct, 0)}% of ${e.tickers || 0}</span><span style="color:${e.status === 'MEASURED' ? 'var(--green)' : 'var(--amber)'};">${esc(e.status || 'UNMEASURED')}</span></div>`;
+      const st = e.status || 'NOT ENOUGH DATA';
+      const isPos = st === 'POSITIVE';
+      const stCol = isPos ? 'var(--green)' : (st === 'NO EDGE' ? 'var(--rose-light)' : 'var(--amber)');
+      const valCol = isPos ? 'var(--green)' : 'var(--text-muted)';
+      const retOnly = e.graded_by === 'ret_21d_vs_spy_pct';
+      const extras = [
+        e.pending ? `+${e.pending} pending` : '',
+        e.skipped ? `${e.skipped} skipped` : '',
+        e.stop_too_close ? `${e.stop_too_close} stop<0.5%` : '',
+      ].filter(Boolean).join(', ');
+      const rPart = retOnly ? '' : `<span>R ${f(e.mean_r)} / med ${f(e.median_r)}</span><span style="color:${valCol};">vs tape ${f(e.mean_r_rel)} (ex5 ${f(e.mean_r_rel_ex_top5)})</span><span>win ${f(e.win_pct, 0)}%</span>`;
+      const spyPart = `<span style="color:${valCol};">vs SPY 5/10/21d ${f(e.ret_5d_vs_spy_pct)}% (ex5 ${f(e.ret_5d_vs_spy_ex_top5_pct)}%) / ${f(e.ret_10d_vs_spy_pct)}% (ex5 ${f(e.ret_10d_vs_spy_ex_top5_pct)}%) / ${f(e.ret_21d_vs_spy_pct)}% (ex5 ${f(e.ret_21d_vs_spy_ex_top5_pct)}%)</span>`;
+      const ciUnit = retOnly ? '%' : 'R';
+      const ciDays = e.days != null ? ` (${e.days}d)` : '';
+      const ciPart = e.ci95_low != null ? `<span>CI [${f(e.ci95_low)}${ciUnit}, ${f(e.ci95_high)}${ciUnit}]${ciDays}</span>` : '';
+      return `<div style="display:flex; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:11px; padding:3px 0; border-top:1px dashed var(--border);"><b style="min-width:190px;">${esc(k)}</b><span>n ${e.n || 0}${extras ? ` (${extras})` : ''}</span>${rPart}${spyPart}${ciPart}<span>breadth ${f(e.breadth_pct, 0)}% of ${e.tickers || 0}</span><span style="color:${stCol};">${esc(st)}</span></div>`;
     };
     return `
     <details class="station-card" style="padding:10px 18px; border-left:4px solid var(--amber);">
-      <summary style="cursor:pointer; font-size:12px; font-weight:900; letter-spacing:0.7px;">EMAIL ALERT SETUPS — 21-BAR R vs TAPE${d.as_of ? ` <span style="font-weight:600; font-size:10px; color:var(--text-muted);">· as of ${esc(d.as_of)}</span>` : ''}</summary>
+      <summary style="cursor:pointer; font-size:12px; font-weight:900; letter-spacing:0.7px;">EMAIL ALERT SETUPS — v${esc(d.scorer_version || '?')} vs SPY &amp; TAPE${d.as_of ? ` <span style="font-weight:600; font-size:10px; color:var(--text-muted);">· as of ${esc(d.as_of)}</span>` : ''}</summary>
       <div style="margin-top:6px;">
         ${names.map(row).join('')}
         ${d.error ? `<div style="margin-top:4px; font-size:10px; color:var(--amber);">⚠️ Last refresh warning: ${esc(d.error)}</div>` : ''}

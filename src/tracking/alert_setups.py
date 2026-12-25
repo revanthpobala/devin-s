@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import pickle
 import sqlite3
@@ -21,16 +22,20 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src import config
+from src.tracking.trade_rules import MIN_STOP_DIST_PCT
 
 logger = logging.getLogger(__name__)
 
+SCORER_VERSION = 3
 LONG_SETUPS = (
     "A+ Trend Long", "Early Action Long", "Coiled VCP", "Bullish Squeeze Release",
-    "Early Ignition", "Research Reversal (Any Stage)",
+    "Early Ignition", "Research Reversal (Any Stage)", "Measured Lane Check",
 )
+RETURN_ONLY_SETUPS = frozenset({"Measured Lane Check"})
+RETURN_HORIZONS = (5, 10, 21)
 MIN_N = 200
 STOP_LOOKBACK = 10
 TARGET_LOOKBACK = 60
@@ -246,24 +251,39 @@ def fetch_bars(symbols: List[str], start: str) -> Dict[str, Any]:
 
     target_syms = to_fetch if bars else list(symbols)
     fetched: Dict[str, Any] = {}
+    yf_failed_syms: set = set()
     try:
         import yfinance as yf
         logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-        raw = yf.download(target_syms, start=start, end=(datetime.fromisoformat(last_closed) + timedelta(days=1)).strftime("%Y-%m-%d"),
-                          group_by="ticker", auto_adjust=False, progress=False, threads=True, timeout=60)
-        for s in target_syms:
+        end_str = (datetime.fromisoformat(last_closed) + timedelta(days=1)).strftime("%Y-%m-%d")
+        for off in range(0, len(target_syms), 100):
+            chunk = target_syms[off:off + 100]
+            yf_map = {s: s.replace(".", "-").replace("/", "-") for s in chunk}
+            yf_syms = list(dict.fromkeys(yf_map.values()))
             try:
-                d = (raw[s] if len(target_syms) > 1 else raw).dropna(subset=["Open", "High", "Low", "Close"])
+                raw = yf.download(yf_syms, start=start, end=end_str, group_by="ticker",
+                                  auto_adjust=False, progress=False, threads=True, timeout=60)
             except Exception:
+                yf_failed_syms.update(chunk)
                 continue
-            if len(d):
-                d = d.rename(columns=str.lower)[["open", "high", "low", "close"]].copy()
-                d["date"] = [str(i)[:10] for i in d.index]
-                fetched[s] = d.reset_index(drop=True)
+            for s in chunk:
+                ys = yf_map[s]
+                try:
+                    d = (raw[ys] if len(yf_syms) > 1 else raw).dropna(subset=["Open", "High", "Low", "Close"])
+                except Exception:
+                    continue
+                if len(d):
+                    d = d.rename(columns=str.lower)[["open", "high", "low", "close"]].copy()
+                    d["date"] = [str(i)[:10] for i in d.index]
+                    fetched[s] = d.reset_index(drop=True)
+        missing_after_yf = [s for s in target_syms if s not in fetched]
+        if missing_after_yf:
+            fetched.update(_fetch_bars_http(missing_after_yf, start, last_closed))
     except ImportError:
         fetched = _fetch_bars_http(target_syms, start, last_closed)
 
     bars.update(fetched)
+    resolved_req = (attempted | set(symbols)) - (yf_failed_syms - set(fetched))
     serializable = {
         s: {col: [str(x)[:10] if col == "date" else float(x) for x in d[col].tolist()] for col in ("open", "high", "low", "close", "date")}
         for s, d in bars.items()
@@ -272,31 +292,114 @@ def fetch_bars(symbols: List[str], start: str) -> Dict[str, Any]:
     tmp.write_bytes(pickle.dumps({
         "last_closed": last_closed,
         "start": start,
-        "requested": sorted(attempted | set(symbols)),
+        "requested": sorted(resolved_req),
         "bars": serializable,
     }))
     tmp.replace(cache_v2)
     return bars
 
 
+def _benchmark_symbols() -> List[str]:
+    """Fixed comparison universe from load_constituents() (never derived from alert DB)."""
+    from src.screener.universe import load_constituents
+
+    return sorted({t.replace("/", ".").upper() for t in load_constituents()})
+
+
 def _geometry(d):
     return d["low"].rolling(STOP_LOOKBACK).min().to_numpy(), d["high"].rolling(TARGET_LOOKBACK).max().to_numpy()
 
 
-def score(alerts: Dict[str, Any], bars: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _ex_top5(xs: List[float]) -> Optional[float]:
+    if len(xs) <= 5:
+        return None
+    return round(statistics.mean(sorted(xs)[:-5]), 3)
+
+
+def _day_clustered_ci95(pairs: List[Tuple[str, float]]) -> Tuple[Optional[float], Optional[float], int]:
+    """95% CI for the trade-weighted mean with day-clustered (Liang-Zeger) standard error."""
+    n = len(pairs)
+    days = {d for d, _ in pairs}
+    g = len(days)
+    if n < 2 or g < 2:
+        return None, None, g
+    mean = sum(x for _, x in pairs) / n
+    by_day: Dict[str, float] = {}
+    for d, x in pairs:
+        by_day[d] = by_day.get(d, 0.0) + (x - mean)
+    var = (g / (g - 1.0)) * sum(s * s for s in by_day.values()) / (n * n)
+    half = 1.96 * math.sqrt(var)
+    return round(mean - half, 4), round(mean + half, 4), g
+
+
+def _grade(n: int, ci_low: Optional[float], ex_top5: Optional[float], breadth_pct: Optional[float]) -> str:
+    if n < MIN_N:
+        return "NOT ENOUGH DATA"
+    if (
+        ci_low is not None and ci_low > 0
+        and ex_top5 is not None and ex_top5 > 0
+        and breadth_pct is not None and breadth_pct > 50.0
+    ):
+        return "POSITIVE"
+    return "NO EDGE"
+
+
+def score(
+    alerts: Dict[str, Any],
+    bars: Dict[str, Any],
+    benchmark_symbols: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     import numpy as np
 
     rp = _replay()
-    geo, pos = {}, {}
+    fee = float(getattr(rp, "FEE", 0.0005))
+    geo, pos, dates_map = {}, {}, {}
     for s, d in bars.items():
         d = d.sort_values("date").reset_index(drop=True)
+        dts = [str(dt)[:10] for dt in d["date"]]
         geo[s] = (*(d[c].to_numpy(dtype=float) for c in ("open", "high", "low", "close")), *_geometry(d), len(d))
-        pos[s] = {dt: i for i, dt in enumerate(d["date"])}
+        pos[s] = {dt: i for i, dt in enumerate(dts)}
+        dates_map[s] = dts
 
-    def walk(s, i):
+    def _stop_too_close(s: str, i: int) -> bool:
+        _, _, _, c, stop, _, _ = geo[s]
+        sig_c, st = float(c[i]), float(stop[i])
+        return (
+            sig_c > 0
+            and not math.isnan(sig_c)
+            and not math.isnan(st)
+            and st < sig_c
+            and (sig_c - st) / sig_c < MIN_STOP_DIST_PCT
+        )
+
+    def _ret_vs_spy(s: str, i: int, horizon: int) -> Optional[float]:
+        if "SPY" not in geo:
+            return None
+        o, _, _, c, _, _, n = geo[s]
+        if i + horizon >= n:
+            return None
+        d_ent = dates_map[s][i + 1]
+        d_ex = dates_map[s][i + horizon]
+        si_ent = pos["SPY"].get(d_ent)
+        si_ex = pos["SPY"].get(d_ex)
+        if si_ent is None or si_ex is None:
+            return None
+        entry_open = float(o[i + 1])
+        exit_close = float(c[i + horizon])
+        spy_open = float(geo["SPY"][0][si_ent])
+        spy_close = float(geo["SPY"][3][si_ex])
+        if any(math.isnan(v) for v in (entry_open, exit_close, spy_open, spy_close)) or entry_open <= 0 or spy_open <= 0:
+            return None
+        stock_ret = (exit_close * (1.0 - fee)) / (entry_open * (1.0 + fee)) - 1.0
+        spy_ret = spy_close / spy_open - 1.0
+        return round((stock_ret - spy_ret) * 100.0, 4)
+
+    def walk(s: str, i: int):
         o, h, l, c, stop, tgt, n = geo[s]
         if i >= n - rp.HORIZON - 1:
             return None, "PENDING"
+        if _stop_too_close(s, i):
+            return None, "STOP_TOO_CLOSE"
         r, skip, _ = rp._walk_trade(o, h, l, c, stop, tgt, i, min_price=rp.MIN_PRICE)
         return (None, "SKIPPED") if skip else (r, "SCORED")
 
@@ -304,6 +407,7 @@ def score(alerts: Dict[str, Any], bars: Dict[str, Any]) -> List[Dict[str, Any]]:
     for (setup, sym), dates in alerts["events"].items():
         if sym not in geo:
             continue
+        return_only = setup in RETURN_ONLY_SETUPS
         prev_i = None
         for dt in dates:
             i = pos[sym].get(dt)
@@ -311,13 +415,41 @@ def score(alerts: Dict[str, Any], bars: Dict[str, Any]) -> List[Dict[str, Any]]:
                 continue
             first = prev_i is None or i - prev_i > 1
             prev_i = i
-            if first:
+            if not first:
+                continue
+            if return_only:
+                n = geo[sym][6]
+                if i >= n - rp.HORIZON - 1:
+                    status, r = "PENDING", None
+                elif _stop_too_close(sym, i):
+                    status, r = "STOP_TOO_CLOSE", None
+                else:
+                    r21 = _ret_vs_spy(sym, i, 21)
+                    status, r = ("SCORED", None) if r21 is not None else ("SKIPPED", None)
+                row: Dict[str, Any] = {"setup": setup, "tk": sym, "date": dt, "i": i, "R": r, "status": status}
+            else:
                 r, status = walk(sym, i)
-                out.append({"setup": setup, "tk": sym, "date": dt, "i": i, "R": r, "status": status})
+                row = {"setup": setup, "tk": sym, "date": dt, "i": i, "R": r, "status": status}
+            if status == "SCORED":
+                for hz in RETURN_HORIZONS:
+                    row[f"ret_{hz}d_vs_spy_pct"] = _ret_vs_spy(sym, i, hz)
+            out.append(row)
 
-    need = {r["date"] for r in out if r["status"] == "SCORED"}
+    if benchmark_symbols is not None:
+        comp_syms = []
+        seen_comp = set()
+        for raw in benchmark_symbols:
+            cand = raw if raw in geo else raw.replace(".", "-")
+            if cand in geo and cand != "SPY" and cand not in seen_comp:
+                seen_comp.add(cand)
+                comp_syms.append(cand)
+    else:
+        non_spy = [s for s in geo if s != "SPY"]
+        comp_syms = non_spy if non_spy else list(geo)
+
+    need = {r["date"] for r in out if r["status"] == "SCORED" and r["setup"] not in RETURN_ONLY_SETUPS}
     acc: Dict[str, List[float]] = {}
-    for s in geo:
+    for s in comp_syms:
         for dt in need:
             i = pos[s].get(dt)
             if i is not None:
@@ -326,7 +458,10 @@ def score(alerts: Dict[str, Any], bars: Dict[str, Any]) -> List[Dict[str, Any]]:
                     acc.setdefault(dt, []).append(r)
     tape = {d: float(np.mean(v)) for d, v in acc.items()}
     for r in out:
-        r["R_rel"] = r["R"] - tape[r["date"]] if r["status"] == "SCORED" and r["date"] in tape else None
+        if r["setup"] in RETURN_ONLY_SETUPS:
+            r["R_rel"] = None
+        else:
+            r["R_rel"] = r["R"] - tape[r["date"]] if r["status"] == "SCORED" and r["date"] in tape else None
     return out
 
 
@@ -335,43 +470,100 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     for setup in LONG_SETUPS:
         mine = [r for r in rows if r["setup"] == setup]
         done = [r for r in mine if r["status"] == "SCORED"]
-        rel = [r["R_rel"] for r in done if r["R_rel"] is not None]
+        return_only = setup in RETURN_ONLY_SETUPS
         n = len(done)
-        per: Dict[str, List[float]] = {}
-        for r in done:
-            if r["R_rel"] is not None:
-                per.setdefault(r["tk"], []).append(r["R_rel"])
         e: Dict[str, Any] = {
-            "n": n, "pending": sum(r["status"] == "PENDING" for r in mine), "skipped": sum(r["status"] == "SKIPPED" for r in mine),
-            "signals": len(mine), "status": "MEASURED" if n >= MIN_N else "UNMEASURED",
+            "n": n,
+            "pending": sum(r["status"] == "PENDING" for r in mine),
+            "skipped": sum(r["status"] == "SKIPPED" for r in mine),
+            "stop_too_close": sum(r["status"] == "STOP_TOO_CLOSE" for r in mine),
+            "signals": len(mine),
+            "graded_by": "ret_21d_vs_spy_pct" if return_only else "R_rel",
         }
+
+        if return_only:
+            graded_pairs = [
+                (r["date"], float(r["ret_21d_vs_spy_pct"]))
+                for r in done if r.get("ret_21d_vs_spy_pct") is not None
+            ]
+            graded_n = len(graded_pairs)
+            per: Dict[str, List[float]] = {}
+            for r in done:
+                if r.get("ret_21d_vs_spy_pct") is not None:
+                    per.setdefault(r["tk"], []).append(float(r["ret_21d_vs_spy_pct"]))
+        else:
+            graded_pairs = [(r["date"], float(r["R_rel"])) for r in done if r.get("R_rel") is not None]
+            graded_n = n
+            per = {}
+            for r in done:
+                if r.get("R_rel") is not None:
+                    per.setdefault(r["tk"], []).append(float(r["R_rel"]))
+
+        ci_low, ci_high, g_days = _day_clustered_ci95(graded_pairs)
+        ex_top5 = _ex_top5([x for _, x in graded_pairs])
+        breadth_pct = round(100 * sum(statistics.mean(v) > 0 for v in per.values()) / len(per), 1) if per else None
+        e["status"] = _grade(graded_n, ci_low, ex_top5, breadth_pct)
+
         if n:
-            rs = [r["R"] for r in done]
+            if not return_only:
+                rs = [float(r["R"]) for r in done if r.get("R") is not None]
+                rels = [float(r["R_rel"]) for r in done if r.get("R_rel") is not None]
+                if rs:
+                    e.update({
+                        "mean_r": round(statistics.mean(rs), 3),
+                        "median_r": round(statistics.median(rs), 3),
+                        "win_pct": round(100 * sum(x > 0 for x in rs) / len(rs), 1),
+                    })
+                e["mean_r_rel"] = round(statistics.mean(rels), 3) if rels else None
+                e["mean_r_rel_ex_top5"] = _ex_top5(rels)
             e.update({
-                "mean_r": round(statistics.mean(rs), 3), "median_r": round(statistics.median(rs), 3),
-                "win_pct": round(100 * sum(x > 0 for x in rs) / n, 1),
-                "mean_r_rel": round(statistics.mean(rel), 3) if rel else None,
                 "tickers": len(per),
-                "breadth_pct": round(100 * sum(statistics.mean(v) > 0 for v in per.values()) / len(per), 1) if per else None,
+                "days": g_days,
+                "breadth_pct": breadth_pct,
+                "ci95_low": ci_low,
+                "ci95_high": ci_high,
+                "graded_ex_top5": ex_top5,
             })
+            for hz in RETURN_HORIZONS:
+                key = f"ret_{hz}d_vs_spy_pct"
+                vals = [float(r[key]) for r in done if r.get(key) is not None]
+                e[key] = round(statistics.mean(vals), 3) if vals else None
+                e[f"ret_{hz}d_vs_spy_ex_top5_pct"] = _ex_top5(vals)
+                if hz == 21:
+                    e["ret_21d_vs_spy_n"] = len(vals)
         out[setup] = e
     return out
 
 
-def build_scoreboard(db_path: Optional[Path] = None, bars_fn: Callable[[List[str], str], Dict[str, Any]] = fetch_bars) -> Dict[str, Any]:
+def build_scoreboard(
+    db_path: Optional[Path] = None,
+    bars_fn: Callable[[List[str], str], Dict[str, Any]] = fetch_bars,
+    benchmark_symbols: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     alerts = load_alerts(db_path)
     dates = [d for v in alerts["events"].values() for d in v]
     if not dates:
-        return {"setups": summarize([]), "as_of": None, "note": "no long email alerts"}
+        return {"scorer_version": SCORER_VERSION, "setups": summarize([]), "as_of": None, "note": "no long email alerts"}
+    bench = benchmark_symbols if benchmark_symbols is not None else _benchmark_symbols()
     start = (datetime.fromisoformat(min(dates)) - timedelta(days=110)).strftime("%Y-%m-%d")
-    syms = sorted(set(alerts["universe"]) | {s for _, s in alerts["events"]})
-    rows = score(alerts, bars_fn(syms, start))
+    syms = sorted(set(bench) | {"SPY"} | {s for _, s in alerts["events"]})
+    bars = bars_fn(syms, start)
+    bench_present = sum(1 for raw in bench if raw != "SPY" and (raw in bars or raw.replace(".", "-") in bars))
+    rows = score(alerts, bars, benchmark_symbols=bench)
     return {
+        "scorer_version": SCORER_VERSION,
+        "benchmark_universe": "load_constituents",
+        "benchmark_count": len(bench),
+        "benchmark_present": bench_present,
         "setups": summarize(rows),
         "as_of": datetime.now().strftime("%Y-%m-%d"),
-        "note": ("Real Daily LONG emails, first occurrence, honest replay (next open, 21 bars, 5bps/side) on the screener proxy "
-                 "geometry (stop 10-bar low, target 60-bar high); win = net R > 0; breadth = tickers with mean R vs tape > 0. "
-                 f"UNMEASURED until n>={MIN_N}. Information events, not signals."),
+        "note": (
+            f"Scorer v{SCORER_VERSION}: Daily LONG emails, first occurrence, next open, 5bps/side, "
+            f"skip (close-stop)/close < {MIN_STOP_DIST_PCT:.3f} (stop_too_close) on setups and fixed "
+            f"load_constituents() tape. 5/10/21d returns vs SPY from next open. Measured Lane Check graded "
+            f"by 21d return vs SPY only. POSITIVE requires n>={MIN_N}, day-clustered 95% CI > 0, "
+            f"mean ex-top-5 > 0, and >50% tickers positive."
+        ),
     }
 
 
@@ -415,7 +607,8 @@ def summary() -> Dict[str, Any]:
         except Exception:
             cached = None
     is_empty_cache = isinstance(cached, dict) and cached.get("as_of") is None and cached.get("note") == "no long email alerts"
-    if cached is None or is_empty_cache or time.time() - p.stat().st_mtime > CACHE_TTL_S:
+    wrong_version = isinstance(cached, dict) and cached.get("scorer_version") != SCORER_VERSION
+    if cached is None or is_empty_cache or wrong_version or time.time() - p.stat().st_mtime > CACHE_TTL_S:
         with _lock:
             start = not _running and time.time() - _last_try > RETRY_S
             if start:
