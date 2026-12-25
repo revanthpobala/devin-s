@@ -117,6 +117,15 @@ def run(queue: bool = True, bars_fetch=None, tickers: Optional[List[str]] = None
     except Exception as e:
         logger.warning("paper scoring failed: %s", e)
         paper = {"error": str(e)}
+    try:
+        from src.tracking import leader_dip
+
+        ld_extra = sorted((set(leader_dip.pending_tickers()) | {"SPY"}) - set(bars))
+        ld_days = leader_dip.pending_lookback_days()
+        ld_paper = leader_dip.score_pending({**bars, **(completed(bars_fetch(ld_extra, ld_days)) if ld_extra else {})})
+    except Exception as e:
+        logger.warning("leader_dip scoring failed: %s", e)
+        ld_paper = {"error": str(e)}
     rows = {t: m for t in names if t in bars and (m := metrics(bars[t])) is not None}
     etfs = {t: rows.pop(t) for t in ("SPY", "QQQ", "IWM") if t in rows}
     if held is None:
@@ -149,6 +158,7 @@ def run(queue: bool = True, bars_fetch=None, tickers: Optional[List[str]] = None
            "queued": queued,
            "rsi2": rsi2,
            "paper": paper,
+           "leader_dip": ld_paper,
            "note": "Screen only picks scrape order; no measured edge. The engine zone and at-market R:R decide."}
     try:
         from src.tracking import market_stress

@@ -137,6 +137,7 @@ def main():
     eod_screener_date = None
     eod_screener_process = None
     morning_briefing_date = None
+    leader_dip_date = None
 
     try:
         while True:
@@ -298,6 +299,22 @@ def main():
                         logger.info("Morning executive briefing thread dispatched.")
                     except Exception as e_brief:
                         logger.error(f"Failed to launch morning briefing: {e_brief}")
+
+            # 12:30 ET PAPER-only LEADER_DIP scan (once per trading day, no real orders, no LLM)
+            from src.utils.market_calendar import ET as _ET, is_trading_day as _is_trading_day
+            now_et = datetime.now(_ET)
+            if _is_trading_day(now_et.date()) and now_et.hour == 12 and 30 <= now_et.minute < 35:
+                today_et = now_et.strftime("%Y-%m-%d")
+                if leader_dip_date != today_et:
+                    leader_dip_date = today_et
+                    try:
+                        subprocess.Popen(
+                            [python_exe, "-m", "src.tracking.leader_dip", "--scan"],
+                            cwd=config.BASE_DIR,
+                        )
+                        logger.info(f"PAPER LEADER_DIP scan launched for {today_et} (12:30 ET).")
+                    except Exception as e_ld:
+                        logger.error(f"Failed to launch LEADER_DIP scan: {e_ld}")
 
             # EOD autonomous dispatch — outside market-hours gate; fires once per calendar weekday
             now_mt = datetime.now(ZoneInfo("America/Denver"))

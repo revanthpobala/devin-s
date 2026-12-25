@@ -124,6 +124,12 @@ UNMEASURED_RULES = {
         "status": "UNMEASURED",
         "min_observations": MIN_FORWARD_OBSERVATIONS,
     },
+    "LEADER_DIP": {
+        "ship_date": "2026-12-25",
+        "description": "PAPER-only lane: top 10% universe (price >= $10, 20d avg $ vol >= $20M) by close[22 ago]/close[148 ago]-1 on finished bars; at 12:30 ET live price > prior SMA200 and down > 2% vs prior close; enter live ask (also log next open), exit 10th session close, no stop, 0.1% cost. Report gated at 200 closed trades / 30 signal days.",
+        "status": "UNMEASURED",
+        "min_observations": MIN_FORWARD_OBSERVATIONS,
+    },
 }
 
 
