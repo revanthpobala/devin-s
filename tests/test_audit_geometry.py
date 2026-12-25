@@ -122,13 +122,14 @@ def test_options_target_hit_scores_underlying_r():
         conn.execute("UPDATE suggested_trades_audit SET tactical_stop = 143.5, target_1 = 150.0 WHERE ticker = 'GLW' AND trade_type = 'OPTIONS'")
         conn.commit()
     with patch("src.tracking.execution_validator.evaluate_setup_lifecycle", return_value={
-        "status": "TARGET_HIT", "was_filled": True, "fill_price": 146.5, "exit_price": 150.0
+        "status": "TARGET_HIT", "was_filled": True, "fill_price": 146.5, "fill_date": "2026-09-25", "exit_price": 150.0
     }):
         evaluate_all_suggested_trades(refresh_quotes=False, window=10)
     res = get_audit_summary(tab="ALL", force_sync=False)
     glw_rows = [t for t in res["trades"] if t["ticker"] == "GLW" and t["trade_type"] == "OPTIONS"]
     assert glw_rows, f"expected GLW OPTIONS rows, got {res['trades']}"
     assert any(t["r_multiple"] is not None and abs(t["r_multiple"] - 1.17) < 0.01 for t in glw_rows), f"expected underlying R=1.17, got {glw_rows}"
+    assert glw_rows[0]["fill_date"] == "2026-09-25"
 
 
 def test_spot_zero_yields_no_quote():

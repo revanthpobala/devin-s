@@ -302,6 +302,7 @@ def init_watch_db():
                     r_multiple REAL,
                     is_primary INTEGER DEFAULT 1,
                     outcome_notes TEXT,
+                    fill_date TEXT,
                     evaluated_at TEXT,
                     created_at TEXT NOT NULL,
                     UNIQUE(ticker, date, trade_type, trade_structure)
@@ -316,7 +317,8 @@ def init_watch_db():
             # Multi-vehicle ledger: the menu tier a row came from, and the frozen exit mark so a
             # closed option never re-prices at a later day's chain quote.
             for _col, _decl in (("vehicle_tier", "TEXT"), ("exit_date", "TEXT"),
-                                ("exit_option_mid", "REAL"), ("mark_provider", "TEXT")):
+                                ("exit_option_mid", "REAL"), ("mark_provider", "TEXT"),
+                                ("fill_date", "TEXT")):
                 if _col not in existing_audit_cols:
                     cursor.execute(f"ALTER TABLE suggested_trades_audit ADD COLUMN {_col} {_decl}")
 
