@@ -1125,12 +1125,12 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         if status == "INVALID_GEOMETRY":
             if t.get("r_multiple") is not None or float(t.get("dollar_pnl") or 0.0) != 0.0 or (trade_type == "EQUITY" and t.get("exit_date") is not None):
                 updates.append(("INVALID_GEOMETRY", None, t.get("outcome_notes") or "QUARANTINED",
-                                eval_time, 0.0, 0.0, 0.0, None, None, None, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, "INVALID_GEOMETRY", None, None, None, None, row_id))
             continue
         if trade_type == "NONE":
             if status == "NO_QUOTE":
                 updates.append(("STALKING", None, "No trade plan (CASH_SKIP / watch-only)",
-                                eval_time, 0.0, 0.0, 0.0, None, None, None, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, "STALKING", None, None, None, None, row_id))
             continue
         spot = float(t.get("last_price") or 0.0)
         # Always prefer the latest closed bar close from warm bar cache so last_price is never frozen on a week-old quote
@@ -1180,7 +1180,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
         if trade_type == "EQUITY" and ref_ep > 0 and stop > 0:
             if (side == "LONG" and ref_ep <= stop) or (side == "SHORT" and ref_ep >= stop):
                 updates.append(("INVALID_GEOMETRY", None, f"QUARANTINED: {side} entry ${ref_ep:.2f} vs stop ${stop:.2f}",
-                                eval_time, 0.0, 0.0, 0.0, None, None, None, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, "INVALID_GEOMETRY", None, None, None, None, row_id))
                 continue
         if is_options:
             bad_opt = []
@@ -1190,7 +1190,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 bad_opt.append(f"strike ${long_k:.2f} < 25% of spot ${spot:.2f}")
             if bad_opt:
                 updates.append(("INVALID_GEOMETRY", None, "QUARANTINED: " + "; ".join(bad_opt),
-                                eval_time, 0.0, 0.0, 0.0, None, None, None, None, None, None, row_id))
+                                eval_time, 0.0, 0.0, 0.0, None, None, "INVALID_GEOMETRY", None, None, None, None, row_id))
                 continue
 
         from src.logic.actionable_gate import BOTTOM_FISH_HOLD_BARS, BOTTOM_FISH_LANES, MEAN_REVERSION_LANES, MEAN_REVERSION_MAX_BARS
@@ -1517,7 +1517,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                 roc_pct = round(dollar_pnl / cap_base * 100.0, 2)
 
         updates.append((status, r_mult, notes, eval_time, dollar_pnl, roc_pct, round(spot, 4) if spot > 0 else 0.0,
-                        fill_date, fill_price, exit_date, exit_date, exit_mid, mark_provider, row_id))
+                        fill_date, fill_price, status, exit_date, exit_date, exit_mid, mark_provider, row_id))
 
     if updates:
         with _db_lock:
@@ -1529,7 +1529,7 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
                         last_price = COALESCE(NULLIF(?, 0), last_price),
                         fill_date = ?,
                         fill_price = ?,
-                        exit_date = CASE WHEN trade_type = 'EQUITY' THEN ? ELSE COALESCE(exit_date, ?) END,
+                        exit_date = CASE WHEN trade_type = 'EQUITY' OR ? = 'IN_TRADE' THEN ? ELSE COALESCE(exit_date, ?) END,
                         exit_option_mid = COALESCE(exit_option_mid, ?),
                         mark_provider = COALESCE(mark_provider, ?)
                     WHERE id = ?
@@ -2032,13 +2032,17 @@ def get_audit_summary(
     # of a raw R. Shares only -- their R converts to a return exactly through the plan's own risk
     # (r x risk%), while an option's premium return needs a live mark.
     spy_closes: Dict[str, float] = {}
+    spy_opens: Dict[str, float] = {}
     try:
         from src.tracking.execution_validator import get_bars_since_date
         _df = get_bars_since_date("SPY", "2026-08-01")
         if _df is not None and not _df.empty:
             _col = next((c for c in _df.columns if str(c).lower() == "close"), None)
+            _ocol = next((c for c in _df.columns if str(c).lower() == "open"), None)
             if _col is not None:
                 spy_closes = {str(i)[:10]: float(v) for i, v in _df[_col].items() if float(v or 0) > 0}
+            if _ocol is not None:
+                spy_opens = {str(i)[:10]: float(v) for i, v in _df[_ocol].items() if float(v or 0) > 0}
     except Exception as e:
         logger.debug(f"SPY bars unavailable for alpha: {e}")
     if not spy_closes:
@@ -2049,19 +2053,25 @@ def get_audit_summary(
                 _sb = (_unpickle_compat(_vp.read_bytes()).get("bars") or {}).get("SPY") or {}
                 if isinstance(_sb, dict) and "date" in _sb and "close" in _sb:
                     spy_closes = {str(d)[:10]: float(c) for d, c in zip(_sb["date"], _sb["close"]) if float(c or 0) > 0}
+                    if "open" in _sb:
+                        spy_opens = {str(d)[:10]: float(o) for d, o in zip(_sb["date"], _sb["open"]) if float(o or 0) > 0}
         except Exception:
             pass
     _spy_dates = sorted(spy_closes)
     today_iso = _now_iso()[:10]
 
-    def _spy_ret(d0: str, d1: str) -> Optional[float]:
+    def _spy_ret(d0: str, d1: str, at_open: bool = False) -> Optional[float]:
         if not _spy_dates:
             return None
         start = next((d for d in _spy_dates if d >= d0), None)
         end = next((d for d in reversed(_spy_dates) if d <= d1), None)
-        if not start or not end or spy_closes[start] <= 0:
+        if not start or not end:
             return None
-        return (spy_closes[end] / spy_closes[start] - 1.0) * 100.0
+        px0 = spy_opens.get(start) if (at_open and spy_opens.get(start, 0) > 0) else spy_closes.get(start)
+        px1 = spy_closes.get(end)
+        if not px0 or px0 <= 0 or not px1 or px1 <= 0:
+            return None
+        return (px1 / px0 - 1.0) * 100.0
 
     for tr in all_trades:
         tr["alpha_vs_spy_pct"] = None
@@ -2081,7 +2091,11 @@ def get_audit_summary(
         risk_pct = abs(entry_px - stop_px) / entry_px
         trade_ret = float(tr["r_multiple"]) * risk_pct * 100.0
         start_d = str(tr.get("fill_date") or tr.get("date") or "")[:10]
-        spy_ret = _spy_ret(start_d, end_d)
+        _et_u = str(tr.get("entry_type") or "").upper().strip()
+        _ln_u = str(tr.get("setup_lane") or "").upper().strip()
+        # Next-open models (NEXT_OPEN, MARKET, and RSI2 lanes) fill at the session open, so compare SPY from open.
+        filled_at_open = _et_u in ("NEXT_OPEN", "MARKET") or _ln_u in ("RSI2", "RSI2_PULLBACK")
+        spy_ret = _spy_ret(start_d, end_d, at_open=filled_at_open)
         if spy_ret is not None:
             tr["alpha_vs_spy_pct"] = round(trade_ret - spy_ret, 2)
 

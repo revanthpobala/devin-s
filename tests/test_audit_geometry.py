@@ -204,6 +204,74 @@ def test_auditor_uses_fill_date_and_fill_price_for_alpha_and_overwrites_equity_e
     assert by_tk["WICK"]["exit_date"] is None
 
 
+def test_auditor_spy_open_for_open_fills_and_clears_in_trade_option_exit_date():
+    """NEXT_OPEN/RSI2 trades compare SPY from fill-day open; IN_TRADE OPTIONS clear stale exit_date."""
+    import pandas as pd
+
+    with _db_lock, _get_connection() as conn:
+        # NEXT_OPEN long: fill=100, stop=95, r=+1.0 -> trade_ret=+5.0%
+        # SPY on fill day 2026-12-03: Open=100, Close=102; exit day 2026-12-04: Close=104
+        # From open: spy_ret = +4.0% -> alpha = +1.0% (from close would be +3.04%)
+        conn.execute(
+            """
+            INSERT INTO suggested_trades_audit (
+                ticker, date, side, trade_type, trade_structure, trade_label, entry_type, status,
+                last_price, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                fill_date, fill_price, exit_date, r_multiple, is_primary, evaluated_at, created_at
+            ) VALUES (
+                'OPENX', '2026-12-02', 'LONG', 'EQUITY', 'SHARES', 'SHARES (test)', 'NEXT_OPEN', 'TARGET_HIT',
+                105.0, 100.0, 99.0, 101.0, 95.0, 105.0,
+                '2026-12-03', 100.0, '2026-12-04', 1.0, 1, '2026-12-04T00:00:00', '2026-12-02T00:00:00'
+            )
+            """
+        )
+        # Open OPTIONS row with stale exit_date -> must be cleared when status == IN_TRADE
+        conn.execute(
+            """
+            INSERT INTO suggested_trades_audit (
+                ticker, date, side, trade_type, trade_structure, trade_label, entry_type, status,
+                last_price, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                options_expiration, long_strike, short_strike, target_debit, max_profit, max_loss,
+                fill_date, fill_price, exit_date, is_primary, evaluated_at, created_at
+            ) VALUES (
+                'INTC', '2026-12-19', 'SHORT', 'OPTIONS', 'BEAR_PUT_SPREAD', 'BPS (test)', 'OPTIONS_ENTRY', 'IN_TRADE',
+                20.0, 20.0, 19.5, 20.5, 22.0, 17.0,
+                '2027-01-22', 20.0, 17.0, 1.0, 200.0, 100.0,
+                '2026-12-21', 20.0, '2026-12-22', 0, '2026-12-22T00:00:00', '2026-12-19T00:00:00'
+            )
+            """
+        )
+        conn.commit()
+
+    def _fake_eval(ticker, **kw):
+        if ticker == "OPENX":
+            return {
+                "status": "TARGET_HIT", "was_filled": True,
+                "fill_date": "2026-12-03", "fill_price": 100.0,
+                "exit_date": "2026-12-04", "exit_price": 105.0,
+            }
+        return {
+            "status": "IN_TRADE", "was_filled": True,
+            "fill_date": "2026-12-21", "fill_price": 20.0,
+            "exit_date": None, "exit_price": None,
+        }
+
+    spy_df = pd.DataFrame(
+        {"Open": [99.0, 100.0, 103.0], "Close": [100.0, 102.0, 104.0]},
+        index=pd.to_datetime(["2026-12-02", "2026-12-03", "2026-12-04"]),
+    )
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle", side_effect=_fake_eval), \
+         patch("src.tracking.execution_validator.get_bars_since_date", return_value=spy_df), \
+         patch("src.tracking.suggested_trades_auditor._option_structure_net", return_value=(None, "none")):
+        evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+        res = get_audit_summary(tab="ALL", force_sync=False)
+
+    by_tk = {t["ticker"]: t for t in res["trades"]}
+    assert by_tk["OPENX"]["alpha_vs_spy_pct"] == 1.0
+    assert by_tk["INTC"]["status"] == "IN_TRADE"
+    assert by_tk["INTC"]["exit_date"] is None
+
+
 def test_spot_zero_yields_no_quote():
     _insert_suggestion("PANW", "LONG", "EQUITY", "SHARES", "STALKING", spot=0.0, fill=250.0)
     evaluate_all_suggested_trades(refresh_quotes=False, window=10)
