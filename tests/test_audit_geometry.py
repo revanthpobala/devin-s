@@ -127,9 +127,81 @@ def test_options_target_hit_scores_underlying_r():
         evaluate_all_suggested_trades(refresh_quotes=False, window=10)
     res = get_audit_summary(tab="ALL", force_sync=False)
     glw_rows = [t for t in res["trades"] if t["ticker"] == "GLW" and t["trade_type"] == "OPTIONS"]
-    assert glw_rows, f"expected GLW OPTIONS rows, got {res['trades']}"
+    assert glw_rows, f"expected GLW OPTIONS rows, got {glw_rows}"
     assert any(t["r_multiple"] is not None and abs(t["r_multiple"] - 1.17) < 0.01 for t in glw_rows), f"expected underlying R=1.17, got {glw_rows}"
     assert glw_rows[0]["fill_date"] == "2026-09-25"
+
+
+def test_auditor_uses_fill_date_and_fill_price_for_alpha_and_overwrites_equity_exit_date():
+    """Verify: (1) SPY starts at fill_date, (2) alpha return uses fill_price (UBSI repro),
+    (3) EQUITY exit_date is overwritten/cleared instead of kept via COALESCE,
+    (4) live spot <= stop does not close a close-only equity trade early."""
+    import pandas as pd
+
+    with _db_lock, _get_connection() as conn:
+        # UBSI repro: planned 45.83, actual fill 44.75, stop 44.40, r = -1.0
+        # Using fill_price: risk_pct = 0.35 / 44.75 = 0.7821% -> trade_ret = -0.78% (NOT -3.12%)
+        # SPY: report date 2026-12-02 close=100, fill_date 2026-12-03 close=105, exit_date 2026-12-04 close=105 -> spy_ret=0.0%
+        conn.execute(
+            """
+            INSERT INTO suggested_trades_audit (
+                ticker, date, side, trade_type, trade_structure, trade_label, status,
+                last_price, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                fill_date, fill_price, exit_date, r_multiple, is_primary, evaluated_at, created_at
+            ) VALUES (
+                'UBSI', '2026-12-02', 'LONG', 'EQUITY', 'SHARES', 'SHARES (test)', 'STOP_BREACHED',
+                44.0, 45.83, 45.48, 46.17, 44.40, 49.71,
+                '2026-12-03', 44.75, '2026-12-04', -1.0, 1, '2026-12-04T00:00:00', '2026-12-02T00:00:00'
+            )
+            """
+        )
+        # Close-only equity trade with stale exit_date whose live spot dipped below stop
+        conn.execute(
+            """
+            INSERT INTO suggested_trades_audit (
+                ticker, date, side, trade_type, trade_structure, trade_label, status,
+                last_price, entry_price, entry_zone_low, entry_zone_high, tactical_stop, target_1,
+                fill_date, fill_price, exit_date, r_multiple, is_primary, evaluated_at, created_at
+            ) VALUES (
+                'WICK', '2026-12-02', 'LONG', 'EQUITY', 'SHARES', 'SHARES (test)', 'IN_TRADE',
+                94.0, 100.0, 99.0, 100.5, 95.0, 115.0,
+                '2026-12-03', 100.0, '2026-12-10', NULL, 1, '2026-12-04T00:00:00', '2026-12-02T00:00:00'
+            )
+            """
+        )
+        conn.commit()
+
+    def _fake_eval(ticker, **kw):
+        if ticker == "UBSI":
+            return {
+                "status": "STOP_BREACHED", "was_filled": True,
+                "fill_date": "2026-12-03", "fill_price": 44.75,
+                "exit_date": "2026-12-04", "exit_price": 44.40,
+            }
+        return {
+            "status": "IN_TRADE", "was_filled": True,
+            "fill_date": "2026-12-03", "fill_price": 100.0,
+            "exit_date": None, "exit_price": None,
+        }
+
+    spy_df = pd.DataFrame(
+        {"Close": [100.0, 105.0, 105.0]},
+        index=pd.to_datetime(["2026-12-02", "2026-12-03", "2026-12-04"]),
+    )
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle", side_effect=_fake_eval), \
+         patch("src.tracking.execution_validator.get_bars_since_date", return_value=spy_df):
+        evaluate_all_suggested_trades(refresh_quotes=False, window=10)
+        res = get_audit_summary(tab="ALL", force_sync=False)
+
+    by_tk = {t["ticker"]: t for t in res["trades"]}
+    assert by_tk["UBSI"]["fill_price"] == 44.75
+    assert by_tk["UBSI"]["fill_date"] == "2026-12-03"
+    assert by_tk["UBSI"]["exit_date"] == "2026-12-04"
+    # spy_ret(12-03 -> 12-04) = 0.0%, trade_ret = -1.0 * (0.35 / 44.75) * 100 = -0.78%
+    assert by_tk["UBSI"]["alpha_vs_spy_pct"] == -0.78
+    # Close-only equity trade stays IN_TRADE even though spot 94 <= stop 95, and stale exit_date is cleared
+    assert by_tk["WICK"]["status"] == "IN_TRADE"
+    assert by_tk["WICK"]["exit_date"] is None
 
 
 def test_spot_zero_yields_no_quote():

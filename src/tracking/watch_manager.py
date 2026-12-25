@@ -303,6 +303,7 @@ def init_watch_db():
                     is_primary INTEGER DEFAULT 1,
                     outcome_notes TEXT,
                     fill_date TEXT,
+                    fill_price REAL,
                     evaluated_at TEXT,
                     created_at TEXT NOT NULL,
                     UNIQUE(ticker, date, trade_type, trade_structure)
@@ -318,7 +319,7 @@ def init_watch_db():
             # closed option never re-prices at a later day's chain quote.
             for _col, _decl in (("vehicle_tier", "TEXT"), ("exit_date", "TEXT"),
                                 ("exit_option_mid", "REAL"), ("mark_provider", "TEXT"),
-                                ("fill_date", "TEXT")):
+                                ("fill_date", "TEXT"), ("fill_price", "REAL")):
                 if _col not in existing_audit_cols:
                     cursor.execute(f"ALTER TABLE suggested_trades_audit ADD COLUMN {_col} {_decl}")
 
