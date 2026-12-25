@@ -610,3 +610,65 @@ def test_fill_three_days_after_report():
         assert res["status"] == "TARGET_HIT"
         assert res["exit_price"] == 110.0
 
+
+def test_min_stop_distance_forward_only_and_exemptions():
+    """MIN_STOP_DIST_PCT (0.5%) blocks tight long fills from 2026-12-28 onward,
+    leaving older plans, shorts, and RSI2/RSI2_PULLBACK/OVERSOLD unchanged."""
+    df_new = pd.DataFrame(
+        {"Open": [100.0, 100.5], "High": [100.5, 102.0], "Low": [99.95, 100.0], "Close": [100.2, 101.5]},
+        index=pd.to_datetime(["2026-12-28", "2026-12-29"]),
+    )
+    df_old = pd.DataFrame(
+        {"Open": [100.0, 100.5], "High": [100.5, 102.0], "Low": [99.95, 100.0], "Close": [100.2, 101.5]},
+        index=pd.to_datetime(["2026-12-27", "2026-12-28"]),
+    )
+    # 0.08% above stop on 2026-12-28 -> NOT_FILLED with reason in notes
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df_new):
+        res_tight = evaluate_setup_lifecycle(
+            ticker="VLYNEW", setup_date="2026-12-28", side="LONG", entry_type="LIMIT",
+            entry_low=99.95, entry_high=100.0, stop_loss=99.92, target_1=102.0,
+            live_price=101.5, setup_lane="RR_SETUP",
+        )
+        assert res_tight["was_filled"] is False
+        assert res_tight["status"] == "NOT_FILLED"
+        assert "stop distance" in res_tight["notes"].lower()
+
+        # 0.6% above stop on 2026-12-28 -> fills normally
+        res_ok = evaluate_setup_lifecycle(
+            ticker="VLYOK", setup_date="2026-12-28", side="LONG", entry_type="LIMIT",
+            entry_low=99.5, entry_high=100.0, stop_loss=99.40, target_1=102.0,
+            live_price=101.5, setup_lane="RR_SETUP",
+        )
+        assert res_ok["was_filled"] is True
+
+        # Exempt lanes unaffected on 2026-12-28
+        for lane in ("RSI2", "RSI2_PULLBACK", "OVERSOLD"):
+            res_ex = evaluate_setup_lifecycle(
+                ticker=f"EX_{lane}", setup_date="2026-12-28", side="LONG", entry_type="LIMIT",
+                entry_low=99.95, entry_high=100.0, stop_loss=99.92, target_1=102.0,
+                live_price=101.5, setup_lane=lane,
+            )
+            assert res_ex["was_filled"] is True, f"{lane} must stay exempt"
+
+    # Older plan dated 2026-12-27 stays unchanged (fills even with 0.08% stop distance)
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df_old):
+        res_old = evaluate_setup_lifecycle(
+            ticker="VLYOLD", setup_date="2026-12-27", side="LONG", entry_type="LIMIT",
+            entry_low=99.95, entry_high=100.0, stop_loss=99.92, target_1=102.0,
+            live_price=101.5, setup_lane="RR_SETUP",
+        )
+        assert res_old["was_filled"] is True
+
+    # Shorts unaffected on 2026-12-28 (longs only)
+    df_short = pd.DataFrame(
+        {"Open": [100.0, 99.5], "High": [100.05, 100.0], "Low": [99.5, 98.0], "Close": [99.8, 98.5]},
+        index=pd.to_datetime(["2026-12-28", "2026-12-29"]),
+    )
+    with patch("src.tracking.execution_validator.get_bars_since_date", return_value=df_short):
+        res_sh = evaluate_setup_lifecycle(
+            ticker="SHRT", setup_date="2026-12-28", side="SHORT", entry_type="LIMIT",
+            entry_low=100.0, entry_high=100.05, stop_loss=100.08, target_1=98.0,
+            live_price=98.5, setup_lane="SHORT_CEILING",
+        )
+        assert res_sh["was_filled"] is True
+

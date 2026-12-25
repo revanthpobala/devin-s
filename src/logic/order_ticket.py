@@ -804,6 +804,8 @@ ET = ZoneInfo("America/New_York")
 def evaluate_ticket(t: Dict[str, Any], price: float) -> Dict[str, Any]:
     stop, t1 = float(t["stop"]), float(t["target_1"])
     risk = max(price - stop, 0.01)
+    lane_u = str(t.get("setup_lane") or t.get("lane") or "").upper().strip()
+    is_exempt_lane = lane_u in trade_rules.MIN_STOP_DIST_EXEMPT_LANES
     if t.get("entry_method") == "NEXT_OPEN":
         if str(t.get("side") or "BUY").upper() in ("SELL", "SHORT"):
             short_risk = max(stop - price, 0.01)
@@ -818,12 +820,12 @@ def evaluate_ticket(t: Dict[str, Any], price: float) -> Dict[str, Any]:
             verdict, why = "STAND DOWN", f"open {price:.2f} at or through stop {stop:.2f}; no entry"
         elif price >= t1:
             verdict, why = "STAND DOWN", f"open {price:.2f} at or above target {t1:.2f}; no entry"
+        elif not is_exempt_lane and price > 0 and stop > 0 and (price - stop) / price < trade_rules.MIN_STOP_DIST_PCT:
+            verdict, why = "STAND DOWN", f"stop distance {(price - stop) / price:.2%} below minimum {trade_rules.MIN_STOP_DIST_PCT:.1%}"
         else:
             verdict, why = "GO", f"buy at the open {price:.2f}, inside stop {stop:.2f} / target {t1:.2f}"
         return {"verdict": verdict, "why": why, "rr_now": round((t1 - price) / risk, 2)}
     limit, cap = float(t["limit_price"]), float(t["max_chase_price"])
-    lane_u = str(t.get("setup_lane") or t.get("lane") or "").upper().strip()
-    is_exempt_lane = lane_u in ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
     if price <= stop:
         verdict, why = "STAND DOWN", f"{price:.2f} at or through stop {stop:.2f}"
     elif price > cap:
@@ -934,7 +936,7 @@ def classify_plan(plan: Dict[str, Any], last: float, day_low: float, quote_date:
     if limit > 0 and last > limit:
         return out("RESTING", f"{last:.2f} above limit {limit:.2f}, limit rests", fill)
     lane_u = str(plan.get("setup_lane") or plan.get("lane") or "").upper().strip()
-    if lane_u not in ("RSI2", "RSI2_PULLBACK", "OVERSOLD") and fill > 0 and risk / fill < trade_rules.MIN_STOP_DIST_PCT:
+    if lane_u not in trade_rules.MIN_STOP_DIST_EXEMPT_LANES and fill > 0 and risk / fill < trade_rules.MIN_STOP_DIST_PCT:
         return out("STAND_ASIDE", f"stop distance {risk / fill:.2%} below minimum {trade_rules.MIN_STOP_DIST_PCT:.1%}", fill)
     rr = (t1 - fill) / risk if risk > 0 else 0.0
     if rr < rr_config.min_rr():

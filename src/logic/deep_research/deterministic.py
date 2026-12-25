@@ -1173,7 +1173,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
           setup_lane: Optional[str] = None) -> Tuple[Dict[str, Any], List[str]]:
     """Resolve level names to prices and assert the object. Returns (resolved, failures); nothing is modified."""
     from src.logic.scenario_plans import _rr_floor, normalize
-    from src.tracking.trade_rules import MIN_STOP_DIST_PCT, STOP_ATR_MIN, T1_MAX_EXPECTED_MOVE_MULT
+    from src.tracking.trade_rules import MIN_STOP_DIST_EXEMPT_LANES, MIN_STOP_DIST_PCT, STOP_ATR_MIN, T1_MAX_EXPECTED_MOVE_MULT
 
     fails: List[str] = []
     if not isinstance(obj, dict):
@@ -1668,7 +1668,7 @@ def check(obj: Optional[Dict[str, Any]], *, side: str, reg: Dict[str, Dict[str, 
                     live_ok = (p["target_1"] < live < p["stop"]
                                and (live - p["target_1"]) / (p["stop"] - live) >= floor - 1e-9)
                 else:
-                    _exempt_min_stop = kind == "NEXT_OPEN" or str(setup_lane or "").upper().strip() in ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
+                    _exempt_min_stop = kind == "NEXT_OPEN" or str(setup_lane or "").upper().strip() in MIN_STOP_DIST_EXEMPT_LANES
                     live_ok = (p["stop"] < live < p["target_1"]
                                and (_exempt_min_stop or (live - p["stop"]) / live >= MIN_STOP_DIST_PCT)
                                and (p["target_1"] - live) / (live - p["stop"]) >= floor - 1e-9)

@@ -321,3 +321,26 @@ def test_min_stop_distance_classify_and_evaluate_ticket():
     assert ot.classify_plan({"stop": 99.92, "target_1": 102.0, "limit": 100.0, "entry_max": 101.0, "lane": "RSI2"},
                             100.0, 0.0, TODAY, TODAY, 0.0, False, _at(10, 0))["cls"] == "FILL"
 
+    # Long NEXT_OPEN branch: ZONE_RR and CODE20 opening 0.08% above stop -> STAND DOWN; 0.6% -> GO
+    for lane in ("ZONE_RR", "CODE20"):
+        ev_no = ot.evaluate_ticket(
+            {"stop": 99.92, "target_1": 102.0, "entry_method": "NEXT_OPEN", "side": "BUY", "lane": lane},
+            100.0,
+        )
+        assert ev_no["verdict"] == "STAND DOWN" and "stop distance" in ev_no["why"]
+    ev_no_ok = ot.evaluate_ticket(
+        {"stop": 99.40, "target_1": 102.0, "entry_method": "NEXT_OPEN", "side": "BUY", "lane": "ZONE_RR"},
+        100.0,
+    )
+    assert ev_no_ok["verdict"] == "GO"
+    # Exempt lanes and shorts remain unaffected in NEXT_OPEN
+    for lane in ("RSI2", "RSI2_PULLBACK", "OVERSOLD"):
+        assert ot.evaluate_ticket(
+            {"stop": 99.92, "target_1": 102.0, "entry_method": "NEXT_OPEN", "side": "BUY", "lane": lane},
+            100.0,
+        )["verdict"] == "GO"
+    assert ot.evaluate_ticket(
+        {"stop": 100.08, "target_1": 98.0, "entry_method": "NEXT_OPEN", "side": "SELL", "lane": "SHADOW_SHORT"},
+        100.0,
+    )["verdict"] == "GO"
+

@@ -52,6 +52,8 @@ STOP_ATR_MIN_SQUEEZE = 1.75     # Compressed / squeeze coils (<2.2% ATR/px or HV
 STOP_ATR_MIN_HIGH_VOL = 2.25    # High-beta / high-vol (>=4.0% ATR/px) daily-close floor (1.50 on wick)
 STOP_ATR_MAX_SWING = 3.00       # Max tactical swing stop distance in ATRs (kept >= HIGH_VOL floor)
 MIN_STOP_DIST_PCT = 0.005       # 0.5%: reject R:R long entries when (fill - stop) / fill < 0.005
+MIN_STOP_DIST_START_DATE = "2026-12-28"  # Forward-only start date: never re-grade older trades
+MIN_STOP_DIST_EXEMPT_LANES = ("RSI2", "RSI2_PULLBACK", "OVERSOLD")
 
 # Presets in the notation traders actually say out loud. `label` is what the UI button shows;
 # `rr_market_min` is the same number written as reward:risk (1:X), so 1:2 == rr_market_min 2.0.

@@ -151,3 +151,36 @@ class TestLedger:
         assert not tp.has_open("MSFT", "ZONE_RR")
         s = tp.lane_summary()["ZONE_RR"]
         assert s["signals"] == 1 and s["filled"] == 1 and s["n_scored"] == 1 and s["win_pct"] == 100.0
+
+    def test_fill_ticket_min_stop_distance_forward_only_and_exemptions(self):
+        bars_new = [
+            {"date": "2026-12-28", "open": 100.5, "high": 101.0, "low": 100.0, "close": 100.5},
+            {"date": "2026-12-29", "open": 100.0, "high": 100.5, "low": 99.95, "close": 100.2},
+            {"date": "2026-12-30", "open": 100.2, "high": 103.0, "low": 100.1, "close": 102.5},
+        ]
+        bars_old = [
+            {"date": "2026-12-27", "open": 100.5, "high": 101.0, "low": 100.0, "close": 100.5},
+            {"date": "2026-12-28", "open": 100.0, "high": 100.5, "low": 99.95, "close": 100.2},
+            {"date": "2026-12-29", "open": 100.2, "high": 103.0, "low": 100.1, "close": 102.5},
+        ]
+        # 2026-12-28: ZONE_RR and CODE20 opening 0.08% above stop -> STOP_TOO_TIGHT, not filled
+        for lane in ("ZONE_RR", "CODE20"):
+            r = tp.fill_ticket(100.5, 99.92, 102.5, bars_new, lane=lane, plan_date="2026-12-28")
+            assert r["outcome"] == "STOP_TOO_TIGHT" and r["filled_price"] is None and r["mature"] == 1
+        # 0.6% above stop on 2026-12-28 -> fills normally
+        r_ok = tp.fill_ticket(100.5, 99.40, 102.5, bars_new, lane="ZONE_RR", plan_date="2026-12-28")
+        assert r_ok["filled_price"] == 100.0 and r_ok["outcome"] == "TARGET_HIT"
+        # Exempt lanes unaffected on 2026-12-28
+        for lane in ("RSI2", "RSI2_PULLBACK", "OVERSOLD"):
+            r_ex = tp.fill_ticket(100.5, 99.92, 102.5, bars_new, lane=lane, plan_date="2026-12-28")
+            assert r_ex["filled_price"] == 100.0 and r_ex["outcome"] == "TARGET_HIT"
+        # Older plan dated 2026-12-27 stays unchanged (fills even at 0.08% above stop)
+        r_old = tp.fill_ticket(100.5, 99.92, 102.5, bars_old, lane="ZONE_RR", plan_date="2026-12-27")
+        assert r_old["filled_price"] == 100.0 and r_old["outcome"] == "TARGET_HIT"
+        # Verify score_pending passes plan date and lane cleanly
+        t_new = {"ticker": "VLY", "date": "2026-12-28", "lane": "ZONE_RR", "levels_source": "pine_alert",
+                 "entry_method": "NEXT_OPEN", "signal_close": 100.5, "rr_at_market": 3.0, "stop": 99.92,
+                 "target_1": 102.5, "limit_price": 100.5, "exit_by": "2027-01-28", "qty": 100}
+        assert tp.record_ticket(t_new)
+        tp.score_pending({"VLY": bars_new})
+        assert tp.lane_summary()["ZONE_RR"]["outcomes"]["STOP_TOO_TIGHT"] == 1

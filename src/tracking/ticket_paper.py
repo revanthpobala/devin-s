@@ -53,7 +53,8 @@ def _fee(entry: float, exit_px: float) -> float:
 
 def fill_ticket(signal_close: float, stop: float, target_1: float, bars: List[Dict[str, Any]],
                 entry_type: str = "NEXT_OPEN", limit_price: Optional[float] = None,
-                not_before: Optional[str] = None, fill_by: Optional[str] = None) -> Dict[str, Any]:
+                not_before: Optional[str] = None, fill_by: Optional[str] = None,
+                *, lane: Optional[str] = None, plan_date: Optional[str] = None) -> Dict[str, Any]:
     """bars[0] is the signal bar, bars[1:] follow. Returns fill/exit fields; mature=0 while still open.
     Resting orders (LIMIT/STOP) may fill on bars from not_before through fill_by (else the first 21 bars)."""
     out: Dict[str, Any] = {"filled_date": None, "filled_price": None, "filled_via": None, "exit_date": None,
@@ -100,6 +101,21 @@ def fill_ticket(signal_close: float, stop: float, target_1: float, bars: List[Di
         fill_idx, fill_px, out["filled_via"] = 1, o, "NEXT_OPEN"
     else:
         out.update(outcome="INVALID_LEVELS", mature=1)
+        return out
+    from src.tracking.trade_rules import (
+        MIN_STOP_DIST_EXEMPT_LANES,
+        MIN_STOP_DIST_PCT,
+        MIN_STOP_DIST_START_DATE,
+    )
+    eff_date = str(plan_date or (bars[0].get("date") if bars else "") or "")[:10]
+    lane_u = str(lane or "").upper().strip()
+    if (
+        eff_date >= MIN_STOP_DIST_START_DATE
+        and lane_u not in MIN_STOP_DIST_EXEMPT_LANES
+        and fill_px > 0 and stop > 0
+        and (fill_px - stop) / fill_px < MIN_STOP_DIST_PCT
+    ):
+        out.update(outcome="STOP_TOO_TIGHT", mature=1)
         return out
     out["filled_date"], out["filled_price"] = str(bars[fill_idx]["date"]), round(fill_px, 4)
     walk = bars[fill_idx:fill_idx + HORIZON]
@@ -208,7 +224,8 @@ def score_pending(bars_by_ticker: Dict[str, List[Dict[str, Any]]]) -> Dict[str, 
                 counts["no_bars"] += 1
                 continue
             res = fill_ticket(r["signal_close"], r["stop"], r["target_1"], bars, et, r["limit_price"],
-                              r.get("not_before"), r["exit_by"] if et in ("LIMIT", "STOP") else None)
+                              r.get("not_before"), r["exit_by"] if et in ("LIMIT", "STOP") else None,
+                              lane=r.get("lane"), plan_date=r.get("date"))
             if res["outcome"] == "NOT_FILLED" and r.get("superseded_on"):
                 res["outcome"] = "SUPERSEDED"
             if res["last_price"] is None:

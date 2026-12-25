@@ -527,6 +527,27 @@ def evaluate_setup_lifecycle_bars(
                     notes = f"Runaway: opened below target (${target_1:.2f}) on {b_date} before limit fill"
                     continue
 
+                # Reject long fills right next to the stop from MIN_STOP_DIST_START_DATE onward (never re-grade older plans)
+                from src.tracking.trade_rules import (
+                    MIN_STOP_DIST_EXEMPT_LANES,
+                    MIN_STOP_DIST_PCT,
+                    MIN_STOP_DIST_START_DATE,
+                )
+                if (
+                    side == "LONG"
+                    and setup_date and str(setup_date)[:10] >= MIN_STOP_DIST_START_DATE
+                    and lane_str not in MIN_STOP_DIST_EXEMPT_LANES
+                    and stop_loss > 0 and pot_fill > 0
+                    and (pot_fill - stop_loss) / pot_fill < MIN_STOP_DIST_PCT
+                ):
+                    status = "NOT_FILLED"
+                    is_terminal = True
+                    notes = (
+                        f"Not taken: stop distance {(pot_fill - stop_loss) / pot_fill:.2%} "
+                        f"(fill ${pot_fill:.2f}, stop ${stop_loss:.2f}) below minimum {MIN_STOP_DIST_PCT:.1%}"
+                    )
+                    break
+
                 # Order fills!
                 was_filled = True
                 fill_price = pot_fill
