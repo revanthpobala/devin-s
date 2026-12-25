@@ -486,8 +486,21 @@ def choose_side(dw: Dict[str, Any], setup_lane: Optional[str], held: bool = Fals
     return None
 
 
-def bar_is_forming(bar_date: Any, captured_at: datetime, close_hm: Tuple[int, int]) -> bool:
-    return str(bar_date or "")[:10] == captured_at.date().isoformat() and (captured_at.hour, captured_at.minute) < close_hm
+def bar_is_forming(bar_date: Any, captured_at: datetime, close_hm: Optional[Tuple[int, int]] = None) -> bool:
+    """True if the Daily bar for *bar_date* was not yet final when *captured_at* was taken (exchange close + 1 min ET)."""
+    from src.utils.market_calendar import bar_final_time_et, to_et
+
+    raw = str(bar_date or "")[:10]
+    try:
+        bd = date.fromisoformat(raw)
+    except ValueError:
+        return False
+    cap_et = to_et(captured_at)
+    if cap_et.date() < bd:
+        return True
+    if cap_et.date() > bd:
+        return False
+    return cap_et < bar_final_time_et(bd)
 
 
 def ladder(reg: Dict[str, Dict[str, Any]], atr: Optional[float], pine_target: Optional[float] = None) -> str:
@@ -3407,8 +3420,7 @@ def _run_contract(ticker: str, date_str: str, dw: Dict[str, Any], *, side: Optio
     bars = load_bars(csv_path)
     atr = _f(dw.get("RSI2 ATR14")) or _f(dw.get("atr14")) or atr_from_bars(bars)
     em_pct = _f(dw.get("Exp Move Pct 21b")) or 0.0
-    forming = bar_is_forming(dw.get("bar_date") or dw.get("time"), captured_at,
-                             (config.MARKET_CLOSE_HOUR, config.MARKET_CLOSE_MINUTE))
+    forming = bar_is_forming(dw.get("bar_date") or dw.get("time"), captured_at)
     try:
         from src.logic.level_validation import earnings_days_for
 

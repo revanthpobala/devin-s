@@ -342,29 +342,219 @@ def _alerts_db():
     return DB_PATH
 
 
-def get_pending_alerts_count(date_str: Optional[str] = None) -> int:
-    """Alerts not yet triaged for `date_str` (default: today ET). The worker only triages today's
-    alerts, so older untriaged rows are not pending work and must not inflate the count."""
+def _open_daily_session_date(now_et: Optional[datetime] = None) -> Optional[str]:
+    """Previous completed NYSE session date while its Daily alert window is still open (weekends, holidays, pre-open)."""
+    from src.utils.market_calendar import last_completed_session, next_session_open_et, to_et
+
+    cur_et = to_et(now_et)
+    last_done = last_completed_session(cur_et)
+    if last_done.isoformat() != cur_et.date().isoformat() and cur_et < next_session_open_et(last_done):
+        return last_done.isoformat()
+    return None
+
+
+def _is_measured_alert(alert: Dict[str, Any]) -> bool:
+    blob = f"{alert.get('setup') or ''} {alert.get('raw_payload') or ''}"
+    return "Measured Lane Check" in blob
+
+
+def _update_daily_alert_state(
+    msg_id: Optional[str],
+    status: str,
+    routing_stage: str,
+    llm_decision: Optional[str],
+) -> None:
+    if not msg_id:
+        return
+    with sqlite3.connect(str(_alerts_db()), timeout=10.0) as conn:
+        conn.execute(
+            "UPDATE alerts SET status = ?, routing_stage = ?, llm_decision = ? WHERE message_id = ?",
+            (status, routing_stage, llm_decision, msg_id),
+        )
+        conn.commit()
+
+
+SCRAPE_RETRY_COOLDOWN_SEC = 300
+
+
+def enqueue_daily_scrape(ticker: str, alert_date: str, is_measured: bool = False) -> bool:
+    """Queue one scrape_only job per (ticker, alert_date).
+
+    Dedupes QUEUED/RUNNING jobs, promotes QUEUED jobs for Measured Lane Check alerts,
+    and retries after FAILED (or stale midday COMPLETED) with a cooldown against tight failure loops.
+    """
+    ticker = (ticker or "").strip().upper()
+    d_str = str(alert_date or "").strip()[:10]
+    if not ticker or not d_str:
+        return False
+    desired_detail = "Measured Lane Check (scrape)" if is_measured else "Daily close scrape"
     try:
+        from src.ui.state import get_db as _get_rq_db, init_db as _init_rq_db
+
+        _init_rq_db()
+        with _db_lock:
+            with _get_rq_db() as conn:
+                c = conn.cursor()
+                existing = c.execute(
+                    "SELECT job_id, status, stage_detail FROM active_research_jobs "
+                    "WHERE UPPER(ticker) = ? AND target_date = ? AND mode = 'scrape_only' "
+                    "AND status IN ('QUEUED', 'RUNNING') LIMIT 1",
+                    (ticker, d_str),
+                ).fetchone()
+                if existing:
+                    if (
+                        is_measured
+                        and existing["status"] == "QUEUED"
+                        and not str(existing["stage_detail"] or "").startswith("Measured Lane Check")
+                    ):
+                        c.execute(
+                            "UPDATE active_research_jobs SET stage_detail = ? WHERE job_id = ?",
+                            (desired_detail, existing["job_id"]),
+                        )
+                        conn.commit()
+                    return False
+                recent = c.execute(
+                    "SELECT completed_at FROM active_research_jobs "
+                    "WHERE UPPER(ticker) = ? AND target_date = ? AND mode = 'scrape_only' "
+                    "AND status IN ('FAILED', 'COMPLETED') AND completed_at IS NOT NULL "
+                    "ORDER BY completed_at DESC LIMIT 1",
+                    (ticker, d_str),
+                ).fetchone()
+                if recent and recent["completed_at"]:
+                    try:
+                        done_dt = datetime.fromisoformat(str(recent["completed_at"]).replace("Z", "+00:00"))
+                        if done_dt.tzinfo is None:
+                            done_dt = done_dt.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - done_dt).total_seconds() < SCRAPE_RETRY_COOLDOWN_SEC:
+                            return False
+                    except ValueError:
+                        pass
+                job_id = f"daily-scrape-{ticker}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+                c.execute(
+                    "INSERT INTO active_research_jobs "
+                    "(job_id, ticker, mode, stage, status, started_at, target_date, stage_detail, tier) "
+                    "VALUES (?, ?, 'scrape_only', 'QUEUED', 'QUEUED', ?, ?, ?, 'MID')",
+                    (job_id, ticker, datetime.now(timezone.utc).isoformat(), d_str, desired_detail),
+                )
+                conn.commit()
+        dispatch_next_queued_job()
+        logger.info(f"[DailyAlert] Queued scrape_only for {ticker} ({d_str}): {job_id} [{desired_detail}]")
+        return True
+    except Exception as e:
+        logger.warning(f"Failed to enqueue daily scrape for {ticker} ({d_str}): {e}")
+        return False
+
+
+def handle_daily_alert(alert: Dict[str, Any], *, now_et: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """Shared entry point for every Daily alert (used by main.py, AutoTriageDaemon, and evaluate_batch_pending).
+
+    1. Requires a fresh Data Window from the alert date captured at/after bar-final time (no older fallback).
+    2. If missing/stale: expires as EXPIRED_NO_DATA after next session open, else queues one scrape_only job
+       (Measured Lane Check first) and keeps status PENDING_SCRAPE with llm_decision NULL.
+    3. Once fresh: runs maybe_measured_ticket FIRST for every Daily alert. Measured Lane Check alerts always
+       terminate with a 'MEASURED:' decision and never fall through to the Data Window gate.
+    """
+    if str(alert.get("strategy") or "").strip() != "Daily":
+        return None
+    from src.data.datawindow_loader import load_fresh_datawindow
+    from src.tracking.alert_db import get_eastern_date_str
+    from src.utils.market_calendar import next_session_open_et, to_et
+
+    symbol = (alert.get("symbol") or alert.get("ticker") or "").strip().upper()
+    msg_id = alert.get("message_id")
+    alert_date = str(alert.get("date") or "").strip()[:10] or get_eastern_date_str(alert.get("timestamp"))
+    is_measured = _is_measured_alert(alert)
+    cur_et = to_et(now_et)
+    try:
+        expired = cur_et >= next_session_open_et(date.fromisoformat(alert_date))
+    except ValueError:
+        expired = True
+
+    dw, reason = load_fresh_datawindow(symbol, alert_date)
+    if dw is None:
+        if expired:
+            decision = f"EXPIRED_NO_DATA: {reason}"
+            _update_daily_alert_state(msg_id, "EXPIRED_NO_DATA", "ARCHIVED", decision)
+            logger.info(f"[DailyAlert] {symbol} ({alert_date}) -> {decision}")
+            return {"handled": True, "status": "EXPIRED_NO_DATA", "llm_decision": decision, "reason": reason, "ticket": None}
+        enqueue_daily_scrape(symbol, alert_date, is_measured=is_measured)
+        _update_daily_alert_state(msg_id, "PENDING_SCRAPE", "PENDING_SCRAPE", None)
+        logger.info(f"[DailyAlert] {symbol} ({alert_date}) -> PENDING_SCRAPE ({reason})")
+        return {"handled": True, "status": "PENDING_SCRAPE", "llm_decision": "", "reason": reason, "ticket": None}
+
+    mt = None
+    ticket_err: Optional[str] = None
+    try:
+        from src.logic.order_ticket import maybe_measured_ticket
+
+        mt = maybe_measured_ticket(symbol, alert_date, dw=dw, now_et=cur_et)
+    except Exception as e_mt:
+        ticket_err = type(e_mt).__name__
+        logger.warning(f"[DailyAlert] measured ticket failed for {symbol} ({alert_date}): {e_mt}")
+
+    if is_measured:
+        if mt:
+            decision = f"MEASURED: PAPER ticket {mt['lane']}"
+        elif expired:
+            decision = f"MEASURED: expired past next session open ({alert_date})"
+        elif ticket_err:
+            decision = f"MEASURED: ticket check failed ({ticket_err})"
+        else:
+            decision = "MEASURED: no lane on Data Window"
+        _update_daily_alert_state(msg_id, "PROCESSED", "COMPLETED", decision)
+        logger.info(f"[DailyAlert] {symbol} ({alert_date}) -> {decision}")
+        return {"handled": True, "status": "PROCESSED", "llm_decision": decision, "ticket": mt, "dw": dw}
+
+    if expired:
+        decision = f"EXPIRED_NO_DATA: past next session open ({alert_date})"
+        _update_daily_alert_state(msg_id, "EXPIRED_NO_DATA", "ARCHIVED", decision)
+        return {"handled": True, "status": "EXPIRED_NO_DATA", "llm_decision": decision, "ticket": None, "dw": dw}
+
+    if str(alert.get("status") or "") == "PENDING_SCRAPE":
+        _update_daily_alert_state(msg_id, "INGESTED", "RECORDED", None)
+
+    return {"handled": False, "status": "READY", "ticket": mt, "dw": dw}
+
+
+def get_pending_alerts_count(date_str: Optional[str] = None) -> int:
+    """Alerts not yet triaged for `date_str` (default: today ET plus any open-window prior-session Daily alerts)."""
+    try:
+        explicit_date = date_str is not None
         if date_str is None:
             from src.tracking.alert_db import get_eastern_date_str
 
             date_str = get_eastern_date_str()
         with sqlite3.connect(str(_alerts_db()), timeout=10.0) as conn:
             cur = conn.cursor()
-            query = """
-                SELECT count(*) FROM alerts
-                WHERE (llm_decision IS NULL OR llm_decision = '' OR llm_decision = '```' OR llm_decision = '...' OR llm_decision = 'AI EVALUATED')
-                  AND COALESCE(status, '') != 'FAILED'
+            base_where = """
+                (llm_decision IS NULL OR llm_decision = '' OR llm_decision = '```' OR llm_decision = '...' OR llm_decision = 'AI EVALUATED')
+                  AND COALESCE(status, '') NOT IN ('FAILED', 'EXPIRED_NO_DATA')
                   AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
             """
-            params = []
+            total = 0
             if date_str:
-                query += " AND date = ?"
-                params.append(date_str)
-            cur.execute(query, params)
-            row = cur.fetchone()
-            return int(row[0]) if row else 0
+                row = cur.execute(f"SELECT count(*) FROM alerts WHERE {base_where} AND date = ?", (date_str,)).fetchone()
+                total += int(row[0]) if row else 0
+            else:
+                row = cur.execute(f"SELECT count(*) FROM alerts WHERE {base_where}").fetchone()
+                total += int(row[0]) if row else 0
+            if not explicit_date:
+                prev_daily = _open_daily_session_date()
+                if prev_daily and prev_daily != date_str:
+                    row2 = cur.execute(
+                        f"SELECT count(*) FROM alerts WHERE {base_where} AND date = ? AND strategy = 'Daily'",
+                        (prev_daily,),
+                    ).fetchone()
+                    total += int(row2[0]) if row2 else 0
+                exp_clause = "AND date != ?" if (prev_daily and prev_daily != date_str) else ""
+                exp_params = (date_str, prev_daily) if exp_clause else (date_str,)
+                row3 = cur.execute(
+                    f"SELECT count(*) FROM alerts WHERE {base_where} AND strategy = 'Daily' "
+                    f"AND status = 'PENDING_SCRAPE' AND date < ? {exp_clause}",
+                    exp_params,
+                ).fetchone()
+                total += int(row3[0]) if row3 else 0
+            return total
     except Exception as e:
         logger.debug(f"Error querying pending alerts count: {e}")
         return 0
@@ -396,13 +586,12 @@ class AutoTriageDaemon(threading.Thread):
                 # 1. Quick check: Are there any pending alerts in SQLite?
                 pending = get_pending_alerts_count()
                 if pending > 0:
-                    # 2. Check if local LLM server is up
-                    if is_llm_server_online():
-                        self.is_processing = True
-                        self._process_batch()
-                        self.is_processing = False
-                    else:
-                        logger.debug("[AutoTriageDaemon] Local LLM server offline or busy. Waiting...")
+                    llm_online = is_llm_server_online()
+                    self.is_processing = True
+                    self._process_batch(llm_online=llm_online)
+                    self.is_processing = False
+                    if not llm_online:
+                        logger.debug("[AutoTriageDaemon] Local LLM server offline or busy. Daily checks ran; LLM triage waiting...")
             except Exception as e:
                 self.is_processing = False
                 logger.warning(f"[AutoTriageDaemon] cycle error: {e}")
@@ -411,12 +600,13 @@ class AutoTriageDaemon(threading.Thread):
 
         logger.info("🤖 [AutoTriageDaemon] stopped.")
 
-    def _process_batch(self):
+    def _process_batch(self, llm_online: bool = True):
         """Evaluate pending alerts with attempt cap. Clears backlog and sets FAILED status on exhausted alerts."""
         try:
             from src.tracking.alert_db import get_eastern_date_str
 
             today = get_eastern_date_str()
+            prev_daily = _open_daily_session_date()
             with sqlite3.connect(str(_alerts_db()), timeout=20.0) as conn:
                 conn.row_factory = sqlite3.Row
                 cur = conn.cursor()
@@ -426,13 +616,46 @@ class AutoTriageDaemon(threading.Thread):
                       AND (llm_decision IS NULL OR llm_decision = ''
                            OR llm_decision = '```' OR llm_decision = '...'
                            OR llm_decision = 'AI EVALUATED')
-                      AND COALESCE(status, '') != 'FAILED'
+                      AND COALESCE(status, '') NOT IN ('FAILED', 'EXPIRED_NO_DATA')
                       AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
                     ORDER BY timestamp DESC
                     LIMIT ?
                 """
                 cur.execute(query, (today, self.batch_size))
-                rows = cur.fetchall()
+                rows = list(cur.fetchall())
+                if prev_daily and prev_daily != today and len(rows) < self.batch_size:
+                    cur.execute(
+                        """
+                        SELECT * FROM alerts
+                        WHERE date = ?
+                          AND strategy = 'Daily'
+                          AND (llm_decision IS NULL OR llm_decision = ''
+                               OR llm_decision = '```' OR llm_decision = '...'
+                               OR llm_decision = 'AI EVALUATED')
+                          AND COALESCE(status, '') NOT IN ('FAILED', 'EXPIRED_NO_DATA')
+                          AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
+                        ORDER BY timestamp DESC
+                        LIMIT ?
+                        """,
+                        (prev_daily, self.batch_size - len(rows)),
+                    )
+                    rows.extend(cur.fetchall())
+                if len(rows) < self.batch_size:
+                    seen_ids = {r["message_id"] for r in rows}
+                    cur.execute(
+                        """
+                        SELECT * FROM alerts
+                        WHERE strategy = 'Daily'
+                          AND status = 'PENDING_SCRAPE'
+                          AND date < ?
+                          AND (llm_decision IS NULL OR llm_decision = '')
+                          AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'
+                        ORDER BY timestamp ASC
+                        LIMIT ?
+                        """,
+                        (today, self.batch_size - len(rows)),
+                    )
+                    rows.extend(r for r in cur.fetchall() if r["message_id"] not in seen_ids)
 
             if not rows:
                 return
@@ -450,6 +673,16 @@ class AutoTriageDaemon(threading.Thread):
                 except (ValueError, TypeError):
                     attempts = 0
 
+                if str(alert_dict.get("strategy") or "").strip() == "Daily":
+                    daily_res = handle_daily_alert(alert_dict)
+                    if daily_res and daily_res.get("handled"):
+                        if daily_res.get("status") != "PENDING_SCRAPE":
+                            self.total_skipped += 1
+                        continue
+
+                if not llm_online:
+                    continue
+
                 # Attempt cap (3 attempts max)
                 if attempts >= 3:
                     try:
@@ -463,22 +696,6 @@ class AutoTriageDaemon(threading.Thread):
                     except Exception as e_up:
                         logger.warning(f"[AutoTriageDaemon] Failed marking {msg_id} as FAILED: {e_up}")
                     continue
-
-                if str(alert_dict.get("strategy") or "").strip() == "Daily":
-                    try:
-                        from src.logic.order_ticket import maybe_measured_ticket
-
-                        mt = maybe_measured_ticket((alert_dict.get("symbol") or "").strip().upper(), alert_dict.get("date"))
-                    except Exception as e_mt:
-                        mt = None
-                        logger.warning(f"[AutoTriageDaemon] measured ticket failed for {alert_dict.get('symbol')}: {e_mt}")
-                    if "Measured Lane Check" in str(alert_dict.get("setup") or alert_dict.get("raw_payload") or ""):
-                        decision = f"MEASURED: PAPER ticket {mt['lane']}" if mt else "MEASURED: no lane on Data Window"
-                        with sqlite3.connect(str(_alerts_db()), timeout=10.0) as conn:
-                            conn.execute("UPDATE alerts SET llm_decision = ? WHERE message_id = ?", (decision, msg_id))
-                            conn.commit()
-                        self.total_skipped += 1
-                        continue
 
                 if not _gate_exempt(alert_dict):
                     gate_ok, gate_fails = _data_window_gate(alert_dict)

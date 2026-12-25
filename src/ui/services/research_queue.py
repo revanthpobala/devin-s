@@ -271,14 +271,14 @@ def get_active_full_research_count() -> int:
         c = conn.cursor()
         try:
             running_rows = c.execute(
-                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
             ).fetchall()
         except Exception:
             try:
                 c.execute("ALTER TABLE active_research_jobs ADD COLUMN tier TEXT DEFAULT 'MID'")
                 conn.commit()
                 running_rows = c.execute(
-                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
                 ).fetchall()
             except Exception:
                 running_rows = []
@@ -310,14 +310,14 @@ def get_active_mid_research_count() -> int:
         c = conn.cursor()
         try:
             running_rows = c.execute(
-                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
             ).fetchall()
         except Exception:
             try:
                 c.execute("ALTER TABLE active_research_jobs ADD COLUMN tier TEXT DEFAULT 'MID'")
                 conn.commit()
                 running_rows = c.execute(
-                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
                 ).fetchall()
             except Exception:
                 running_rows = []
@@ -349,14 +349,14 @@ def get_active_cloud_research_count() -> int:
         c = conn.cursor()
         try:
             running_rows = c.execute(
-                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
             ).fetchall()
         except Exception:
             try:
                 c.execute("ALTER TABLE active_research_jobs ADD COLUMN tier TEXT DEFAULT 'MID'")
                 conn.commit()
                 running_rows = c.execute(
-                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode != 'local_only'"
+                    "SELECT job_id, ticker, pid, tier FROM active_research_jobs WHERE status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')"
                 ).fetchall()
             except Exception:
                 running_rows = []
@@ -454,7 +454,14 @@ def _score_and_sort_queued_jobs(queued_rows: list) -> list:
         held = set(held_book()["equity"])
     except Exception:
         held = set()
-    scored_jobs.sort(key=lambda x: (str(x[1]["ticker"]).upper() in held, x[0]), reverse=True)
+    scored_jobs.sort(
+        key=lambda x: (
+            str(x[1]["stage_detail"] or "").startswith("Measured Lane Check"),
+            str(x[1]["ticker"]).upper() in held,
+            x[0],
+        ),
+        reverse=True,
+    )
     return [job for _, job in scored_jobs]
 
 
@@ -919,6 +926,41 @@ def dispatch_next_queued_job():
                     worker_thread.start()
                     append_log(f"☁️ [Cloud Slot] Dispatched {tkr} [CLOUD] (Job ID: {jid}).")
 
+            # 0b. Dispatch Playwright-only scrape_only jobs independently of LLM_SLOTS (no GPU needed).
+            active_scrapes = c.execute(
+                "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'RUNNING' AND mode = 'scrape_only'"
+            ).fetchone()[0]
+            if active_scrapes < 1:
+                queued_scrapes = c.execute(
+                    "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier "
+                    "FROM active_research_jobs WHERE status = 'QUEUED' AND mode = 'scrape_only'"
+                ).fetchall()
+                for job in _score_and_sort_queued_jobs(queued_scrapes):
+                    jid = job["job_id"]
+                    tkr = job["ticker"]
+                    dt = job["target_date"]
+                    if c.execute(
+                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode = 'scrape_only'",
+                        (str(tkr or "").upper(),),
+                    ).fetchone():
+                        continue
+                    c.execute(
+                        "UPDATE active_research_jobs SET status = 'RUNNING', stage = 'STARTING', stage_detail = 'Starting Scrape', started_at = ? WHERE job_id = ? AND status = 'QUEUED'",
+                        (datetime.now(timezone.utc).isoformat(), jid),
+                    )
+                    conn.commit()
+                    if c.rowcount != 1:
+                        continue
+                    worker_thread = threading.Thread(
+                        target=run_research_worker,
+                        args=(jid, tkr, "scrape_only", dt, True, "MID"),
+                        daemon=True,
+                    )
+                    ACTIVE_RESEARCH_WORKERS[jid] = worker_thread
+                    worker_thread.start()
+                    append_log(f"📸 [Scrape Slot] Dispatched {tkr} (Job ID: {jid}).")
+                    break
+
             # 1. Dispatch local Deep Research queue next across open GPU slots.
             active_deep = get_active_deep_research_count()
             active_local = get_active_local_research_count()
@@ -929,7 +971,7 @@ def dispatch_next_queued_job():
             if deep_slots_available > 0:
                 queued_deep = c.execute(
                     "SELECT job_id, ticker, mode, target_date, stage_detail, COALESCE(tier, 'MID') AS tier "
-                    "FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only' "
+                    "FROM active_research_jobs WHERE status = 'QUEUED' AND mode NOT IN ('local_only', 'scrape_only') "
                     "AND UPPER(COALESCE(tier, 'MID')) != 'CLOUD'"
                 ).fetchall()
                 sorted_deep = _score_and_sort_queued_jobs(queued_deep)
@@ -943,7 +985,7 @@ def dispatch_next_queued_job():
                     dt = job["target_date"]
                     t_tier = job["tier"] or "MID"
                     if c.execute(
-                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode != 'local_only'",
+                        "SELECT 1 FROM active_research_jobs WHERE UPPER(ticker) = ? AND status = 'RUNNING' AND mode NOT IN ('local_only', 'scrape_only')",
                         (str(tkr or "").upper(),),
                     ).fetchone():
                         continue
@@ -967,7 +1009,7 @@ def dispatch_next_queued_job():
 
             # Check if there are still queued deep research jobs waiting for slots
             remaining_deep_queued = c.execute(
-                "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED' AND mode != 'local_only' "
+                "SELECT COUNT(*) FROM active_research_jobs WHERE status = 'QUEUED' AND mode NOT IN ('local_only', 'scrape_only') "
                 "AND UPPER(COALESCE(tier, 'MID')) != 'CLOUD'"
             ).fetchone()[0]
 
@@ -1424,13 +1466,20 @@ def run_research_worker(
             threading.Thread(target=_bg_watch_sync, args=(ticker_u, date_to_use), daemon=True).start()
 
         with get_db() as conn:
-            final_stage = "DONE" if proceed_to_deep else "LOCAL_DONE"
-            final_detail = None if proceed_to_deep else "Local triage complete; deep research skipped by triage gate"
+            if mode == "scrape_only":
+                final_stage, final_detail = "SCRAPE_DONE", "Scrape complete"
+            else:
+                final_stage = "DONE" if proceed_to_deep else "LOCAL_DONE"
+                final_detail = None if proceed_to_deep else "Local triage complete; deep research skipped by triage gate"
             conn.cursor().execute(
                 "UPDATE active_research_jobs SET status = 'COMPLETED', stage = ?, stage_detail = ?, completed_at = ?, target_date = COALESCE(target_date, ?) WHERE job_id = ?",
                 (final_stage, final_detail, datetime.now(timezone.utc).isoformat(), date_to_use, job_id)
             )
             conn.commit()
+
+        if mode == "scrape_only":
+            _log_both(f"✅ Scrape Complete for {ticker_u}!")
+            return
 
         # Update lifecycle status in research_queue based on gate status
         is_gate_pass = False

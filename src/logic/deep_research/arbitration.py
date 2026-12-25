@@ -381,12 +381,13 @@ def run_arbitration(
     from src.logic.deep_research.deterministic import bar_is_forming, load_bars
     from src.logic.pine_levels import closed_bar_pine_dw, pine_long_plan
     from src.logic.trade_state import trade_state
+    from src.utils.market_calendar import ET as _ET
 
     _arb_safe = ticker.replace(":", "_")
     _arb_dw_json = raw_dir / _arb_safe / f"{_arb_safe}_datawindow.json"
     _arb_csv = raw_dir / _arb_safe / f"{_arb_safe}_datawindow.csv"
-    _arb_cap = _dt_arb.fromtimestamp(_arb_dw_json.stat().st_mtime) if _arb_dw_json.exists() else _dt_arb.now()
-    _arb_forming = bar_is_forming(dw_bar_date, _arb_cap, (config.MARKET_CLOSE_HOUR, config.MARKET_CLOSE_MINUTE))
+    _arb_cap = _dt_arb.fromtimestamp(_arb_dw_json.stat().st_mtime, tz=_ET) if _arb_dw_json.exists() else _dt_arb.now(_ET)
+    _arb_forming = bar_is_forming(dw_bar_date, _arb_cap)
     _arb_bars = load_bars(_arb_csv) if _arb_forming else None
     _pine_dw_arb, _arb_lv_date = closed_bar_pine_dw(dw_dict, _arb_bars, _arb_forming)
     _pine = pine_long_plan(_pine_dw_arb)

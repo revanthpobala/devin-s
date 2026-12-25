@@ -113,6 +113,7 @@ def test_watch_on_daily_alert_goes_to_local_research_but_not_intraday(temp_alert
         c.execute("INSERT INTO alerts (message_id, date, timestamp, symbol, action, strategy, raw_payload, created_at, llm_decision) "
                   "VALUES ('d1', ?, ?, 'DELL', 'LONG', 'Daily', '{}', ?, NULL)", (today, f"{today} 10:20:00", today))
     with patch("src.tracking.alert_db.DB_PATH", temp_alerts_db), \
+         patch("src.tracking.auto_triage_daemon.handle_daily_alert", return_value=None), \
          patch("src.tracking.auto_triage_daemon._gate_exempt", return_value=True), \
          patch("src.tracking.auto_triage_daemon.evaluate_alert_payload", return_value={"llm_decision": "⏳ WATCH (4/10)"}), \
          patch("src.tracking.auto_triage_daemon.update_research_status"), \

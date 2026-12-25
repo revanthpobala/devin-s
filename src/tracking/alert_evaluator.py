@@ -1081,6 +1081,8 @@ def evaluate_batch_pending(
     # Defence in depth. ARCHIVED means deliberately archived with no verdict -- grading it would be
     # the fabrication this whole scope guard exists to prevent, and it must hold under force_all.
     query += " AND COALESCE(routing_stage, 'RECORDED') != 'ARCHIVED'"
+    if not force_all:
+        query += " AND COALESCE(status, '') NOT IN ('PENDING_SCRAPE', 'EXPIRED_NO_DATA')"
     query += " ORDER BY timestamp DESC LIMIT ?"
     params.append(limit)
 
@@ -1096,6 +1098,14 @@ def evaluate_batch_pending(
     for r in rows:
         try:
             alert_dict = dict(r)
+            if not force_all and str(alert_dict.get("strategy") or "").strip() == "Daily":
+                from src.tracking.auto_triage_daemon import handle_daily_alert
+
+                daily_res = handle_daily_alert(alert_dict)
+                if daily_res and daily_res.get("handled"):
+                    if daily_res.get("status") != "PENDING_SCRAPE":
+                        evaluated_count += 1
+                    continue
             evaluate_alert_gated(alert_dict, use_tools=False)
             evaluated_count += 1
         except Exception as e:

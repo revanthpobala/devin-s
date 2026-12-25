@@ -31,6 +31,7 @@ def seeded(tmp_path, monkeypatch):
     import src.tracking.auto_triage_daemon as atd_gate
 
     monkeypatch.setattr(atd_gate, "_data_window_gate", lambda a: (True, []))
+    monkeypatch.setattr(atd_gate, "handle_daily_alert", lambda a, **kw: None)
     adb.init_db()
     wm.init_watch_db()
 

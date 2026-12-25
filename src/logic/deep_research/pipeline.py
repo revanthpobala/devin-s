@@ -654,10 +654,10 @@ def run_deep_research(
         resolved_lane = (triage_record.get("setup_lane") if isinstance(triage_record, dict) else None) or "RR_SETUP"
         from datetime import datetime as _dt
         from src.logic.deep_research.deterministic import bar_is_forming, choose_side, load_bars, run_contract
+        from src.utils.market_calendar import ET as _ET
 
-        captured_at = _dt.fromtimestamp(paths["dw_json"].stat().st_mtime) if paths["dw_json"].exists() else _dt.now()
-        _forming_side = bar_is_forming(dw_dict.get("bar_date") or dw_dict.get("time"), captured_at,
-                                       (config.MARKET_CLOSE_HOUR, config.MARKET_CLOSE_MINUTE))
+        captured_at = _dt.fromtimestamp(paths["dw_json"].stat().st_mtime, tz=_ET) if paths["dw_json"].exists() else _dt.now(_ET)
+        _forming_side = bar_is_forming(dw_dict.get("bar_date") or dw_dict.get("time"), captured_at)
         _bars_side = load_bars(paths["dw_csv"]) if _forming_side else None
         doc_side = choose_side(dw_dict, resolved_lane, held=(kind == "MANAGE"),
                                allow_shadow_short=short_candidate, force=bool(force_t),

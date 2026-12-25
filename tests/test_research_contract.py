@@ -319,10 +319,12 @@ def test_adversary_is_pass_or_fail_only():
 
 
 def test_side_none_without_plan_and_forming_bar():
+    from src.utils.market_calendar import ET
+
     assert c.choose_side({"close": 100.0, "Long Stop Loss": 101.0, "Long Target": 110.0}, "RR_SETUP") is None
     assert c.choose_side(DW, "RR_SETUP") == "LONG"
-    assert c.bar_is_forming("2026-11-02", datetime(2026, 11, 2, 8, 13), (14, 30))
-    assert not c.bar_is_forming("2026-11-02", datetime(2026, 11, 2, 15, 0), (14, 30))
+    assert c.bar_is_forming("2026-11-02", datetime(2026, 11, 2, 15, 59, tzinfo=ET))
+    assert not c.bar_is_forming("2026-11-02", datetime(2026, 11, 2, 16, 2, tzinfo=ET))
 
 
 def test_rsi2_pending_is_live_only_on_its_signal_bar():

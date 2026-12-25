@@ -61,6 +61,23 @@ def _recent_date_dirs(root_name: str, today_str: str, include_fixtures: bool) ->
     return dirs
 
 
+def _exact_date_datawindow_paths(ticker_u: str, d_str: str) -> List[Path]:
+    """Candidate Data Window paths for *ticker_u* strictly inside *d_str* folders (no older-date fallback)."""
+    specific_dirs = (
+        config.BASE_DIR / "data" / "triage" / d_str / "_DEEP_RESEARCH" / ticker_u,
+        config.BASE_DIR / "data" / "triage" / d_str / "force" / ticker_u,
+        config.BASE_DIR / "data" / "triage" / d_str / ticker_u,
+        config.BASE_DIR / "data" / "raw" / d_str / ticker_u,
+        config.BASE_DIR / "data" / "artifacts" / d_str / ticker_u,
+        config.BASE_DIR / "data" / "raw" / d_str,
+    )
+    out: List[Path] = []
+    for s_dir in specific_dirs:
+        for fn in (f"{ticker_u}_datawindow.json", f"{ticker_u}_datawindow.csv", f"{ticker_u}_data_window.csv"):
+            out.append(s_dir / fn)
+    return out
+
+
 def _iter_datawindow_paths(ticker: str, target_date: Optional[str] = None):
     """Yield candidate Data Window paths lazily, newest/most specific first.
 
@@ -79,20 +96,10 @@ def _iter_datawindow_paths(ticker: str, target_date: Optional[str] = None):
 
     # 1. Exact known paths for target_date first (O(1) stat checks, zero tree walks)
     if target_date and re.match(r"^\d{4}-\d{2}-\d{2}$", target_date.strip()):
-        d_str = target_date.strip()
-        specific_dirs = (
-            config.BASE_DIR / "data" / "triage" / d_str / "_DEEP_RESEARCH" / ticker_u,
-            config.BASE_DIR / "data" / "triage" / d_str / "force" / ticker_u,
-            config.BASE_DIR / "data" / "triage" / d_str / ticker_u,
-            config.BASE_DIR / "data" / "raw" / d_str / ticker_u,
-            config.BASE_DIR / "data" / "artifacts" / d_str / ticker_u,
-            config.BASE_DIR / "data" / "raw" / d_str,
-        )
-        for s_dir in specific_dirs:
-            for fn in (f"{ticker_u}_datawindow.json", f"{ticker_u}_datawindow.csv", f"{ticker_u}_data_window.csv"):
-                p = _emit(s_dir / fn)
-                if p is not None:
-                    yield p
+        for cand in _exact_date_datawindow_paths(ticker_u, target_date.strip()):
+            p = _emit(cand)
+            if p is not None:
+                yield p
 
     # 2. Exact known paths across recent historical date folders (newest first, memoized dir list)
     inc_fix = ticker_u in TEST_TICKERS
@@ -105,6 +112,102 @@ def _iter_datawindow_paths(ticker: str, target_date: Optional[str] = None):
                     p = _emit(sub / fn)
                     if p is not None:
                         yield p
+
+
+def _parse_dw_file(p: Path, ticker: str) -> Optional[Dict[str, Any]]:
+    suffix = p.suffix.lower()
+    if suffix == ".json":
+        try:
+            raw_json = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw_json, dict) and len(raw_json) > 0:
+                return raw_json
+        except Exception as e:
+            logger.debug(f"Failed parsing Data Window JSON {p}: {e}")
+    elif suffix == ".csv":
+        try:
+            from src.data.csv_adapter import csv_to_datawindow
+            snapshot, _, _, _ = csv_to_datawindow(str(p), ticker=ticker)
+            if isinstance(snapshot, dict) and len(snapshot) > 0:
+                return snapshot
+        except Exception as e:
+            logger.debug(f"Failed parsing Data Window CSV {p}: {e}")
+    return None
+
+
+def _extract_dw_bar_date(dw_dict: Dict[str, Any]) -> Optional[str]:
+    for k in ("bar_date", "dw_bar_date", "time", "date", "Date", "Time"):
+        val = dw_dict.get(k)
+        if val:
+            raw_d = str(val).strip()
+            if len(raw_d) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", raw_d):
+                return raw_d[:10]
+    return None
+
+
+def _normalize_dw(dw_dict: Dict[str, Any], ticker: str, target_date: Optional[str]) -> Dict[str, Any]:
+    dw_dict["ticker"] = ticker.upper()
+    if dw_dict.get("long_rr_at_market") is None and dw_dict.get("Long RR At Market") is None:
+        try:
+            px_val = next((float(dw_dict[k]) for k in ("close", "Close", "price", "last", "bar_close") if k in dw_dict and dw_dict[k] is not None), None)
+            stop_val = next((float(dw_dict[k]) for k in ("Long Stop Loss", "long_stop_loss", "tactical_stop", "stop") if k in dw_dict and dw_dict[k] is not None), None)
+            target_val = next((float(dw_dict[k]) for k in ("Long Target", "long_target", "target_1", "target") if k in dw_dict and dw_dict[k] is not None), None)
+            if px_val is not None and stop_val is not None and target_val is not None and px_val > stop_val and target_val > px_val:
+                calc_rr = round((target_val - px_val) / (px_val - stop_val), 2)
+                dw_dict["long_rr_at_market"] = calc_rr
+                dw_dict["Long RR At Market"] = calc_rr
+        except Exception:
+            pass
+    dw_bar_date = _extract_dw_bar_date(dw_dict) or (target_date[:10] if target_date else None)
+    dw_dict["dw_bar_date"] = dw_bar_date
+    spot_age = 0
+    ref_d_str = target_date or datetime.now().strftime("%Y-%m-%d")
+    if dw_bar_date and re.match(r"^\d{4}-\d{2}-\d{2}$", dw_bar_date) and re.match(r"^\d{4}-\d{2}-\d{2}$", ref_d_str[:10]):
+        try:
+            spot_age = max(0, (datetime.strptime(ref_d_str[:10], "%Y-%m-%d") - datetime.strptime(dw_bar_date, "%Y-%m-%d")).days)
+        except Exception:
+            spot_age = 0
+    dw_dict["spot_age"] = spot_age
+    return dw_dict
+
+
+def load_fresh_datawindow(ticker: str, alert_date: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Load a Data Window for a Daily close alert strictly from *alert_date* folders.
+
+    Requires last bar date == *alert_date* and file capture mtime >= bar_final_time_et(alert_date).
+    Never falls back to an older date folder. Returns (dw_dict, None) or (None, reason).
+    """
+    from datetime import date as _date
+    from src.utils.market_calendar import ET, bar_final_time_et
+
+    ticker_u = ticker.upper().strip()
+    d_str = str(alert_date or "").strip()[:10]
+    try:
+        alert_d = _date.fromisoformat(d_str)
+    except ValueError:
+        return None, f"invalid alert date '{alert_date}'"
+    final_et = bar_final_time_et(alert_d)
+    last_reason: Optional[str] = None
+    for p in _exact_date_datawindow_paths(ticker_u, d_str):
+        if not p.exists():
+            continue
+        try:
+            mtime_et = datetime.fromtimestamp(p.stat().st_mtime, tz=ET)
+        except OSError as e:
+            last_reason = f"stat failed ({type(e).__name__})"
+            continue
+        if mtime_et < final_et:
+            last_reason = f"captured at {mtime_et.strftime('%Y-%m-%d %H:%M ET')} before bar final {final_et.strftime('%H:%M ET')}"
+            continue
+        parsed = _parse_dw_file(p, ticker_u)
+        if not parsed:
+            last_reason = f"unreadable Data Window {p.name}"
+            continue
+        bar_date = _extract_dw_bar_date(parsed)
+        if bar_date != d_str:
+            last_reason = f"last bar date {bar_date or 'missing'} != {d_str}"
+            continue
+        return _normalize_dw(parsed, ticker_u, d_str), None
+    return None, last_reason or f"no Data Window for {d_str}"
 
 
 def find_datawindow_paths(ticker: str, target_date: Optional[str] = None) -> List[Path]:
@@ -139,85 +242,18 @@ def load_datawindow(ticker: str, target_date: Optional[str] = None) -> Optional[
     for p in _iter_datawindow_paths(ticker_u, target_date):
         if not p.exists():
             continue
-        suffix = p.suffix.lower()
-        if suffix == ".json":
-            try:
-                raw_json = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(raw_json, dict) and len(raw_json) > 0:
-                    dw_dict = raw_json
-                    found_path = p
-                    found_mtime = p.stat().st_mtime
-                    break
-            except Exception as e:
-                logger.debug(f"Failed parsing Data Window JSON {p}: {e}")
-        elif suffix == ".csv":
-            try:
-                from src.data.csv_adapter import csv_to_datawindow
-                snapshot, _, _, _ = csv_to_datawindow(str(p), ticker=ticker)
-                if isinstance(snapshot, dict) and len(snapshot) > 0:
-                    dw_dict = snapshot
-                    found_path = p
-                    found_mtime = p.stat().st_mtime
-                    break
-            except Exception as e:
-                logger.debug(f"Failed parsing Data Window CSV {p}: {e}")
+        parsed = _parse_dw_file(p, ticker)
+        if parsed:
+            dw_dict = parsed
+            found_path = p
+            found_mtime = p.stat().st_mtime
+            break
 
     if not dw_dict:
         _DW_CACHE[cache_key] = (now, None, 0.0, None)
         return None
 
-    # Normalization & field derivation
-    dw_dict["ticker"] = ticker.upper()
-
-    # Mathematical R:R derivation if missing
-    if dw_dict.get("long_rr_at_market") is None and dw_dict.get("Long RR At Market") is None:
-        try:
-            px_val = None
-            for k in ["close", "Close", "price", "last", "bar_close"]:
-                if k in dw_dict and dw_dict[k] is not None:
-                    px_val = float(dw_dict[k])
-                    break
-            stop_val = None
-            for k in ["Long Stop Loss", "long_stop_loss", "tactical_stop", "stop"]:
-                if k in dw_dict and dw_dict[k] is not None:
-                    stop_val = float(dw_dict[k])
-                    break
-            target_val = None
-            for k in ["Long Target", "long_target", "target_1", "target"]:
-                if k in dw_dict and dw_dict[k] is not None:
-                    target_val = float(dw_dict[k])
-                    break
-
-            if px_val is not None and stop_val is not None and target_val is not None:
-                if px_val > stop_val and target_val > px_val:
-                    calc_rr = round((target_val - px_val) / (px_val - stop_val), 2)
-                    dw_dict["long_rr_at_market"] = calc_rr
-                    dw_dict["Long RR At Market"] = calc_rr
-        except Exception:
-            pass
-
-    # Extract dw_bar_date and spot_age
-    dw_bar_date = None
-    for k in ["time", "date", "Date", "Time", "bar_date"]:
-        if k in dw_dict and dw_dict[k]:
-            raw_d = str(dw_dict[k]).strip()
-            if len(raw_d) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", raw_d):
-                dw_bar_date = raw_d[:10]
-                break
-    if not dw_bar_date and target_date:
-        dw_bar_date = target_date[:10]
-    dw_dict["dw_bar_date"] = dw_bar_date
-
-    spot_age = 0
-    ref_d_str = target_date or datetime.now().strftime("%Y-%m-%d")
-    if dw_bar_date and re.match(r"^\d{4}-\d{2}-\d{2}$", dw_bar_date) and re.match(r"^\d{4}-\d{2}-\d{2}$", ref_d_str[:10]):
-        try:
-            d_bar = datetime.strptime(dw_bar_date, "%Y-%m-%d")
-            d_ref = datetime.strptime(ref_d_str[:10], "%Y-%m-%d")
-            spot_age = max(0, (d_ref - d_bar).days)
-        except Exception:
-            spot_age = 0
-    dw_dict["spot_age"] = spot_age
+    _normalize_dw(dw_dict, ticker, target_date)
     _DW_CACHE[cache_key] = (now, found_path, found_mtime, dict(dw_dict))
 
     return dw_dict

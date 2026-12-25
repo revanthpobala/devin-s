@@ -37,6 +37,7 @@ def seeded(tmp_path, monkeypatch):
     import src.tracking.auto_triage_daemon as atd
 
     monkeypatch.setattr(atd, "_data_window_gate", lambda a: (True, []))
+    monkeypatch.setattr(atd, "handle_daily_alert", lambda a, **kw: None)
     seen: list = []
     monkeypatch.setattr(ae, "evaluate_alert_payload",
                         lambda a, use_tools=False: seen.append(a["message_id"]) or {})

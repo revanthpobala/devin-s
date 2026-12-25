@@ -307,13 +307,15 @@ def ingest_alert_fast(alert: dict, gmail: Optional[GmailClient] = None) -> bool:
     # archived too, because "yesterday's alert priced at today's quote" is the same fabrication in
     # a smaller dose -- the position is gone and the session has rolled.
     from src.tracking.alert_db import get_eastern_date_str as _eds
+    from src.utils.market_calendar import daily_alert_window_open
 
     _today = _eds()
-    alert_day = str(alert.get("timestamp") or "")[:10] or _today
-    if alert_day < _today:
+    alert_day = _eds(alert.get("timestamp"))
+    _should_archive = (not daily_alert_window_open(alert_day)) if strategy == "Daily" else (alert_day < _today)
+    if _should_archive:
         logger.info(
-            "📦 ARCHIVED (historical): %s dated %s is older than %s; not routed, not gem-evaluated.",
-            symbol, alert_day, _today,
+            "📦 ARCHIVED (historical): %s dated %s (%s) outside active window (today=%s); not routed, not gem-evaluated.",
+            symbol, alert_day, strategy, _today,
         )
         if alert.get("message_id"):
             _update_routing_stage_db(alert["message_id"], "ARCHIVED")
@@ -500,8 +502,14 @@ def process_alert_enrichment(alert: dict, sheets=None):
         except Exception as e_scr:
             logger.debug(f"Screener candidate append error for {symbol}: {e_scr}")
 
-    # 4. Local LLM Analysis (#ponytail triage)
+    # 4. Daily measured/fresh-DW gate FIRST, then Local LLM Analysis (#ponytail triage)
     try:
+        if strategy == "Daily":
+            from src.tracking.auto_triage_daemon import handle_daily_alert
+
+            daily_res = handle_daily_alert(alert)
+            if daily_res and daily_res.get("handled"):
+                return daily_res
         from src.tracking.alert_evaluator import evaluate_alert_gated
         eval_res = evaluate_alert_gated(alert, use_tools=False)
         llm_decision = eval_res.get("llm_decision", "")
@@ -616,7 +624,7 @@ def start_enrichment_workers(
             if stop.is_set():
                 return False
             try:
-                process_alert_enrichment(alert)
+                res = process_alert_enrichment(alert)
             except Exception as e:
                 logger.warning(
                     f"[EnrichmentWorker-{worker_id}] {symbol} attempt {attempt}/{_ENRICH_RETRY_ATTEMPTS} failed: {e}"
@@ -630,6 +638,9 @@ def start_enrichment_workers(
                     return False
                 stop.wait(_ENRICH_RETRY_BACKOFF_SECONDS * attempt)
                 continue
+
+            if isinstance(res, dict) and res.get("handled"):
+                return True
 
             try:
                 from src.tracking.alert_db import _get_connection as _conn
@@ -704,16 +715,13 @@ class GmailIngestionThread(threading.Thread):
     def run(self):
         logger.info(f"🚀 Gmail Ingestion Thread started (interval={self.poll_interval}s).")
         while not self._stop_event.is_set():
-            if is_market_hours() or getattr(config, "DEBUG_FORCE_MARKET_OPEN", False):
-                try:
-                    self._poll_cycle()
-                except Exception as e:
-                    logger.error(f"Error during Gmail ingestion cycle: {e}", exc_info=True)
-            else:
-                now_mt = datetime.now(ZoneInfo("America/Denver"))
-                if now_mt.minute % 15 == 0 and now_mt.second < 20:
-                    logger.info("Outside market control window. Ingestion idle.")
-            self._stop_event.wait(self.poll_interval)
+            in_hours = is_market_hours() or getattr(config, "DEBUG_FORCE_MARKET_OPEN", False)
+            try:
+                self._poll_cycle()
+            except Exception as e:
+                logger.error(f"Error during Gmail ingestion cycle: {e}", exc_info=True)
+            wait_sec = self.poll_interval if in_hours else max(self.poll_interval, 60)
+            self._stop_event.wait(wait_sec)
         logger.info("Gmail Ingestion Thread stopped.")
 
     def _poll_cycle(self):

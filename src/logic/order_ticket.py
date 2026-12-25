@@ -233,15 +233,34 @@ def build_measured_ticket(ticker: str, dw: Dict[str, Any], date_str: str) -> Opt
     }
 
 
-def maybe_measured_ticket(ticker: str, date_str: str, dw: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Load the Data Window, build a measured ticket, persist + notify (PAPER) and record it in the paper ledger."""
+def maybe_measured_ticket(
+    ticker: str,
+    date_str: str,
+    dw: Optional[Dict[str, Any]] = None,
+    *,
+    now_et: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load the Data Window, build a measured ticket, persist + notify (PAPER) and record it in the paper ledger.
+
+    Never creates a NEXT_OPEN ticket once the next NYSE session has opened.
+    """
+    from src.utils.market_calendar import next_session_open_et, to_et
+
+    d_str = str(date_str or "").strip()[:10]
+    try:
+        alert_d = date.fromisoformat(d_str)
+    except ValueError:
+        return None
+    if to_et(now_et) >= next_session_open_et(alert_d):
+        logger.info(f"[{ticker.upper()}] Skipping NEXT_OPEN ticket for {d_str}: past next session open")
+        return None
     if dw is None:
         from src.data.datawindow_loader import load_datawindow
 
-        dw = load_datawindow(ticker, date_str)
+        dw = load_datawindow(ticker, d_str)
     if not dw:
         return None
-    tk = build_measured_ticket(ticker, dw, date_str)
+    tk = build_measured_ticket(ticker, dw, d_str)
     if not tk:
         return None
     from src.tracking.ticket_paper import record_ticket
@@ -252,7 +271,7 @@ def maybe_measured_ticket(ticker: str, date_str: str, dw: Optional[Dict[str, Any
             from src.tracking.notify import notify
 
             notify("ENTRY", f"{tk['ticker']} PAPER ticket ({tk['lane']})", ticket_text(tk),
-                   dedupe_key=f"ticket:{tk['ticker']}:{date_str}:{tk['lane']}")
+                   dedupe_key=f"ticket:{tk['ticker']}:{d_str}:{tk['lane']}")
         except Exception as e:
             logger.warning(f"[{tk['ticker']}] ticket notify failed: {e}")
     return tk
