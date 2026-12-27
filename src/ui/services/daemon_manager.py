@@ -74,22 +74,65 @@ def start_orchestrator():
     return {"status": "started", "pid": state.TRACKER_PROCESS.pid}
 
 
+def _is_tracker_loop_cmdline(cmdline) -> bool:
+    """True for `main.py --loop` processes (excludes `run_market_orchestrator.py`)."""
+    if not cmdline:
+        return False
+    cmd_str = " ".join(cmdline).lower()
+    return "main.py" in cmd_str and "--loop" in cmd_str
+
+
+def stop_tracker_processes(timeout: float = 3.0) -> list[int]:
+    """Terminate every `main.py --loop` process (including Windows venv wrapper + child)."""
+    import psutil
+    from src.ui import state
+
+    if state.TRACKER_PROCESS is not None and state.TRACKER_PROCESS.poll() is None:
+        try:
+            state.TRACKER_PROCESS.terminate()
+            state.TRACKER_PROCESS.wait(timeout=timeout)
+        except Exception:
+            try:
+                state.TRACKER_PROCESS.kill()
+            except Exception:
+                pass
+    state.TRACKER_PROCESS = None
+
+    my_pid = os.getpid()
+    procs = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            if proc.pid == my_pid:
+                continue
+            name = (proc.info.get("name") or "").lower()
+            if "python" not in name:
+                continue
+            if _is_tracker_loop_cmdline(proc.cmdline()):
+                proc.terminate()
+                procs.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if procs:
+        _, alive = psutil.wait_procs(procs, timeout=timeout)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    return [p.pid for p in procs]
+
+
 def stop_orchestrator():
     """Stop the Email Alert Ingestor cleanly."""
-    from src.ui import state
     active_pid = find_running_tracker_pid()
     if active_pid is None:
         return {"status": "not_running"}
 
     append_log(f"🛑 Stopping Email Alert Ingestor (PID {active_pid})...")
-    if state.TRACKER_PROCESS is not None and state.TRACKER_PROCESS.poll() is None:
-        try:
-            state.TRACKER_PROCESS.terminate()
-            state.TRACKER_PROCESS.wait(timeout=5)
-        except Exception:
-            state.TRACKER_PROCESS.kill()
-        state.TRACKER_PROCESS = None
-    else:
+    stopped = stop_tracker_processes(timeout=5.0)
+    if not stopped:
+        # Fallback if only run_market_orchestrator.py matched find_running_tracker_pid().
         try:
             import psutil
             p = psutil.Process(active_pid)
@@ -328,14 +371,10 @@ def stop_all_daemons():
         stop_notifier_processes()
     except Exception:
         pass
-    if state.TRACKER_PROCESS is not None and state.TRACKER_PROCESS.poll() is None:
-        try:
-            logger.info("Stopping Email Alert Ingestor on UI shutdown...")
-            state.TRACKER_PROCESS.terminate()
-            state.TRACKER_PROCESS.wait(timeout=3)
-        except Exception:
-            state.TRACKER_PROCESS.kill()
-        state.TRACKER_PROCESS = None
+    try:
+        stop_tracker_processes(timeout=3.0)
+    except Exception:
+        pass
 
     try:
         from src.ui.services.today_service import stop_today_service
