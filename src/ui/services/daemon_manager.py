@@ -75,11 +75,13 @@ def start_orchestrator():
 
 
 def _is_tracker_loop_cmdline(cmdline) -> bool:
-    """True for `main.py --loop` processes (excludes `run_market_orchestrator.py`)."""
+    """True for `main.py --loop` processes (excludes `-c` snippets, `domain.py`, and `run_market_orchestrator.py`)."""
     if not cmdline:
         return False
-    cmd_str = " ".join(cmdline).lower()
-    return "main.py" in cmd_str and "--loop" in cmd_str
+    args_l = [str(a).lower() for a in cmdline]
+    if "-c" in args_l:
+        return False
+    return any(os.path.basename(a) == "main.py" for a in args_l) and "--loop" in args_l
 
 
 def stop_tracker_processes(timeout: float = 3.0) -> list[int]:
@@ -87,7 +89,9 @@ def stop_tracker_processes(timeout: float = 3.0) -> list[int]:
     import psutil
     from src.ui import state
 
+    stopped_pids: list[int] = []
     if state.TRACKER_PROCESS is not None and state.TRACKER_PROCESS.poll() is None:
+        t_pid = state.TRACKER_PROCESS.pid
         try:
             state.TRACKER_PROCESS.terminate()
             state.TRACKER_PROCESS.wait(timeout=timeout)
@@ -96,6 +100,7 @@ def stop_tracker_processes(timeout: float = 3.0) -> list[int]:
                 state.TRACKER_PROCESS.kill()
             except Exception:
                 pass
+        stopped_pids.append(t_pid)
     state.TRACKER_PROCESS = None
 
     my_pid = os.getpid()
@@ -120,7 +125,7 @@ def stop_tracker_processes(timeout: float = 3.0) -> list[int]:
                 proc.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-    return [p.pid for p in procs]
+    return list(dict.fromkeys(stopped_pids + [p.pid for p in procs]))
 
 
 def stop_orchestrator():
@@ -362,7 +367,6 @@ def stop_all_daemons():
     """Cleanly stop background ingestor, auto-triage daemon, and continuous screener on shutdown."""
     if _in_pytest():
         return
-    from src.ui import state
     try:
         stop_etf_flow_processes()
     except Exception:
