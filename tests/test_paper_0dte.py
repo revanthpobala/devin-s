@@ -21,6 +21,7 @@ from src.utils.market_calendar import ET
 @pytest.fixture(autouse=True)
 def _clear_daily_cache(monkeypatch):
     monkeypatch.setattr(p0, "_daily_cache", {})
+    monkeypatch.setattr(p0, "_prior_5m_cache", {})
 
 
 def _candle(dt_et: datetime, o: float, h: float, l: float, c: float, v: float = 1000) -> dict:
@@ -264,6 +265,7 @@ def test_holiday_and_half_day_handling():
 
 def test_post_close_scoring_early_midbar_and_logged_quote(monkeypatch):
     # Half-day close is 13:00 ET, score at 13:15 ET
+    # logged_time 09:32:05 rounds up to 09:33:00 for quote_r; quote_risk = max(100.5 - 99.0, 0.3 * 1.0) = 1.5
     p0.insert_paper_row({
         "source": "python", "ticker": "AAPL", "date": "2026-12-24", "kind": "EARLY",
         "signal_time": "2026-12-24T09:32:00-05:00", "logged_time": "2026-12-24T09:32:05-05:00",
@@ -288,19 +290,21 @@ def test_post_close_scoring_early_midbar_and_logged_quote(monkeypatch):
     assert res == {"scored": 1, "skipped": 0}
     row = _paper_rows()[0]
     assert row["replay_r"] is not None and row["quote_r"] is not None
-    # From 100.0: 0.5 * 1.5 + 0.5 * 3.2 = 2.35R; from quote 100.5: 0.5 * 1.0 + 0.5 * 2.7 = 1.85R
+    # From 100.0 (risk=1.0): 0.5 * 1.5 + 0.5 * 3.2 = 2.35R
+    # From quote 100.5 (risk=max(100.5-99.0, 0.3*1.0)=1.5): 0.5 * (1.0/1.5) + 0.5 * (2.7/1.5) = 1.2333...R
     assert row["replay_r"] == pytest.approx(2.35)
-    assert row["quote_r"] == pytest.approx(1.85)
+    assert row["quote_r"] == pytest.approx((0.5 * 1.0 + 0.5 * 2.7) / 1.5)
 
 
 def test_stale_data_skips_and_paper_api_summary(monkeypatch):
-    # Stale 1m bars -> skipped
+    # Stale 1m bars -> retries up to 20s and skips as missing_latest_1m
+    monkeypatch.setattr(p0, "M1_RETRY_MAX_S", 0.0)
     now = datetime(2026, 12, 23, 9, 45, tzinfo=ET)
     prior5 = _prior_5m_candles(date(2026, 12, 22), sessions=5)
     stale_m1 = [_candle(datetime(2026, 12, 23, 9, 30, tzinfo=ET), 100, 100, 100, 100)]
     monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: prior5 if frequency == 5 else stale_m1)
     monkeypatch.setattr("src.tracking.candle_service._schwab_daily_candles", lambda sym, days: _daily_bars(date(2026, 12, 22), 250))
-    assert p0.scan_ticker("MSFT", now)["skipped"] == "stale_1m"
+    assert p0.scan_ticker("MSFT", now)["skipped"] == "missing_latest_1m"
 
     # Populate paper_0dte + Pine alerts for /api/intraday/paper
     for ticker, rr, qr in (("AAPL", 2.0, 1.5), ("META", -1.0, -1.2)):
@@ -333,8 +337,11 @@ def test_stale_data_skips_and_paper_api_summary(monkeypatch):
     assert by_sk[("python", "ENTRY")]["win_rate"] == 50.0
     assert by_sk[("python", "ENTRY")]["avg_r"] == 0.5
     assert by_sk[("python", "ENTRY")]["quote_avg_r"] == 0.15
+    assert by_sk[("python", "ENTRY")]["median_lag_s"] == 5.0
+    assert by_sk[("python", "ENTRY")]["p90_lag_s"] == 5.0
     assert by_sk[("pine", "EARLY")]["count"] == 1
     assert by_sk[("pine", "EARLY")]["avg_r"] is None
+    assert by_sk[("pine", "EARLY")]["median_lag_s"] == 5.0
     assert out["matches_by_day"] == [{
         "date": "2026-12-23",
         "python_count": 2,
@@ -416,7 +423,7 @@ def test_pine_early_wrapped_json_nonempty_merge_epoch_ms_and_unscoreable_no_retr
     assert row["score"] == 91.0
     assert row["live_quote"] == 150.6
 
-    # Incomplete row (missing t2) and >45d stale row must NOT trigger endless is_score_due() retries
+    # Pine EARLY without t2 IS now scoreable; missing t1 or >45d stale row must NOT trigger endless retries
     with sqlite3.connect(alert_db.DB_PATH) as conn:
         conn.execute("DELETE FROM paper_0dte")
         conn.commit()
@@ -424,6 +431,16 @@ def test_pine_early_wrapped_json_nonempty_merge_epoch_ms_and_unscoreable_no_retr
         "source": "pine", "ticker": "COST", "date": "2026-12-24", "kind": "EARLY",
         "signal_time": "2026-12-24T09:33:00-05:00", "logged_time": "2026-12-24T09:33:05-05:00",
         "entry": 100.0, "stop": 99.0, "t1": 101.5, "t2": None, "risk": 1.0, "score": 88, "live_quote": 100.1,
+    })
+    assert p0.is_score_due(datetime(2026, 12, 24, 16, 30, tzinfo=ET)) is True
+
+    with sqlite3.connect(alert_db.DB_PATH) as conn:
+        conn.execute("DELETE FROM paper_0dte")
+        conn.commit()
+    p0.insert_paper_row({
+        "source": "pine", "ticker": "COST", "date": "2026-12-24", "kind": "EARLY",
+        "signal_time": "2026-12-24T09:33:00-05:00", "logged_time": "2026-12-24T09:33:05-05:00",
+        "entry": 100.0, "stop": 99.0, "t1": None, "t2": None, "risk": 1.0, "score": 88, "live_quote": 100.1,
     })
     assert p0.is_score_due(datetime(2026, 12, 24, 16, 30, tzinfo=ET)) is False
 
@@ -433,4 +450,222 @@ def test_pine_early_wrapped_json_nonempty_merge_epoch_ms_and_unscoreable_no_retr
         "entry": 500.0, "stop": 499.0, "t1": 501.5, "t2": 503.0, "risk": 1.0, "score": 90, "live_quote": 500.1,
     })
     assert p0.is_score_due(datetime(2026, 12, 24, 16, 30, tzinfo=ET)) is False
+
+
+def test_late_1m_candle_no_wrong_entry_retries_then_logs_right_one(monkeypatch):
+    prior5 = _prior_5m_candles(date(2026, 12, 22), sessions=5)
+    daily = _daily_bars(date(2026, 12, 22), count=250)
+    base = datetime(2026, 12, 23, 9, 30, tzinfo=ET)
+
+    def _m1_bars(minutes):
+        return [_candle(base + timedelta(minutes=m), 100.0, 101.0, 99.5, 100.5, 500) for m in minutes]
+
+    # Fake clock + sleep so retry loop runs instantaneously and we verify <=20s total wait at 2-3s cadence
+    clock = {"t": 0.0}
+    sleeps = []
+    monkeypatch.setattr(p0.time, "monotonic", lambda: clock["t"])
+
+    def _fake_sleep(sec):
+        sleeps.append(sec)
+        clock["t"] += sec
+
+    monkeypatch.setattr(p0.time, "sleep", _fake_sleep)
+
+    # Track calls to verify 5m and daily are cached once per day while 1m is fetched every scan/retry
+    counts = {"5m": 0, "1m": 0, "daily": 0}
+    state = {"m1_mins": [0, 1, 2, 3]}  # 09:34 missing (1 min late at 09:35)
+
+    def fake_candles(sym, frequency=5, **kw):
+        if frequency == 5:
+            counts["5m"] += 1
+            return prior5
+        counts["1m"] += 1
+        return _m1_bars(state["m1_mins"])
+
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", fake_candles)
+    monkeypatch.setattr("src.tracking.candle_service._schwab_daily_candles", lambda sym, days: (counts.__setitem__("daily", counts["daily"] + 1) or daily))
+    monkeypatch.setattr(p0, "_live_quote", lambda sym: 101.2)
+    saved_wall = datetime(2026, 12, 23, 9, 37, 14, tzinfo=ET)
+    monkeypatch.setattr(p0, "_now_et", lambda: saved_wall)
+
+    # Emits ENTRY 09:35:00 only when 09:30..09:34 are all present (simulates wrong ENTRY if called on 4-bar 09:30..09:33)
+    def fake_signals(bars5, dly, b1):
+        return [{"kind": "ENTRY", "time": pd.Timestamp("2026-12-23 09:35:00", tz=ET), "entry": 101.0, "stop": 100.0, "t1": 102.5, "t2": 104.0, "risk": 1.0, "score": 90}]
+
+    monkeypatch.setattr(intraday_engine, "signals", fake_signals)
+
+    # 1 minute late at 09:35:05 (09:34 missing): retries up to 20s, leaves for next scan, zero rows
+    r1 = p0.scan_ticker("AAPL", datetime(2026, 12, 23, 9, 35, 5, tzinfo=ET))
+    assert r1["skipped"] == "missing_latest_1m" and r1["logged"] == []
+    assert sleeps and sum(sleeps) == pytest.approx(p0.M1_RETRY_MAX_S)
+    assert all(0 < s <= 3.0 for s in sleeps)
+    assert _paper_rows() == []
+
+    # 2 minutes late at 09:36:05 (09:34 & 09:35 missing): still no wrong ENTRY
+    sleeps.clear()
+    clock["t"] = 0.0
+    r2 = p0.scan_ticker("AAPL", datetime(2026, 12, 23, 9, 36, 5, tzinfo=ET))
+    assert r2["skipped"] == "missing_latest_1m" and _paper_rows() == []
+
+    # Gap case at 09:36:05: 09:35 IS present (so no retry needed), but 09:34 is missing -> ENTRY 09:35 rejected
+    state["m1_mins"] = [0, 1, 2, 3, 5]
+    sleeps.clear()
+    r_gap = p0.scan_ticker("AAPL", datetime(2026, 12, 23, 9, 36, 5, tzinfo=ET))
+    assert r_gap["logged"] == [] and sleeps == [] and _paper_rows() == []
+
+    # Once 09:34 arrives on scan at 09:37:05, ENTRY 09:35 IS logged with logged_time taken at save (09:37:14, not 09:37:05)
+    state["m1_mins"] = [0, 1, 2, 3, 4, 5, 6]
+    r3 = p0.scan_ticker("AAPL", datetime(2026, 12, 23, 9, 37, 5, tzinfo=ET))
+    assert r3["logged"] == ["ENTRY"]
+    rows = _paper_rows()
+    assert len(rows) == 1
+    assert rows[0]["logged_time"] == saved_wall.isoformat(timespec="seconds")
+    # 5m and daily cached after first fetch
+    assert counts["5m"] == 1 and counts["daily"] == 1 and counts["1m"] > 2
+
+    # Late candle arrives during retry window on a fresh ticker -> stops retrying immediately and logs
+    sleeps.clear()
+    clock["t"] = 0.0
+    calls_msft = {"n": 0}
+
+    def fake_candles_msft(sym, frequency=5, **kw):
+        if frequency == 5:
+            return prior5
+        calls_msft["n"] += 1
+        return _m1_bars([0, 1, 2, 3] if calls_msft["n"] < 3 else [0, 1, 2, 3, 4])
+
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", fake_candles_msft)
+    r_retry = p0.scan_ticker("MSFT", datetime(2026, 12, 23, 9, 35, 5, tzinfo=ET))
+    assert r_retry["logged"] == ["ENTRY"] and len(sleeps) == 2
+
+
+def test_pre_stored_once_parallel_scan_and_lag_percentiles(monkeypatch):
+    prior5 = _prior_5m_candles(date(2026, 12, 22), sessions=5)
+    daily = _daily_bars(date(2026, 12, 22), count=250)
+    base = datetime(2026, 12, 23, 9, 30, tzinfo=ET)
+    m1 = [_candle(base + timedelta(minutes=m), 100.0, 101.0, 99.5, 100.5, 500) for m in range(5)]
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: prior5 if frequency == 5 else m1)
+    monkeypatch.setattr("src.tracking.candle_service._schwab_daily_candles", lambda sym, days: daily)
+    monkeypatch.setattr(p0, "_live_quote", lambda sym: 100.9)
+    monkeypatch.setattr(
+        intraday_engine,
+        "signals",
+        lambda b5, dly, b1: [{"kind": "PRE", "time": pd.Timestamp("2026-12-23 09:34:00", tz=ET), "entry": 100.8, "stop": 99.8, "t1": 102.3, "t2": 103.8, "risk": 1.0, "score": 87}],
+    )
+    # 09:34:10 -> 10s lag for AAPL, 09:34:30 -> 30s lag for META
+    lag_times = {"AAPL": datetime(2026, 12, 23, 9, 34, 10, tzinfo=ET), "META": datetime(2026, 12, 23, 9, 34, 30, tzinfo=ET)}
+    monkeypatch.setattr(p0, "_now_et", lambda: lag_times["AAPL"])
+    res1 = p0.run_paper_0dte_scan(datetime(2026, 12, 23, 9, 35, 5, tzinfo=ET), tickers=["AAPL"])
+    assert res1["logged"] == 1 and "duration_s" in res1
+    # Rerun does not duplicate PRE
+    res2 = p0.run_paper_0dte_scan(datetime(2026, 12, 23, 9, 35, 5, tzinfo=ET), tickers=["AAPL"])
+    assert res2["logged"] == 0
+    monkeypatch.setattr(p0, "_now_et", lambda: lag_times["META"])
+    res3 = p0.run_paper_0dte_scan(datetime(2026, 12, 23, 9, 35, 5, tzinfo=ET), tickers=["META"])
+    assert res3["logged"] == 1
+
+    # Also score PRE mid-bar at 09:34 from 1m bars
+    m5_full = [
+        _candle(datetime(2026, 12, 23, 9, 30, tzinfo=ET), 90.0, 101.0, 90.0, 100.9),
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 100.9, 102.5, 100.8, 102.0),
+    ]
+    m1_full = [_candle(datetime(2026, 12, 23, 9, 34, tzinfo=ET), 100.8, 101.0, 100.5, 100.9)]
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: m5_full if frequency == 5 else m1_full)
+    assert p0.score_pending_rows(datetime(2026, 12, 23, 16, 20, tzinfo=ET)) == {"scored": 2, "skipped": 0}
+
+    summary = p0.get_paper_summary()
+    pre = next(x for x in summary["by_source_kind"] if x["source"] == "python" and x["kind"] == "PRE")
+    assert pre["count"] == 2 and pre["scored_count"] == 2
+    assert pre["median_lag_s"] == 20.0
+    assert pre["p90_lag_s"] == 28.0
+
+
+def test_quote_replay_starts_at_logged_time_and_uses_risk_floor(monkeypatch):
+    # ENTRY at 09:35:00, logged at 09:35:18 -> quote replay starts at 09:36:00 (skips 09:35 crash bar)
+    p0.insert_paper_row({
+        "source": "python", "ticker": "AAPL", "date": "2026-12-23", "kind": "ENTRY",
+        "signal_time": "2026-12-23T09:35:00-05:00", "logged_time": "2026-12-23T09:35:18-05:00",
+        "entry": 100.0, "stop": 99.0, "t1": 101.5, "t2": 103.0, "risk": 1.0, "score": 90, "live_quote": 99.1,
+    })
+    m1 = [
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 100.0, 100.0, 90.0, 99.2),   # plunges below stop before 09:36
+        _candle(datetime(2026, 12, 23, 9, 36, tzinfo=ET), 99.2, 99.6, 99.1, 99.5),
+        _candle(datetime(2026, 12, 23, 9, 37, tzinfo=ET), 99.5, 100.0, 99.4, 99.9),
+        _candle(datetime(2026, 12, 23, 9, 38, tzinfo=ET), 99.9, 101.6, 99.8, 101.5),  # hits t1=101.5
+        _candle(datetime(2026, 12, 23, 9, 39, tzinfo=ET), 101.5, 102.0, 101.4, 101.8),
+    ]
+    m5 = [
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 100.0, 102.0, 90.0, 101.8),
+        _candle(datetime(2026, 12, 23, 9, 40, tzinfo=ET), 101.8, 103.2, 101.7, 103.1),  # close >= t2=103.0
+    ]
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: m5 if frequency == 5 else m1)
+
+    res = p0.score_pending_rows(datetime(2026, 12, 23, 16, 20, tzinfo=ET))
+    assert res == {"scored": 1, "skipped": 0}
+    row = _paper_rows()[0]
+    # Signal replay starts at 09:35 -> hits catastrophe low 90.0 -> -1.75R
+    assert row["replay_r"] == pytest.approx(-1.75)
+    # Quote replay starts at 09:36 (misses 90.0 plunge!), quote=99.1, stop=99.0, orig_risk=1.0 -> risk=max(0.1, 0.3)=0.3
+    # 09:36..09:39 hits t1=101.5 (0.5*(101.5-99.1)/0.3 = 4.0); 09:40 closes 103.1 >= t2 (0.5*(103.1-99.1)/0.3 = 6.6667)
+    expected_q = 0.5 * (101.5 - 99.1) / 0.3 + 0.5 * (103.1 - 99.1) / 0.3
+    assert row["quote_r"] == pytest.approx(expected_q)
+
+
+def test_pine_early_scored_without_t2(monkeypatch):
+    p0.insert_paper_row({
+        "source": "pine", "ticker": "META", "date": "2026-12-23", "kind": "EARLY",
+        "signal_time": "2026-12-23T09:32:00-05:00", "logged_time": "2026-12-23T09:32:00-05:00",
+        "entry": 100.0, "stop": 99.0, "t1": 102.0, "t2": None, "risk": 1.0, "score": 88, "live_quote": 100.0,
+    })
+    m1 = [
+        _candle(datetime(2026, 12, 23, 9, 32, tzinfo=ET), 100.0, 100.5, 99.9, 100.4),
+        _candle(datetime(2026, 12, 23, 9, 33, tzinfo=ET), 100.4, 100.9, 100.3, 100.8),
+        _candle(datetime(2026, 12, 23, 9, 34, tzinfo=ET), 100.8, 101.2, 100.7, 101.1),
+    ]
+    m5 = [
+        _candle(datetime(2026, 12, 23, 9, 30, tzinfo=ET), 99.0, 101.2, 99.0, 101.1),
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 101.1, 102.5, 101.0, 102.2),  # hits t1=102.0
+        _candle(datetime(2026, 12, 23, 9, 40, tzinfo=ET), 102.2, 105.0, 102.1, 104.8),  # no t2 exit, keeps running
+        _candle(datetime(2026, 12, 23, 15, 45, tzinfo=ET), 104.8, 105.0, 104.5, 104.6),  # exits at 15:45 ET
+    ]
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: m5 if frequency == 5 else m1)
+
+    res = p0.score_pending_rows(datetime(2026, 12, 23, 16, 20, tzinfo=ET))
+    assert res == {"scored": 1, "skipped": 0}
+    row = _paper_rows()[0]
+    # 0.5 * (102.0 - 100.0) / 1.0 + 0.5 * (104.6 - 100.0) / 1.0 = 1.0 + 2.3 = 3.3R
+    assert row["replay_r"] == pytest.approx(3.3)
+    assert row["quote_r"] == pytest.approx(3.3)
+
+
+def test_scored_missing_quote_bars_does_not_retry_and_subsecond_logged_time_ceils(monkeypatch):
+    # logged_time at 09:35:00.400 rounds up to 09:36:00 (not 09:35:00); logged after close leaves quote_r=None without infinite retry
+    p0.insert_paper_row({
+        "source": "python", "ticker": "AAPL", "date": "2026-12-23", "kind": "ENTRY",
+        "signal_time": "2026-12-23T09:35:00-05:00", "logged_time": "2026-12-23T09:35:00.400000-05:00",
+        "entry": 100.0, "stop": 99.0, "t1": 101.5, "t2": 103.0, "risk": 1.0, "score": 90, "live_quote": 100.0,
+    })
+    p0.insert_paper_row({
+        "source": "python", "ticker": "META", "date": "2026-12-23", "kind": "ENTRY",
+        "signal_time": "2026-12-23T09:35:00-05:00", "logged_time": "2026-12-23T16:05:00-05:00",
+        "entry": 100.0, "stop": 99.0, "t1": 101.5, "t2": 103.0, "risk": 1.0, "score": 90, "live_quote": 100.0,
+    })
+    m1 = [
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 100.0, 100.0, 90.0, 99.5),  # cat stop before 09:36
+        _candle(datetime(2026, 12, 23, 9, 36, tzinfo=ET), 99.5, 101.6, 99.5, 101.5),
+    ]
+    m5 = [
+        _candle(datetime(2026, 12, 23, 9, 35, tzinfo=ET), 100.0, 101.6, 90.0, 101.5),
+        _candle(datetime(2026, 12, 23, 9, 40, tzinfo=ET), 101.5, 103.2, 101.4, 103.1),
+    ]
+    monkeypatch.setattr("src.clients.schwab_client.get_intraday_candles", lambda sym, frequency=5, **kw: m5 if frequency == 5 else m1)
+
+    assert p0.score_pending_rows(datetime(2026, 12, 23, 16, 20, tzinfo=ET)) == {"scored": 2, "skipped": 0}
+    rows = {r["ticker"]: r for r in _paper_rows()}
+    # AAPL: signal replay starts 09:35 (-1.75R), quote replay starts 09:36 (misses 90.0 plunge -> wins!)
+    assert rows["AAPL"]["replay_r"] == pytest.approx(-1.75)
+    assert rows["AAPL"]["quote_r"] == pytest.approx(0.5 * 1.5 + 0.5 * 3.1)
+    # META: quote_bars unavailable after close -> quote_r stays None, scored_at is set, no endless retry
+    assert rows["META"]["quote_r"] is None and rows["META"]["scored_at"] is not None
+    assert p0.is_score_due(datetime(2026, 12, 23, 16, 30, tzinfo=ET)) is False
 

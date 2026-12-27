@@ -10,11 +10,15 @@ import logging
 import math
 import re
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from src.logic import intraday_engine
@@ -28,7 +32,9 @@ M5_LOOKBACK_BARS = 2000
 M1_LOOKBACK_BARS = 1500
 DAILY_LOOKBACK_DAYS = 300
 RECENT_ALERT_DAYS = 60
-MAX_STALE_MINUTES = 5
+M1_RETRY_INTERVAL_S = 2.5
+M1_RETRY_MAX_S = 20.0
+SCAN_WORKERS = 5
 SCAN_START_MIN = 9 * 60 + 31   # 09:31 ET
 SCAN_END_MIN = 10 * 60 + 1     # 10:01 ET
 SCORE_RETRY_S = 600
@@ -36,9 +42,18 @@ MAX_SCORE_LOOKBACK_DAYS = 45  # Schwab 1m retention is ~48 days; avoid endless r
 MIN_M5_BARS = 2 * intraday_engine.Z + 1
 MIN_DAILY_BARS = 200
 COLS = ["open", "high", "low", "close", "volume"]
+ALLOWED_KINDS = ("EARLY", "PRE", "ENTRY")
 _PINE_CALL_ENTRY_ACTIONS = ("ENTER_CALLS", "LONG", "BUY", "CALLS")
 
-_daily_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+_cache_lock = threading.Lock()
+_db_init_lock = threading.Lock()
+_initialized_dbs: set[str] = set()
+_daily_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
+_prior_5m_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
+
+
+def _now_et() -> datetime:
+    return datetime.now(ET)
 
 
 def _db_path(db_path: Optional[Path] = None) -> Path:
@@ -49,34 +64,40 @@ def _db_path(db_path: Optional[Path] = None) -> Path:
 def _connect(db_path: Optional[Path] = None):
     path = _db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(path.resolve())
+    need_init = key not in _initialized_dbs or not path.exists()
     conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=30000;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS paper_0dte (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source TEXT NOT NULL,
-            ticker TEXT NOT NULL,
-            date TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            signal_time TEXT,
-            logged_time TEXT NOT NULL,
-            entry REAL,
-            stop REAL,
-            t1 REAL,
-            t2 REAL,
-            risk REAL,
-            score REAL,
-            live_quote REAL,
-            replay_r REAL,
-            quote_r REAL,
-            scored_at TEXT,
-            UNIQUE(source, ticker, date, kind)
-        )
-        """
-    )
-    conn.commit()
+    if need_init:
+        with _db_init_lock:
+            if key not in _initialized_dbs or not path.exists():
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS paper_0dte (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL,
+                        ticker TEXT NOT NULL,
+                        date TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        signal_time TEXT,
+                        logged_time TEXT NOT NULL,
+                        entry REAL,
+                        stop REAL,
+                        t1 REAL,
+                        t2 REAL,
+                        risk REAL,
+                        score REAL,
+                        live_quote REAL,
+                        replay_r REAL,
+                        quote_r REAL,
+                        scored_at TEXT,
+                        UNIQUE(source, ticker, date, kind)
+                    )
+                    """
+                )
+                conn.commit()
+                _initialized_dbs.add(key)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -154,9 +175,9 @@ def is_pine_early_alert(alert: Dict[str, Any]) -> bool:
     return ev == "EARLY"
 
 
-def _parse_ts_et(raw: Any, fallback: datetime) -> pd.Timestamp:
+def _parse_ts_et_opt(raw: Any) -> Optional[pd.Timestamp]:
     if raw is None or raw == "":
-        return pd.Timestamp(to_et(fallback))
+        return None
     try:
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             num = float(raw)
@@ -170,7 +191,12 @@ def _parse_ts_et(raw: Any, fallback: datetime) -> pd.Timestamp:
             return ts.tz_localize(ET)
         return ts.tz_convert(ET)
     except Exception:
-        return pd.Timestamp(to_et(fallback))
+        return None
+
+
+def _parse_ts_et(raw: Any, fallback: datetime) -> pd.Timestamp:
+    parsed = _parse_ts_et_opt(raw)
+    return parsed if parsed is not None else pd.Timestamp(to_et(fallback))
 
 
 def _live_quote(ticker: str) -> Optional[float]:
@@ -293,7 +319,7 @@ def record_pine_early(
     db_path: Optional[Path] = None,
 ) -> bool:
     """Store a Pine EARLY alert in paper_0dte (source='pine', kind='EARLY') and nothing else."""
-    cur = to_et(now_et)
+    cur = to_et(now_et) if now_et is not None else _now_et()
     payload = _parse_json_dict(alert.get("raw_payload") or alert.get("body"))
     # Avoid letting None/"" defaults on the alert dict (e.g. alert_parser score="" or SQLite market_price=None) clobber payload values.
     merged = {**payload, **{k: v for k, v in alert.items() if v is not None and v != ""}}
@@ -316,6 +342,7 @@ def record_pine_early(
     live_q = _pick_float(merged, "market_price")
     if not (live_q and live_q > 0):
         live_q = _live_quote(ticker)
+    logged_dt = to_et(now_et) if now_et is not None else _now_et()
     return insert_paper_row(
         {
             "source": "pine",
@@ -323,7 +350,7 @@ def record_pine_early(
             "date": day,
             "kind": "EARLY",
             "signal_time": sig_ts.isoformat(),
-            "logged_time": cur.isoformat(timespec="seconds"),
+            "logged_time": logged_dt.isoformat(),
             "entry": entry,
             "stop": stop,
             "t1": t1,
@@ -363,19 +390,40 @@ def get_recent_intraday_tickers(
     return [r["sym"] for r in rows]
 
 
-def _fetch_daily_cached(ticker: str, today: date) -> List[Dict[str, Any]]:
+def _fetch_daily_cached(ticker: str, today: date, prev_day: date) -> pd.DataFrame:
     day_key = today.isoformat()
     key = (ticker, day_key)
-    if key in _daily_cache:
-        return _daily_cache[key]
+    with _cache_lock:
+        hit = _daily_cache.get(key)
+    if hit is not None:
+        return hit
     from src.tracking.candle_service import _schwab_daily_candles
 
-    rows = _schwab_daily_candles(ticker, DAILY_LOOKBACK_DAYS)
-    if rows:
-        for old_key in [k for k in _daily_cache if k[1] != day_key]:
-            _daily_cache.pop(old_key, None)
-        _daily_cache[key] = rows
-    return rows
+    daily = daily_to_df(_schwab_daily_candles(ticker, DAILY_LOOKBACK_DAYS), before_date=today)
+    if len(daily) >= MIN_DAILY_BARS and daily.index[-1].date() >= prev_day:
+        with _cache_lock:
+            for old_key in [k for k in _daily_cache if k[1] != day_key]:
+                _daily_cache.pop(old_key, None)
+            _daily_cache[key] = daily
+    return daily
+
+
+def _fetch_prior_5m_cached(ticker: str, today: date, prev_day: date) -> pd.DataFrame:
+    day_key = today.isoformat()
+    key = (ticker, day_key)
+    with _cache_lock:
+        hit = _prior_5m_cache.get(key)
+    if hit is not None:
+        return hit
+    raw_5m = _schwab_intraday(ticker, 5, M5_LOOKBACK_BARS, M5_LOOKBACK_DAYS)
+    bars5_all = candles_to_et_df(raw_5m)
+    prior_5m = bars5_all[bars5_all.index.date < today]
+    if len(prior_5m) >= MIN_M5_BARS and prior_5m.index[-1].date() >= prev_day:
+        with _cache_lock:
+            for old_key in [k for k in _prior_5m_cache if k[1] != day_key]:
+                _prior_5m_cache.pop(old_key, None)
+            _prior_5m_cache[key] = prior_5m
+    return prior_5m
 
 
 def _schwab_intraday(sym: str, frequency: int, lookback_bars: int, lookback_days: int) -> List[Dict[str, Any]]:
@@ -392,44 +440,58 @@ def _schwab_intraday(sym: str, frequency: int, lookback_bars: int, lookback_days
     )
 
 
+def _fetch_1m_today_with_retry(sym: str, cur: datetime, today: date) -> pd.DataFrame:
+    """Fetch today's completed 1m bars; if the newest completed minute is missing, retry every 2-3s up to 20s."""
+    expected_1m = pd.Timestamp(cur).floor("min") - pd.Timedelta(minutes=1)
+    deadline = time.monotonic() + M1_RETRY_MAX_S
+    bars1_today = candles_to_et_df(_schwab_intraday(sym, 1, M1_LOOKBACK_BARS, 2), drop_forming_1m_now=cur)
+    bars1_today = bars1_today[bars1_today.index.date == today]
+    while expected_1m not in bars1_today.index:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(M1_RETRY_INTERVAL_S, remaining))
+        bars1_today = candles_to_et_df(_schwab_intraday(sym, 1, M1_LOOKBACK_BARS, 2), drop_forming_1m_now=cur)
+        bars1_today = bars1_today[bars1_today.index.date == today]
+    return bars1_today
+
+
 def scan_ticker(
     ticker: str,
     now_et: datetime,
     *,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Run intraday_engine.signals() for one ticker and log first ENTRY/EARLY today (paper-only)."""
+    """Run intraday_engine.signals() for one ticker and log first EARLY/PRE/ENTRY today (paper-only)."""
     sym = ticker.strip().upper()
     cur = to_et(now_et)
     today = cur.date()
     prev_day = prev_trading_day(today)
     now_ts = pd.Timestamp(cur)
+    expected_1m = now_ts.floor("min") - pd.Timedelta(minutes=1)
 
-    raw_5m = _schwab_intraday(sym, 5, M5_LOOKBACK_BARS, M5_LOOKBACK_DAYS)
-    raw_1m = _schwab_intraday(sym, 1, M1_LOOKBACK_BARS, 2)
-    raw_daily = _fetch_daily_cached(sym, today)
-
-    bars5_all = candles_to_et_df(raw_5m)
-    bars1_all = candles_to_et_df(raw_1m, drop_forming_1m_now=cur)
-    bars1_today = bars1_all[bars1_all.index.date == today]
-    daily = daily_to_df(raw_daily, before_date=today)
-
-    prior_5m = bars5_all[bars5_all.index.date < today]
+    prior_5m = _fetch_prior_5m_cached(sym, today, prev_day)
     if len(prior_5m) < MIN_M5_BARS or prior_5m.index[-1].date() < prev_day:
         logger.warning("[paper_0dte] Skip %s: 5m data missing or stale (bars=%d)", sym, len(prior_5m))
         return {"ticker": sym, "logged": [], "skipped": "stale_or_missing_5m"}
-    if bars1_today.empty:
-        logger.warning("[paper_0dte] Skip %s: today's completed 1m bars missing", sym)
-        return {"ticker": sym, "logged": [], "skipped": "missing_1m"}
-    last_1m_end = bars1_today.index[-1] + pd.Timedelta(minutes=1)
-    if (now_ts - last_1m_end) > pd.Timedelta(minutes=MAX_STALE_MINUTES):
-        logger.warning("[paper_0dte] Skip %s: 1m data stale (last close %s, now %s)", sym, last_1m_end, now_ts)
-        return {"ticker": sym, "logged": [], "skipped": "stale_1m"}
+
+    daily = _fetch_daily_cached(sym, today, prev_day)
     if len(daily) < MIN_DAILY_BARS or daily.index[-1].date() < prev_day:
         logger.warning("[paper_0dte] Skip %s: daily data missing or stale (bars=%d)", sym, len(daily))
         return {"ticker": sym, "logged": [], "skipped": "stale_or_missing_daily"}
 
-    bars5 = rebuild_today_5m_from_1m(bars5_all, bars1_today, today)
+    bars1_today = _fetch_1m_today_with_retry(sym, cur, today)
+    if bars1_today.empty:
+        logger.warning("[paper_0dte] Skip %s: today's completed 1m bars missing", sym)
+        return {"ticker": sym, "logged": [], "skipped": "missing_1m"}
+    if expected_1m not in bars1_today.index:
+        logger.warning(
+            "[paper_0dte] Skip %s: newest completed 1m bar %s missing (last=%s); waiting for next scan",
+            sym, expected_1m.strftime("%H:%M"), bars1_today.index[-1].strftime("%H:%M"),
+        )
+        return {"ticker": sym, "logged": [], "skipped": "missing_latest_1m"}
+
+    bars5 = rebuild_today_5m_from_1m(prior_5m, bars1_today, today)
     sigs = intraday_engine.signals(bars5, daily, bars1_today)
 
     today_str = today.isoformat()
@@ -437,14 +499,23 @@ def scan_ticker(
     seen_kind: set[str] = set()
     for sig in sigs:
         kind = str(sig.get("kind") or "").upper()
-        if kind not in ("ENTRY", "EARLY") or kind in seen_kind:
+        if kind not in ALLOWED_KINDS or kind in seen_kind:
             continue
         sig_ts = _parse_ts_et(sig.get("time"), cur)
         if sig_ts.date() != today or sig_ts > now_ts:
             continue
+        # Only accept if today's 1m bars include the minute ending at signal_time (signal_time - 1 min).
+        if (sig_ts - pd.Timedelta(minutes=1)) not in bars1_today.index:
+            logger.debug(
+                "[paper_0dte] Reject %s %s %s: missing 1m bar %s",
+                sym, kind, sig_ts.strftime("%H:%M"), (sig_ts - pd.Timedelta(minutes=1)).strftime("%H:%M"),
+            )
+            continue
         seen_kind.add(kind)
         if has_paper_row("python", sym, today_str, kind, db_path=db_path):
             continue
+        live_q = _live_quote(sym)
+        logged_dt = _now_et()
         inserted = insert_paper_row(
             {
                 "source": "python",
@@ -452,20 +523,20 @@ def scan_ticker(
                 "date": today_str,
                 "kind": kind,
                 "signal_time": sig_ts.isoformat(),
-                "logged_time": cur.isoformat(timespec="seconds"),
+                "logged_time": logged_dt.isoformat(timespec="seconds"),
                 "entry": sig.get("entry"),
                 "stop": sig.get("stop"),
                 "t1": sig.get("t1"),
                 "t2": sig.get("t2"),
                 "risk": sig.get("risk"),
                 "score": sig.get("score"),
-                "live_quote": _live_quote(sym),
+                "live_quote": live_q,
             },
             db_path=db_path,
         )
         if inserted:
             logged.append(kind)
-            logger.info("[paper_0dte] Logged python %s %s @ %s (sig %s)", sym, kind, sig.get("entry"), sig_ts.strftime("%H:%M"))
+            logger.info("[paper_0dte] Logged python %s %s @ %s (sig %s, logged %s)", sym, kind, sig.get("entry"), sig_ts.strftime("%H:%M"), logged_dt.strftime("%H:%M:%S"))
     return {"ticker": sym, "logged": logged, "skipped": None}
 
 
@@ -475,23 +546,38 @@ def run_paper_0dte_scan(
     tickers: Optional[List[str]] = None,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Scan all eligible tickers once (paper-only; skips non-trading days)."""
+    """Scan all eligible tickers once in parallel (paper-only; skips non-trading days)."""
     cur = to_et(now_et)
     if not is_trading_day(cur.date()):
-        return {"ts": cur.isoformat(timespec="seconds"), "skipped": "non_trading_day", "logged": 0}
+        return {"ts": cur.isoformat(timespec="seconds"), "skipped": "non_trading_day", "logged": 0, "duration_s": 0.0}
     syms = tickers if tickers is not None else get_recent_intraday_tickers(now_et=cur, db_path=db_path)
-    results, skipped, logged_count = [], 0, 0
-    for sym in syms:
-        try:
-            r = scan_ticker(sym, cur, db_path=db_path)
-            results.append(r)
-            logged_count += len(r["logged"])
-            if r["skipped"]:
-                skipped += 1
-        except Exception as e:
-            skipped += 1
-            logger.warning("[paper_0dte] Scan error for %s: %s", sym, e)
-    return {"ts": cur.isoformat(timespec="seconds"), "tickers": len(syms), "logged": logged_count, "skipped": skipped}
+    t0 = time.monotonic()
+    skipped = logged_count = 0
+    if syms:
+        with ThreadPoolExecutor(max_workers=min(SCAN_WORKERS, len(syms))) as pool:
+            futures = {pool.submit(scan_ticker, sym, cur, db_path=db_path): sym for sym in syms}
+            for fut in as_completed(futures):
+                sym = futures[fut]
+                try:
+                    r = fut.result()
+                    logged_count += len(r["logged"])
+                    if r["skipped"]:
+                        skipped += 1
+                except Exception as e:
+                    skipped += 1
+                    logger.warning("[paper_0dte] Scan error for %s: %s", sym, e)
+    duration_s = round(time.monotonic() - t0, 2)
+    logger.info(
+        "[paper_0dte] Scan complete in %.2fs (tickers=%d, logged=%d, skipped=%d)",
+        duration_s, len(syms), logged_count, skipped,
+    )
+    return {
+        "ts": cur.isoformat(timespec="seconds"),
+        "tickers": len(syms),
+        "logged": logged_count,
+        "skipped": skipped,
+        "duration_s": duration_s,
+    }
 
 
 def has_unscored_rows(cutoff_date: str, db_path: Optional[Path] = None) -> bool:
@@ -505,8 +591,8 @@ def has_unscored_rows(cutoff_date: str, db_path: Optional[Path] = None) -> bool:
             SELECT 1 FROM paper_0dte
             WHERE date <= ?
               AND date >= ?
-              AND entry > 0 AND stop IS NOT NULL AND t1 IS NOT NULL AND t2 IS NOT NULL AND risk > 0
-              AND (replay_r IS NULL OR (live_quote IS NOT NULL AND live_quote > 0 AND quote_r IS NULL))
+              AND entry > 0 AND stop IS NOT NULL AND t1 IS NOT NULL AND risk > 0
+              AND scored_at IS NULL
             LIMIT 1
             """,
             (cutoff_date, min_date),
@@ -564,7 +650,7 @@ def score_pending_rows(
                 SELECT * FROM paper_0dte
                 WHERE date <= ?
                   AND date >= ?
-                  AND (replay_r IS NULL OR (live_quote IS NOT NULL AND live_quote > 0 AND quote_r IS NULL))
+                  AND scored_at IS NULL
                 ORDER BY date ASC, ticker ASC, id ASC
                 """,
                 (cutoff, min_date),
@@ -587,7 +673,12 @@ def score_pending_rows(
         bars5_all = candles_to_et_df(raw_5m)
         bars5_day = bars5_all[bars5_all.index.date == day_d]
         needs_1m = any(
-            (t := _parse_ts_et(r.get("signal_time"), cur)).minute % 5 != 0 or t.second != 0
+            (t := _parse_ts_et(r.get("signal_time"), cur)).minute % 5 != 0
+            or t.second != 0
+            or (
+                (lq := _finite_float(r.get("live_quote"))) is not None and lq > 0
+                and _parse_ts_et(r.get("logged_time"), cur).ceil("min").minute % 5 != 0
+            )
             for r in rows
         )
         bars1_day = None
@@ -600,7 +691,7 @@ def score_pending_rows(
         updates = []
         for r in rows:
             entry, stop, t1, t2, risk = r.get("entry"), r.get("stop"), r.get("t1"), r.get("t2"), r.get("risk")
-            if None in (entry, stop, t1, t2, risk) or entry <= 0 or risk <= 0:
+            if None in (entry, stop, t1, risk) or entry <= 0 or risk <= 0:
                 logger.warning("[paper_0dte] Skip scoring id=%s (%s %s %s): incomplete levels", r["id"], sym, day_str, r["kind"])
                 skipped += 1
                 continue
@@ -610,10 +701,25 @@ def score_pending_rows(
                 logger.warning("[paper_0dte] Skip scoring id=%s (%s %s %s): bars unavailable", r["id"], sym, day_str, r["kind"])
                 skipped += 1
                 continue
-            sig = {"entry": float(entry), "stop": float(stop), "t1": float(t1), "t2": float(t2), "risk": float(risk)}
+            t2_f = _finite_float(t2)
+            sig = {
+                "entry": float(entry),
+                "stop": float(stop),
+                "t1": float(t1),
+                "t2": t2_f if t2_f is not None else float("inf"),
+                "risk": float(risk),
+            }
             replay_r = _finite_float(intraday_engine.replay(sig, replay_bars))
+            quote_r = None
             live_q = _finite_float(r.get("live_quote"))
-            quote_r = _finite_float(intraday_engine.replay({**sig, "entry": live_q}, replay_bars)) if live_q and live_q > 0 else None
+            if live_q and live_q > 0:
+                quote_start = _parse_ts_et(r.get("logged_time"), cur).ceil("min")
+                quote_bars = build_replay_bars(quote_start, bars5_day, bars1_day)
+                if quote_bars is not None and not quote_bars.empty:
+                    quote_risk = max(live_q - float(stop), 0.3 * float(risk))
+                    quote_r = _finite_float(intraday_engine.replay({**sig, "entry": live_q, "risk": quote_risk}, quote_bars))
+                else:
+                    logger.warning("[paper_0dte] No quote replay bars for id=%s (%s %s %s) at %s", r["id"], sym, day_str, r["kind"], quote_start)
             if replay_r is None:
                 logger.warning("[paper_0dte] Skip scoring id=%s (%s %s %s): non-finite replay R", r["id"], sym, day_str, r["kind"])
                 skipped += 1
@@ -655,10 +761,19 @@ def get_paper_summary(db_path: Optional[Path] = None) -> Dict[str, Any]:
             avg = round(sum(vals) / n, 3)
             return n, wr, avg
 
+        def _lag_seconds(sig_raw: Any, log_raw: Any) -> Optional[float]:
+            st = _parse_ts_et_opt(sig_raw)
+            lt = _parse_ts_et_opt(log_raw)
+            if st is None or lt is None:
+                return None
+            val = (lt - st).total_seconds()
+            return val if math.isfinite(val) else None
+
         by_source_kind = []
         for (src, kind), items in sorted(grouped.items()):
             r_vals = [float(x["replay_r"]) for x in items if x.get("replay_r") is not None]
             q_vals = [float(x["quote_r"]) for x in items if x.get("quote_r") is not None]
+            lags = [v for x in items if (v := _lag_seconds(x.get("signal_time"), x.get("logged_time"))) is not None]
             rn, rwr, ravg = _stats(r_vals)
             qn, qwr, qavg = _stats(q_vals)
             by_source_kind.append(
@@ -672,6 +787,8 @@ def get_paper_summary(db_path: Optional[Path] = None) -> Dict[str, Any]:
                     "quote_scored_count": qn,
                     "quote_win_rate": qwr,
                     "quote_avg_r": qavg,
+                    "median_lag_s": round(float(np.percentile(lags, 50)), 1) if lags else None,
+                    "p90_lag_s": round(float(np.percentile(lags, 90)), 1) if lags else None,
                 }
             )
 
