@@ -177,6 +177,7 @@ def test_tasty_auth_false_on_grant_deactivated(tmp_path, monkeypatch):
         "expires_in": 900,
     }), encoding="utf-8")
     monkeypatch.setattr(tc, "TOKEN_PATH", str(tok))
+    monkeypatch.setattr(tc, "ENV_PATH", str(tmp_path / ".env"))
 
     class _FakeResp:
         status_code = 400
@@ -208,3 +209,108 @@ def test_etf_flow_disk_cache_recomputes_is_rth_on_holiday(tmp_path, monkeypatch)
     monkeypatch.setattr(efe, "datetime", _FakeDT)
     loaded = efe._load_disk_cache()
     assert loaded is not None and loaded["is_rth"] is False
+
+
+def test_tasty_invalid_grant_recovers_from_replaced_token_file(tmp_path, monkeypatch, caplog):
+    import json
+    import logging
+    import time
+    from src.clients import tastytrade_client as tc
+
+    tok = tmp_path / "tastytrade_token.json"
+    env = tmp_path / ".env"
+    tok.write_text(json.dumps({
+        "access_token": "old_acc",
+        "refresh_token": "OLD_TOK_SECRET",
+        "created_at": time.time() - 3600,
+        "expires_in": 900,
+    }), encoding="utf-8")
+    env.write_text("", encoding="utf-8")
+    monkeypatch.setattr(tc, "TOKEN_PATH", str(tok))
+    monkeypatch.setattr(tc, "ENV_PATH", str(env))
+
+    cl = tc.TastytradeClient()
+    assert cl._load_tokens() is True
+    # External re-auth replaces token file while client stays running
+    tok.write_text(json.dumps({
+        "access_token": "old_acc",
+        "refresh_token": "NEW_FILE_TOK_SECRET",
+        "created_at": time.time() - 3600,
+        "expires_in": 900,
+    }), encoding="utf-8")
+
+    seen = []
+
+    class _Resp:
+        def __init__(self, code, text):
+            self.status_code = code
+            self.text = text
+        def json(self):
+            return json.loads(self.text)
+
+    def _fake_post(url, json=None, headers=None, timeout=15):
+        rt = json["refresh_token"]
+        seen.append(rt)
+        if rt == "OLD_TOK_SECRET":
+            return _Resp(400, '{"error":"invalid_grant","error_description":"Grant deactivated"}')
+        if rt == "NEW_FILE_TOK_SECRET":
+            return _Resp(200, '{"access_token":"fresh_acc","expires_in":900}')
+        return _Resp(400, '{"error":"invalid_grant"}')
+
+    monkeypatch.setattr(tc.requests, "post", _fake_post)
+    with caplog.at_level(logging.INFO):
+        assert cl.refresh_access_token() is True
+    assert seen == ["OLD_TOK_SECRET", "NEW_FILE_TOK_SECRET"]
+    assert cl.last_auth_ok is True and cl.last_auth_error is None
+    assert cl.refresh_token == "NEW_FILE_TOK_SECRET"
+    assert json.loads(tok.read_text(encoding="utf-8"))["access_token"] == "fresh_acc"
+    assert "OLD_TOK_SECRET" not in caplog.text and "NEW_FILE_TOK_SECRET" not in caplog.text
+
+
+def test_tasty_invalid_grant_recovers_from_env_only_and_saves_file(tmp_path, monkeypatch, caplog):
+    import json
+    import logging
+    import time
+    from src.clients import tastytrade_client as tc
+
+    tok = tmp_path / "tastytrade_token.json"
+    env = tmp_path / ".env"
+    tok.write_text(json.dumps({
+        "access_token": "old_acc",
+        "refresh_token": "STALE_TOK_SECRET",
+        "created_at": time.time() - 3600,
+        "expires_in": 900,
+    }), encoding="utf-8")
+    env.write_text("TASTY_TRADE_REFRESH_TOKEN=NEW_ENV_TOK_SECRET\n", encoding="utf-8")
+    monkeypatch.setattr(tc, "TOKEN_PATH", str(tok))
+    monkeypatch.setattr(tc, "ENV_PATH", str(env))
+
+    cl = tc.TastytradeClient()
+    assert cl._load_tokens() is True
+    seen = []
+
+    class _Resp:
+        def __init__(self, code, text):
+            self.status_code = code
+            self.text = text
+        def json(self):
+            return json.loads(self.text)
+
+    def _fake_post(url, json=None, headers=None, timeout=15):
+        rt = json["refresh_token"]
+        seen.append(rt)
+        if rt == "STALE_TOK_SECRET":
+            return _Resp(400, '{"error":"invalid_grant","error_description":"Grant deactivated"}')
+        if rt == "NEW_ENV_TOK_SECRET":
+            return _Resp(200, '{"access_token":"env_fresh_acc","expires_in":900}')
+        return _Resp(400, '{"error":"invalid_grant"}')
+
+    monkeypatch.setattr(tc.requests, "post", _fake_post)
+    with caplog.at_level(logging.INFO):
+        assert cl.refresh_access_token() is True
+    assert seen == ["STALE_TOK_SECRET", "NEW_ENV_TOK_SECRET"]
+    saved = json.loads(tok.read_text(encoding="utf-8"))
+    assert saved["refresh_token"] == "NEW_ENV_TOK_SECRET"
+    assert saved["access_token"] == "env_fresh_acc"
+    assert cl.last_auth_ok is True and cl.last_auth_error is None
+    assert "STALE_TOK_SECRET" not in caplog.text and "NEW_ENV_TOK_SECRET" not in caplog.text

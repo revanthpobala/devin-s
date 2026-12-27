@@ -76,3 +76,6 @@ pytest_run.txt
 
 # --- Windows reserved-name artifact from bash redirects ---
 NUL
+
+# --- Local binaries/tools ---
+/tools/

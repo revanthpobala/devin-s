@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 CLIENT_ID = os.getenv("TASTY_TRADE_CLIENT_ID") or os.getenv("TASTYTRADE_CLIENT_ID")
 CLIENT_SECRET = os.getenv("TASTY_TRADE_CLIENT_SECRET") or os.getenv("TASTYTRADE_CLIENT_SECRET")
 TOKEN_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "data", "tastytrade_token.json")
+ENV_PATH = os.path.join(os.path.dirname(__file__), "..", "..", ".env")
 BASE_URL = "https://api.tastytrade.com"
 USER_AGENT = "StockResearchAlerts/1.0"
 
@@ -73,15 +74,28 @@ class TastytradeClient:
         self.refresh_token = token_data.get("refresh_token") or self.refresh_token
         self.token_expiry = token_data["created_at"] + token_data.get("expires_in", 900)
 
-    def refresh_access_token(self) -> bool:
-        """Exchange refresh token for a fresh 15-minute access token."""
-        if not self.refresh_token:
-            if not self._load_tokens() or not self.refresh_token:
-                self.last_auth_ok = False
-                self.last_auth_error = "No refresh token available. Run python setup_tastytrade.py."
-                logger.error("No refresh token available to renew session.")
-                return False
+    def _read_file_refresh_token(self) -> Optional[str]:
+        if not os.path.exists(self.token_path):
+            return None
+        try:
+            with open(self.token_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tok = data.get("refresh_token")
+            return str(tok).strip() if tok else None
+        except Exception:
+            return None
 
+    def _read_env_refresh_token(self) -> Optional[str]:
+        try:
+            from dotenv import dotenv_values
+
+            env_map = dotenv_values(ENV_PATH) if os.path.exists(ENV_PATH) else {}
+            tok = env_map.get("TASTY_TRADE_REFRESH_TOKEN") or env_map.get("TASTYTRADE_REFRESH_TOKEN")
+            return str(tok).strip() if tok else None
+        except Exception:
+            return None
+
+    def _post_token_refresh(self, refresh_token: str):
         token_url = f"{BASE_URL}/oauth/token"
         headers = {
             "Content-Type": "application/json",
@@ -91,33 +105,84 @@ class TastytradeClient:
             "grant_type": "refresh_token",
             "client_id": self.client_id,
             "client_secret": self.client_secret,
-            "refresh_token": self.refresh_token,
+            "refresh_token": refresh_token,
         }
-
         for attempt in range(1, 3):
             try:
-                resp = requests.post(token_url, json=payload, headers=headers, timeout=15)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self._save_tokens(data)
-                    self.last_auth_ok = True
-                    self.last_auth_error = None
-                    logger.info("Successfully refreshed Tastytrade OAuth access token.")
-                    return True
-                else:
-                    self.last_auth_ok = False
-                    self.last_auth_error = f"HTTP {resp.status_code}: {resp.text[:160]}"
-                    logger.error(f"Failed to refresh Tastytrade token (HTTP {resp.status_code}): {resp.text}")
-                    return False
+                return requests.post(token_url, json=payload, headers=headers, timeout=15), None
             except Exception as e:
                 if attempt == 1:
                     logger.warning(f"Tastytrade token refresh attempt 1 failed ({e}); retrying in 1s...")
                     time.sleep(1.0)
                 else:
-                    self.last_auth_ok = False
-                    self.last_auth_error = str(e)[:160]
-                    logger.error(f"Exception while refreshing Tastytrade token: {e}")
-                    return False
+                    return None, str(e)[:160]
+        return None, "refresh failed"
+
+    def _apply_refresh_response(self, resp, used_refresh_token: str) -> bool:
+        if resp.status_code == 200:
+            data = resp.json()
+            if not data.get("refresh_token"):
+                data["refresh_token"] = used_refresh_token
+            self._save_tokens(data)
+            self.last_auth_ok = True
+            self.last_auth_error = None
+            logger.info("Successfully refreshed Tastytrade OAuth access token.")
+            return True
+        self.last_auth_ok = False
+        err_detail = f"HTTP {resp.status_code}: {resp.text[:160]}"
+        self.last_auth_error = err_detail
+        logger.error(f"Failed to refresh Tastytrade token ({err_detail})")
+        return False
+
+    def refresh_access_token(self) -> bool:
+        """Exchange refresh token for a fresh 15-minute access token.
+
+        On invalid_grant, re-reads token file (retry once if refresh_token changed),
+        otherwise tries TASTY_TRADE_REFRESH_TOKEN from a freshly read env file, saving on success.
+        """
+        if not self.refresh_token:
+            if not self._load_tokens() or not self.refresh_token:
+                self.last_auth_ok = False
+                self.last_auth_error = "No refresh token available. Run python setup_tastytrade.py."
+                logger.error("No refresh token available to renew session.")
+                return False
+
+        failed_token = self.refresh_token
+        resp, exc_err = self._post_token_refresh(failed_token)
+        if resp is None:
+            self.last_auth_ok = False
+            self.last_auth_error = exc_err
+            logger.error(f"Exception while refreshing Tastytrade token: {exc_err}")
+            return False
+
+        if self._apply_refresh_response(resp, failed_token):
+            return True
+
+        if "invalid_grant" not in (resp.text or "").lower():
+            return False
+
+        # Re-read token file; if refresh_token changed, retry once with it.
+        file_tok = self._read_file_refresh_token()
+        if file_tok and file_tok != failed_token:
+            logger.warning("Tastytrade refresh returned invalid_grant; retrying once with updated token file.")
+            retry_resp, retry_err = self._post_token_refresh(file_tok)
+            if retry_resp is None:
+                self.last_auth_ok = False
+                self.last_auth_error = retry_err
+                return False
+            return self._apply_refresh_response(retry_resp, file_tok)
+
+        # Otherwise try TASTY_TRADE_REFRESH_TOKEN from a freshly read .env file (without mutating os.environ).
+        env_tok = self._read_env_refresh_token()
+        if env_tok and env_tok != failed_token:
+            logger.warning("Tastytrade refresh returned invalid_grant; retrying once with refreshed env token.")
+            retry_resp, retry_err = self._post_token_refresh(env_tok)
+            if retry_resp is None:
+                self.last_auth_ok = False
+                self.last_auth_error = retry_err
+                return False
+            return self._apply_refresh_response(retry_resp, env_tok)
+
         return False
 
     def get_auth_headers(self) -> Optional[Dict[str, str]]:
