@@ -1,7 +1,7 @@
 # Experiment Plan: Lessons from "The volatility trade on NQ"
 
 **Date:** 2026-12-26  
-**Status:** Proposed — read-only research & measurement plan (no live engine changes yet)  
+**Status:** Phase A COMPLETE (2026-12-26) — **ALL VARIANTS FAIL at 2 bps RT; ship nothing.** (Read-only; no live changes.)  
 **Source reviewed:** Excerpts of *"The volatility trade on NQ"* (pages 1–2, 5, and 6 of 10; `volatility_trade.py` not present in this repo)
 
 ---
@@ -92,3 +92,22 @@ Build a standalone read-only script against the cached 2y 5m ETF CSVs (`SPY`, `Q
 - Live account R vs indicator R + `fill_slippage_mean_r` tracking (`src/tracking/intraday_stats.py`)
 - Stricter default cost model (`10 bps` RT vs fee-only `$1.22` MNQ)
 - Clean live-record boundary (`INTRADAY_LIVE_RECORD_START`)
+
+---
+
+## 6. Phase A Results & Verdict (2026-12-26 — Read-Only)
+
+**Verdict: FAIL across every variant (`V0`, `V1`, `V1_trail`, `V2`, `V3`) — ship nothing.**  
+Script: `experimenting/phase_a_volatility_ablation.py` · Artifact: `experimenting/phase_a_volatility_ablation.json`  
+Dataset: `2,028` ETF-sessions (`2024-11-13..2026-11-23`, `SPY/QQQ/IWM/SMH`, midpoint `2025-11-28`, `B=5000` day-clustered bootstrap).  
+Baseline parity: `V0` @ `10 bps` RT reproduced `index_rule_labels.json` (`n=924, mean_r=-0.2340`).
+
+| Variant | n | Unit | 0 bps | 1 bps | 2 bps | 5 bps | 10 bps | 95% Day-Boot CI @ 2 bps | Gate @ 2 bps |
+|---|---:|---|---:|---:|---:|---:|---:|---|---|
+| **V0** (OR, close, 2R) | 924 | R | `+0.0184` | `-0.0069` | **`-0.0321`** | `-0.1078` | `-0.2340` | `[-0.1271, +0.0655]` | **FAIL** (neg overall, y1, y2, both pairs) |
+| **V1** (OR, next-open, no 2R) | 921 | R | `+0.0030` | `-0.0221` | **`-0.0472`** | `-0.1224` | `-0.2479` | `[-0.1628, +0.0746]` | **FAIL** (neg overall, y1, y2, both pairs) |
+| **V1_trail** (ref: +1R trail) | 921 | R | `+0.0510` | `+0.0259` | **`+0.0008`** | `-0.0745` | `-0.1999` | `[-0.0904, +0.0946]` | **FAIL** (`y2=-0.0131`, `SPY+QQQ=-0.0224`) |
+| **V2** (14d band+VWAP, 30m) | 1713 | bps | `+1.91` | `+0.91` | **`-0.09`** | `-3.09` | `-8.09` | `[-4.80, +5.17]` *(R: `-0.0112`)* | **FAIL** (`y1=-0.25`, `IWM+SMH=-1.52`) |
+| **V3** (V2 + RV ≥ 1.25×) | 670 | bps | `+2.79` | `+1.79` | **`+0.79`** | `-2.21` | `-7.21` | `[-9.46, +12.98]` *(R: `-0.0197`)* | **FAIL** (`IWM+SMH=-1.20`, `cal 2025=-1.69`) |
+
+Even at **0 bps** round-trip, no variant's 95% day-clustered CI clears zero. MFE ≥ 1R giveback (`>50%` of peak lost) stayed high (`32.2%` V0, `50.5%` V1, `54.1%` V1_trail, `54.0%` V2, `58.8%` V3). No live rule changes made; `index_rule_labels.json` untouched.

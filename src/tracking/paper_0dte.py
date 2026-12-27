@@ -485,9 +485,10 @@ def scan_ticker(
         logger.warning("[paper_0dte] Skip %s: today's completed 1m bars missing", sym)
         return {"ticker": sym, "logged": [], "skipped": "missing_1m"}
     if expected_1m not in bars1_today.index:
+        late_min = (expected_1m - bars1_today.index[-1]).total_seconds() / 60.0
         logger.debug(
-            "[paper_0dte] %s: newest completed 1m bar %s missing (last=%s); continuing with available bars",
-            sym, expected_1m.strftime("%H:%M"), bars1_today.index[-1].strftime("%H:%M"),
+            "[paper_0dte] %s: newest completed 1m bar %s missing (last=%s, late=%.0fm); continuing with available bars",
+            sym, expected_1m.strftime("%H:%M"), bars1_today.index[-1].strftime("%H:%M"), late_min,
         )
 
     bars5 = rebuild_today_5m_from_1m(prior_5m, bars1_today, today)
