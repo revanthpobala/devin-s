@@ -33,10 +33,10 @@ M1_LOOKBACK_BARS = 1500
 DAILY_LOOKBACK_DAYS = 300
 RECENT_ALERT_DAYS = 60
 M1_RETRY_INTERVAL_S = 2.5
-M1_RETRY_MAX_S = 20.0
+M1_RETRY_MAX_S = 10.0
 SCAN_WORKERS = 5
 SCAN_START_MIN = 9 * 60 + 31   # 09:31 ET
-SCAN_END_MIN = 10 * 60 + 1     # 10:01 ET
+SCAN_END_MIN = 10 * 60 + 5     # 10:05 ET
 SCORE_RETRY_S = 600
 MAX_SCORE_LOOKBACK_DAYS = 45  # Schwab 1m retention is ~48 days; avoid endless retries past it
 MIN_M5_BARS = 2 * intraday_engine.Z + 1
@@ -114,7 +114,7 @@ def prev_trading_day(d: date) -> date:
 
 
 def is_scan_due(now_et: datetime, last_minute: Optional[str] = None) -> bool:
-    """True once per minute on trading days from 09:31 through 10:01 ET inclusive."""
+    """True once per minute on trading days from 09:31 through 10:05 ET inclusive."""
     cur = to_et(now_et)
     if not is_trading_day(cur.date()):
         return False
@@ -485,11 +485,10 @@ def scan_ticker(
         logger.warning("[paper_0dte] Skip %s: today's completed 1m bars missing", sym)
         return {"ticker": sym, "logged": [], "skipped": "missing_1m"}
     if expected_1m not in bars1_today.index:
-        logger.warning(
-            "[paper_0dte] Skip %s: newest completed 1m bar %s missing (last=%s); waiting for next scan",
+        logger.debug(
+            "[paper_0dte] %s: newest completed 1m bar %s missing (last=%s); continuing with available bars",
             sym, expected_1m.strftime("%H:%M"), bars1_today.index[-1].strftime("%H:%M"),
         )
-        return {"ticker": sym, "logged": [], "skipped": "missing_latest_1m"}
 
     bars5 = rebuild_today_5m_from_1m(prior_5m, bars1_today, today)
     sigs = intraday_engine.signals(bars5, daily, bars1_today)

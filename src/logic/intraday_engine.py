@@ -243,13 +243,13 @@ def signals(bars5: pd.DataFrame, daily: pd.DataFrame, bars1: pd.DataFrame | None
     for i, r in enumerate(full.itertuples()):
         d = r.Index.date()
         window = r.min < cutoff and i > 2 * Z
-        if window and part and r.Index in have and (d, "EARLY") not in seen and (d, "ENTRY") not in seen and not prev:
+        if window and part and r.Index in have and (d, "ENTRY") not in seen and not prev:
             for q in range(1, 5):
-                _, o = step(state, part[q][i])
+                kinds = [k for k in ("EARLY", "PRE") if (d, k) not in seen and (k == "EARLY" or q == 4)]
+                o = step(state, part[q][i])[1] if kinds else {"go": False}
                 if o["go"]:
-                    seen.add((d, "EARLY"))
-                    out.append({"kind": "EARLY", "time": r.Index + pd.Timedelta(minutes=q), **o})
-                    break
+                    seen.update((d, k) for k in kinds)
+                    out.extend({"kind": k, "time": r.Index + pd.Timedelta(minutes=q), **o} for k in kinds)
         state, o = step(state, r)
         if window and o["go"] and not prev and (d, "ENTRY") not in seen:
             seen.add((d, "ENTRY"))
