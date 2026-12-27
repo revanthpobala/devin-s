@@ -429,6 +429,7 @@ def tick() -> None:
 
         threading.Thread(target=_work, name=f"task-{job}", daemon=True).start()
     _tick_intraday_stress(now)
+    _tick_paper_0dte(now)
     _tick_leader_dip(now)
 
 
@@ -475,6 +476,39 @@ def _tick_intraday_stress(now: datetime) -> None:
             _running.discard("intraday_stress")
 
     threading.Thread(target=_work, name="task-intraday-stress", daemon=True).start()
+
+
+def _tick_paper_0dte(now: datetime) -> None:
+    from src.tracking import paper_0dte
+
+    ctl = bc.read()
+    if "paper_0dte" not in _running and paper_0dte.is_scan_due(now, ctl.get("last_paper_0dte_minute")):
+        _running.add("paper_0dte")
+        bc.update(last_paper_0dte_minute=now.strftime("%Y-%m-%d %H:%M"))
+
+        def _scan():
+            try:
+                paper_0dte.run_paper_0dte_scan(now)
+            except Exception as e:
+                logger.warning("paper 0DTE scan failed: %s", e)
+            finally:
+                _running.discard("paper_0dte")
+
+        threading.Thread(target=_scan, name="task-paper-0dte", daemon=True).start()
+
+    if "paper_0dte_score" not in _running and paper_0dte.is_score_due(now, ctl.get("last_paper_0dte_score_ts")):
+        _running.add("paper_0dte_score")
+        bc.update(last_paper_0dte_score_ts=now.timestamp())
+
+        def _score():
+            try:
+                paper_0dte.score_pending_rows(now)
+            except Exception as e:
+                logger.warning("paper 0DTE score failed: %s", e)
+            finally:
+                _running.discard("paper_0dte_score")
+
+        threading.Thread(target=_score, name="task-paper-0dte-score", daemon=True).start()
 
 
 def run_due_once() -> Dict[str, Any]:

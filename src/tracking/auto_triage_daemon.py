@@ -695,6 +695,17 @@ class AutoTriageDaemon(threading.Thread):
                 except (ValueError, TypeError):
                     attempts = 0
 
+                # Check paper-only Pine EARLY before anything else (Intraday alerts skip the DW gate).
+                from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+                if is_pine_early_alert(alert_dict):
+                    try:
+                        record_pine_early(alert_dict)
+                    except Exception as e_pe:
+                        logger.warning(f"[AutoTriageDaemon] Pine EARLY store failed for {alert_dict.get('symbol')}: {e_pe}")
+                    _update_daily_alert_state(msg_id, "PROCESSED", "COMPLETED", "PAPER_ONLY: Pine EARLY")
+                    self.total_skipped += 1
+                    continue
+
                 daily_dw = None
                 if str(alert_dict.get("strategy") or "").strip() == "Daily":
                     daily_res = handle_daily_alert(alert_dict)

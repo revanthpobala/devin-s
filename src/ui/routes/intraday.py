@@ -343,6 +343,19 @@ def save_skill(req: SaveSkillRequest):
 
 
 
+@router.get("/api/intraday/paper")
+def get_intraday_paper_endpoint():
+    """Paper-only 0DTE logger summary: count, win rate, avg R by (source, kind) and Python vs Pine ENTRY matches."""
+    from src import config
+    from src.tracking.paper_0dte import get_paper_summary
+
+    try:
+        return get_paper_summary(db_path=config.alerts_db_path())
+    except Exception as e:
+        logger.error(f"Error fetching paper 0DTE summary: {e}")
+        return {"total_rows": 0, "by_source_kind": [], "matches_by_day": [], "error": str(e)}
+
+
 @router.get("/api/intraday/catalyst-0dte")
 def get_catalyst_0dte():
     """0DTE confluence sheet: catalyst / 1W-research side vs the 5m OR+VWAP+RVOL side (30s cached)."""

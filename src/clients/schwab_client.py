@@ -421,11 +421,19 @@ def get_last_price(symbol: str) -> Optional[float]:
     return None
 
 
-def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 30, lookback_days: int = 2) -> list[dict]:
+def get_intraday_candles(
+    symbol: str,
+    frequency: int = 5,
+    lookback_bars: int = 30,
+    lookback_days: int = 2,
+    need_extended_hours_data: Optional[bool] = None,
+    allow_yf_fallback: bool = True,
+    timeout: float = 6.0,
+) -> list[dict]:
     """
     Fetch recent fine-grained intraday candles from Schwab API (frequency=1 for 1m, frequency=5 for 5m).
     Returns list of candle dicts: [{"open": float, "high": float, "low": float, "close": float, "volume": int, "datetime": int}, ...]
-    Falls back to yfinance if Schwab API call encounters issues.
+    Falls back to yfinance if Schwab API call encounters issues (unless allow_yf_fallback=False).
     """
     canon = _canonical_quote_key(symbol)
     if not canon:
@@ -436,13 +444,14 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
         import concurrent.futures
         client = get_schwab_client()
         start_dt = datetime.now() - timedelta(days=max(2, int(lookback_days or 2)))
+        kwargs = {} if need_extended_hours_data is None else {"need_extended_hours_data": need_extended_hours_data}
         def _fetch_schwab():
             if frequency == 1:
-                return client.get_price_history_every_minute(schwab_sym, start_datetime=start_dt)
-            return client.get_price_history_every_five_minutes(schwab_sym, start_datetime=start_dt)
+                return client.get_price_history_every_minute(schwab_sym, start_datetime=start_dt, **kwargs)
+            return client.get_price_history_every_five_minutes(schwab_sym, start_datetime=start_dt, **kwargs)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            resp = ex.submit(_fetch_schwab).result(timeout=6.0)
+            resp = ex.submit(_fetch_schwab).result(timeout=timeout)
 
         if resp.status_code == 200:
             data = resp.json()
@@ -451,6 +460,9 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
                 return candles[-lookback_bars:]
     except Exception as e_schwab:
         logger.debug(f"Schwab get_intraday_candles error for {schwab_sym}: {e_schwab}")
+
+    if not allow_yf_fallback:
+        return []
 
     # Fallback to yfinance with 5s timeout
     try:
@@ -477,7 +489,7 @@ def get_intraday_candles(symbol: str, frequency: int = 5, lookback_bars: int = 3
                 })
             return candles
     except Exception as e_yf:
-        logger.debug(f"yfinance fallback candles failed for {sym}: {e_yf}")
+        logger.debug(f"yfinance fallback candles failed for {canon}: {e_yf}")
 
     return []
 

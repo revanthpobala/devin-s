@@ -637,6 +637,18 @@ def evaluate_alert_payload(
     action = str(alert.get("action") or alert.get("event") or "ALERT").strip().upper()
     message_id = alert.get("message_id")
 
+    from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+    if is_pine_early_alert(alert):
+        try:
+            record_pine_early(alert)
+        except Exception as e_pe:
+            logger.warning(f"Failed to record Pine EARLY alert for {symbol}: {e_pe}")
+        if message_id:
+            from src.tracking.alert_db import update_routing_stage
+            update_alert_llm(message_id, "PAPER_ONLY: Pine EARLY", "", status="PROCESSED")
+            update_routing_stage(message_id, "COMPLETED")
+        return {"llm_decision": "PAPER_ONLY: Pine EARLY", "llm_playbook": "", "skipped": True}
+
     # Extract parsed payload if available
     raw_payload_str = alert.get("raw_payload") or alert.get("body") or ""
     payload: Dict[str, Any] = {}
@@ -1316,6 +1328,20 @@ def evaluate_alert_gated(
     dw: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """evaluate_alert_payload behind the Data Window gate; failures record a skip and cost no LLM call."""
+    from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+
+    if is_pine_early_alert(alert):
+        try:
+            record_pine_early(alert)
+        except Exception as e_pe:
+            logger.warning(f"Failed to record Pine EARLY alert for {alert.get('symbol')}: {e_pe}")
+        msg_id = alert.get("message_id")
+        if msg_id:
+            from src.tracking.alert_db import update_routing_stage
+            update_alert_llm(msg_id, "PAPER_ONLY: Pine EARLY", "", status="PROCESSED")
+            update_routing_stage(msg_id, "COMPLETED")
+        return {"llm_decision": "PAPER_ONLY: Pine EARLY", "llm_playbook": "", "skipped": True}
+
     from src.tracking.auto_triage_daemon import _data_window_gate, _gate_exempt
 
     if _gate_exempt(alert):

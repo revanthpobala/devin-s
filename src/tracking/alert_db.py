@@ -333,6 +333,31 @@ def init_alert_db():
                 );
                 """
             )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_0dte (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    signal_time TEXT,
+                    logged_time TEXT NOT NULL,
+                    entry REAL,
+                    stop REAL,
+                    t1 REAL,
+                    t2 REAL,
+                    risk REAL,
+                    score REAL,
+                    live_quote REAL,
+                    replay_r REAL,
+                    quote_r REAL,
+                    scored_at TEXT,
+                    UNIQUE(source, ticker, date, kind)
+                );
+                """
+            )
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_0dte_date ON paper_0dte(date);")
 
             conn.commit()
 

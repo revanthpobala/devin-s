@@ -326,6 +326,25 @@ def ingest_alert_fast(alert: dict, gmail: Optional[GmailClient] = None) -> bool:
                 pass
         return True
 
+    # 2b. Paper-only Pine EARLY: store in paper_0dte and stop (no position, AI, push, or intraday_signals).
+    from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+    if is_pine_early_alert(alert):
+        try:
+            record_pine_early(alert)
+        except Exception as e_pe:
+            logger.warning(f"Failed to record Pine EARLY alert for {symbol}: {e_pe}")
+        if alert.get("message_id"):
+            from src.tracking.alert_db import update_alert_llm
+            update_alert_llm(alert["message_id"], "PAPER_ONLY: Pine EARLY", "", status="PROCESSED")
+            _update_routing_stage_db(alert["message_id"], "COMPLETED")
+        if email_id and gmail:
+            try:
+                gmail.mark_as_read(email_id)
+            except Exception:
+                pass
+        logger.info(f"📝 [PAPER-ONLY] Pine EARLY stored for {symbol}; stopped.")
+        return True
+
     # 3. Durable ENQUEUED stage: alert is recorded and about to be handed to the
     #    PositionManager. Crash between ENQUEUED and ROUTED is recoverable via
     #    replay_unrouted_alerts() (which picks up both RECORDED and ENQUEUED).
@@ -429,6 +448,17 @@ def replay_unrouted_alerts():
                 alert_date = alert_ts[:10] if len(alert_ts) >= 10 else ""
 
                 if strat == "Intraday":
+                    from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+                    if is_pine_early_alert(a):
+                        try:
+                            record_pine_early(a)
+                        except Exception as e_pe:
+                            logger.warning(f"[recovery] Failed recording Pine EARLY for {sym}: {e_pe}")
+                        if msg_id:
+                            from src.tracking.alert_db import update_alert_llm
+                            update_alert_llm(msg_id, "PAPER_ONLY: Pine EARLY", "", status="PROCESSED")
+                            update_routing_stage(msg_id, "COMPLETED")
+                        continue
                     # ET guard: do not route intraday alerts from prior days into live positions
                     if alert_date and alert_date != today_et:
                         if msg_id:
@@ -470,6 +500,18 @@ def process_alert_enrichment(alert: dict, sheets=None):
         get_eastern_date_str,
         update_routing_stage as _update_routing_stage_db,
     )
+    from src.tracking.paper_0dte import is_pine_early_alert, record_pine_early
+
+    if is_pine_early_alert(alert):
+        try:
+            record_pine_early(alert)
+        except Exception as e_pe:
+            logger.warning(f"Failed to record Pine EARLY alert for {symbol}: {e_pe}")
+        if alert.get("message_id"):
+            from src.tracking.alert_db import update_alert_llm
+            update_alert_llm(alert["message_id"], "PAPER_ONLY: Pine EARLY", "", status="PROCESSED")
+            _update_routing_stage_db(alert["message_id"], "COMPLETED")
+        return {"handled": True, "status": "PAPER_ONLY", "llm_decision": "PAPER_ONLY: Pine EARLY"}
 
     # 1. Market price at processing time
     if strategy == "Daily" and alert_price is not None:

@@ -979,6 +979,11 @@ class PositionManager:
             logger.debug(f"[manager] ignoring non-Intraday alert for {symbol} (strategy={strategy}).")
             return
 
+        from src.tracking.paper_0dte import is_pine_early_alert
+        if is_pine_early_alert(alert):
+            logger.debug(f"[manager] ignoring paper-only Pine EARLY alert for {symbol}.")
+            return
+
         if _is_exit_event(alert):
             self.handle_exit_alert(alert)
             return
