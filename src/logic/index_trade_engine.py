@@ -695,9 +695,10 @@ def attach_measurement(plan: Dict[str, Any], sym: Optional[str] = None) -> Dict[
         from src.tracking.forward_log import get_lane_measurement
 
         meas = dict(get_lane_measurement(rule) or {})
-        if sym and str(sym).upper() in CASH_INDEX_PLANS and meas.get("source") == "index_rule_labels":
+        if sym and str(sym).upper() in CASH_INDEX_PLANS:
             meas["badge"] = f"{meas.get('badge') or meas.get('status') or ''} · ETF proxy".strip(" ·")
-            meas["source"] = f"{meas['source']} (Big-4 ETF proxy)"
+            src_lbl = str(meas.get("source") or "").strip()
+            meas["source"] = f"{src_lbl} (Big-4 ETF proxy)" if src_lbl else "Big-4 ETF proxy"
             meas["proxy_for"] = str(sym).upper()
         plan["measurement"] = meas
         # Only let the label claim MEASURED when the registry proved it.

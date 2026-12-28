@@ -715,13 +715,6 @@ def start_enrichment_workers(
             try:
                 alert = _enrichment_queue.get(timeout=1.5)
             except queue.Empty:
-                # During idle polling, autonomously check if there are pending alerts in SQLite and triage them!
-                if worker_id == 1:
-                    try:
-                        from src.tracking.alert_evaluator import evaluate_batch_pending
-                        evaluate_batch_pending(limit=2)
-                    except Exception:
-                        pass
                 continue
 
             try:

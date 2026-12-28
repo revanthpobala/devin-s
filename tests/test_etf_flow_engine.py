@@ -907,3 +907,42 @@ def test_low_confidence_gamma_sign_never_drives_regime():
     recs = {"SPY": {"spot": 735.0, "intraday_gex": {"regime": "LOW_CONFIDENCE"}},
             "QQQ": {"spot": 670.0, "intraday_gex": {"regime": "LOW_CONFIDENCE"}}}
     assert etf_flow_engine._classify_intraday_regime(recs, -0.5, -0.5)[0] == "UNKNOWN"
+
+
+def test_em_used_pct_text_dropped_from_summary_and_desk():
+    from pathlib import Path
+
+    mat = {
+        "master_regime": "UNKNOWN",
+        "regime_summary": "test",
+        "etfs": {
+            "SPY": {
+                "spot": 700.0,
+                "index_setup": {
+                    "em": {"priced": True, "dollar": 8.50},
+                    "intraday_plan": {"em_used_pct": 222.0, "state": "WAIT"},
+                    "swing_plan": {"state": "FLAT"},
+                    "timing_gate": {"label": "MIDDAY"},
+                },
+            }
+        },
+        "index_gex": {
+            "SPX": {
+                "spot": 7400.0,
+                "gex": {"regime": "LONG_GAMMA", "gamma_flip": 7350.0, "call_wall": 7450.0, "put_wall": 7300.0},
+                "index_setup": {
+                    "em": {"priced": True, "dollar": 20.0},
+                    "intraday_plan": {"em_used_pct": 222.0, "state": "WAIT"},
+                    "timing_gate": {"label": "MIDDAY"},
+                },
+            }
+        },
+    }
+    txt = etf_flow_engine.get_etf_regime_summary(mat)
+    assert "EM ±$8.50" in txt and "EM ±$20.00" in txt
+    assert "% used)" not in txt
+
+    desk_js = Path("web/static/js/desk.js").read_text(encoding="utf-8")
+    assert "(used ${Math.round(Number(ip.em_used_pct))}%" not in desk_js
+    assert "(used ${emUsed})" not in desk_js
+    assert "structBits.push(`EM ±$${Number(idx.em.dollar).toFixed(2)}`);" in desk_js

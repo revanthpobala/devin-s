@@ -1443,11 +1443,10 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
             sp = idx.get("swing_plan") or {}
             em = idx.get("em") or {}
             em_str = f" | EM ±${em['dollar']:.2f}" if em.get("priced") else ""
-            em_used = f" ({ip.get('em_used_pct'):.0f}% used)" if ip.get("em_used_pct") is not None else ""
             bias_str = f" | GEX bias: {ip['gex_bias']}" if ip.get("gex_bias") and ip["gex_bias"] != "UNKNOWN" else ""
             lines.append(
                 f"   Index Struct: VWAP {_f(idx.get('vwap'))} | OR {_f(idx.get('or_low'))}-{_f(idx.get('or_high'))}"
-                f" | PD {_f(idx.get('pdl'))}/{_f(idx.get('pdh'))} | RVOL {idx.get('rvol') or 'n/a'}x{em_str}{em_used}{bias_str}"
+                f" | PD {_f(idx.get('pdl'))}/{_f(idx.get('pdh'))} | RVOL {idx.get('rvol') or 'n/a'}x{em_str}{bias_str}"
                 f" | Gate: {gate.get('label', 'n/a')}"
             )
             stx = idx.get("structure") or {}
@@ -1528,11 +1527,10 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
                 c_ip = c_idx.get("intraday_plan") or {}
                 c_em = c_idx.get("em") or {}
                 c_em_str = f" | EM ±${c_em['dollar']:.2f}" if c_em.get("priced") else ""
-                c_em_used = f" ({c_ip.get('em_used_pct'):.0f}% used)" if c_ip.get("em_used_pct") is not None else ""
                 lines.append(
                     f"   Index Struct: OR {_cf(c_idx.get('or_low'))}-{_cf(c_idx.get('or_high'))}"
                     f" | PD {_cf(c_idx.get('pdl'))}/{_cf(c_idx.get('pdh'))} | VWAP/RVOL n/a (cash index)"
-                    f"{c_em_str}{c_em_used} | Gate: {c_gate.get('label', 'n/a')} | Intraday: {c_ip.get('state', 'n/a')}"
+                    f"{c_em_str} | Gate: {c_gate.get('label', 'n/a')} | Intraday: {c_ip.get('state', 'n/a')}"
                 )
                 c_cp = c_idx.get("condor_plan") or {}
                 if c_cp.get("state") in ("TRIGGERED", "ARMED"):

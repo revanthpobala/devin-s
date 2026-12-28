@@ -1857,7 +1857,7 @@ window.AppDesk = {
       + (vc.iv_hv_spread != null ? ` · IV-HV ${Number(vc.iv_hv_spread) >= 0 ? '+' : ''}${Number(vc.iv_hv_spread).toFixed(1)}pt` : '')
       + (vc.skew_25d_0dte != null ? ` · ${fdte} skew ${Number(vc.skew_25d_0dte) >= 0 ? '+' : ''}${Number(vc.skew_25d_0dte).toFixed(1)}pt` : '')
       + (vc.vix != null ? ` · VIX ${Number(vc.vix).toFixed(2)}` : '')
-      + (em.priced ? ` · EM ±$${Number(em.dollar).toFixed(2)}${emUsed ? ` (used ${emUsed})` : ''}` : '')
+      + (em.priced ? ` · EM ±$${Number(em.dollar).toFixed(2)}` : '')
       + (ip.flip_dist_pct != null ? ` · flip ${Number(ip.flip_dist_pct) > 0 ? '+' : ''}${Number(ip.flip_dist_pct).toFixed(1)}%` : '');
 
     const branchesHtml = (ip.setup_type === 'NEXT_SESSION' && Array.isArray(ip.branches) && ip.branches.length)
@@ -2162,7 +2162,7 @@ window.AppDesk = {
       }
       if (vc.vix != null) structBits.push(`VIX ${Number(vc.vix).toFixed(2)}`);
       if (idx && idx.em && idx.em.priced && idx.em.dollar != null) {
-        structBits.push(`EM ±$${Number(idx.em.dollar).toFixed(2)}${ip.em_used_pct != null ? ` (used ${Math.round(Number(ip.em_used_pct))}%)` : ''}`);
+        structBits.push(`EM ±$${Number(idx.em.dollar).toFixed(2)}`);
       }
       if (sp.sma200 != null) structBits.push(`SMA200 ${f2(sp.sma200)}`);
       if (sp.atr14 != null) structBits.push(`ATR14 $${Number(sp.atr14).toFixed(2)}`);

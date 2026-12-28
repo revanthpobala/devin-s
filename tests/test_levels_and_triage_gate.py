@@ -176,6 +176,46 @@ def test_daemon_dispatches_scrape_on_no_chart_data(alerts_db):
     upd_status.assert_not_called()
 
 
+def test_requeue_no_chart_data_only_resets_missing_and_daemon_rerates(tmp_path):
+    from src.ui.services.research_queue import _requeue_no_chart_data
+
+    db = tmp_path / "alerts.db"
+    today = get_eastern_date_str()
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            """CREATE TABLE alerts (
+            message_id TEXT PRIMARY KEY, date TEXT, timestamp TEXT, symbol TEXT, action TEXT,
+            strategy TEXT, raw_payload TEXT, status TEXT, llm_decision TEXT, routing_stage TEXT,
+            created_at TEXT)"""
+        )
+        rows = [
+            ("m-ncd", today, f"{today} 10:00:00", "AAA", "LONG", "Swing", "{}", "PROCESSED", "NO CHART DATA", None, today),
+            ("m-pass", today, f"{today} 10:00:00", "BBB", "LONG", "Swing", "{}", "PROCESSED", "🎯 PASS (8/10)", None, today),
+            ("m-watch", today, f"{today} 10:00:00", "CCC", "LONG", "Swing", "{}", "PROCESSED", "⏳ WATCH (6/10)", None, today),
+            ("m-cut", today, f"{today} 10:00:00", "DDD", "LONG", "Swing", "{}", "PROCESSED", "✂️ CUT (3/10)", None, today),
+        ]
+        conn.executemany("INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+
+    with patch("src.tracking.alert_db.DB_PATH", db):
+        for sym in ("AAA", "BBB", "CCC", "DDD"):
+            _requeue_no_chart_data(sym, today)
+
+    with sqlite3.connect(str(db)) as conn:
+        state = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT message_id, llm_decision, status FROM alerts")}
+    assert state["m-ncd"] == (None, "PENDING")
+    assert state["m-pass"] == ("🎯 PASS (8/10)", "PROCESSED")
+    assert state["m-watch"] == ("⏳ WATCH (6/10)", "PROCESSED")
+    assert state["m-cut"] == ("✂️ CUT (3/10)", "PROCESSED")
+
+    with patch("src.tracking.alert_db.DB_PATH", db), \
+         patch("src.tracking.auto_triage_daemon._data_window_gate", return_value=(True, [])), \
+         patch("src.tracking.auto_triage_daemon.evaluate_alert_payload", return_value={"llm_decision": "WATCH"}) as ev:
+        d = AutoTriageDaemon(batch_size=5)
+        d._process_batch()
+    assert [c.args[0]["message_id"] for c in ev.call_args_list] == ["m-ncd"]
+
+
 def test_deferred_zero_priced_options_plan_does_not_reject_share_plan():
     from src.logic.level_validation import validate_levels
 

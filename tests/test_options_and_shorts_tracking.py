@@ -908,8 +908,9 @@ def test_condor_lane_scores_from_settled_audit_rows_not_diverging_ledger(audit_d
 
 
 def test_spx_forward_lane_separated_from_spy(audit_db, tmp_path, monkeypatch):
-    """SPX rows bucket into their own 'SPX' lane without double-counting SPY, shadowing unrelated SPX rules,
-    overwriting same-day 0DTE+swing SPX condors, or dropping legacy rows missing 'rule'."""
+    """SPX rows bucket per rule as '<RULE>_SPX' so SPX+SPY never double-count and rules never blend,
+    and attach_measurement adds 'ETF proxy' for SPX regardless of source."""
+    from src.logic import index_trade_engine as eng
     from src.tracking import forward_log as fl
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -923,23 +924,31 @@ def test_spx_forward_lane_separated_from_spy(audit_db, tmp_path, monkeypatch):
               trade_structure=struct, status="TARGET_HIT", r_multiple=r)
     res_spx = fl._audit_condor_results()
     assert res_spx["INDEX_0DTE_CONDOR"] == {("SPY", "2026-11-30"): 0.5, ("QQQ", "2026-11-30"): -1.0}
-    assert res_spx["SPX"] == {
-        ("SPX", "2026-11-30", "INDEX_0DTE_CONDOR"): 0.8,
-        ("SPX", "2026-11-30", "INDEX_SWING_CONDOR"): 0.4,
-    }
+    assert res_spx["INDEX_0DTE_CONDOR_SPX"] == {("SPX", "2026-11-30"): 0.8}
+    assert res_spx["INDEX_SWING_CONDOR_SPX"] == {("SPX", "2026-11-30"): 0.4}
 
     monkeypatch.setenv("PYTEST_CURRENT_TEST", "x")
     f_path = tmp_path / "fwd_spx.json"
     monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
     monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
     monkeypatch.setattr(fl, "_audit_condor_results", lambda: res_spx)
-    # Legacy SPX row omits 'rule' — must still keep src_rule INDEX_0DTE_CONDOR and match audit key (not double-score).
     f_path.write_text('{"INDEX_0DTE_CONDOR": ['
                       '{"ticker": "SPY", "timestamp": "2026-11-30T09:00:00", "rule": "INDEX_0DTE_CONDOR", "data": {}},'
                       '{"ticker": "SPX", "timestamp": "2026-11-30T09:00:00", "data": {}}]}',
                       encoding="utf-8")
     assert fl.get_rule_forward_stats("INDEX_0DTE_CONDOR")["observations"] == 1
-    assert fl.get_rule_forward_stats("SPX")["observations"] == 1
+    assert fl.get_rule_forward_stats("INDEX_0DTE_CONDOR_SPX")["observations"] == 1
+    assert fl.get_rule_forward_stats("INDEX_SWING_CONDOR_SPX")["observations"] == 0
     lanes = fl.score_forward_lanes(write_output=False)["lanes"]
     assert lanes["INDEX_0DTE_CONDOR"]["scored_n"] == 2 and lanes["INDEX_0DTE_CONDOR"]["observations"] == 1
-    assert lanes["SPX"]["scored_n"] == 2 and lanes["SPX"]["observations"] == 1 and lanes["SPX"]["avg_r"] == 0.6
+    assert lanes["INDEX_0DTE_CONDOR_SPX"]["scored_n"] == 1 and lanes["INDEX_0DTE_CONDOR_SPX"]["avg_r"] == 0.8
+    assert lanes["INDEX_SWING_CONDOR_SPX"]["scored_n"] == 1 and lanes["INDEX_SWING_CONDOR_SPX"]["avg_r"] == 0.4
+
+    # attach_measurement must append 'ETF proxy' for SPX even when source is forward_lane_scorecard.
+    monkeypatch.setattr(fl, "get_lane_measurement", lambda rule: {
+        "status": "FORWARD_LOG", "badge": "FWD LOG · n=12/200", "source": "forward_lane_scorecard", "n": 12,
+    })
+    p = eng.attach_measurement({"rule": "INDEX_0DTE_CONDOR", "state": "ARMED"}, sym="SPX")
+    assert "ETF proxy" in p["measurement"]["badge"]
+    assert "Big-4 ETF proxy" in p["measurement"]["source"]
+    assert p["measurement"]["proxy_for"] == "SPX"

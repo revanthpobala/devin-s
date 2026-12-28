@@ -324,16 +324,20 @@ def get_rule_forward_stats(rule_name: str) -> Dict[str, Any]:
         try:
             ledger = json.loads(path.read_text(encoding="utf-8"))
             seen = set()
-            items = (
-                [o for obs_list in ledger.values() for o in (obs_list or []) if str(o.get("ticker") or "").upper().strip() == "SPX"]
-                if rule_name == "SPX"
-                else (ledger.get(rule_name) or [])
-            )
+            if rule_name.endswith("_SPX"):
+                base_rule = rule_name[:-4]
+                items = [
+                    o for o in (ledger.get(base_rule) or [])
+                    if str(o.get("ticker") or "").upper().strip() == "SPX"
+                ] + list(ledger.get(rule_name) or [])
+            else:
+                items = [
+                    o for o in (ledger.get(rule_name) or [])
+                    if str(o.get("ticker") or "").upper().strip() != "SPX"
+                ]
             for o in items:
                 tk = str(o.get("ticker") or "").upper().strip()
                 if not tk or (path == default_path and _is_test_ticker(tk)):
-                    continue
-                if rule_name != "SPX" and tk == "SPX":
                     continue
                 d = o.get("data") or {}
                 dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
@@ -760,9 +764,8 @@ def _audit_condor_results() -> Dict[str, Dict[tuple, float]]:
         tk_u = str(tk).upper()
         rule = str(struct).split("__", 1)[-1].upper()
         if rule in _AUDIT_CONDOR_RULES and str(status).upper() in _AUDIT_TERMINAL:
-            bucket = "SPX" if tk_u == "SPX" else rule
-            key = (tk_u, str(dt)[:10], rule) if tk_u == "SPX" else (tk_u, str(dt)[:10])
-            out.setdefault(bucket, {})[key] = float(r)
+            bucket = f"{rule}_SPX" if tk_u == "SPX" else rule
+            out.setdefault(bucket, {})[(tk_u, str(dt)[:10])] = float(r)
     return out
 
 
@@ -838,18 +841,19 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             return None
         return df
 
-    # 1. Grade forward_log_ledger rules (bucket SPX separately so SPX+SPY on the same day never double-count)
+    # 1. Grade forward_log_ledger rules (bucket SPX per rule as <RULE>_SPX so SPX+SPY never double-count)
     lanes_out: Dict[str, Any] = {}
     audit_r = _audit_condor_results()
     grouped_ledger: Dict[str, List[tuple]] = {}
     for src_rule, obs_list in ledger.items():
-        if src_rule == "SPX":
+        if src_rule.endswith("_SPX"):
+            base_rule = src_rule[:-4]
             for o in (obs_list or []):
-                grouped_ledger.setdefault("SPX", []).append((str(o.get("rule") or "SPX").upper(), o))
+                grouped_ledger.setdefault(src_rule, []).append((str(o.get("rule") or base_rule).upper(), o))
             continue
         for o in (obs_list or []):
             tk_o = str(o.get("ticker") or "").upper().strip()
-            target = "SPX" if tk_o == "SPX" else src_rule
+            target = f"{src_rule}_SPX" if tk_o == "SPX" else src_rule
             grouped_ledger.setdefault(target, []).append((str(o.get("rule") or src_rule).upper(), o))
         grouped_ledger.setdefault(src_rule, [])
     for _cr, _vals in audit_r.items():
@@ -868,12 +872,10 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             tk = str(o.get("ticker") or "").upper().strip()
             d = o.get("data") or {}
             dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
-            dedup_key = (orig_rule, tk, dt) if rule_name == "SPX" else (tk, dt)
-            if not tk or len(dt) != 10 or dedup_key in seen:
+            if not tk or len(dt) != 10 or (tk, dt) in seen:
                 continue
-            seen.add(dedup_key)
-            audit_key = (tk, dt, orig_rule) if rule_name == "SPX" else (tk, dt)
-            if audit_key in audit_keys:
+            seen.add((tk, dt))
+            if (tk, dt) in audit_keys:
                 continue
             if orig_rule == "OPTIONS_FLOW_0DTE":
                 r_v = _score_flow_0dte(tk, d)

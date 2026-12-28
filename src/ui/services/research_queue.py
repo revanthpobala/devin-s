@@ -1076,6 +1076,23 @@ def _detect_stage_detail(line: str) -> Optional[str]:
     return None
 
 
+def _requeue_no_chart_data(ticker: str, date_str: str) -> None:
+    """Reset 'NO CHART DATA' alerts for ticker+date to PENDING so AutoTriageDaemon re-rates them."""
+    import sqlite3
+    from src.tracking import alert_db as _adb
+
+    try:
+        with sqlite3.connect(str(_adb.DB_PATH), timeout=10.0) as conn:
+            conn.execute(
+                "UPDATE alerts SET llm_decision = NULL, status = 'PENDING' "
+                "WHERE UPPER(symbol) = ? AND date = ? AND llm_decision = 'NO CHART DATA'",
+                (ticker.strip().upper(), date_str.strip()),
+            )
+            conn.commit()
+    except sqlite3.Error as e:
+        logger.debug(f"Requeue NO CHART DATA skipped for {ticker} ({date_str}): {e}")
+
+
 def run_research_worker(
     job_id: str,
     ticker: str,
@@ -1254,9 +1271,8 @@ def run_research_worker(
         # Dedicated Branch: mode == "local_only" (Fast Alert Triage Gate)
         if mode == "local_only":
             t_date = date.strip() if (date and date.strip()) else datetime.now().strftime("%Y-%m-%d")
-            from src.data.datawindow_loader import find_datawindow_paths
-            dw_cands = find_datawindow_paths(ticker_u, t_date)
-            dw_check = any(p.exists() for p in dw_cands)
+            from src.tracking.alert_evaluator import _load_recent_datawindow
+            dw_check = _load_recent_datawindow(ticker_u, t_date, max_sessions=5) is not None
             if not dw_check or force:
                 with get_db() as conn:
                     conn.cursor().execute(
@@ -1269,6 +1285,7 @@ def run_research_worker(
                 if force:
                     cmd.append("--force")
                 _run_subproc(cmd, "Scrape phase")
+                _requeue_no_chart_data(ticker_u, t_date)
 
             with get_db() as conn:
                 conn.cursor().execute(
@@ -1351,6 +1368,8 @@ def run_research_worker(
             if force:
                 cmd.append("--force")
             _run_subproc(cmd, "Scrape phase")
+            from src.tracking.alert_db import get_eastern_date_str
+            _requeue_no_chart_data(ticker_u, date.strip() if (date and date.strip()) else get_eastern_date_str())
 
         # Step 1b: Triage pass for mode in ("full", "scrape_deep")
         proceed_to_deep = True
