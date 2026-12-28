@@ -395,10 +395,16 @@ def check_portfolio(date: str) -> None:
         _emit(ev)
 
 
+def check_spy_daily_dip() -> None:
+    from src.tracking import spy_daily_dip
+
+    spy_daily_dip.check_and_notify(emit_fn=_emit)
+
+
 def run_cycle() -> None:
     date = datetime.now(ZoneInfo("America/Denver")).strftime("%Y-%m-%d")
     for name, fn in (("positions", check_positions), ("portfolio", lambda: check_portfolio(date)),
-                     ("levels", check_watch_alerts), ("setups", lambda: check_setups(date)), ("rsi2", lambda: check_rsi2(date)), ("drift", lambda: check_drift(date)),
+                     ("levels", check_watch_alerts), ("setups", lambda: check_setups(date)), ("rsi2", lambda: check_rsi2(date)), ("spy_daily_dip", check_spy_daily_dip), ("drift", lambda: check_drift(date)),
                      ("catalysts", lambda: check_catalysts(date)), ("macro", lambda: check_macro(date)), ("spreads", lambda: check_spreads(date)), ("movers", lambda: check_movers(date)), ("agent", lambda: start_agent(date)), ("digest", lambda: check_digest(date)), ("trust", lambda: check_trust(date))):
         t0 = time.time()
         try:
