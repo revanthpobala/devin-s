@@ -262,12 +262,11 @@ def test_position_monitor_catastrophic_breaker_uses_atr_stop_distance(tmp_path, 
 
 
 def test_position_monitor_autonomous_profit_locking_trailing_stop(tmp_path, monkeypatch):
-    """Target hit -> 50% scale and the stop ratchets to BE+.
+    """+1.0R / target hit -> 50% scale, BE lock, and runner trail at 65% of peak once peak >= 2.0x ATR.
 
-    The BE buffer is max($0.05, 0.1 x ATR). This assertion used to be
-    `stop in (100.0, 100.05, 100.24) or stop >= 100.0` -- a vacuous clause that accepted any stop
-    at or above break-even, over a live ATR that had already produced three different values.
-    Pinned to ATR 0.40 the buffer is the $0.05 floor, so the expected stop is exact.
+    With entry 100, stop 99 (1R = $1.00), target 102, price 102.50 (+2.5R), and ATR pinned to 0.40:
+    +1.0R triggers the 50% scale & BE lock, then peak $2.50 >= 2.0 x 0.40 immediately trails the
+    runner stop to entry + 0.65 x 2.50 = 101.62 (banker's rounding of 101.625).
     """
     fake_positions = tmp_path / "positions.json"
     fake_now = datetime(2026, 9, 17, 10, 15, tzinfo=ZoneInfo("America/New_York"))
@@ -293,10 +292,11 @@ def test_position_monitor_autonomous_profit_locking_trailing_stop(tmp_path, monk
 
         state = position_state.load_state()
         assert "AMD" in state
-        assert state["AMD"]["be_locked"] is True, "a target hit must lock break-even"
-        assert state["AMD"]["stop"] == 100.05, \
-            "max($0.05, 0.1 x 0.40) -> the $0.05 floor, and never below entry"
-        assert any(k in state["AMD"]["last_eval"] for k in ("Break-Even", "BE+", "Target hit"))
+        assert state["AMD"]["be_locked"] is True, "+1.0R / target hit must lock break-even"
+        assert state["AMD"]["scaled_at_t1"] is True
+        assert state["AMD"]["stop"] == 101.62, \
+            "peak $2.50 >= 2.0 x 0.40 ATR -> runner lock at 100.0 + 0.65 * 2.50 = 101.62"
+        assert "Runner profit locked" in state["AMD"]["last_eval"]
 
 
 def test_runner_trail_scales_with_atr_not_the_flat_buffer(tmp_path, monkeypatch):
@@ -348,13 +348,7 @@ def test_position_monitor_autonomous_stop_breach_close(tmp_path, monkeypatch):
 
 
 def test_position_monitor_early_gain_traction_breakeven_ratchet(tmp_path):
-    """Test that a trade achieving +$100 unrealized gain (or 0.5R) ratchets stop to BE+ 0.05 immediately.
-
-    The BE buffer is max($0.05, 0.1 x ATR), and the ATR came from a LIVE Schwab intraday call.
-    With ATR pinned at 0.30 the buffer is the $0.05 floor, which is what this asserts. Unpinned,
-    the test passed only while NVDA's real intraday ATR happened to sit below $0.70 and started
-    failing as soon as it did -- a unit test silently gated on live market data.
-    """
+    """Under the +1.0R rule, +0.5 ATR must NOT lock BE early; +1.0R scales 50% and sets BE+ floor."""
     fake_positions = tmp_path / "positions.json"
     fake_now = datetime(2026, 9, 17, 10, 15, tzinfo=ZoneInfo("America/New_York"))
     with patch.object(position_state, "POSITIONS_FILE", fake_positions), \
@@ -372,37 +366,67 @@ def test_position_monitor_early_gain_traction_breakeven_ratchet(tmp_path):
         monitor = PositionMonitor("NVDA", poll_interval=1)
         monitor._eval_playbook = MagicMock(return_value="Hold")
 
-        # Price climbs to 501.50 (+1.50 = +$150 unrealized gain, before target 508.0)
+        # Price climbs to 501.50 (+1.50 = +0.375R, well above +0.5 ATR = 0.15) -> must NOT lock yet
         with patch("src.tracking.position_monitor.get_current_price", return_value=501.50), \
              patch("src.clients.schwab_client.calculate_intraday_atr", return_value=0.30):
             monitor._tick()
 
         state = position_state.load_state()
         assert "NVDA" in state
-        assert state["NVDA"]["be_locked"] is True
-        assert state["NVDA"]["stop"] == 500.05, "max($0.05, 0.1 x 0.30) -> the $0.05 floor"
-        assert "Gain traction" in state["NVDA"]["last_eval"]
+        assert state["NVDA"]["be_locked"] is False
+        assert state["NVDA"]["scaled_at_t1"] is False
+        assert state["NVDA"]["stop"] == 496.0
+
+        # At +1.0R with 1R ($0.50) < 2.0 x ATR ($0.60), BE+ uses the $0.05 floor (not runner trail)
+        position_state.open_position(
+            "AAPL",
+            side="LONG",
+            strategy="Intraday",
+            entry_price=500.0,
+            stop=499.50,
+            target=508.0,
+        )
+        monitor_aapl = PositionMonitor("AAPL", poll_interval=1)
+        monitor_aapl._eval_playbook = MagicMock(return_value="Hold")
+        with patch("src.tracking.position_monitor.get_current_price", return_value=500.50), \
+             patch("src.clients.schwab_client.calculate_intraday_atr", return_value=0.30):
+            monitor_aapl._tick()
+
+        state = position_state.load_state()
+        assert state["AAPL"]["be_locked"] is True
+        assert state["AAPL"]["scaled_at_t1"] is True
+        assert state["AAPL"]["stop"] == 500.05, "max($0.05, 0.1 x 0.30) -> the $0.05 floor"
+        assert "+1.0R reached" in state["AAPL"]["last_eval"]
 
 
 def test_be_buffer_uses_the_atr_floor_when_atr_is_wide(tmp_path):
-    """0.1 x ATR above $0.50 must win over the flat $0.05 -- the rule is a max(), not a constant."""
+    """0.1 x ATR above $0.50 must win over the flat $0.05 once +1.0R is reached."""
     fake_positions = tmp_path / "positions.json"
     fake_now = datetime(2026, 9, 17, 10, 15, tzinfo=ZoneInfo("America/New_York"))
     with patch.object(position_state, "POSITIONS_FILE", fake_positions), \
          patch("src.tracking.alert_db.get_eastern_now", return_value=fake_now):
+        # 1R = $1.00 < 2.0 x ATR ($1.60), so BE+ buffer (not runner trail) sets the stop.
         position_state.open_position(
             "NVDA", side="LONG", strategy="Intraday",
-            entry_price=500.0, stop=496.0, target=508.0,
+            entry_price=500.0, stop=499.0, target=508.0,
         )
         monitor = PositionMonitor("NVDA", poll_interval=1)
         monitor._eval_playbook = MagicMock(return_value="Hold")
 
-        with patch("src.tracking.position_monitor.get_current_price", return_value=501.50), \
+        # Below +1.0R (+0.50 < 1.00) -> no BE lock yet
+        with patch("src.tracking.position_monitor.get_current_price", return_value=500.50), \
+             patch("src.clients.schwab_client.calculate_intraday_atr", return_value=0.80):
+            monitor._tick()
+        assert position_state.load_state()["NVDA"]["be_locked"] is False
+
+        # At +1.0R -> 50% scale and BE+ = entry + 0.1 x 0.80 = 500.08
+        with patch("src.tracking.position_monitor.get_current_price", return_value=501.00), \
              patch("src.clients.schwab_client.calculate_intraday_atr", return_value=0.80):
             monitor._tick()
 
         state = position_state.load_state()
         assert state["NVDA"]["be_locked"] is True
+        assert state["NVDA"]["scaled_at_t1"] is True
         assert state["NVDA"]["stop"] == 500.08, "0.1 x 0.80 = 0.08, above the $0.05 floor"
 
 

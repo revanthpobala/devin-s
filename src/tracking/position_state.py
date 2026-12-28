@@ -336,6 +336,10 @@ def close_position(ticker: str, exit_price: float | None = None, exit_reason: st
             debit=float(rec.get("debit")) if rec.get("debit") is not None else None,
             dollar_pnl=total_pnl if rec.get("instrument_type") == "OPTION" else None,
         )
+        plan_risk = float(rec.get("plan_risk") or 0)
+        qty = float(rec.get("quantity") or 0)
+        if plan_risk > 0 and qty > 0 and rec.get("instrument_type") != "OPTION":
+            exit_r = round(total_pnl / (qty * mult * plan_risk), 4)
         rec["exit_r"] = exit_r
 
         # Same verdict vocabulary the watch daemon writes, so the trades/watchlist badges

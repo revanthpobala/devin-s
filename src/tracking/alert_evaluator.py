@@ -128,6 +128,75 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _load_recent_datawindow(symbol: str, today_str: str, max_sessions: int = 5) -> Optional[Dict[str, Any]]:
+    """Load the newest Data Window for `symbol` from the last `max_sessions` trading sessions."""
+    from datetime import date as _date
+    from src.data.datawindow_loader import (
+        _exact_date_datawindow_paths,
+        _extract_dw_bar_date,
+        _normalize_dw,
+        _parse_dw_file,
+    )
+    from src.utils.market_calendar import is_trading_day, trading_days_between
+
+    today_d = _date.fromisoformat(today_str)
+    sessions: List[str] = []
+    cur = today_d
+    for _ in range(max_sessions * 3 + 7):
+        if is_trading_day(cur):
+            sessions.append(cur.isoformat())
+            if len(sessions) >= max_sessions:
+                break
+        cur = _date.fromordinal(cur.toordinal() - 1)
+    if today_str not in sessions:
+        sessions.insert(0, today_str)
+
+    best: Optional[Tuple[Tuple[str, float], Dict[str, Any]]] = None
+    for d_str in sessions:
+        if best is not None and d_str < best[0][0]:
+            break
+        candidates = _exact_date_datawindow_paths(symbol, d_str)
+        # Prefer JSON over CSV (csv_to_datawindow can hit external APIs / yfinance); skip CSV if sibling JSON exists.
+        seen_dirs: set[Path] = set()
+        for p in candidates:
+            if not p.exists():
+                continue
+            if p.suffix.lower() == ".json":
+                seen_dirs.add(p.parent)
+            elif p.suffix.lower() == ".csv" and (p.parent in seen_dirs or (p.parent / f"{symbol}_datawindow.json").exists()):
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            if best is not None and d_str == best[0][0] and mtime <= best[0][1]:
+                continue
+            dw = _parse_dw_file(p, symbol)
+            if not dw:
+                continue
+            dw_date = _extract_dw_bar_date(dw) or d_str
+            try:
+                dw_d = _date.fromisoformat(dw_date)
+            except ValueError:
+                continue
+            if dw_d > today_d or trading_days_between(dw_d, today_d) >= max_sessions:
+                continue
+            key = (dw_date, mtime)
+            if best is None or key > best[0]:
+                dw = _normalize_dw(dw, symbol, d_str)
+                dw["_dw_date"] = dw_date
+                best = (key, dw)
+    return best[1] if best is not None else None
+
+
+def _pick_dw(dw: Dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        v = dw.get(k)
+        if v not in (None, ""):
+            return v
+    return None
+
+
 def _load_gem(filename: str) -> str:
     gem_path = config.BASE_DIR / "gems" / filename
     if gem_path.exists():
@@ -677,6 +746,25 @@ def evaluate_alert_payload(
 
     current_time_et = get_eastern_now().strftime("%I:%M %p ET")
 
+    # For non-Intraday alerts, verify a recent Data Window exists BEFORE live API / LLM calls.
+    scraped_dw: Optional[Dict[str, Any]] = None
+    if strategy != "Intraday":
+        today_str = get_eastern_now().strftime("%Y-%m-%d")
+        scraped_dw = _load_recent_datawindow(symbol, today_str, max_sessions=5)
+        if not scraped_dw:
+            decision = "NO CHART DATA"
+            if message_id:
+                update_alert_llm(message_id, decision, "", status="PROCESSED")
+            return {
+                "symbol": symbol,
+                "strategy": strategy,
+                "triage": "",
+                "llm_decision": decision,
+                "llm_playbook": "",
+                "skipped": True,
+                "status": "PROCESSED",
+            }
+
     # Fetch live broker data (Tastytrade, Alpaca/Web news, options) in parallel/seconds
     live_ctx = build_live_market_context(symbol)
 
@@ -913,22 +1001,29 @@ Apply the revanth-0dte.md rules card to this alert and return your GO/NO-GO deci
         "today": get_eastern_now().strftime("%Y-%m-%d"),
     }
 
-    # Optional enrichment: load scraped datawindow if artifacts exist
-    try:
-        today_str = get_eastern_now().strftime("%Y-%m-%d")
-        dw_file = config.DATA_DIR / "raw" / today_str / symbol / f"{symbol}_datawindow.json"
-        if dw_file.exists():
-            with open(dw_file, "r", encoding="utf-8") as f:
-                scraped_dw = json.load(f)
-            triage_context["scraped_datawindow"] = {
-                "poc": scraped_dw.get("poc"),
-                "vah": scraped_dw.get("vah"),
-                "val": scraped_dw.get("val"),
-                "ma200": scraped_dw.get("ma200"),
-                "rvol": scraped_dw.get("rvol"),
-            }
-    except Exception as e_dw:
-        logger.debug(f"Optional scraped datawindow check bypassed for {symbol}: {e_dw}")
+    # Enrich context with the Data Window loaded before live API / LLM calls.
+    dw_pfx = "Short" if _action_side(action) == "SHORT" else "Long"
+    dw_pfx_l = dw_pfx.lower()
+    triage_context["scraped_datawindow"] = {
+        "date": scraped_dw.get("_dw_date"),
+        "stage": _pick_dw(scraped_dw, "_weinstein_stage", "stage"),
+        "entry_zone": {
+            "low": _pick_dw(scraped_dw, f"{dw_pfx} Entry Zone Bot", f"{dw_pfx_l}_entry_zone_bot"),
+            "high": _pick_dw(scraped_dw, f"{dw_pfx} Entry Zone Top", f"{dw_pfx_l}_entry_zone_top"),
+        },
+        "stop": _pick_dw(scraped_dw, f"{dw_pfx} Stop Loss", f"{dw_pfx_l}_stop_loss", "stop_loss", "tactical_stop"),
+        "target": _pick_dw(scraped_dw, f"{dw_pfx} Target", f"{dw_pfx_l}_target", "target_1", "target"),
+        "rr": (
+            _pick_dw(scraped_dw, "Long RR At Market", "long_rr_at_market")
+            if dw_pfx == "Long"
+            else _pick_dw(scraped_dw, "Short RR At Market", "short_rr_at_market")
+        ),
+        "poc": _pick_dw(scraped_dw, "POC", "VP POC", "poc"),
+        "vah": _pick_dw(scraped_dw, "VAH", "VP VAH", "vah"),
+        "val": _pick_dw(scraped_dw, "VAL", "VP VAL", "val"),
+        "ma200": _pick_dw(scraped_dw, "MA 200 Slow", "sma200", "ma200"),
+        "rvol": _pick_dw(scraped_dw, "RVOL Vs Avg", "rvol"),
+    }
 
     user_prompt = f"""Incoming Market Alert (Scraping-Independent Live Context):
 {json.dumps(triage_context, indent=2)}

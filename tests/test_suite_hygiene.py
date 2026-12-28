@@ -132,7 +132,7 @@ def test_the_specific_known_vacuous_assertion_is_gone():
     """Pin the exact regression: a trailing-stop assert that could not fail."""
     code = "".join(ln for _, ln in _code_lines("test_exit_veto_engine.py"))
     assert "in (100.0, 100.05, 100.24) or" not in code
-    assert "== 100.05" in code and "== 100.24" in code, (
+    assert "== 101.62" in code and "== 100.24" in code, (
         "the trailing-stop tests should now assert the exact value at a pinned ATR"
     )
 

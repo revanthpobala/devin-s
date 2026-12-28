@@ -77,20 +77,101 @@ def test_evaluate_alert_payload_daily_mocked(temp_db):
     })
 
     with patch.object(alert_db, "DB_PATH", temp_db), \
+         patch("src.tracking.alert_evaluator._load_recent_datawindow", return_value={"_dw_date": "2026-09-10", "_weinstein_stage": 5, "Long Entry Zone Bot": 360.0, "Long Entry Zone Top": 365.0, "Long Stop Loss": 340.0, "Long Target": 400.0, "Long RR At Market": 1.31}), \
          patch("src.tracking.alert_evaluator.build_live_market_context", return_value={"volatility": {}, "news": [], "options_snippet": "", "expected_earnings": None}), \
-         patch("src.tracking.alert_evaluator.query_local_llm", return_value=mock_llm_resp):
+         patch("src.tracking.alert_evaluator.query_local_llm", return_value=mock_llm_resp) as mock_llm:
         
         res = evaluate_alert_payload(alert, use_tools=False)
         assert res["triage"] == "WATCH"
         assert res["conviction"] == 6
         assert "WATCH (6/10)" in res["llm_decision"]
         assert "Stage 5 is a trap" in res["llm_playbook"]
+        sent_prompt = mock_llm.call_args.kwargs["user_prompt"]
+        assert '"date": "2026-09-10"' in sent_prompt
+        assert '"stage": 5' in sent_prompt
+        assert '"stop": 340.0' in sent_prompt
+        assert '"target": 400.0' in sent_prompt
+        assert '"rr": 1.31' in sent_prompt
 
         # Check DB update
         alerts = alert_db.get_alerts_for_date("2026-09-10")
         assert len(alerts) == 1
         assert "WATCH (6/10)" in alerts[0]["llm_decision"]
         assert alerts[0]["status"] == "PROCESSED"
+
+
+def test_evaluate_alert_payload_daily_uses_newest_last_5_sessions_and_skips_when_missing(temp_db, tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src import config
+
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    fake_now = datetime(2026, 12, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+
+    # 2026-12-28 folder is empty; newest DW is from 2026-12-24 (1 session back, skipping Dec 25 holiday).
+    dw_dir = tmp_path / "data" / "raw" / "2026-12-24" / "MSFT"
+    dw_dir.mkdir(parents=True)
+    (dw_dir / "MSFT_datawindow.json").write_text(json.dumps({
+        "bar_date": "2026-12-24",
+        "close": 500.0,
+        "_weinstein_stage": 2,
+        "Long Entry Zone Bot": 495.0,
+        "Long Entry Zone Top": 502.0,
+        "Long Stop Loss": 490.0,
+        "Long Target": 525.0,
+        "Long RR At Market": 2.5,
+        "POC": 498.0,
+        "VAH": 510.0,
+        "VAL": 488.0,
+        "MA 200 Slow": 460.0,
+        "RVOL Vs Avg": 1.4,
+    }), encoding="utf-8")
+
+    # 6 sessions back (2026-12-18) must be ignored as too old.
+    old_dir = tmp_path / "data" / "raw" / "2026-12-18" / "OLDCO"
+    old_dir.mkdir(parents=True)
+    (old_dir / "OLDCO_datawindow.json").write_text(json.dumps({
+        "bar_date": "2026-12-18",
+        "close": 100.0,
+        "_weinstein_stage": 1,
+    }), encoding="utf-8")
+
+    a_msft = {"message_id": "m-msft-dw", "timestamp": "2026-12-28 10:00:00", "symbol": "MSFT", "action": "LONG", "strategy": "Daily"}
+    a_old = {"message_id": "m-old-dw", "timestamp": "2026-12-28 10:00:00", "symbol": "OLDCO", "action": "LONG", "strategy": "Daily"}
+    alert_db.record_alert(a_msft)
+    alert_db.record_alert(a_old)
+
+    mock_llm_resp = json.dumps({"triage": "WATCH", "conviction": 6, "ponytail_critique": "ok", "tactical_stop": 490.0, "target_1": 525.0})
+    with patch.object(alert_db, "DB_PATH", temp_db), \
+         patch("src.tracking.alert_evaluator.get_eastern_now", return_value=fake_now), \
+         patch("src.tracking.alert_evaluator.build_live_market_context", return_value={"volatility": {}, "news": [], "options_snippet": "", "expected_earnings": None}), \
+         patch("src.tracking.alert_evaluator.query_local_llm", return_value=mock_llm_resp) as mock_llm:
+        r_msft = evaluate_alert_payload(a_msft, use_tools=False)
+        assert r_msft["triage"] == "WATCH"
+        prompt_text = mock_llm.call_args.kwargs["user_prompt"]
+        assert '"date": "2026-12-24"' in prompt_text
+        assert '"stage": 2' in prompt_text
+        assert '"low": 495.0' in prompt_text and '"high": 502.0' in prompt_text
+        assert '"stop": 490.0' in prompt_text and '"target": 525.0' in prompt_text
+        assert '"rr": 2.5' in prompt_text
+
+        mock_llm.reset_mock()
+        with patch("src.tracking.alert_evaluator.build_live_market_context", side_effect=AssertionError("should skip live context when no chart data")):
+            r_old = evaluate_alert_payload(a_old, use_tools=False)
+        mock_llm.assert_not_called()
+        assert r_old["llm_decision"] == "NO CHART DATA"
+        assert r_old["skipped"] is True
+
+        # Sibling CSV must never be parsed (avoids yfinance calls) when JSON exists.
+        (dw_dir / "MSFT_datawindow.csv").write_text("bad,csv\n1,2\n", encoding="utf-8")
+        with patch("src.data.csv_adapter.csv_to_datawindow", side_effect=AssertionError("should skip CSV when JSON exists")):
+            mock_llm.reset_mock()
+            r_msft2 = evaluate_alert_payload(a_msft, use_tools=False)
+            assert r_msft2["triage"] == "WATCH"
+
+        rows = {x["message_id"]: x for x in alert_db.get_alerts_for_date("2026-12-28")}
+        assert rows["m-old-dw"]["llm_decision"] == "NO CHART DATA"
+        assert rows["m-old-dw"]["status"] == "PROCESSED"
 
 
 # =====================================================================================

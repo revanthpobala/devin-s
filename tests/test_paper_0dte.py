@@ -735,3 +735,49 @@ def test_full_session_1m_always_late_matches_ontime_for_early_pre_entry(tmp_path
     assert len(_paper_rows(tmp_path / "late.db")) == 3
     assert real_step is not None
 
+
+def test_daily_context_uses_week_ending_dec25_after_friday_holiday():
+    """With daily bars ending Thu 2026-12-24 and session Mon 2026-12-28, wbull must reflect week ending Dec 25."""
+    # Build 260 weekday closes ending 2026-12-24 where the prior week (ending Dec 18) is NOT wbull,
+    # and the final bar (Dec 24 -> W-FRI bucket Dec 25) jumps sharply so week ending Dec 25 IS wbull.
+    idx = pd.bdate_range(end="2026-12-24", periods=260)
+    # Gently rising series so w30 > w30.shift(3), keep Dec 18 below w30, then spike Dec 24 far above w30
+    closes = [100.0 + 0.02 * i for i in range(len(idx))]
+    # Push Dec 18 week down below its 30w MA while keeping w30 rising (> w30.shift(3))
+    for i in range(len(idx) - 6, len(idx) - 1):
+        closes[i] = 90.0
+    closes[-1] = 130.0  # Thu Dec 24 close -> W-FRI 2026-12-25 closes at 130.0
+    daily = pd.DataFrame(
+        {"open": closes, "high": closes, "low": closes, "close": closes, "volume": 1_000_000.0},
+        index=idx,
+    )
+
+    # Sanity check: Dec 18 week is False, Dec 25 week is True
+    w = daily.close.resample("W-FRI").last()
+    w30 = w.rolling(30).mean()
+    assert bool((w.iloc[-2] > w30.iloc[-2]) and (w30.iloc[-2] > w30.iloc[-5])) is False
+    assert bool((w.iloc[-1] > w30.iloc[-1]) and (w30.iloc[-1] > w30.iloc[-4])) is True
+
+    ctx_no_session = intraday_engine.daily_context(daily)
+    assert ctx_no_session.index[-1] == pd.Timestamp("2026-12-25")
+    assert bool(ctx_no_session["wbull"].iloc[-1]) is False  # old bug: picked Dec 18 week
+
+    session_ts = pd.Timestamp("2026-12-28 09:30:00", tz=ET)
+    ctx_mon = intraday_engine.daily_context(daily, session=session_ts)
+    assert ctx_mon.index[-1] == pd.Timestamp("2026-12-28")
+    assert bool(ctx_mon["wbull"].loc[pd.Timestamp("2026-12-28")]) is True
+
+    # Verify signals() passes bars5.index[-1] to daily_context
+    seen_sessions = []
+    real_dc = intraday_engine.daily_context
+    try:
+        intraday_engine.daily_context = lambda d, session=None: (seen_sessions.append(session), real_dc(d, session))[1]
+        bars5 = pd.DataFrame(
+            {"open": [130.0], "high": [131.0], "low": [129.0], "close": [130.5], "volume": [1000.0]},
+            index=pd.DatetimeIndex([session_ts]),
+        )
+        intraday_engine.signals(bars5, daily)
+    finally:
+        intraday_engine.daily_context = real_dc
+    assert seen_sessions == [session_ts]
+

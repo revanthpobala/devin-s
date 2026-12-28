@@ -58,7 +58,7 @@ def _linreg(n):
     return 1 / n + x * x[-1] / (x**2).sum()
 
 
-def daily_context(daily: pd.DataFrame) -> pd.DataFrame:
+def daily_context(daily: pd.DataFrame, session=None) -> pd.DataFrame:
     """Values known before each session opens, indexed by session date."""
     c = daily.close
     e50, s200 = c.ewm(span=50, adjust=False).mean(), c.rolling(200).mean()
@@ -69,7 +69,10 @@ def daily_context(daily: pd.DataFrame) -> pd.DataFrame:
     w = c.resample("W-FRI").last()
     w30 = w.rolling(30).mean()
     week = ((w > w30) & (w30 > w30.shift(3))).astype(float).shift()
-    nxt = daily.index.append(pd.DatetimeIndex([daily.index[-1] + pd.offsets.BDay()]))
+    nxt = daily.index[-1] + pd.offsets.BDay()
+    if session is not None:
+        nxt = max(nxt, pd.Timestamp(session).tz_localize(None).normalize())
+    nxt = daily.index.append(pd.DatetimeIndex([nxt]))
     out = pd.DataFrame({
         "bull": ((c > e50) & (e50 > s200)).astype(float),
         "bear": ((c < e50) & (e50 < s200)).astype(float),
@@ -229,7 +232,7 @@ def step(state, r):
 
 def signals(bars5: pd.DataFrame, daily: pd.DataFrame, bars1: pd.DataFrame | None = None, cutoff: int = ENTRY_MINUTES) -> list[dict]:
     """First ENTRY per day (5m close) and, with 1m bars, the first EARLY per day (checked after each full minute)."""
-    ctx = daily_context(daily)
+    ctx = daily_context(daily, bars5.index[-1])
     full = features(bars5, bars5, ctx)
     part = {}
     if bars1 is not None:

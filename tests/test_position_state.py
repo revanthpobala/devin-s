@@ -101,3 +101,70 @@ def test_eod_flatten_no_force_skips_today_intraday(tmp_path):
         closed = position_state.flatten_eod_intraday_positions(force=False)
         assert [c["ticker"] for c in closed] == ["AMD"]
 
+
+def test_close_position_uses_plan_risk_including_partial_scale(tmp_path):
+    """Matches Dec 28 COST live case: alert 1057.91, stop 1056.75 (plan_risk=1.16), fill 1056.96."""
+    fake_positions = tmp_path / "positions.json"
+    with patch.object(position_state, "POSITIONS_FILE", fake_positions):
+        position_state.open_position(
+            "COST",
+            side="LONG",
+            strategy="Intraday",
+            entry_price=1056.96,
+            stop=1056.75,
+            target=1059.75,
+            alert_price=1057.91,
+            quantity=240.0,
+            plan_risk=1.16,
+        )
+        position_state.scale_position("COST", scale_pct=0.5, fill_price=1058.2768)
+        closed = position_state.close_position("COST", exit_price=1056.99)
+        assert closed is not None
+        # Total PnL = (1058.2768-1056.96)*120 + (1056.99-1056.96)*120 = 158.02 + 3.60 = 161.62
+        expected_r = round(closed["net_pnl"] / (240.0 * 1 * 1.16), 4)
+        assert closed["exit_r"] == expected_r
+        assert 0.57 < closed["exit_r"] < 0.59
+
+
+def test_position_monitor_passes_plan_risk_and_uses_it_in_tick(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from unittest.mock import MagicMock
+    from src.tracking.position_monitor import PositionManager, PositionMonitor
+    import src.clients.schwab_client as schwab_client
+
+    fake_positions = tmp_path / "positions.json"
+    fake_now = datetime(2026, 12, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    monkeypatch.setattr(schwab_client, "calculate_intraday_atr", lambda ticker: 1.0)
+    with patch.object(position_state, "POSITIONS_FILE", fake_positions), \
+         patch("src.tracking.alert_db.get_eastern_now", return_value=fake_now), \
+         patch("src.tracking.position_monitor.get_current_price", return_value=1056.96):
+        mgr = PositionManager(poll_interval=10)
+        mgr._ensure_monitor = MagicMock()
+        mgr._handle_alert({
+            "symbol": "COST",
+            "strategy": "Intraday",
+            "action": "ENTER_CALLS",
+            "side": "LONG",
+            "grade": "A",
+            "score": 90,
+            "entry_px": 1057.91,
+            "entry_stop": 1056.75,
+            "entry_t1": 1059.75,
+        })
+        rec = position_state.load_state()["COST"]
+        assert abs(rec["plan_risk"] - 1.16) < 1e-6
+
+        # Gain of +0.50 beats fill-stop (0.21) but is below plan_risk (1.16) -> must NOT lock BE yet
+        mon = PositionMonitor("COST", poll_interval=1)
+        mon._eval_playbook = MagicMock(return_value="Hold")
+        with patch("src.tracking.position_monitor.get_current_price", return_value=1057.46):
+            mon._tick()
+        assert position_state.load_state()["COST"]["be_locked"] is False
+
+        # Gain of +1.17 (strictly clearing 1.16 plan_risk without float rounding ambiguity) -> scales 50% and locks BE+
+        with patch("src.tracking.position_monitor.get_current_price", return_value=1058.13):
+            mon._tick()
+        after = position_state.load_state()["COST"]
+        assert after["be_locked"] is True and after["scaled_at_t1"] is True
+

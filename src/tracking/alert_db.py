@@ -258,6 +258,7 @@ def init_alert_db():
                     veto_reason TEXT,
                     llm_verdict TEXT,
                     exit_r REAL,
+                    exit_r_old REAL,
                     exit_why TEXT,
                     pine_exit_r REAL,
                     replay_r REAL,
@@ -281,6 +282,7 @@ def init_alert_db():
                 ("entry_t1", "REAL"),
                 ("llm_verdict", "TEXT"),
                 ("exit_r", "REAL"),
+                ("exit_r_old", "REAL"),
                 ("exit_why", "TEXT"),
                 ("updated_at", "TEXT"),
             ]:

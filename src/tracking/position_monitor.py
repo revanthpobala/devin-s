@@ -661,10 +661,15 @@ class PositionMonitor(threading.Thread):
             # partial scale first) prevents premature profit-locks that choked +2R intraday winners
             # down to +0.04R-+0.38R while losers still took -1.2R (0.17 PF across 17 0DTE signals).
             init_stop = rec.get("initial_stop") if rec.get("initial_stop") is not None else stop
+            plan_risk_ps = float(rec.get("plan_risk") or 0)
             initial_risk_ps = (
-                abs(float(entry) - float(init_stop))
-                if (entry and init_stop and abs(float(entry) - float(init_stop)) > 0.01)
-                else float(atr)
+                plan_risk_ps
+                if plan_risk_ps > 0
+                else (
+                    abs(float(entry) - float(init_stop))
+                    if (entry and init_stop and abs(float(entry) - float(init_stop)) > 0.01)
+                    else float(atr)
+                )
             )
             runner_trigger = 2.0 * atr * qty
 
@@ -1258,6 +1263,7 @@ class PositionManager:
             trade_id=trade_id,
             fill_source=fill["source"],
             fill_latency_s=fill_latency_s,
+            plan_risk=abs(float(alert_entry or entry) - float(stop)) if stop is not None and entry else None,
         )
 
         # Record the taken trade in intraday_signals BEFORE the monitor thread starts. The monitor
