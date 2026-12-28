@@ -341,16 +341,29 @@ def _yf_daily_bars(sym: str) -> List[Dict[str, Any]]:
 
 
 def _valid_daily(bars: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-    """Drop unfinalized/placeholder candles (providers return today's bar with a 0/NaN close)."""
-    out: List[Dict[str, Any]] = []
+    """Drop unfinalized/placeholder candles, non-NYSE trading dates, and duplicates (keep last per date)."""
+    from src.utils.market_calendar import is_trading_day
+
+    by_date: Dict[str, Dict[str, Any]] = {}
+    undated: List[Dict[str, Any]] = []
     for b in bars or []:
         try:
             c, h, lo = float(b.get("close")), float(b.get("high")), float(b.get("low"))
         except (TypeError, ValueError):
             continue
-        if c > 0 and h > 0 and lo > 0 and c == c and h == h and lo == lo:
-            out.append(b)
-    return out
+        if not (c > 0 and h > 0 and lo > 0 and c == c and h == h and lo == lo):
+            continue
+        ds = str(b.get("date") or "")[:10]
+        if not ds:
+            undated.append(b)
+            continue
+        try:
+            if not is_trading_day(date.fromisoformat(ds)):
+                continue
+        except ValueError:
+            pass
+        by_date[ds] = b
+    return [by_date[d] for d in sorted(by_date)] + undated
 
 
 def _daily_bars(sym: str) -> List[Dict[str, Any]]:
@@ -2636,8 +2649,14 @@ def _plan_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
     em = st.get("em") or {}
     em_used = ip.get("em_used_pct")
     bits = []
-    if em.get("priced") and em_used is not None:
-        bits.append(f"{float(em_used):.0f}% of the session expected move (${float(em['dollar']):.2f}) already used")
+    if em.get("priced") and em.get("dollar"):
+        horizon_txt = "for the next session" if em.get("dte") == 1 else "for the rest of the day"
+        day_open = st.get("day_open")
+        if day_open and spot:
+            moved = abs(spot - float(day_open))
+            bits.append(f"moved ${moved:.2f} from the open; options price in ±${float(em['dollar']):.2f} {horizon_txt}")
+        else:
+            bits.append(f"options price in ±${float(em['dollar']):.2f} {horizon_txt}")
     if ip.get("em_priced") is False:
         bits.append("expected move unpriced (0DTE chain unavailable)")
     if swing.get("atr14"):

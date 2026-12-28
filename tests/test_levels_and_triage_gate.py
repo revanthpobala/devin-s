@@ -163,6 +163,19 @@ def test_daemon_runs_llm_when_gate_passes(alerts_db):
     assert d.total_skipped == 0
 
 
+def test_daemon_dispatches_scrape_on_no_chart_data(alerts_db):
+    with patch("src.tracking.alert_db.DB_PATH", alerts_db), \
+         patch("src.tracking.auto_triage_daemon._data_window_gate", return_value=(True, [])), \
+         patch("src.tracking.auto_triage_daemon.evaluate_alert_payload", return_value={"llm_decision": "NO CHART DATA"}), \
+         patch("src.tracking.auto_triage_daemon._dispatch_deep_research_if_needed") as dispatch, \
+         patch("src.tracking.auto_triage_daemon.update_research_status") as upd_status:
+        d = AutoTriageDaemon(batch_size=5)
+        d._process_batch()
+    called_syms = {c.args[0] for c in dispatch.call_args_list}
+    assert called_syms == {"GOOG", "AAPL", "MSFT"}
+    upd_status.assert_not_called()
+
+
 def test_deferred_zero_priced_options_plan_does_not_reject_share_plan():
     from src.logic.level_validation import validate_levels
 

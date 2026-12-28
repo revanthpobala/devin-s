@@ -782,6 +782,8 @@ class AutoTriageDaemon(threading.Thread):
                             _dispatch_deep_research_if_needed(sym, d_str)
                     elif 'CUT' in decision:
                         update_research_status(sym, d_str, 'LOCAL_CUT')
+                    elif 'NO CHART DATA' in decision:
+                        _dispatch_deep_research_if_needed(sym, d_str)
                     elif new_attempts >= 3 and not decision:
                         with sqlite3.connect(str(_alerts_db()), timeout=10.0) as conn:
                             conn.execute(

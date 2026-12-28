@@ -905,3 +905,41 @@ def test_condor_lane_scores_from_settled_audit_rows_not_diverging_ledger(audit_d
                       ' "data": {"option": {"put_short_strike": 1, "call_short_strike": 2}}}]}', encoding="utf-8")
     lane = fl.score_forward_lanes(write_output=False)["lanes"]["INDEX_0DTE_CONDOR"]
     assert lane["scored_n"] == 2 and lane["audit_settled_n"] == 2 and lane["avg_r"] == -0.25
+
+
+def test_spx_forward_lane_separated_from_spy(audit_db, tmp_path, monkeypatch):
+    """SPX rows bucket into their own 'SPX' lane without double-counting SPY, shadowing unrelated SPX rules,
+    overwriting same-day 0DTE+swing SPX condors, or dropping legacy rows missing 'rule'."""
+    from src.tracking import forward_log as fl
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    for tk, struct, r in (
+        ("SPY", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.5),
+        ("QQQ", "IRON_CONDOR__INDEX_0DTE_CONDOR", -1.0),
+        ("SPX", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.8),
+        ("SPX", "IRON_CONDOR__INDEX_SWING_CONDOR", 0.4),
+    ):
+        _seed(audit_db, ticker=tk, date="2026-11-30", trade_type="INCOME", side="NEUTRAL",
+              trade_structure=struct, status="TARGET_HIT", r_multiple=r)
+    res_spx = fl._audit_condor_results()
+    assert res_spx["INDEX_0DTE_CONDOR"] == {("SPY", "2026-11-30"): 0.5, ("QQQ", "2026-11-30"): -1.0}
+    assert res_spx["SPX"] == {
+        ("SPX", "2026-11-30", "INDEX_0DTE_CONDOR"): 0.8,
+        ("SPX", "2026-11-30", "INDEX_SWING_CONDOR"): 0.4,
+    }
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "x")
+    f_path = tmp_path / "fwd_spx.json"
+    monkeypatch.setattr(fl, "get_forward_log_path", lambda: f_path)
+    monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(fl, "_audit_condor_results", lambda: res_spx)
+    # Legacy SPX row omits 'rule' — must still keep src_rule INDEX_0DTE_CONDOR and match audit key (not double-score).
+    f_path.write_text('{"INDEX_0DTE_CONDOR": ['
+                      '{"ticker": "SPY", "timestamp": "2026-11-30T09:00:00", "rule": "INDEX_0DTE_CONDOR", "data": {}},'
+                      '{"ticker": "SPX", "timestamp": "2026-11-30T09:00:00", "data": {}}]}',
+                      encoding="utf-8")
+    assert fl.get_rule_forward_stats("INDEX_0DTE_CONDOR")["observations"] == 1
+    assert fl.get_rule_forward_stats("SPX")["observations"] == 1
+    lanes = fl.score_forward_lanes(write_output=False)["lanes"]
+    assert lanes["INDEX_0DTE_CONDOR"]["scored_n"] == 2 and lanes["INDEX_0DTE_CONDOR"]["observations"] == 1
+    assert lanes["SPX"]["scored_n"] == 2 and lanes["SPX"]["observations"] == 1 and lanes["SPX"]["avg_r"] == 0.6

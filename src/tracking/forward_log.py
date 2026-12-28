@@ -324,9 +324,16 @@ def get_rule_forward_stats(rule_name: str) -> Dict[str, Any]:
         try:
             ledger = json.loads(path.read_text(encoding="utf-8"))
             seen = set()
-            for o in (ledger.get(rule_name) or []):
+            items = (
+                [o for obs_list in ledger.values() for o in (obs_list or []) if str(o.get("ticker") or "").upper().strip() == "SPX"]
+                if rule_name == "SPX"
+                else (ledger.get(rule_name) or [])
+            )
+            for o in items:
                 tk = str(o.get("ticker") or "").upper().strip()
                 if not tk or (path == default_path and _is_test_ticker(tk)):
+                    continue
+                if rule_name != "SPX" and tk == "SPX":
                     continue
                 d = o.get("data") or {}
                 dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
@@ -750,9 +757,12 @@ def _audit_condor_results() -> Dict[str, Dict[tuple, float]]:
         logger.debug(f"audit condor results unavailable: {e}")
         return out
     for tk, dt, struct, r, status in rows:
+        tk_u = str(tk).upper()
         rule = str(struct).split("__", 1)[-1].upper()
-        if rule in out and str(status).upper() in _AUDIT_TERMINAL:
-            out[rule][(str(tk).upper(), str(dt)[:10])] = float(r)
+        if rule in _AUDIT_CONDOR_RULES and str(status).upper() in _AUDIT_TERMINAL:
+            bucket = "SPX" if tk_u == "SPX" else rule
+            key = (tk_u, str(dt)[:10], rule) if tk_u == "SPX" else (tk_u, str(dt)[:10])
+            out.setdefault(bucket, {})[key] = float(r)
     return out
 
 
@@ -828,13 +838,24 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             return None
         return df
 
-    # 1. Grade forward_log_ledger rules
+    # 1. Grade forward_log_ledger rules (bucket SPX separately so SPX+SPY on the same day never double-count)
     lanes_out: Dict[str, Any] = {}
     audit_r = _audit_condor_results()
-    for _cr in _AUDIT_CONDOR_RULES:
-        if audit_r.get(_cr):
-            ledger.setdefault(_cr, [])
-    for rule_name, obs_list in ledger.items():
+    grouped_ledger: Dict[str, List[tuple]] = {}
+    for src_rule, obs_list in ledger.items():
+        if src_rule == "SPX":
+            for o in (obs_list or []):
+                grouped_ledger.setdefault("SPX", []).append((str(o.get("rule") or "SPX").upper(), o))
+            continue
+        for o in (obs_list or []):
+            tk_o = str(o.get("ticker") or "").upper().strip()
+            target = "SPX" if tk_o == "SPX" else src_rule
+            grouped_ledger.setdefault(target, []).append((str(o.get("rule") or src_rule).upper(), o))
+        grouped_ledger.setdefault(src_rule, [])
+    for _cr, _vals in audit_r.items():
+        if _vals:
+            grouped_ledger.setdefault(_cr, [])
+    for rule_name, obs_list in grouped_ledger.items():
         r_vals: List[float] = []
         wins = losses = 0
         seen = set()
@@ -843,16 +864,18 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             r_vals.append(_r)
             wins += 1 if _r >= 0.1 else 0
             losses += 1 if _r <= -0.1 else 0
-        for o in (obs_list or []):
+        for orig_rule, o in (obs_list or []):
             tk = str(o.get("ticker") or "").upper().strip()
             d = o.get("data") or {}
             dt = str(d.get("date") or d.get("signal_date") or o.get("timestamp") or "")[:10]
-            if not tk or len(dt) != 10 or (tk, dt) in seen:
+            dedup_key = (orig_rule, tk, dt) if rule_name == "SPX" else (tk, dt)
+            if not tk or len(dt) != 10 or dedup_key in seen:
                 continue
-            seen.add((tk, dt))
-            if (tk, dt) in audit_keys:
+            seen.add(dedup_key)
+            audit_key = (tk, dt, orig_rule) if rule_name == "SPX" else (tk, dt)
+            if audit_key in audit_keys:
                 continue
-            if rule_name == "OPTIONS_FLOW_0DTE":
+            if orig_rule == "OPTIONS_FLOW_0DTE":
                 r_v = _score_flow_0dte(tk, d)
                 if r_v is not None:
                     r_vals.append(r_v)
@@ -863,7 +886,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             if df is None or len(df) < 2:
                 continue
             # Forward bars strictly after observation date (or same-day for 0DTE condor)
-            post = df[df.index >= dt] if "0DTE" in rule_name else df[df.index > dt]
+            post = df[df.index >= dt] if "0DTE" in orig_rule else df[df.index > dt]
             if post.empty:
                 continue
             o_col = next((c for c in post.columns if str(c).lower() == "open"), None)
@@ -872,7 +895,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             l_col = next((c for c in post.columns if str(c).lower() == "low"), None)
             if not (c_col and h_col and l_col):
                 continue
-            if "CONDOR" in rule_name:
+            if "CONDOR" in orig_rule:
                 opt_d = d.get("option") or {}
                 sp_k = float(d.get("short_put") or opt_d.get("put_short_strike") or d.get("stop_low") or 0.0)
                 sc_k = float(d.get("short_call") or opt_d.get("call_short_strike") or d.get("stop_high") or 0.0)
@@ -881,7 +904,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
                 credit = float(opt_d.get("mid_credit") or 0.0)
                 max_loss = float(opt_d.get("max_loss") or 0.0)
                 if sp_k > 0 and sc_k > sp_k and credit > 0 and max_loss > 0:
-                    if "0DTE" in rule_name:
+                    if "0DTE" in orig_rule:
                         if "1DTE" in str(d.get("horizon") or ""):
                             after = post[post.index.astype(str).str[:10] > dt]
                             end_c = float((after if len(after) else post)[c_col].iloc[0])
@@ -907,7 +930,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
                     t1 = float(d.get("target_1") or d.get("target") or 0.0)
                 except (TypeError, ValueError):
                     t1 = 0.0
-                if spot_e <= 0 and o_col and rule_name == "EARNINGS_DRIFT":
+                if spot_e <= 0 and o_col and orig_rule == "EARNINGS_DRIFT":
                     spot_e = float(post[o_col].iloc[0] or 0.0)
                 if spot_e <= 0 and st > 0 and t1 > st and d.get("rr_at_market"):
                     rr_m = float(d["rr_at_market"])
@@ -924,7 +947,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
                 )
                 if tiny_stop:
                     continue
-                if not is_short_obs and spot_e > 0 and st > 0 and (t1 > spot_e > st or (rule_name == "EARNINGS_DRIFT" and spot_e > st)):
+                if not is_short_obs and spot_e > 0 and st > 0 and (t1 > spot_e > st or (orig_rule == "EARNINGS_DRIFT" and spot_e > st)):
                     rk = spot_e - st
                     r_v = None
                     for _, b in post.head(21).iterrows():
@@ -955,7 +978,7 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
                     r_vals.append(r_v)
                     wins += 1 if r_v >= 0.1 else 0
                     losses += 1 if r_v <= -0.1 else 0
-                elif spot_e > 0 and rule_name == "COIL" and len(post) >= 5:
+                elif spot_e > 0 and orig_rule == "COIL" and len(post) >= 5:
                     # COIL observations log entry price without stop: grade 10-bar forward % return (scaled in 5% R-units)
                     end_c = float(post[c_col].iloc[min(len(post) - 1, 9)])
                     ret_r = round(((end_c - spot_e) / spot_e) / 0.05, 2)

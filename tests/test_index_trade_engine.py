@@ -339,9 +339,12 @@ def test_schwab_daily_candles_uses_every_day_helper(monkeypatch):
         def get_price_history(self, *a, **k):  # the broken path must not be used
             raise AssertionError("must not call get_price_history with frequency enums")
 
+    import src.clients
+
     stub = types.ModuleType("src.clients.schwab_client")
     stub.get_schwab_client = lambda *a, **k: _Client()
     monkeypatch.setitem(sys.modules, "src.clients.schwab_client", stub)
+    monkeypatch.setattr(src.clients, "schwab_client", stub, raising=False)
     bars = cs._schwab_daily_candles("SPY", 260)
     assert calls["symbol"] == "SPY" and "start_datetime" in calls["kw"]
     assert bars and bars[-1]["close"] == 715.87
@@ -380,6 +383,9 @@ def test_plan_summary_is_deterministic_and_never_invents_levels():
     # every number it states must come from the payload
     assert "710.80" in joined and "688.75" in joined and "720.50" in joined
     assert "put wall" in joined and "0.43R" in joined
+    assert "moved $22.37 from the open; options price in ±$10.15 for the rest of the day" in joined
+    out_1dte = eng._plan_summary("SPY", ip, sw, {**st, "em": {"priced": True, "dollar": 12.0, "dte": 1}}, gate)
+    assert "moved $22.37 from the open; options price in ±$12.00 for the next session" in " ".join(b["text"] for b in out_1dte)
     assert eng._plan_summary("SPY", {"state": "BLOCKED", "why": "cutoff"}, {}, {}, gate)[1]["text"] == "cutoff"
 
 
@@ -1175,3 +1181,19 @@ def test_redispatched_condor_does_not_log_diverging_forward_observation(monkeypa
     monkeypatch.setattr(sta, "index_trade_already_audited", lambda *a, **k: True)
     ite._dispatch_one("SPY", "2026-12-03", {"spot": 700.0}, plan)
     assert seen == ["INDEX_0DTE_CONDOR"]
+
+
+def test_valid_daily_dedupes_dates_and_drops_non_trading_days():
+    """Drops Sunday 2026-12-06 / holiday 2026-12-25 and keeps one bar per date (last wins)."""
+    bars = [
+        {"date": "2026-12-04", "open": 7290.0, "high": 7305.0, "low": 7285.0, "close": 7296.0, "volume": 0},
+        {"date": "2026-12-04", "open": 7290.0, "high": 7305.0, "low": 7285.0, "close": 7297.07, "volume": 0},
+        {"date": "2026-12-06", "open": 7297.07, "high": 7297.07, "low": 7297.07, "close": 7297.07, "volume": 0},
+        {"date": "2026-12-24", "open": 7400.0, "high": 7435.0, "low": 7395.0, "close": 7430.93, "volume": 0},
+        {"date": "2026-12-25", "open": 7430.93, "high": 7430.93, "low": 7430.93, "close": 7430.93, "volume": 0},
+    ]
+    cleaned = eng._valid_daily(bars)
+    assert [(b["date"], b["close"]) for b in cleaned] == [
+        ("2026-12-04", 7297.07),
+        ("2026-12-24", 7430.93),
+    ]
