@@ -1875,8 +1875,8 @@ def get_report_bundle(date: str, ticker: str):
                 position=user_position,
             )
 
-        # For Big-4 Index ETFs (SPY/QQQ/IWM/SMH), prepend live 0DTE Condor + Intraday + Swing setups from Index Engine
-        if ticker_u in ("SPY", "QQQ", "IWM", "SMH"):
+        # For Big-4 Index ETFs + SPX cash index, prepend live 0DTE Condor + Intraday + Swing setups from Index Engine
+        if ticker_u in ("SPY", "QQQ", "IWM", "SMH", "SPX"):
             from src.logic.index_trade_engine import get_index_setup
 
             index_setup_payload = get_index_setup(ticker_u, spot=effective_spot)
@@ -2604,7 +2604,7 @@ def get_market_indexes(refresh: bool = False):
             return _INDEX_CACHE["data"]
 
         try:
-            etf_syms = ["SPY", "QQQ", "IWM", "DIA", "SMH"]
+            etf_syms = ["SPY", "QQQ", "IWM", "DIA", "SMH", "SPX"]
             schwab_quotes = {}
             try:
                 from src.clients.schwab_client import get_realtime_quotes_batch
@@ -2635,12 +2635,25 @@ def get_market_indexes(refresh: bool = False):
                     logger.debug(f"Quote router VIX fallback error: {e}")
 
             # Fallback for any missing ETF
-            missing = [s for s in etf_syms if not (schwab_quotes.get(s, {}).get("last_price"))]
+            missing = [s for s in etf_syms if s != "SPX" and not (schwab_quotes.get(s, {}).get("last_price"))]
             fb_quotes = {}
             if missing:
                 try:
                     from src.clients.price_client import get_current_prices_batch
                     fb_quotes = get_current_prices_batch(missing, context="surveillance") or {}
+                except Exception:
+                    pass
+            if not (schwab_quotes.get("SPX", {}).get("last_price")):
+                try:
+                    from src.clients.quote_router import get_quote_router
+                    sq_fb = get_quote_router().get_index_quote("SPX")
+                    if sq_fb and sq_fb.last_price > 0:
+                        schwab_quotes["SPX"] = {
+                            "last_price": sq_fb.last_price,
+                            "net_change": sq_fb.net_change,
+                            "net_percent_change": sq_fb.net_percent_change,
+                            "volume": 0,
+                        }
                 except Exception:
                     pass
 
@@ -2650,6 +2663,7 @@ def get_market_indexes(refresh: bool = False):
                 "IWM": "Russell 2000",
                 "DIA": "Dow Jones",
                 "SMH": "Semiconductors",
+                "SPX": "S&P 500 Index",
             }
 
             indexes = []
@@ -2882,13 +2896,13 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
         data["indexes"] = _INDEX_CACHE["data"].get("indexes", [])
 
     # 8. Attach 5-Factor Mechanical Index Direction Compass for Big-4 ETFs (replaces synthetic P/C hype)
-    if sym in ("SPY", "QQQ", "IWM", "SMH"):
+    if sym in ("SPY", "QQQ", "IWM", "SMH", "SPX"):
         try:
             from src.data.etf_flow_engine import get_etf_matrix_with_fallback
             from src.clients.quote_router import get_quote_router
 
             mat = get_etf_matrix_with_fallback() or {}
-            rec = (mat.get("etfs") or {}).get(sym) or {}
+            rec = (mat.get("etfs") or {}).get(sym) or (mat.get("index_gex") or {}).get(sym) or {}
             idx_setup = rec.get("index_setup") or {}
             ip = idx_setup.get("intraday_plan") or {}
             raw_ig = rec.get("intraday_gex") or {}
@@ -2935,7 +2949,12 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
                             for s_s, cl in (s_map or {}).items():
                                 if not cl:
                                     continue
-                                dl, iv_v = cl[0].get("delta"), cl[0].get("volatility")
+                                cx = next(
+                                    (x for x in cl if str(x.get("settlementType") or "").upper() == "P"
+                                     or str(x.get("symbol") or "").upper().startswith(("SPXW", "NDXP"))),
+                                    cl[0],
+                                )
+                                dl, iv_v = cx.get("delta"), cx.get("volatility")
                                 if dl is None or iv_v is None:
                                     continue
                                 iv_f = float(iv_v)
@@ -2980,7 +2999,7 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
                     pass
             lead_metric = br_lead if sym == "IWM" else semi_lead
             lead_pts = 1 if lead_metric >= 0.4 else (-1 if lead_metric <= -0.4 else 0)
-            if sym == "SPY" and lead_pts == 0:
+            if sym in ("SPY", "SPX") and lead_pts == 0:
                 lead_pts = 1 if br_lead >= 0.5 else (-1 if br_lead <= -0.5 else 0)
             vix_pts = 1 if (vix_chg is not None and float(vix_chg) <= -2.0) else (-1 if (vix_chg is not None and float(vix_chg) >= 3.0) else 0)
             f3_pts = lead_pts + vix_pts
@@ -2998,6 +3017,9 @@ def get_options_flow_endpoint(ticker: str, refresh: bool = False):
             elif greg == "SHORT_GAMMA":
                 f4_dir = "EXPANSION"
                 f4_txt = f"-GEX Expansion (two-way convexity; walls {pw or '--'}/{cw or '--'})"
+            elif greg == "LOW_CONFIDENCE":
+                f4_dir = "NEUTRAL"
+                f4_txt = f"Low-confidence GEX sign (residual net gamma / near flip; walls {pw or '--'}/{cw or '--'})"
             else:
                 f4_dir, f4_txt = "NEUTRAL", "GEX unavailable"
             factors.append({"name": gex_scope_lbl, "dir": f4_dir, "detail": f4_txt})

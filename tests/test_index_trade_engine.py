@@ -203,7 +203,7 @@ def test_intraday_t1_capped_by_wall():
 def test_next_session_plan_turns_levels_into_conditional_trades():
     """After the close the card must hand back tradable branches, not a bare BLOCKED."""
     gate = eng.timing_gate(datetime(**WED, hour=16, minute=30, tzinfo=ET))
-    assert gate["code"] == "CUTOFF"
+    assert gate["code"] == "CLOSED"
     st = _st(vwap=724.19, hod=735.06, lod=715.65, day_open=737.46, session_date="2026-01-07")
     swing = {"pdc": 715.09, "pdh": 735.06, "pdl": 715.65, "atr14": 14.32}
     gex = {"regime": "SHORT_GAMMA", "gamma_flip": 757.92, "call_wall": 760.0, "put_wall": 700.0}
@@ -741,10 +741,162 @@ def test_pre_trade_check_guards_unsupported_stale_and_short_structure(monkeypatc
     stale = eng.pre_trade_check("QQQ", "LONG")
     assert stale["permitted"] is False and stale["verdict"] == "NO_DATA"
 
-    # 2. Non-Big-4 symbol returns UNSUPPORTED instead of NoneType AttributeError.
+    # 2. Unsupported symbol returns UNSUPPORTED instead of NoneType AttributeError.
     monkeypatch.setattr("src.clients.quote_router.get_quote_router",
-                        lambda: type("R", (), {"get_watchlist_quote": lambda self, s: type("Q", (), {"last_price": 6910.0, "source": "SCHWAB"})()})())
-    assert eng.pre_trade_check("SPX", "LONG")["verdict"] == "UNSUPPORTED"
+                        lambda: type("R", (), {"get_watchlist_quote": lambda self, s: type("Q", (), {"last_price": 25200.0, "source": "SCHWAB"})()})())
+    assert eng.pre_trade_check("NDX", "LONG")["verdict"] == "UNSUPPORTED"
+
+
+def test_spx_cash_index_setup_without_volume_and_no_share_fallback(monkeypatch):
+    """Cash SPX builds price-only OR/GEX/swing plan (VWAP/RVOL stay None) and refuses share fallback."""
+    now = datetime(2026, 12, 28, 12, 45, tzinfo=eng.ET)
+    # 5m bars with zero volume, failed OR breakout (high 7406 > orh 7402, then back inside)
+    bars_5m = [
+        {"date": "2026-12-28", "session": "RTH", "ts": "2026-12-28 09:30", "open": 7395, "high": 7400, "low": 7390, "close": 7398, "volume": 0},
+        {"date": "2026-12-28", "session": "RTH", "ts": "2026-12-28 09:35", "open": 7398, "high": 7402, "low": 7394, "close": 7400, "volume": 0},
+        {"date": "2026-12-28", "session": "RTH", "ts": "2026-12-28 09:40", "open": 7400, "high": 7401, "low": 7392, "close": 7396, "volume": 0},
+        {"date": "2026-12-28", "session": "RTH", "ts": "2026-12-28 09:45", "open": 7396, "high": 7406, "low": 7396, "close": 7404, "volume": 0},
+        {"date": "2026-12-28", "session": "RTH", "ts": "2026-12-28 09:50", "open": 7404, "high": 7404, "low": 7398, "close": 7399, "volume": 0},
+    ]
+    daily = [
+        {"date": f"2026-01-{i+1:02d}" if i < 28 else f"2026-02-{(i-28)%28+1:02d}",
+         "open": 7000 + i, "high": 7020 + i, "low": 6980 + i, "close": 7005 + i, "volume": 0}
+        for i in range(220)
+    ]
+    monkeypatch.setattr(eng, "_STRUCT_CACHE", {})
+    monkeypatch.setattr(eng, "_DAILY_CACHE", {})
+    monkeypatch.setattr(eng, "_m5_bars", lambda sym, d: (bars_5m, []))
+    monkeypatch.setattr(eng, "_daily_bars", lambda sym: daily)
+    monkeypatch.setattr(eng, "_session_em", lambda sym, spot, anchor=None, now=None: {
+        "expiration": "2026-12-28", "dte": 0, "strike": 7400.0, "priced": True,
+        "dollar": 25.0, "anchor": 7395.0, "low": 7370.0, "high": 7420.0,
+    })
+    monkeypatch.setattr(eng, "_ivr", lambda sym: 22.6)
+    monkeypatch.setattr(eng, "_swing_expiries", lambda sym: [])
+
+    gx = {"regime": "LONG_GAMMA", "gamma_flip": 7350.0, "call_wall": 7450.0, "put_wall": 7390.0}
+    setup = eng.get_index_setup("SPX", spot=7400.0, now=now, force=True, gex=gx, swing_gex=gx, equity=50000.0)
+    assert setup is not None and setup["symbol"] == "SPX"
+    assert setup["vwap"] is None and setup["rvol"] is None
+    assert setup["intraday_plan"]["setup_type"] == "FAILED_BREAKOUT"
+    assert setup["intraday_plan"]["confirmation_level"] == 7396.0  # OR mid fallback
+    assert "no VWAP/volume tape" in setup["intraday_plan"]["why"]
+    assert setup["plain_summary"] and setup["ai_summary"]
+
+    # Cash index opportunity never falls back to shares when option legs are unpriced
+    monkeypatch.setattr("src.tracking.plan_outcome.reevaluate_plan", lambda *a, **k: {
+        "status": "WAIT_FOR_LEVEL", "entry": 7400.0, "stop": 7350.0, "target_1": 7500.0, "rr": 2.0, "why": "test"
+    })
+    opp = eng.build_index_opportunity("SPX", setup, ivr=22.6, equity=50000.0)
+    assert opp is not None and opp["shares"] is None and opp["contracts"] is None
+    summary = eng._plan_summary("SPX", setup["intraday_plan"], setup["swing_plan"], setup, setup["timing_gate"], opp=opp)
+    trade_row = next(r for r in summary if r["title"] == "Trade the engine would take")
+    assert "no share fallback" in trade_row["text"]
+
+    # pre_trade_check refuses share-only execution on cash SPX
+    monkeypatch.setattr("src.clients.quote_router.get_quote_router",
+                        lambda: type("R", (), {"get_watchlist_quote": lambda self, s: type("Q", (), {"last_price": 7400.0, "source": "SCHWAB"})()})())
+    monkeypatch.setattr(eng, "get_index_setup", lambda *a, **k: {
+        "timing_gate": {"allowed": True, "code": "MIDDAY"},
+        "capitulation": {"direction": "LONG_BOUNCE", "verdict": "EXHAUSTION_CONFIRMED"},
+        "intraday_plan": {"state": "ARMED"},
+        "opportunity": {"status": "RE_ARMED", "structure": "BULL_CALL_SPREAD", "option": {"priced": False}, "contracts": None, "shares": None},
+    })
+    chk = eng.pre_trade_check("SPX", "LONG")
+    assert chk["permitted"] is False and "no tradeable shares" in chk["why"]
+
+
+def test_spx_audit_fixes(monkeypatch):
+    """Covers PM-settled SPXW preference, OR_FORMING direction, IVR text, LOW_CONFIDENCE text, and ETF proxy badge."""
+    from src.logic.option_legs import quotes_from_schwab
+
+    # 1. quotes_from_schwab prefers PM-settled SPXW over AM-settled SPX on OpEx Friday
+    raw = {
+        "underlyingPrice": 7400.0,
+        "callExpDateMap": {},
+        "putExpDateMap": {
+            "2027-01-15:18": {
+                "7400.0": [
+                    {"symbol": "SPX   270115P07400000", "settlementType": "A", "bid": 1.0, "ask": 2.0},
+                    {"symbol": "SPXW  270115P07400000", "settlementType": "P", "bid": 3.0, "ask": 3.2},
+                ]
+            }
+        },
+    }
+    _, q = quotes_from_schwab(raw, "2027-01-15")
+    assert q["P"][7400.0] == {"bid": 3.0, "ask": 3.2}
+
+    # 2. OR_FORMING uses day_open when vwap is None instead of hardcoding LONG
+    monkeypatch.setattr(eng, "_intraday_option", lambda *a, **k: None)
+    monkeypatch.setattr(eng, "_atm_leg", lambda *a, **k: None)
+    or_gate = eng.timing_gate(datetime(2026, 12, 28, 9, 36, tzinfo=eng.ET))
+    ip_dn = eng._intraday_plan("SPX", 7385.0, {"vwap": None, "day_open": 7400.0, "lod": 7382.0, "hod": 7402.0,
+                                                "em": {"expiration": "2026-12-28", "priced": True, "dollar": 20.0}}, or_gate)
+    assert ip_dn["armed_side"] == "SHORT"
+
+    # 3. IVR renders its numeric value instead of 'IVR n/a -> debit spread'
+    monkeypatch.setattr("src.tracking.plan_outcome.reevaluate_plan", lambda *a, **k: {
+        "status": "WAIT_FOR_LEVEL", "entry": 7400.0, "stop": 7350.0, "target_1": 7500.0, "rr": 2.0, "why": "ok"
+    })
+    monkeypatch.setattr(eng, "_swing_expiries", lambda sym: [])
+    opp = eng.build_index_opportunity("SPX", {"spot": 7400.0, "structure": {"state": "RANGE"}, "intraday_plan": {"gex_bias": "NEUTRAL"}}, ivr=22.6)
+    assert "IVR 23 -> debit spread" in opp["why"]
+
+    # 4. LOW_CONFIDENCE GEX does not claim 'GEX book unavailable'
+    sum_rows = eng._plan_summary("SPX", {"gex_bias": "NEUTRAL", "gex_regime": "LOW_CONFIDENCE"}, {}, {}, {"code": "MIDDAY"}, spot_override=7400.0)
+    assert "low-confidence" in next(r for r in sum_rows if r["title"] == "Dealer regime")["text"].lower()
+
+    # 5. attach_measurement tags Big-4 index_rule_labels as ETF proxy for cash SPX
+    monkeypatch.setattr("src.tracking.forward_log.get_lane_measurement", lambda rule: {
+        "status": "MEASURED_NEGATIVE", "badge": "BLOCKED (NEG EV · -0.23R)", "source": "index_rule_labels", "n": 924,
+    })
+    p = eng.attach_measurement({"rule": "INDEX_INTRADAY_STRUCT", "state": "ARMED"}, sym="SPX")
+    assert "ETF proxy" in p["measurement"]["badge"] and p["measurement"]["proxy_for"] == "SPX"
+
+
+def test_volatility_telemetry_greeks_and_spx_short_gamma_guard(monkeypatch):
+    """Covers ATM IV/25d skew, net Greeks, VRP summary display, and cash-SPX SHORT_GAMMA condor guard."""
+    legs = {
+        "legs": {
+            ("C", 7400.0): {"iv": 12.0, "delta": 0.50, "gamma": 0.02, "theta": -2.0, "vega": 0.8},
+            ("P", 7400.0): {"iv": 14.0, "delta": -0.50, "gamma": 0.02, "theta": -1.8, "vega": 0.8},
+            ("C", 7440.0): {"iv": 10.5, "delta": 0.25, "gamma": 0.01, "theta": -0.9, "vega": 0.5},
+            ("P", 7350.0): {"iv": 16.5, "delta": -0.25, "gamma": 0.01, "theta": -1.1, "vega": 0.6},
+        }
+    }
+    atm_iv, skew = eng._chain_iv_skew(legs, 7400.0)
+    assert atm_iv == 13.0 and skew == 6.0
+
+    gr = eng._net_greeks([(1, legs["legs"][("C", 7400.0)]), (-1, legs["legs"][("C", 7440.0)])])
+    assert gr == {"delta": 0.25, "gamma": 0.01, "theta_usd": -110.0, "vega_usd": 30.0}
+
+    # Partial Greek missing on leg 2 must omit that Greek rather than summing leg 1 alone
+    gr_partial = eng._net_greeks([(1, {"delta": 0.5, "theta": -2.0, "vega": 0.8}), (-1, {"delta": 0.25, "theta": None, "vega": 0.5})])
+    assert gr_partial == {"delta": 0.25, "vega_usd": 30.0}
+
+    # Stale _VOL_CACHE entry past IVR_TTL_SEC is ignored
+    monkeypatch.setitem(eng._VOL_CACHE, "SPX", (0.0, {"hv30": 99.9, "iv_percentile": 99.0}))
+    assert eng._vol_context("SPX", {"em": {"dte": 1}}, 22.5, 15.86)["hv30"] is None
+
+    # Cash-SPX SHORT_GAMMA condor stands aside via EM/range expansion when rvol is None
+    now = datetime(2026, 12, 28, 11, 30, tzinfo=eng.ET)
+    st = {
+        "or_defined": True, "or_low": 7380.0, "or_high": 7420.0, "day_open": 7400.0,
+        "rvol": None, "range_expanding": True,
+        "em": {"expiration": "2026-12-28", "dte": 0, "priced": True, "dollar": 20.0},
+    }
+    monkeypatch.setattr(eng, "_pick_condor", lambda *a, **k: {"structure": "IRON_CONDOR", "dte": 0, "priced": False, "why": "test"})
+    cp = eng._condor_0dte_plan("SPX", 7405.0, now, st, {"allowed": True, "code": "MIDDAY"},
+                               gex={"regime": "SHORT_GAMMA", "gamma_flip": 7410.0, "call_wall": 7450.0, "put_wall": 7360.0})
+    assert cp["state"] == "STAND_ASIDE" and "price-range expansion" in cp["why"]
+
+    # Summary renders VIX, IVR/IV30/HV30/IV-HV, 25d skew, and range expansion
+    vc = {"vix": 15.86, "vix_band": "15-20", "iv_rank": 22.5, "atm_iv_30d": 14.2, "hv30": 28.8,
+          "iv_hv_spread": -14.6, "vrp_label": "CHEAP_IV", "skew_25d_0dte": 6.0, "range_expanding": True}
+    rows = eng._plan_summary("SPX", {"gex_bias": "NEUTRAL"}, {}, st, {"code": "MIDDAY"}, vol_ctx=vc)
+    vol_txt = next(r["text"] for r in rows if r["title"] == "Volatility & context")
+    for token in ("VIX 15.86 (15-20)", "IVR 22%", "IV30 14.2%", "HV30 28.8%", "IV-HV -14.6pt (CHEAP_IV)", "25Δ skew +6.0pt", "5m range expanding"):
+        assert token in vol_txt, f"missing {token!r} in {vol_txt!r}"
 
     # 3. SHORT never inherits LONG opportunity's BULL_CALL_SPREAD.
     monkeypatch.setattr(eng, "get_index_setup", lambda *a, **k: {

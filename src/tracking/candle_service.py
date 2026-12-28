@@ -52,9 +52,11 @@ def _schwab_daily_candles(sym: str, days: int) -> List[Dict[str, Any]]:
         from datetime import datetime as _dt
         from datetime import timedelta, timezone
 
-        from src.clients.schwab_client import get_schwab_client
+        from src.clients import schwab_client as _sc
 
-        client = get_schwab_client()
+        client = _sc.get_schwab_client()
+        _to_schwab = getattr(_sc, "to_schwab_symbol", lambda s: s)
+        schwab_sym = _to_schwab(sym)
         # Schwab's SDK exposes daily history only via get_price_history_every_day(start_datetime=...);
         # PriceHistory.Frequency has no EVERY_DAY, so the old frequency_type=DAILY call raised
         # AttributeError on every invocation and silently fell through to yfinance.
@@ -63,7 +65,7 @@ def _schwab_daily_candles(sym: str, days: int) -> List[Dict[str, Any]]:
         import concurrent.futures
 
         def _call_price_history():
-            return client.get_price_history_every_day(sym, start_datetime=start)
+            return client.get_price_history_every_day(schwab_sym, start_datetime=start)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             resp = ex.submit(_call_price_history).result(timeout=12.0)

@@ -36,7 +36,25 @@ assert.ok(htmlPartial.includes("NDX"), "NDX label missing");
 assert.ok(htmlPartial.includes("chain unavailable"), "missing symbol must render unavailable shell");
 
 // Legacy matrix without index_gex -> no strip, no crash
-delete flow.index_gex;
-const htmlLegacy = h.AppDesk.renderEtfFlowTab(flow);
+const legacy = JSON.parse(JSON.stringify(flow));
+delete legacy.index_gex;
+const htmlLegacy = h.AppDesk.renderEtfFlowTab(legacy);
 assert.ok(!htmlLegacy.includes("CASH INDEX GAMMA"), "strip must not render without index_gex");
+
+// SPX with index_setup -> clickable SPX launcher + compact INDEX PLAN + modal/plain/technical read
+const withSetup = JSON.parse(JSON.stringify(flow));
+withSetup.index_gex.SPX.index_setup = {
+  symbol: "SPX",
+  spot: 7399.22,
+  session: "RTH",
+  timing_gate: { code: "MIDDAY", label: "Midday gate (11:00-14:45)", allowed: true },
+  measurement: { status: "MEASURED_NEGATIVE", badge: "BLOCKED (NEG EV · -0.23R)" },
+  intraday_plan: { state: "WAIT", setup_type: "FAILED_BREAKOUT", why: "Price is retesting the failed OR break." },
+  swing_plan: { state: "FLAT", sma200: 7370.0, atr14: 62.5, rsi2: 95 },
+  plain_summary: [{ title: "Bottom line", tag: "TODAY", tone: "muted", text: "No valid short-term trade is available right now." }],
+  ai_summary: [{ title: "Dealer regime", tag: "PINNED", tone: "purple", text: "+GEX inside the walls." }],
+};
+const htmlSetup = h.AppDesk.renderEtfFlowTab(withSetup);
+assert.ok(htmlSetup.includes("openIndexPlanModal('SPX')"), "SPX card must launch the index plan modal");
+assert.ok(htmlSetup.includes("INDEX PLAN"), "SPX card must render compact INDEX PLAN bar");
 console.log("cash index gex strip ok");

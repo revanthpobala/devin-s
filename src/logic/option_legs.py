@@ -198,5 +198,11 @@ def quotes_from_schwab(raw: Dict[str, Any], expiry_prefix: str) -> Tuple[float, 
                 continue
             for k, cons in strikes.items():
                 if cons:
-                    out[side][float(k)] = {"bid": float(cons[0].get("bid") or 0.0), "ask": float(cons[0].get("ask") or 0.0)}
+                    # On monthly OPEX Friday Schwab returns [AM SPX, PM SPXW]; prefer PM-settled contracts.
+                    c = next(
+                        (x for x in cons if str(x.get("settlementType") or "").upper() == "P"
+                         or str(x.get("symbol") or "").upper().startswith(("SPXW", "NDXP"))),
+                        cons[0],
+                    )
+                    out[side][float(k)] = {"bid": float(c.get("bid") or 0.0), "ask": float(c.get("ask") or 0.0)}
     return spot, out

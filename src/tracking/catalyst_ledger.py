@@ -623,7 +623,8 @@ def analyze_exhaustion_playbook(ticker: str = "QQQ", target_profit_usd: Optional
 
     now_et = datetime.now(ZoneInfo("America/New_York"))
     import yfinance as yf
-    df = yf.Ticker(sym.replace(".", "-")).history(period="20y", interval="1d")
+    yf_sym = {"SPX": "^SPX", "NDX": "^NDX", "VIX": "^VIX", "RUT": "^RUT"}.get(sym.upper(), sym.replace(".", "-"))
+    df = yf.Ticker(yf_sym).history(period="20y", interval="1d")
     if df is None or df.empty or len(df) < 60:
         return {"success": False, "ticker": sym, "error": "insufficient daily history"}
 
@@ -661,7 +662,7 @@ def analyze_exhaustion_playbook(ticker: str = "QQQ", target_profit_usd: Optional
         vol_exp = bool(st_i.get("vol_expanding"))
     except Exception:
         pass
-    if rvol is None and len(vo_s) >= 21:
+    if rvol is None and sym.upper() not in ("SPX", "NDX", "VIX", "RUT") and len(vo_s) >= 21:
         avg_v = float(vo_s.iloc[-21:-1].mean())
         rvol = round(float(vo_s.iloc[-1]) / avg_v, 2) if avg_v > 0 else 1.0
     range_pos_pct = round(max(0.0, min(100.0, (spot - lod) / max(0.01, hod - lod) * 100.0)), 1)

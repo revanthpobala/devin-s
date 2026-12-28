@@ -556,9 +556,17 @@ def _fetch_schwab_chain(ticker: str, intent: dict) -> Optional[str]:
                         continue
                     mid = round((bid + ask) / 2, 2) if bid is not None and ask is not None else (bid or ask)
                     delta = _safe_float(c.get("delta"))
+                    gamma = _safe_float(c.get("gamma"))
+                    theta = _safe_float(c.get("theta"))
+                    vega = _safe_float(c.get("vega"))
+                    iv_val = _safe_float(c.get("volatility"))
                     row = grid.setdefault((exp_str, strike), {"exp": exp_str, "dte": dte, "strike": strike, "calls": None, "puts": None})
                     row[otype] = {"bid": round(bid, 2) if bid is not None else None, "ask": round(ask, 2) if ask is not None else None,
-                                  "mid": mid, "delta": round(delta, 3) if delta is not None and delta > -1.5 else None,
+                                  "mid": mid, "delta": round(delta, 3) if delta is not None and -1.5 <= delta <= 1.5 else None,
+                                  "gamma": round(gamma, 5) if gamma is not None and abs(gamma) < 10 else None,
+                                  "theta": round(theta, 4) if theta is not None and abs(theta) < 500 else None,
+                                  "vega": round(vega, 4) if vega is not None and abs(vega) < 500 else None,
+                                  "iv": round(iv_val, 2) if iv_val is not None and 0 < iv_val < 500 else None,
                                   "vol": _safe_int(c.get("totalVolume")) or 0, "oi": _safe_int(c.get("openInterest")) or 0}
         return _render_chain(ticker, grid, all_expiries, direction, intent.get("expiration"), _safe_float(data.get("underlyingPrice")), "Schwab")
     except Exception as e:
@@ -1020,6 +1028,7 @@ def _grid_to_legs(grid: Optional[Dict[str, Any]], expiry: str,
             legs[(cp, float(strike))] = {
                 "bid": q.get("bid"), "ask": q.get("ask"), "mid": q.get("mid"),
                 "iv": q.get("iv"), "delta": q.get("delta"),
+                "gamma": q.get("gamma"), "theta": q.get("theta"), "vega": q.get("vega"),
                 "oi": q.get("oi") or 0, "vol": q.get("vol") or 0,
             }
     if not legs:

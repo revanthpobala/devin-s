@@ -890,6 +890,13 @@ def test_cash_index_gex_sidecar_in_matrix():
     assert mat2["index_gex"]["SPX"]["gex"]["gamma_flip"] == 6800.0
     assert mat2["index_gex"]["SPX"]["gex_stale"] is True
 
+    # Triggered SPX trade appears on the top active_trades board via _aggregate_active_trades
+    agg = etf_flow_engine._aggregate_active_trades(
+        {"SPY": {"index_setup": {"active_trades": [{"symbol": "SPY", "state": "ARMED", "side": "LONG"}]}}},
+        index_gex={"SPX": {"index_setup": {"active_trades": [{"symbol": "SPX", "state": "TRIGGERED", "side": "CONDOR"}]}}},
+    )
+    assert [t["symbol"] for t in agg] == ["SPX", "SPY"]
+
 
 def test_low_confidence_gamma_sign_never_drives_regime():
     low = {"swing": {"regime": "SHORT_GAMMA", "gamma_flip": 740.0, "confidence": "LOW", "confidence_reasons": ["residual"]}}

@@ -24,7 +24,7 @@ from src import config
 
 logger = logging.getLogger(__name__)
 
-_INDEX_SYMBOLS = ("SPY", "QQQ", "IWM", "SMH")
+_INDEX_SYMBOLS = ("SPY", "QQQ", "IWM", "SMH", "SPX")
 _MATRIX_PATH = config.BASE_DIR / "data" / "cache" / "etf_flow_matrix.json"
 _MEMO_PATH = config.BASE_DIR / "data" / "cache" / "premarket_memo.json"
 _WATCH_DB = config.BASE_DIR / "data" / "research_watch.db"
@@ -689,6 +689,7 @@ def build_premarket_game_plan(force: bool = False, refresh_brief: bool = False) 
     mode = _session_mode(now_et)
     matrix = _load_etf_matrix()
     etfs = matrix.get("etfs") if isinstance(matrix.get("etfs"), dict) else {}
+    index_gex = matrix.get("index_gex") if isinstance(matrix.get("index_gex"), dict) else {}
     rows = _load_active_rows()
     mas = _get_index_mas()
 
@@ -728,7 +729,9 @@ def build_premarket_game_plan(force: bool = False, refresh_brief: bool = False) 
 
     indexes: List[Dict[str, Any]] = []
     for sym in _INDEX_SYMBOLS:
-        meta = etfs.get(sym) if isinstance(etfs.get(sym), dict) else {}
+        meta = (etfs.get(sym) if isinstance(etfs.get(sym), dict) else None) or (
+            index_gex.get(sym) if isinstance(index_gex.get(sym), dict) else {}
+        )
         gex = meta.get("gex") if isinstance(meta.get("gex"), dict) else {}
         ix = meta.get("index_setup") if isinstance(meta.get("index_setup"), dict) else {}
         em = ix.get("em") if isinstance(ix.get("em"), dict) else {}

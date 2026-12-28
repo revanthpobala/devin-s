@@ -331,7 +331,7 @@ window.AppDesk = {
       ${heldHtml}
       ${earnHtml}
       <details style="margin-top:8px;">
-        <summary style="cursor:pointer; font-size:10.5px; font-weight:800; color:var(--text-dim); margin-bottom:6px;">KEY LEVELS TABLE (SPY / QQQ / IWM / SMH)</summary>
+        <summary style="cursor:pointer; font-size:10.5px; font-weight:800; color:var(--text-dim); margin-bottom:6px;">KEY LEVELS TABLE (SPY / QQQ / IWM / SMH / SPX)</summary>
         <div style="overflow-x:auto;">
           <table style="width:100%; border-collapse:collapse; text-align:left;">
             <thead><tr style="font-size:9.5px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px;">
@@ -1029,7 +1029,7 @@ window.AppDesk = {
     }
 
     if (modalPillsContainer) {
-      modalPillsContainer.innerHTML = indexes.filter(i => ['SPY', 'QQQ', 'IWM', 'SMH', 'DIA'].includes(i.symbol)).map(idx => {
+      modalPillsContainer.innerHTML = indexes.filter(i => ['SPY', 'QQQ', 'IWM', 'SMH', 'SPX', 'DIA'].includes(i.symbol)).map(idx => {
         const isAct = idx.symbol === currentTicker;
         const pxStr = idx.price ? `$${Number(idx.price).toFixed(2)}` : '';
         return `
@@ -1766,6 +1766,13 @@ window.AppDesk = {
     };
     const optLine = (opt) => {
       if (!opt || !opt.priced) return opt && opt.why ? `<div style="font-size:9.5px; color:var(--text-dim); margin-top:2px;">options: ${esc(opt.why)}</div>` : '';
+      const g = opt.greeks;
+      const gParts = g ? [
+        g.delta != null ? `Δ ${g.delta}` : null,
+        g.theta_usd != null ? `Θ $${Number(g.theta_usd).toFixed(0)}/d` : null,
+        g.vega_usd != null ? `ν $${Number(g.vega_usd).toFixed(0)}/1%IV` : null,
+      ].filter(Boolean) : [];
+      const gTxt = gParts.length ? ` · ${gParts.join(' · ')}` : '';
       if (opt.structure === 'IRON_CONDOR') {
         const cLegs = opt.legs_label || `${opt.put_long_strike}/${opt.put_short_strike}P · ${opt.call_short_strike}/${opt.call_long_strike}C`;
         const cr = opt.mid_credit != null ? `credit $${Number(opt.mid_credit).toFixed(2)}` : '';
@@ -1774,7 +1781,7 @@ window.AppDesk = {
         const be = (opt.lower_breakeven != null && opt.upper_breakeven != null)
           ? `BE $${Number(opt.lower_breakeven).toFixed(2)}–$${Number(opt.upper_breakeven).toFixed(2)}` : '';
         return `<div style="font-size:10px; color:#67e8f9; font-family:var(--font-mono); margin-top:2px;" title="IRON_CONDOR ${esc(opt.expiration)}">
-          IRON_CONDOR ${opt.expiration || ''} ${esc(cLegs)} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${[cr, mp, ml, be].filter(Boolean).join(' · ')}
+          IRON_CONDOR ${opt.expiration || ''} ${esc(cLegs)} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${[cr, mp, ml, be].filter(Boolean).join(' · ')}${gTxt}
         </div>`;
       }
       const legs = opt.long_strike != null
@@ -1782,7 +1789,7 @@ window.AppDesk = {
         : `${opt.strike}`;
       const cost = opt.cost_usd != null ? `max loss $${Number(opt.cost_usd).toFixed(0)}` : (opt.mid != null ? `mid $${Number(opt.mid).toFixed(2)}` : '');
       return `<div style="font-size:10px; color:#c084fc; font-family:var(--font-mono); margin-top:2px;" title="${esc(opt.structure)} ${esc(opt.expiration)}">
-        ${opt.structure} ${opt.expiration || ''} ${legs} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${cost}${opt.r_at_t1 != null ? ` · R@T1 ${opt.r_at_t1}` : ''}
+        ${opt.structure} ${opt.expiration || ''} ${legs} ${opt.dte != null ? `(${opt.dte}DTE)` : ''} · ${cost}${opt.r_at_t1 != null ? ` · R@T1 ${opt.r_at_t1}` : ''}${gTxt}
       </div>`;
     };
 
@@ -1842,7 +1849,14 @@ window.AppDesk = {
     const levels = `VWAP ${f2(idx.vwap)} · OR ${f2(idx.or_low)}–${f2(idx.or_high)} · PDL/PDH ${f2(idx.pdl)}/${f2(idx.pdh)}`;
     const biasTone = { EXPANSION_UP: 'var(--green)', EXPANSION_DOWN: 'var(--rose-light)', PINNED: 'var(--cyan)', NEUTRAL: 'var(--text-dim)' }[ip.gex_bias] || 'var(--text-dim)';
     const biasLabel = { EXPANSION_UP: '-GEX TAILWIND ↑', EXPANSION_DOWN: '-GEX TAILWIND ↓', PINNED: '+GEX PINNED', NEUTRAL: 'GEX NEUTRAL' }[ip.gex_bias];
+    const vc = idx.vol_context || {};
+    const fdte = vc.front_dte != null ? `${vc.front_dte}DTE` : '0DTE';
     const stats = `SMA200 ${f2(sp.sma200)} · RSI(2) ${sp.rsi2 != null ? sp.rsi2 : 'n/a'} · IVR ${fmtPct(idx.iv_rank)}`
+      + (vc.atm_iv_30d != null ? ` · IV30 ${Number(vc.atm_iv_30d).toFixed(1)}%` : '')
+      + (vc.hv30 != null ? ` · HV30 ${Number(vc.hv30).toFixed(1)}%` : '')
+      + (vc.iv_hv_spread != null ? ` · IV-HV ${Number(vc.iv_hv_spread) >= 0 ? '+' : ''}${Number(vc.iv_hv_spread).toFixed(1)}pt` : '')
+      + (vc.skew_25d_0dte != null ? ` · ${fdte} skew ${Number(vc.skew_25d_0dte) >= 0 ? '+' : ''}${Number(vc.skew_25d_0dte).toFixed(1)}pt` : '')
+      + (vc.vix != null ? ` · VIX ${Number(vc.vix).toFixed(2)}` : '')
       + (em.priced ? ` · EM ±$${Number(em.dollar).toFixed(2)}${emUsed ? ` (used ${emUsed})` : ''}` : '')
       + (ip.flip_dist_pct != null ? ` · flip ${Number(ip.flip_dist_pct) > 0 ? '+' : ''}${Number(ip.flip_dist_pct).toFixed(1)}%` : '');
 
@@ -1969,7 +1983,8 @@ window.AppDesk = {
 
   openIndexPlanModal(sym) {
     const flow = this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow) || null;
-    const idx = flow && flow.etfs && flow.etfs[sym] ? flow.etfs[sym].index_setup : null;
+    const rec = flow && ((flow.etfs && flow.etfs[sym]) || (flow.index_gex && flow.index_gex[sym])) || null;
+    const idx = rec ? rec.index_setup : null;
     this._indexPlanSym = sym;
     let modal = document.getElementById('index-plan-modal');
     if (!modal) {
@@ -2009,7 +2024,7 @@ window.AppDesk = {
         }).join('')}
         <div style="font-size:9.5px; line-height:1.45; color:var(--text-dim); border-top:1px solid var(--border-subtle); margin-top:10px; padding-top:8px;">
           <b>Decoder:</b> VWAP = today's average price · OR = first 15-minute range · PDL/PDH = yesterday's low/high · SMA200 = long-term trend line · RSI(2) = short-term stretch<br>
-          IVR = option expensiveness · EM = expected move · R:R = reward compared with risk · GEX = options positioning · DTE = days to expiration · FWD LOG = not enough historical proof yet
+          IVR = option expensiveness · IV30/HV30 = 30-day implied vs realized vol · IV-HV = vol spread · 25Δ skew = put vs call IV · VIX = market vol gauge · EM = expected move · R:R = reward compared with risk · GEX = options positioning · DTE = days to expiration · FWD LOG = not enough historical proof yet
         </div>
       </div>` : '';
     const bullets = (idx && Array.isArray(idx.ai_summary)) ? idx.ai_summary : [];
@@ -2108,7 +2123,7 @@ window.AppDesk = {
       }
       if (!flow) flow = this._etfFlowData || (this._lastTodayData && this._lastTodayData.etf_flow) || null;
 
-      const rec = flow && flow.etfs ? flow.etfs[sym] : null;
+      const rec = flow && ((flow.etfs && flow.etfs[sym]) || (flow.index_gex && flow.index_gex[sym])) || null;
       const idx = rec ? rec.index_setup : null;
       const gate = (idx && idx.timing_gate) || {};
       const ip = (idx && idx.intraday_plan) || {};
@@ -2137,6 +2152,15 @@ window.AppDesk = {
       }
       if (idx && idx.trend_15m) structBits.push(`15m ${idx.trend_15m}`);
       if (idx && idx.iv_rank != null) structBits.push(`IVR ${Number(idx.iv_rank).toFixed(1)}%`);
+      const vc = (idx && idx.vol_context) || {};
+      if (vc.atm_iv_30d != null) structBits.push(`IV30 ${Number(vc.atm_iv_30d).toFixed(1)}%`);
+      if (vc.hv30 != null) structBits.push(`HV30 ${Number(vc.hv30).toFixed(1)}%`);
+      if (vc.iv_hv_spread != null) structBits.push(`IV-HV ${Number(vc.iv_hv_spread) >= 0 ? '+' : ''}${Number(vc.iv_hv_spread).toFixed(1)}pt`);
+      if (vc.skew_25d_0dte != null) {
+        const fdte = vc.front_dte != null ? `${vc.front_dte}DTE` : '0DTE';
+        structBits.push(`${fdte} 25Δ skew ${Number(vc.skew_25d_0dte) >= 0 ? '+' : ''}${Number(vc.skew_25d_0dte).toFixed(1)}pt`);
+      }
+      if (vc.vix != null) structBits.push(`VIX ${Number(vc.vix).toFixed(2)}`);
       if (idx && idx.em && idx.em.priced && idx.em.dollar != null) {
         structBits.push(`EM ±$${Number(idx.em.dollar).toFixed(2)}${ip.em_used_pct != null ? ` (used ${Math.round(Number(ip.em_used_pct))}%)` : ''}`);
       }
@@ -2198,7 +2222,14 @@ window.AppDesk = {
           : (opt.long_strike != null ? `${opt.long_strike}/${opt.short_strike}` : `${opt.strike}`);
         const mid = opt.mid ?? opt.mid_debit ?? opt.mid_credit;
         const maxLoss = opt.cost_usd ?? opt.max_loss;
-        ctx.push(`Option: ${optStruct} ${opt.expiration || ''} ${legs}${opt.dte != null ? ` (${opt.dte}DTE)` : ''}, mid $${mid != null ? Number(mid).toFixed(2) : '?'}${maxLoss != null ? `, max loss $${Number(maxLoss).toFixed(0)}` : ''}${opt.r_at_t1 != null ? `, R@T1 ${opt.r_at_t1}` : ''}`);
+        const g = opt.greeks;
+        const gParts = g ? [
+          g.delta != null ? `Δ ${g.delta}` : null,
+          g.theta_usd != null ? `Θ $${Number(g.theta_usd).toFixed(0)}/d` : null,
+          g.vega_usd != null ? `ν $${Number(g.vega_usd).toFixed(0)}/1%IV` : null,
+        ].filter(Boolean) : [];
+        const gTxt = gParts.length ? `, ${gParts.join(' · ')}` : '';
+        ctx.push(`Option: ${optStruct} ${opt.expiration || ''} ${legs}${opt.dte != null ? ` (${opt.dte}DTE)` : ''}, mid $${mid != null ? Number(mid).toFixed(2) : '?'}${maxLoss != null ? `, max loss $${Number(maxLoss).toFixed(0)}` : ''}${opt.r_at_t1 != null ? `, R@T1 ${opt.r_at_t1}` : ''}${gTxt}`);
       } else if (opt && opt.why) {
         ctx.push(`Option: unpriced — ${opt.why}`);
       }
@@ -2590,7 +2621,7 @@ window.AppDesk = {
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
           <span style="font-size:14px;">🏛️</span>
           <span style="font-size:11px; font-weight:900; letter-spacing:0.5px; color:var(--text-main); text-transform:uppercase;">CASH INDEX GAMMA (SPX · NDX) — deepest dealer book, descriptive only</span>
-          <span style="font-size:9.5px; color:var(--text-dim); font-family:var(--font-mono);">no volume tape exists for a cash index — levels only, no OR/VWAP structure</span>
+          <span style="font-size:9.5px; color:var(--text-dim); font-family:var(--font-mono);">SPX adds price-only OR/GEX/swing plans (no volume tape — VWAP/RVOL n/a) · NDX levels only</span>
         </div>
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:10px;">
           ${['SPX', 'NDX'].map(sym => {
@@ -2622,7 +2653,9 @@ window.AppDesk = {
               <div style="background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:6px;">
                 <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:6px;">
                   <div style="display:flex; align-items:baseline; gap:7px;">
-                    <span style="font-family:var(--font-mono); font-size:13px; font-weight:900; color:var(--cyan);">${sym}</span>
+                    ${ix.index_setup
+                      ? `<span onclick="AppDesk.openIndexPlanModal('${sym}')" style="font-family:var(--font-mono); font-size:13px; font-weight:900; color:var(--cyan); cursor:pointer; text-decoration:underline; text-decoration-color:rgba(6,182,212,0.4); text-underline-offset:3px;" title="Open ${sym} Index Structure &amp; Trade Plan">${sym}</span>`
+                      : `<span style="font-family:var(--font-mono); font-size:13px; font-weight:900; color:var(--cyan);">${sym}</span>`}
                     <span style="font-size:9.5px; color:var(--text-muted); font-weight:700;">${cashNames[sym]}</span>
                     ${ix.gex_stale ? '<span class="pill" style="font-size:8.5px; font-weight:800; border:1px solid var(--amber); color:var(--amber); padding:0 5px;">STALE</span>' : ''}
                   </div>
@@ -2648,6 +2681,7 @@ window.AppDesk = {
                 <div style="font-size:10px; font-family:var(--font-mono); font-weight:800; color:${xDist >= 0 ? 'var(--green)' : 'var(--rose-light)'};">
                   ${xDist >= 0 ? '▲ +' : '▼ '}${xDist.toFixed(2)}% ${xDist >= 0 ? 'above' : 'below'} 45DTE flip${(xpwn != null && xcw != null && xpwn < xcw) ? ` · box ${xpwn.toFixed(0)}–${xcw.toFixed(0)}` : ''}
                 </div>` : ''}
+                ${ix.index_setup ? this.renderIndexSetupBlock(ix.index_setup, true) : ''}
               </div>`;
           }).join('')}
         </div>
@@ -3342,7 +3376,7 @@ window.AppDesk = {
           <span style="font-size:10px; font-weight:900; letter-spacing:0.5px; color:var(--text-muted);">📋 EXECUTIVE RESEARCH BRIEF</span>
           <span style="font-size:9px; color:var(--text-dim);">${brief.as_of || ''}</span>
           <div style="margin-left:auto; display:inline-flex; gap:5px; align-items:center; flex-wrap:wrap;">
-            ${['QQQ','SPY','SMH','IWM'].map(s => `<button class="btn secondary" style="font-size:9.5px; padding:2px 7px; font-weight:800;" onclick="AppDesk.loadExhaustionPlaybook('${s}')">📉 ${s} Bounce</button>`).join('')}
+            ${['QQQ','SPY','SMH','IWM','SPX'].map(s => `<button class="btn secondary" style="font-size:9.5px; padding:2px 7px; font-weight:800;" onclick="AppDesk.loadExhaustionPlaybook('${s}')">📉 ${s} Bounce</button>`).join('')}
             <button class="btn secondary" style="font-size:9.5px; padding:2px 8px; font-weight:700;"
                     onclick="fetch('/api/desk/executive-brief/push', {method:'POST'}).then(r=>r.json()).then(x=>alert(x.pushed ? 'Pushed to phone + bell' : (x.reason || 'Nothing to push')))">📲 Push to phone</button>
           </div>

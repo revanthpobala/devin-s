@@ -36,12 +36,13 @@ logger = logging.getLogger(__name__)
 # The Big 4 Macro ETFs — strictly enforced universe to protect system and network I/O
 ETF_SYMBOLS: Tuple[str, ...] = ("SPY", "QQQ", "IWM", "SMH")
 
-# Cash-index gamma sidecar: GEX-only polling (never quotes/flow/trade-engine membership —
+# Cash-index gamma sidecar: GEX-only polling (never quotes/flow/Big-4 membership —
 # cash indexes print no volume, so VWAP/RVOL structure cannot exist for them). SPX/NDX are
 # where index dealer gamma actually concentrates, and their chains are the deepest 0DTE
 # books in the world; the flip/walls contextualize the ETF tiles and append to the same
-# gex_ledger for later scoring.
+# gex_ledger for later scoring. CASH_INDEX_PLAN_SYMBOLS also attach price-only index_setup plans.
 CASH_INDEX_GEX_SYMBOLS: Tuple[str, ...] = ("SPX", "NDX")
+CASH_INDEX_PLAN_SYMBOLS: Tuple[str, ...] = ("SPX",)
 
 _ET = ZoneInfo("America/New_York")
 
@@ -578,12 +579,16 @@ def _classify_intraday_regime(
     )
 
 
-def _aggregate_active_trades(etf_records: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Collect and rank all live/armed trades (0DTE Condor, 0DTE Directional, Swing Directional/Condor, Re-armed) across Big 4."""
+def _aggregate_active_trades(etf_records: Dict[str, Any], index_gex: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Collect and rank all live/armed trades (0DTE Condor, 0DTE Directional, Swing Directional/Condor, Re-armed) across Big 4 + SPX."""
     out: List[Dict[str, Any]] = []
     for sym in ETF_SYMBOLS:
         idx = ((etf_records.get(sym) or {}).get("index_setup")) or {}
         out.extend(idx.get("active_trades") or [])
+    if index_gex:
+        for sym in CASH_INDEX_PLAN_SYMBOLS:
+            idx = ((index_gex.get(sym) or {}).get("index_setup")) or {}
+            out.extend(idx.get("active_trades") or [])
     rank = {"TRIGGERED": 0, "RE_ARMED": 1, "ARMED": 2}
     out.sort(key=lambda t: (rank.get(str(t.get("state") or ""), 9), 0 if t.get("side") == "CONDOR" else 1))
     return out
@@ -1186,7 +1191,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
         try:
             from src.logic.index_trade_engine import dispatch_signals, get_index_setup, prefetch_ivr_batch
 
-            prefetch_ivr_batch()
+            prefetch_ivr_batch(ETF_SYMBOLS + CASH_INDEX_PLAN_SYMBOLS)
 
             equity = dry_powder_total = vix_price = None
             if not os.getenv("PYTEST_CURRENT_TEST"):
@@ -1204,7 +1209,8 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     logger.debug(f"deploy plan context unavailable: {e_dp}")
 
             def _index_setup(sym: str):
-                rec = etf_records.get(sym) or {}
+                rec = etf_records.get(sym) if sym in ETF_SYMBOLS else index_gex.get(sym)
+                rec = rec or {}
                 s = float(rec.get("spot") or 0.0)
                 if s <= 0:
                     return sym, None
@@ -1217,10 +1223,12 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
                     dispatch_signals(sym, setup)
                 return sym, setup
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ETF_SYMBOLS)) as ex:
-                for sym, setup in ex.map(_index_setup, ETF_SYMBOLS):
+            plan_syms = ETF_SYMBOLS + tuple(s for s in CASH_INDEX_PLAN_SYMBOLS if s in index_gex)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(plan_syms)) as ex:
+                for sym, setup in ex.map(_index_setup, plan_syms):
                     if setup:
-                        etf_records[sym]["index_setup"] = setup
+                        target = etf_records if sym in ETF_SYMBOLS else index_gex
+                        target[sym]["index_setup"] = setup
         except Exception as e_is:
             logger.debug(f"index setup attach failed: {e_is}")
 
@@ -1230,7 +1238,7 @@ def poll_cycle(force_flow: bool = False, force_gex: bool = False) -> Dict[str, A
         )
         intraday_meta = get_regime_config(intraday_code)
         eff_meta = intraday_meta if intraday_code != "UNKNOWN" else regime_meta
-        active_trades = _aggregate_active_trades(etf_records)
+        active_trades = _aggregate_active_trades(etf_records, index_gex=index_gex)
 
         now_utc_iso = datetime.now(timezone.utc).isoformat()
         matrix = {
@@ -1350,6 +1358,9 @@ def get_etf_matrix_with_fallback(force_refresh: bool = False, stale_ok_sec: floa
             float(((recent.get("etfs") or {}).get(s) or {}).get("spot") or 0) > 0
             and (((recent.get("etfs") or {}).get(s) or {}).get("gex") or {}).get("regime") not in (None, "UNKNOWN")
             for s in ETF_SYMBOLS
+        ) and all(
+            s not in (recent.get("index_gex") or {}) or bool((recent["index_gex"][s] or {}).get("index_setup"))
+            for s in CASH_INDEX_PLAN_SYMBOLS
         ):
             with _LOCK:
                 global _CACHED_MATRIX
@@ -1360,7 +1371,7 @@ def get_etf_matrix_with_fallback(force_refresh: bool = False, stale_ok_sec: floa
     if fallback is not None and not os.getenv("PYTEST_CURRENT_TEST"):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            mat = pool.submit(get_etf_matrix, force_refresh).result(timeout=6.5)
+            mat = pool.submit(get_etf_matrix, force_refresh).result(timeout=8.5)
         except Exception:
             fallback = _load_disk_cache(max_age=stale_ok_sec) or fallback
             return {**fallback, "stale": True}
@@ -1509,6 +1520,33 @@ def get_etf_regime_summary(matrix: Optional[Dict[str, Any]] = None) -> str:
             parts.append(f"45DTE: {_gex_scope_str(g)}")
         if parts:
             lines.append(f"• {sym} (cash index): ${spot:.2f}{chg_str}{stale_tag} | " + " | ".join(parts))
+            c_idx = ix.get("index_setup") or {}
+            if c_idx:
+                def _cf(v):
+                    return f"${float(v):.2f}" if v is not None else "n/a"
+                c_gate = c_idx.get("timing_gate") or {}
+                c_ip = c_idx.get("intraday_plan") or {}
+                c_em = c_idx.get("em") or {}
+                c_em_str = f" | EM ±${c_em['dollar']:.2f}" if c_em.get("priced") else ""
+                c_em_used = f" ({c_ip.get('em_used_pct'):.0f}% used)" if c_ip.get("em_used_pct") is not None else ""
+                lines.append(
+                    f"   Index Struct: OR {_cf(c_idx.get('or_low'))}-{_cf(c_idx.get('or_high'))}"
+                    f" | PD {_cf(c_idx.get('pdl'))}/{_cf(c_idx.get('pdh'))} | VWAP/RVOL n/a (cash index)"
+                    f"{c_em_str}{c_em_used} | Gate: {c_gate.get('label', 'n/a')} | Intraday: {c_ip.get('state', 'n/a')}"
+                )
+                c_cp = c_idx.get("condor_plan") or {}
+                if c_cp.get("state") in ("TRIGGERED", "ARMED"):
+                    c_co = c_cp.get("option") or {}
+                    c_legs = (f" {c_co.get('legs_label')} credit ${float(c_co['mid_credit']):.2f} "
+                              f"max loss ${float(c_co['max_loss']):.0f}" if c_co.get("priced") else "")
+                    lines.append(f"   0DTE Condor: {c_cp['state']}{c_legs} [{c_cp.get('verdict', 'UNMEASURED')}] {c_cp.get('why', '')}")
+                c_sp = c_idx.get("swing_plan") or {}
+                if c_sp.get("state"):
+                    c_sw = f"   Swing (14-45DTE): {c_sp.get('state', 'n/a')}"
+                    if c_sp.get("state") == "TRIGGERED":
+                        c_sw += (f" {c_sp.get('rule')} {c_sp.get('side')} E {_cf(c_sp.get('entry'))} "
+                                 f"S {_cf(c_sp.get('stop'))} T1 {_cf(c_sp.get('target_1'))} R:R {c_sp.get('rr')}")
+                    lines.append(f"{c_sw} [{c_sp.get('verdict', 'UNMEASURED')}] {c_sp.get('why', '')}")
 
     return "\n".join(lines)
 
@@ -1754,8 +1792,14 @@ def extract_0dte_action_setup(
     # 2. Unified flow-bias rule (matches top banner & digest bullets — never contradicts itself)
     is_bearish, is_bullish = _classify_flow_bias(pc, put_pct)
 
-    idx_cached = (((_CACHED_MATRIX or {}).get("etfs") or {}).get(sym) or {}).get("index_setup") if sym in ETF_SYMBOLS else None
-    if idx_cached is None and sym in ETF_SYMBOLS and spot > 0 and not os.getenv("PYTEST_CURRENT_TEST"):
+    _plan_syms = ETF_SYMBOLS + CASH_INDEX_PLAN_SYMBOLS
+    _idx_src = (
+        (((_CACHED_MATRIX or {}).get("etfs") or {}).get(sym) or {})
+        if sym in ETF_SYMBOLS
+        else (((_CACHED_MATRIX or {}).get("index_gex") or {}).get(sym) or {})
+    )
+    idx_cached = _idx_src.get("index_setup") if sym in _plan_syms else None
+    if idx_cached is None and sym in _plan_syms and spot > 0 and not os.getenv("PYTEST_CURRENT_TEST"):
         try:
             from src.logic.index_trade_engine import get_index_setup
 

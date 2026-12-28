@@ -399,6 +399,58 @@ function sampleMatrix(overrides = {}) {
       'empty session list obeys is_rth=false and uses server-formatted ET timestamp');
   });
 
+  await test('SPX cash index opens Index Structure modal and Rev Chat handoff from index_gex', async () => {
+    const spxMatrix = {
+      master_regime: 'EXPANSION_BULLISH',
+      etfs: { SPY: {}, QQQ: {}, IWM: {}, SMH: {} },
+      index_gex: {
+        SPX: {
+          symbol: 'SPX',
+          spot: 7403.85,
+          intraday_gex: { regime: 'LOW_CONFIDENCE', gamma_flip: 7397.18, call_wall: 7450, put_wall: 7395 },
+          gex: { regime: 'LONG_GAMMA', gamma_flip: 7335.12, call_wall: 7500, put_wall: 7300 },
+          index_setup: {
+            symbol: 'SPX',
+            spot: 7403.85,
+            session: 'RTH',
+            vwap: null,
+            or_low: 7379.1,
+            or_high: 7404.2,
+            or_defined: true,
+            timing_gate: { code: 'MIDDAY', label: 'Midday gate (11:00-14:45)', allowed: true },
+            measurement: { status: 'MEASURED_NEGATIVE', badge: 'BLOCKED (NEG EV · -0.23R)' },
+            intraday_plan: { state: 'WAIT', setup_type: 'FAILED_BREAKOUT', why: 'no VWAP/volume tape' },
+            swing_plan: { state: 'FLAT', sma200: 7370.0, atr14: 62.5, rsi2: 95 },
+            plain_summary: [{ title: 'Bottom line', tag: 'TODAY', tone: 'muted', text: 'No valid short-term trade is available right now.' }],
+            ai_summary: [{ title: 'Dealer regime', tag: 'NEUTRAL', tone: 'purple', text: 'GEX book unavailable or neutral.' }],
+            vol_context: { front_dte: 0, atm_iv_30d: 11.1, hv30: 28.8, iv_hv_spread: -17.7, skew_25d_0dte: 0.5, vix: 15.86 },
+            condor_plan: {
+              state: 'ARMED', horizon: '0DTE', floor_anchor: 7380, ceiling_anchor: 7420,
+              option: { structure: 'IRON_CONDOR', expiration: '2026-12-28', dte: 0, legs_label: '7375/7380P · 7420/7425C',
+                        mid_credit: 1.5, max_profit: 150, max_loss: 350, lower_breakeven: 7378.5, upper_breakeven: 7421.5,
+                        greeks: { delta: -0.02, theta_usd: 18, vega_usd: -4 }, priced: true },
+            },
+          },
+        },
+      },
+    };
+    const h = createHarness(async () => ({ ok: true, json: async () => ({ matrix: spxMatrix }) }));
+    let capturedPrompt = null;
+    h.AppChat.openChatWithPrompt = (prompt, sym) => { capturedPrompt = { prompt, sym }; };
+    h.AppDesk._etfFlowData = spxMatrix;
+    h.AppDesk.openIndexPlanModal('SPX');
+    const html = h.els['index-plan-modal'].innerHTML;
+    assert.ok(html.includes('SPX') && html.includes('Index Structure &amp; Trade Plan'), 'modal header shows SPX');
+    assert.ok(html.includes('IN PLAIN ENGLISH') && html.includes('TECHNICAL PLAN READ'), 'modal renders both summaries');
+    assert.ok(html.includes('IV30 11.1%') && html.includes('HV30 28.8%') && html.includes('IV-HV -17.7pt') && html.includes('VIX 15.86'),
+      'modal stats row renders vol_context');
+    assert.ok(html.includes('Δ -0.02') && html.includes('Θ $18/d') && html.includes('ν $-4/1%IV'),
+      'modal option line renders net Greeks');
+    await h.AppDesk.discussIndexPlan('SPX', 'discuss');
+    assert.ok(capturedPrompt && capturedPrompt.sym === 'SPX' && capturedPrompt.prompt.includes('$SPX'),
+      'discussIndexPlan hands live SPX context to Rev Chat');
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 })();
