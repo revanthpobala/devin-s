@@ -754,18 +754,21 @@ def _audit_condor_results() -> Dict[str, Dict[tuple, float]]:
         with _db_lock:
             with _get_connection() as conn:
                 rows = conn.cursor().execute(
-                    "SELECT ticker, date, trade_structure, r_multiple, status FROM suggested_trades_audit "
+                    "SELECT ticker, date, trade_structure, r_multiple, status, mark_provider FROM suggested_trades_audit "
                     "WHERE trade_structure LIKE 'IRON_CONDOR__%' AND r_multiple IS NOT NULL"
                 ).fetchall()
     except Exception as e:
         logger.debug(f"audit condor results unavailable: {e}")
         return out
-    for tk, dt, struct, r, status in rows:
+    for tk, dt, struct, r, status, mark_prov in rows:
         tk_u = str(tk).upper()
         rule = str(struct).split("__", 1)[-1].upper()
-        if rule in _AUDIT_CONDOR_RULES and str(status).upper() in _AUDIT_TERMINAL:
-            bucket = f"{rule}_SPX" if tk_u == "SPX" else rule
-            out.setdefault(bucket, {})[(tk_u, str(dt)[:10])] = float(r)
+        if rule not in _AUDIT_CONDOR_RULES or str(status).upper() not in _AUDIT_TERMINAL:
+            continue
+        if rule == "INDEX_0DTE_CONDOR" and str(mark_prov or "").lower() != "condor_live":
+            continue
+        bucket = f"{rule}_SPX" if tk_u == "SPX" else rule
+        out.setdefault(bucket, {})[(tk_u, str(dt)[:10])] = float(r)
     return out
 
 
@@ -896,6 +899,8 @@ def score_forward_lanes(write_output: bool = True) -> Dict[str, Any]:
             h_col = next((c for c in post.columns if str(c).lower() == "high"), None)
             l_col = next((c for c in post.columns if str(c).lower() == "low"), None)
             if not (c_col and h_col and l_col):
+                continue
+            if orig_rule.startswith("INDEX_0DTE_CONDOR"):
                 continue
             if "CONDOR" in orig_rule:
                 opt_d = d.get("option") or {}

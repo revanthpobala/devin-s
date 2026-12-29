@@ -430,6 +430,7 @@ def tick() -> None:
         threading.Thread(target=_work, name=f"task-{job}", daemon=True).start()
     _tick_intraday_stress(now)
     _tick_paper_0dte(now)
+    _tick_condor_0dte(now)
     _tick_leader_dip(now)
 
 
@@ -509,6 +510,172 @@ def _tick_paper_0dte(now: datetime) -> None:
                 _running.discard("paper_0dte_score")
 
         threading.Thread(target=_score, name="task-paper-0dte-score", daemon=True).start()
+
+
+def _condor_bar_key(now: datetime) -> Optional[str]:
+    from src.utils.market_calendar import is_trading_day, session_close_hm
+
+    if not is_trading_day(now.date()):
+        return None
+    ch, cm = session_close_hm(now.date())
+    hm = now.hour * 60 + now.minute
+    if not (575 <= hm <= ch * 60 + cm):
+        return None
+    return now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M")
+
+
+def _condor_close_cost(legs_map: Dict[Any, Dict[str, Any]], short_put: float, short_call: float, wing_width: float) -> Optional[float]:
+    long_put = round(short_put - wing_width, 2)
+    long_call = round(short_call + wing_width, 2)
+
+    def _leg_val(cp: str, strike: float) -> Optional[float]:
+        q = legs_map.get((cp, float(strike)))
+        if q is None:
+            q = next((v for (c, sk), v in legs_map.items() if c == cp and abs(float(sk) - strike) < 1e-3), None)
+        if not q:
+            return None
+        bid = q.get("bid")
+        if bid is None or float(bid) <= 0:
+            return 0.0
+        mid = q.get("mid")
+        return float(mid) if mid is not None and float(mid) > 0 else float(bid)
+
+    sp, lp = _leg_val("P", short_put), _leg_val("P", long_put)
+    sc, lc = _leg_val("C", short_call), _leg_val("C", long_call)
+    if None in (sp, lp, sc, lc):
+        return None
+    return round(max(0.0, min(wing_width, (sp - lp) + (sc - lc))), 2)
+
+
+def _last_completed_5m_close(ticker: str, now: datetime) -> Optional[float]:
+    import pandas as pd
+    from src.clients.schwab_client import get_intraday_candles
+    from src.tracking.paper_0dte import candles_to_et_df
+
+    raw = get_intraday_candles(ticker, frequency=5, lookback_bars=30, lookback_days=2, need_extended_hours_data=False)
+    df = candles_to_et_df(raw)
+    if df.empty:
+        return None
+    now_ts = pd.Timestamp(now)
+    done = df[(df.index.date == now.date()) & (df.index + pd.Timedelta(minutes=5) <= now_ts)]
+    return float(done["close"].iloc[-1]) if not done.empty else None
+
+
+def check_open_condors_0dte(now: datetime) -> int:
+    """Check open INDEX_0DTE_CONDOR rows expiring today; close on TARGET_HIT, STOP_BREACHED, or TIME_EXIT."""
+    from src.clients.options_client import get_option_legs
+    from src.tracking.alert_db import record_alert, update_alert_llm
+    from src.tracking.watch_manager import _db_lock, _get_connection, _now_iso
+    from src.utils.market_calendar import session_close_hm
+
+    today = now.strftime("%Y-%m-%d")
+    ch, cm = session_close_hm(now.date())
+    time_exit_min = ch * 60 + cm - 30
+    hm = now.hour * 60 + now.minute
+
+    with _db_lock:
+        with _get_connection() as conn:
+            rows = [
+                dict(r)
+                for r in conn.cursor().execute(
+                    "SELECT id, ticker, date, options_expiration, long_strike, short_strike, "
+                    "target_debit, max_loss, max_profit, trade_label "
+                    "FROM suggested_trades_audit "
+                    "WHERE trade_structure = 'IRON_CONDOR__INDEX_0DTE_CONDOR' "
+                    "AND options_expiration = ? "
+                    "AND UPPER(status) = 'IN_TRADE' "
+                    "AND COALESCE(mark_provider, '') != 'condor_live'",
+                    (today,),
+                ).fetchall()
+            ]
+    if not rows:
+        return 0
+
+    closed = 0
+    eval_time = _now_iso()
+    for row in rows:
+        tk = str(row["ticker"] or "").upper().strip()
+        short_put = float(row.get("long_strike") or 0.0)
+        short_call = float(row.get("short_strike") or 0.0)
+        credit = float(row.get("target_debit") or 0.0)
+        max_loss = float(row.get("max_loss") or 0.0)
+        if not (tk and short_put > 0 and short_call > short_put and credit > 0 and max_loss > 0):
+            continue
+        wing_width = round(max_loss / 100.0 + credit, 4)
+        chain = get_option_legs(tk, today, ttl=15)
+        cost = _condor_close_cost((chain or {}).get("legs") or {}, short_put, short_call, wing_width)
+        if cost is None:
+            continue
+        last_close = _last_completed_5m_close(tk, now)
+
+        status = None
+        if last_close is not None and (last_close < short_put or last_close > short_call):
+            status = "STOP_BREACHED"
+        elif cost <= 0.5 * credit:
+            status = "TARGET_HIT"
+        elif hm >= time_exit_min:
+            status = "TIME_EXIT"
+        if not status:
+            continue
+
+        max_loss_ps = max_loss / 100.0
+        r_mult = round((credit - cost) / max_loss_ps, 2)
+        dollar_pnl = round((credit - cost) * 100.0, 2)
+        roc_pct = round(dollar_pnl / max_loss * 100.0, 2)
+        px_str = f"${last_close:.2f}" if last_close is not None else "n/a"
+        notes = (
+            f"condor_live {status} {now.strftime('%H:%M')} ET: cost ${cost:.2f} vs credit ${credit:.2f} "
+            f"(5m close {px_str}, wing {round(short_put - wing_width, 2):g}/{short_put:g}P · {short_call:g}/{round(short_call + wing_width, 2):g}C)"
+        )
+        with _db_lock:
+            with _get_connection() as conn:
+                cur = conn.cursor().execute(
+                    "UPDATE suggested_trades_audit "
+                    "SET status = ?, r_multiple = ?, dollar_pnl = ?, roc_pct = ?, "
+                    "exit_date = ?, exit_option_mid = ?, mark_provider = 'condor_live', "
+                    "outcome_notes = ?, evaluated_at = ?, last_price = COALESCE(NULLIF(?, 0), last_price) "
+                    "WHERE id = ? AND UPPER(status) = 'IN_TRADE' AND COALESCE(mark_provider, '') != 'condor_live'",
+                    (status, r_mult, dollar_pnl, roc_pct, today, cost, notes, eval_time, last_close or 0.0, row["id"]),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    continue
+        mid = f"idxeng-{tk}-INDEX_0DTE_CONDOR-CONDOR-{str(row['date'])[:10]}-EXIT"
+        if record_alert({
+            "symbol": tk,
+            "action": "EXIT",
+            "strategy": "Index Engine",
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "alert_price": last_close,
+            "market_price": last_close,
+            "event": f"INDEX_0DTE_CONDOR {status}",
+            "setup": "INDEX_0DTE_CONDOR",
+            "verdict": status,
+            "message_id": mid,
+        }) is not False:
+            update_alert_llm(mid, f"CONDOR EXIT: {status} ({r_mult:+.2f}R)", notes)
+        closed += 1
+    return closed
+
+
+def _tick_condor_0dte(now: datetime) -> None:
+    bar_key = _condor_bar_key(now)
+    if not bar_key or "condor_0dte" in _running:
+        return
+    if bc.read().get("last_condor_0dte_bar") == bar_key:
+        return
+    _running.add("condor_0dte")
+    bc.update(last_condor_0dte_bar=bar_key)
+
+    def _run():
+        try:
+            check_open_condors_0dte(now)
+        except Exception as e:
+            logger.warning("condor 0DTE check failed: %s", e)
+        finally:
+            _running.discard("condor_0dte")
+
+    threading.Thread(target=_run, name="task-condor-0dte", daemon=True).start()
 
 
 def run_due_once() -> Dict[str, Any]:

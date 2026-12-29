@@ -136,10 +136,19 @@ def test_evaluate_alert_payload_daily_uses_newest_last_5_sessions_and_skips_when
         "_weinstein_stage": 1,
     }), encoding="utf-8")
 
+    # Weekend folder (2026-12-26) with valid bar_date (2026-12-24) must also be found.
+    wknd_dir = tmp_path / "data" / "raw" / "2026-12-26" / "WKND"
+    wknd_dir.mkdir(parents=True)
+    (wknd_dir / "WKND_datawindow.json").write_text(json.dumps({
+        "bar_date": "2026-12-24", "close": 200.0, "_weinstein_stage": 2,
+    }), encoding="utf-8")
+
     a_msft = {"message_id": "m-msft-dw", "timestamp": "2026-12-28 10:00:00", "symbol": "MSFT", "action": "LONG", "strategy": "Daily"}
     a_old = {"message_id": "m-old-dw", "timestamp": "2026-12-28 10:00:00", "symbol": "OLDCO", "action": "LONG", "strategy": "Daily"}
+    a_wknd = {"message_id": "m-wknd-dw", "timestamp": "2026-12-28 10:00:00", "symbol": "WKND", "action": "LONG", "strategy": "Daily"}
     alert_db.record_alert(a_msft)
     alert_db.record_alert(a_old)
+    alert_db.record_alert(a_wknd)
 
     mock_llm_resp = json.dumps({"triage": "WATCH", "conviction": 6, "ponytail_critique": "ok", "tactical_stop": 490.0, "target_1": 525.0})
     with patch.object(alert_db, "DB_PATH", temp_db), \
@@ -168,6 +177,12 @@ def test_evaluate_alert_payload_daily_uses_newest_last_5_sessions_and_skips_when
             mock_llm.reset_mock()
             r_msft2 = evaluate_alert_payload(a_msft, use_tools=False)
             assert r_msft2["triage"] == "WATCH"
+
+        # Weekend folder holding a valid bar_date within the last 5 sessions is accepted.
+        mock_llm.reset_mock()
+        r_wknd = evaluate_alert_payload(a_wknd, use_tools=False)
+        assert r_wknd["triage"] == "WATCH"
+        assert '"date": "2026-12-24"' in mock_llm.call_args.kwargs["user_prompt"]
 
         rows = {x["message_id"]: x for x in alert_db.get_alerts_for_date("2026-12-28")}
         assert rows["m-old-dw"]["llm_decision"] == "NO CHART DATA"

@@ -90,3 +90,76 @@ def test_backup_copies_and_prunes(tmp_path, monkeypatch):
     assert sqlite3.connect(data / "backups" / "2026-10-13" / "a.db").execute("select x from t").fetchone()[0] == 1
     assert (data / "backups" / "2026-10-13" / "positions.json").exists()
     assert sorted(p.name for p in (data / "backups").iterdir()) == ["2026-01-02", "2026-10-13"]
+
+
+def test_condor_0dte_live_exits_and_dispatch_dedupe(tmp_path, monkeypatch):
+    from src.logic import index_trade_engine as ite
+    from src.tracking import alert_db, watch_manager as wm
+
+    watch_db = tmp_path / "watch.db"
+    alerts_db = tmp_path / "alerts.db"
+    monkeypatch.setattr(wm, "DB_PATH", watch_db)
+    monkeypatch.setenv("STOCK_DB_PATH", str(watch_db))
+    monkeypatch.setattr(config, "research_watch_db_path", lambda: watch_db)
+    monkeypatch.setattr(alert_db, "DB_PATH", alerts_db)
+    wm.init_watch_db()
+    alert_db.init_alert_db()
+
+    # Seed 4 open 0DTE condors on half-day 2026-12-24 (closes 13:00 ET -> TIME_EXIT at 12:30 ET)
+    day = "2026-12-24"
+    with sqlite3.connect(str(watch_db)) as conn:
+        for tk, sp, sc, cr, ml in (
+            ("SPY", 733.0, 738.0, 0.68, 232.0),  # wing 3.0 -> 730/741; no-bid legs -> cost 0 -> TARGET_HIT
+            ("QQQ", 640.0, 650.0, 1.00, 400.0),  # wing 5.0 -> 635/655; 5m close 651 > 650 -> STOP_BREACHED
+            ("IWM", 266.0, 270.0, 0.50, 150.0),  # wing 2.0 -> 264/272; cost 0.40 > 0.25, 12:30 ET -> TIME_EXIT
+            ("DIA", 500.0, 505.0, 1.00, 400.0),  # wing 5.0 -> 495/510; no-bid short + 5m close 506 > 505 -> STOP_BREACHED
+        ):
+            conn.execute(
+                "INSERT INTO suggested_trades_audit (ticker, date, side, trade_type, trade_structure, trade_label, "
+                "options_expiration, long_strike, short_strike, target_debit, max_loss, max_profit, status, created_at) "
+                "VALUES (?, ?, 'NEUTRAL', 'INCOME', 'IRON_CONDOR__INDEX_0DTE_CONDOR', 'lbl', ?, ?, ?, ?, ?, ?, 'IN_TRADE', ?)",
+                (tk, day, day, sp, sc, cr, ml, round(cr * 100, 2), f"{day}T09:50:00"),
+            )
+        conn.commit()
+
+    chains = {
+        "SPY": {"legs": {("P", 730.0): {"bid": 0.0, "mid": 0.01}, ("P", 733.0): {"bid": 0.0, "mid": 0.01},
+                         ("C", 738.0): {"bid": 0.0, "mid": 0.02}, ("C", 741.0): {"bid": 0.0, "mid": 0.01}}},
+        "QQQ": {"legs": {("P", 635.0): {"bid": 0.0, "mid": 0.01}, ("P", 640.0): {"bid": 0.0, "mid": 0.01},
+                         ("C", 650.0): {"bid": 1.60, "mid": 1.60}, ("C", 655.0): {"bid": 0.20, "mid": 0.20}}},
+        "IWM": {"legs": {("P", 264.0): {"bid": 0.05, "mid": 0.05}, ("P", 266.0): {"bid": 0.25, "mid": 0.25},
+                         ("C", 270.0): {"bid": 0.25, "mid": 0.25}, ("C", 272.0): {"bid": 0.05, "mid": 0.05}}},
+        "DIA": {"legs": {("P", 495.0): {"bid": 0.0, "mid": 0.0}, ("P", 500.0): {"bid": 0.0, "mid": 0.0},
+                         ("C", 505.0): {"bid": 0.0, "mid": 0.0}, ("C", 510.0): {"bid": 0.0, "mid": 0.0}}},
+    }
+    closes = {"SPY": 735.5, "QQQ": 651.0, "IWM": 268.0, "DIA": 506.0}
+    monkeypatch.setattr("src.clients.options_client.get_option_legs", lambda tk, exp, ttl=15: chains[tk])
+    monkeypatch.setattr(bt, "_last_completed_5m_close", lambda tk, now: closes[tk])
+
+    now_half = datetime(2026, 12, 24, 12, 30, tzinfo=ET)
+    assert bt._condor_bar_key(now_half) == "2026-12-24 12:30"
+    assert bt._condor_bar_key(datetime(2026, 12, 24, 13, 5, tzinfo=ET)) is None
+    assert bt.check_open_condors_0dte(now_half) == 4
+
+    with sqlite3.connect(str(watch_db)) as conn:
+        got = {r[0]: r[1:] for r in conn.execute(
+            "SELECT ticker, status, r_multiple, dollar_pnl, exit_option_mid, mark_provider FROM suggested_trades_audit"
+        )}
+    assert got["SPY"] == ("TARGET_HIT", 0.29, 68.0, 0.0, "condor_live")
+    assert got["QQQ"] == ("STOP_BREACHED", -0.1, -40.0, 1.4, "condor_live")
+    assert got["IWM"] == ("TIME_EXIT", 0.07, 10.0, 0.4, "condor_live")
+    assert got["DIA"] == ("STOP_BREACHED", 0.25, 100.0, 0.0, "condor_live")
+
+    with sqlite3.connect(str(alerts_db)) as conn:
+        exits = {r[0]: r[1] for r in conn.execute("SELECT message_id, llm_decision FROM alerts")}
+    assert len(exits) == 4 and all(k.endswith("-EXIT") and v.startswith("CONDOR EXIT:") for k, v in exits.items())
+
+    # _dispatch_one must not overwrite alert text when record_alert returns False.
+    upd_calls = []
+    monkeypatch.setattr(alert_db, "record_alert", lambda *a, **k: False)
+    monkeypatch.setattr(alert_db, "update_alert_llm", lambda *a, **k: upd_calls.append(a))
+    monkeypatch.setattr(ite, "_playbook_text", lambda *a, **k: "later")
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.index_trade_already_audited", lambda *a, **k: True)
+    monkeypatch.setattr("src.tracking.suggested_trades_auditor.record_index_trade_to_audit", lambda *a, **k: False)
+    ite._dispatch_one("SPY", day, {"spot": 735.0}, {"rule": "INDEX_0DTE_CONDOR", "side": "CONDOR", "state": "TRIGGERED", "horizon": "0DTE"})
+    assert upd_calls == []

@@ -633,7 +633,7 @@ def backfill_idle_gpu_queue(
             for r in c.execute(
                 "SELECT ticker FROM active_research_jobs "
                 "WHERE (target_date = ? OR substr(started_at, 1, 10) = ?) "
-                "AND COALESCE(mode, '') != 'local_only'",
+                "AND COALESCE(mode, '') NOT IN ('local_only', 'scrape_only')",
                 (today_str, today_str),
             ).fetchall()
         }
@@ -1285,7 +1285,7 @@ def run_research_worker(
                 if force:
                     cmd.append("--force")
                 _run_subproc(cmd, "Scrape phase")
-                _requeue_no_chart_data(ticker_u, t_date)
+            _requeue_no_chart_data(ticker_u, t_date)
 
             with get_db() as conn:
                 conn.cursor().execute(

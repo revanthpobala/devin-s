@@ -882,16 +882,36 @@ def test_expired_0dte_condor_settles_on_expiry_close_not_current_spot(audit_db, 
     assert got["INSIDE"][0] == "TARGET_HIT" and got["INSIDE"][1] == pytest.approx(0.33, abs=0.01)
     assert got["BREACH"][0] == "STOP_BREACHED" and got["BREACH"][1] == pytest.approx(-1.0, abs=0.01)
 
+    # evaluate_all_suggested_trades must skip rows owned by mark_provider='condor_live'.
+    _seed(audit_db, ticker="LIVEIC", date="2026-12-28", side="NEUTRAL", trade_type="INCOME",
+          trade_structure="IRON_CONDOR__INDEX_0DTE_CONDOR", options_expiration="2026-12-28",
+          long_strike=733.0, short_strike=738.0, target_debit=0.68, max_profit=68.0, max_loss=232.0,
+          status="TARGET_HIT", r_multiple=0.29, dollar_pnl=68.0, mark_provider="condor_live",
+          exit_date="2026-12-28", exit_option_mid=0.0)
+    with patch("src.tracking.execution_validator.evaluate_setup_lifecycle",
+               return_value={"status": "IN_TRADE", "was_filled": True, "fill_price": 735.0}), \
+         patch("src.tracking.execution_validator.get_bars_since_date", return_value=None), \
+         patch("src.tracking.suggestion_scorer.evaluate_all_suggestions", return_value={}):
+        sta.evaluate_all_suggested_trades(refresh_quotes=False, window=100)
+    conn = sqlite3.connect(str(audit_db))
+    live_row = conn.execute("SELECT status, r_multiple, mark_provider FROM suggested_trades_audit WHERE ticker='LIVEIC'").fetchone()
+    conn.close()
+    assert live_row == ("TARGET_HIT", 0.29, "condor_live")
+
 
 def test_condor_lane_scores_from_settled_audit_rows_not_diverging_ledger(audit_db, tmp_path, monkeypatch):
-    """The audit row is the trade as first triggered; a ledger re-trigger with different strikes must not
-    double count or override it. Unsettled rows are ignored."""
+    """For INDEX_0DTE_CONDOR only mark_provider='condor_live' rows count (old 'expired' rows stay ignored)."""
     from src.tracking import forward_log as fl
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    for tk, r, st in (("SPY", 0.5, "TARGET_HIT"), ("QQQ", -1.0, "STOP_BREACHED"), ("IWM", None, "IN_TRADE")):
+    for tk, r, st, mp in (
+        ("SPY", 0.5, "TARGET_HIT", "condor_live"),
+        ("QQQ", -1.0, "STOP_BREACHED", "condor_live"),
+        ("SMH", 0.4, "TARGET_HIT", "expired"),
+        ("IWM", None, "IN_TRADE", None),
+    ):
         _seed(audit_db, ticker=tk, date="2026-11-30", trade_type="INCOME", side="NEUTRAL",
-              trade_structure="IRON_CONDOR__INDEX_0DTE_CONDOR", status=st, r_multiple=r)
+              trade_structure="IRON_CONDOR__INDEX_0DTE_CONDOR", status=st, r_multiple=r, mark_provider=mp)
     res = fl._audit_condor_results()
     assert res["INDEX_0DTE_CONDOR"] == {("SPY", "2026-11-30"): 0.5, ("QQQ", "2026-11-30"): -1.0}
     assert res["INDEX_SWING_CONDOR"] == {}
@@ -914,14 +934,14 @@ def test_spx_forward_lane_separated_from_spy(audit_db, tmp_path, monkeypatch):
     from src.tracking import forward_log as fl
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    for tk, struct, r in (
-        ("SPY", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.5),
-        ("QQQ", "IRON_CONDOR__INDEX_0DTE_CONDOR", -1.0),
-        ("SPX", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.8),
-        ("SPX", "IRON_CONDOR__INDEX_SWING_CONDOR", 0.4),
+    for tk, struct, r, mp in (
+        ("SPY", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.5, "condor_live"),
+        ("QQQ", "IRON_CONDOR__INDEX_0DTE_CONDOR", -1.0, "condor_live"),
+        ("SPX", "IRON_CONDOR__INDEX_0DTE_CONDOR", 0.8, "condor_live"),
+        ("SPX", "IRON_CONDOR__INDEX_SWING_CONDOR", 0.4, "expired"),
     ):
         _seed(audit_db, ticker=tk, date="2026-11-30", trade_type="INCOME", side="NEUTRAL",
-              trade_structure=struct, status="TARGET_HIT", r_multiple=r)
+              trade_structure=struct, status="TARGET_HIT", r_multiple=r, mark_provider=mp)
     res_spx = fl._audit_condor_results()
     assert res_spx["INDEX_0DTE_CONDOR"] == {("SPY", "2026-11-30"): 0.5, ("QQQ", "2026-11-30"): -1.0}
     assert res_spx["INDEX_0DTE_CONDOR_SPX"] == {("SPX", "2026-11-30"): 0.8}

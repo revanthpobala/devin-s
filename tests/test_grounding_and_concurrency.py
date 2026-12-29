@@ -405,6 +405,7 @@ def test_grounded_search_plugin_registered_and_upgrades_cache(tmp_path, monkeypa
                         lambda t, d, l=8: [{"title": "Alpaca Q3 beat", "url": "https://news.example/1", "body": "EPS $2.10", "source": "alpaca:benzinga", "date": "2026-12-18"}])
     monkeypatch.setattr("src.plugins.grounded_search_plugin._safe_finnhub_news",
                         lambda t, d, l=6: [{"title": "Dup URL", "url": "https://news.example/1", "body": "dup", "source": "finnhub:reuters", "date": "2026-12-18"}])
+    monkeypatch.setattr("src.plugins.grounded_search_plugin._safe_rss_news", lambda t, d, l=6: [])
     monkeypatch.setattr("src.plugins.grounded_search_plugin._safe_ddg_web",
                         lambda q, m=4: [{"title": "SEC 10-Q", "url": "https://sec.gov/10q", "body": "Revenue up 9%", "source": "web:ddgs", "date": ""}])
     monkeypatch.setattr("src.plugins.grounded_search_plugin._fetch_page_text", lambda url: "Revenue up 9% YoY in Q3 2026 filing.")

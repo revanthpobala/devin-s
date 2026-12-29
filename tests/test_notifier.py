@@ -175,6 +175,14 @@ def test_forward_log_condor_scores_actual_credit_not_fabricated_r(tmp_path, monk
     monkeypatch.setattr(fl.config, "BASE_DIR", tmp_path)
     monkeypatch.setattr(ev, "prefetch_bars_batch", lambda *a, **k: None)
 
+    fl.record_forward_observation("INDEX_SWING_CONDOR", "SPY", {
+        "date": "2026-11-30",
+        "option": {
+            "put_long_strike": 724.0, "put_short_strike": 727.0,
+            "call_short_strike": 735.0, "call_long_strike": 738.0,
+            "mid_credit": 0.66, "max_loss": 234.0,
+        },
+    })
     fl.record_forward_observation("INDEX_0DTE_CONDOR", "SPY", {
         "date": "2026-11-30",
         "horizon": "0DTE",
@@ -193,9 +201,10 @@ def test_forward_log_condor_scores_actual_credit_not_fabricated_r(tmp_path, monk
     monkeypatch.setitem(ev._BARS_CACHE, "SPY", (9e9, df))
 
     sc = fl.score_forward_lanes(write_output=False)
-    lane = sc["lanes"]["INDEX_0DTE_CONDOR"]
-    assert lane["scored_n"] == 1
-    assert lane["avg_r"] == 0.28  # 0.66 credit * 100 / 234 max loss
+    assert sc["lanes"]["INDEX_SWING_CONDOR"]["scored_n"] == 1
+    assert sc["lanes"]["INDEX_SWING_CONDOR"]["avg_r"] == 0.28  # 0.66 credit * 100 / 234 max loss
+    # INDEX_0DTE_CONDOR skips the held-to-close fallback (counts only condor_live audit rows).
+    assert sc["lanes"]["INDEX_0DTE_CONDOR"]["scored_n"] == 0
 
 
 def test_flow_0dte_scores_on_5m_bars(tmp_path, monkeypatch):

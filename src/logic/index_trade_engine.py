@@ -1880,8 +1880,9 @@ def _condor_0dte_plan(
         return {**base, "state": "STAND_ASIDE",
                 "why": f"Spot ${spot:.2f} broke outside OR ${orl_f:.2f}-${orh_f:.2f}; directional move active — skip 0DTE condor"}
     if em_used_pct is not None and em_used_pct >= 85:
+        moved = abs(spot - float(day_open))
         return {**base, "state": "STAND_ASIDE",
-                "why": f"{em_used_pct:.0f}% of session EM (${em_dollar:.2f}) already traveled — range expanded, skip 0DTE condor"}
+                "why": f"moved ${moved:.2f} from the open vs ${em_dollar:.2f} priced for the rest of the day — range expanded, skip 0DTE condor"}
 
     pw, cw = gx.get("put_wall"), gx.get("call_wall")
     min_buf = spot * 0.002
@@ -1910,8 +1911,13 @@ def _condor_0dte_plan(
         (rvol is not None and rvol >= 1.3)
         or (rvol is None and ((em_used_pct or 0) >= 50 or st.get("range_expanding")))
     ):
-        exp_why = (f"RVOL {float(rvol):.1f}x" if rvol is not None
-                   else f"price-range expansion (EM used {float(em_used_pct or 0):.0f}%, no volume tape)")
+        if rvol is not None:
+            exp_why = f"RVOL {float(rvol):.1f}x"
+        elif em_dollar > 0 and day_open:
+            moved = abs(spot - float(day_open))
+            exp_why = f"price-range expansion (moved ${moved:.2f} from the open vs ${em_dollar:.2f} priced for the rest of the day, no volume tape)"
+        else:
+            exp_why = "price-range expansion (no volume tape)"
         return {**base, "state": "STAND_ASIDE",
                 "why": f"0DTE SHORT_GAMMA with {exp_why} — volatility expansion headwind for 0DTE condor"}
 
@@ -2502,10 +2508,13 @@ def _plain_english_summary(sym: str, ip: Dict[str, Any], swing: Dict[str, Any],
         elif rsi2 <= 10.0:
             context.append("The recent drop is stretched, so panic selling is risky.")
     em_used = num(ip.get("em_used_pct"))
-    if em_used is not None and em_used >= 100.0:
-        context.append("Today's expected price move has already been used up, leaving little room for a fresh entry.")
-    elif em_used is not None and em_used >= 50.0:
-        context.append(f"About {em_used:.0f}% of today's expected price move has already happened, leaving less room for a fresh entry.")
+    em = st.get("em") or {}
+    em_dollar = num(em.get("dollar")) if em.get("priced") else None
+    day_open = num(st.get("day_open"))
+    if em_used is not None and em_used >= 50.0 and em_dollar is not None and em_dollar > 0 and day_open is not None and spot:
+        horizon_txt = "for the next session" if em.get("dte") == 1 else "for the rest of the day"
+        moved = abs(spot - day_open)
+        context.append(f"Price has moved {money(moved)} from today's open; options price in about {money(em_dollar)} {horizon_txt}.")
     if ip.get("setup_type") == "FAILED_BREAKDOWN":
         context.append("The first opening-range downside break failed and price reclaimed the breakdown level, so downside continuation is not confirmed.")
     elif ip.get("setup_type") == "FAILED_BREAKOUT":
@@ -3015,7 +3024,7 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
     stype = str(plan.get("setup_type") or "")
     mid = f"idxeng-{sym}-{plan['rule']}{'-' + stype if stype else ''}-{side}-{today}"
     action_lbl = "CONDOR" if side == "CONDOR" else ("LONG" if side == "LONG" else "SHORT")
-    record_alert({
+    if record_alert({
         "symbol": sym,
         "action": action_lbl,
         "strategy": ALERT_STRATEGY,
@@ -3027,8 +3036,8 @@ def _dispatch_one(sym: str, today: str, setup: Dict[str, Any], plan: Dict[str, A
         "verdict": "MEASURED" if measured else "UNMEASURED",
         "score": plan.get("conviction") or 4,
         "message_id": mid,
-    })
-    update_alert_llm(mid, f"{'MEASURED' if measured else 'UNMEASURED'} INDEX ENGINE", playbook)
+    }) is not False:
+        update_alert_llm(mid, f"{'MEASURED' if measured else 'UNMEASURED'} INDEX ENGINE", playbook)
 
     # Always record triggered priced index setups into SQLite `suggested_trades_audit` + forward log
     already_audited = False

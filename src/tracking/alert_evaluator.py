@@ -141,15 +141,15 @@ def _load_recent_datawindow(symbol: str, today_str: str, max_sessions: int = 5) 
 
     today_d = _date.fromisoformat(today_str)
     sessions: List[str] = []
+    trading_seen = 0
     cur = today_d
     for _ in range(max_sessions * 3 + 7):
+        sessions.append(cur.isoformat())
         if is_trading_day(cur):
-            sessions.append(cur.isoformat())
-            if len(sessions) >= max_sessions:
+            trading_seen += 1
+            if trading_seen >= max_sessions:
                 break
         cur = _date.fromordinal(cur.toordinal() - 1)
-    if today_str not in sessions:
-        sessions.insert(0, today_str)
 
     best: Optional[Tuple[Tuple[str, float], Dict[str, Any]]] = None
     for d_str in sessions:

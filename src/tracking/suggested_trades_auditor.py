@@ -1118,6 +1118,8 @@ def evaluate_all_suggested_trades(refresh_quotes: bool = False, window: int = 10
 
     for t in rows:
         row_id = t["id"]
+        if str(t.get("mark_provider") or "").lower() == "condor_live":
+            continue
         trade_type = (t.get("trade_type") or "EQUITY").upper()
         struct = _base_struct(t.get("trade_structure") or "SHARES")
         side = (t.get("side") or "LONG").upper()

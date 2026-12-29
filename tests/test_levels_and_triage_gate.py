@@ -167,13 +167,59 @@ def test_daemon_dispatches_scrape_on_no_chart_data(alerts_db):
     with patch("src.tracking.alert_db.DB_PATH", alerts_db), \
          patch("src.tracking.auto_triage_daemon._data_window_gate", return_value=(True, [])), \
          patch("src.tracking.auto_triage_daemon.evaluate_alert_payload", return_value={"llm_decision": "NO CHART DATA"}), \
-         patch("src.tracking.auto_triage_daemon._dispatch_deep_research_if_needed") as dispatch, \
+         patch("src.tracking.auto_triage_daemon.enqueue_daily_scrape") as enq_scrape, \
          patch("src.tracking.auto_triage_daemon.update_research_status") as upd_status:
         d = AutoTriageDaemon(batch_size=5)
         d._process_batch()
-    called_syms = {c.args[0] for c in dispatch.call_args_list}
+    called_syms = {c.args[0] for c in enq_scrape.call_args_list}
     assert called_syms == {"GOOG", "AAPL", "MSFT"}
     upd_status.assert_not_called()
+
+
+def test_completed_scrape_only_does_not_block_dispatch_or_backfill(tmp_path, monkeypatch):
+    from datetime import datetime
+    from src.tracking import auto_triage_daemon as atd, watch_manager as wm
+    from src.ui.services import research_queue as rq
+
+    watch_db = tmp_path / "watch.db"
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(wm, "DB_PATH", watch_db)
+    monkeypatch.setenv("STOCK_DB_PATH", str(watch_db))
+    monkeypatch.setattr(config, "research_watch_db_path", lambda: watch_db)
+    monkeypatch.setattr(atd, "dispatch_next_queued_job", lambda: None)
+    monkeypatch.setattr(atd, "needs_fresh_research", lambda *a, **k: (True, "no prior plan"))
+    monkeypatch.setattr(rq, "append_log", lambda *a, **k: None)
+    rq.init_db()
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    with sqlite3.connect(str(watch_db)) as conn:
+        conn.execute(
+            "INSERT INTO active_research_jobs (job_id, ticker, mode, stage, status, started_at, target_date) "
+            "VALUES ('sc-1', 'AAA', 'scrape_only', 'DONE', 'COMPLETED', ?, ?)",
+            (f"{today}T16:10:00+00:00", today),
+        )
+        conn.commit()
+
+    atd._dispatch_deep_research_if_needed("AAA", today)
+    with sqlite3.connect(str(watch_db)) as conn:
+        modes = [r[0] for r in conn.execute("SELECT mode FROM active_research_jobs WHERE ticker = 'AAA' ORDER BY rowid")]
+    assert modes == ["scrape_only", "local_only"]
+
+    # Backfill ignores both COMPLETED scrape_only and local_only once nothing is QUEUED/RUNNING.
+    with sqlite3.connect(str(watch_db)) as conn:
+        conn.execute("UPDATE active_research_jobs SET status = 'COMPLETED'")
+        conn.commit()
+    triage_aaa = tmp_path / "data" / "triage" / today / "_DEEP_RESEARCH" / "AAA"
+    triage_aaa.mkdir(parents=True)
+    (triage_aaa / "AAA_datawindow.json").write_text("{}", encoding="utf-8")
+    added = rq.backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True)
+    assert [(x["ticker"], x["mode"]) for x in added] == [("AAA", "deep_only")]
+
+    # Once a deep_only job has completed today, backfill must not re-enqueue AAA.
+    with sqlite3.connect(str(watch_db)) as conn:
+        conn.execute("UPDATE active_research_jobs SET status = 'COMPLETED'")
+        conn.commit()
+    assert rq.backfill_idle_gpu_queue(max_enqueue=1, _allow_test=True, _gpu_healthy=True) == []
 
 
 def test_requeue_no_chart_data_only_resets_missing_and_daemon_rerates(tmp_path):
